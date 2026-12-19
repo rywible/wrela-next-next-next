@@ -1,0 +1,7 @@
+/target
+/cas
+*.olean
+*.tmp
+*.swp
+*~
+.DS_Store
