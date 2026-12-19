@@ -1,0 +1,15 @@
+name = "wrela"
+version = "0.1.0"
+defaultTargets = ["wrela"]
+testDriver = "tests"
+
+[[lean_lib]]
+name = "Wrela"
+
+[[lean_exe]]
+name = "wrela"
+root = "Main"
+
+[[lean_exe]]
+name = "tests"
+root = "Tests"
