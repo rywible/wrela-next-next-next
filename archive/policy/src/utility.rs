@@ -1,9 +1,11 @@
 use std::fmt::Write as _;
 
+use holw_core::core::Core;
 use holw_core::sha256::{to_hex, Hash};
 
 use crate::cost_model::{CostModel, CostScoreBreakdown};
 use crate::frontier::{ArchivePlanEntry, ParetoArchive};
+use crate::obligation::{Obligation, ObligationError, ProofScope, VerifiedObligation};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeploymentUtility {
@@ -11,6 +13,8 @@ pub struct DeploymentUtility {
     pub max_code_size: Option<usize>,
     pub max_peak_cost: Option<u64>,
     pub require_certified_proof: bool,
+    pub required_scope: Option<ProofScope>,
+    pub allow_trace_only: bool,
     pub horizon_budget: u64,
     pub jobs_per_workload: u64,
     pub throughput_reward_per_job: i64,
@@ -26,6 +30,8 @@ impl DeploymentUtility {
             max_code_size: None,
             max_peak_cost: None,
             require_certified_proof: true,
+            required_scope: None,
+            allow_trace_only: false,
             horizon_budget,
             jobs_per_workload: jobs_per_workload.max(1),
             throughput_reward_per_job: 100,
@@ -41,6 +47,8 @@ impl DeploymentUtility {
             max_code_size: Some(max_code_size),
             max_peak_cost: None,
             require_certified_proof: true,
+            required_scope: None,
+            allow_trace_only: false,
             horizon_budget,
             jobs_per_workload: jobs_per_workload.max(1),
             throughput_reward_per_job: 100,
@@ -56,6 +64,8 @@ impl DeploymentUtility {
             max_code_size: None,
             max_peak_cost: Some(max_peak_cost),
             require_certified_proof: true,
+            required_scope: None,
+            allow_trace_only: false,
             horizon_budget,
             jobs_per_workload: jobs_per_workload.max(1),
             throughput_reward_per_job: 100,
@@ -63,6 +73,20 @@ impl DeploymentUtility {
             code_size_weight: 0,
             peak_latency_weight: 50,
         }
+    }
+
+    pub fn with_required_scope(mut self, scope: ProofScope) -> Self {
+        self.required_scope = Some(scope);
+        if scope.is_trace_only() {
+            self.allow_trace_only = true;
+        }
+        self
+    }
+
+    pub fn with_trace_only_scope(mut self) -> Self {
+        self.required_scope = Some(ProofScope::ConcreteWitness);
+        self.allow_trace_only = true;
+        self
     }
 
     pub fn evaluate(&self, breakdown: &CostScoreBreakdown, peak_cost: u64) -> i64 {
@@ -114,6 +138,47 @@ impl DeploymentUtility {
             Err(reasons.join("; "))
         }
     }
+    pub fn check_obligation(
+        &self,
+        core: &Core,
+        entry: &ArchivePlanEntry,
+        obligation: &Obligation,
+    ) -> Result<VerifiedObligation, ObligationError> {
+        if obligation.candidate_module_hash != entry.module_hash {
+            return Err(ObligationError::RelationshipMismatch(format!(
+                "obligation module {} does not match archive entry {}",
+                to_hex(&obligation.candidate_module_hash),
+                to_hex(&entry.module_hash)
+            )));
+        }
+        if obligation.scope.is_trace_only() && !self.allow_trace_only {
+            return Err(ObligationError::UndeclaredTraceOnlyScope(format!(
+                "deployment `{}` does not explicitly declare trace-only ConcreteWitness scope",
+                self.name
+            )));
+        }
+        if let Some(required) = self.required_scope {
+            obligation.check_required_scope(required)?;
+        }
+        let verified = obligation.verify(core)?;
+        match entry.sound_thm_hash {
+            Some(claimed)
+                if claimed == verified.implements_thm_hash
+                    || claimed == verified.primary_thm_hash =>
+            {
+                Ok(verified)
+            }
+            Some(claimed) => Err(ObligationError::ConclusionHashMismatch {
+                role: "archive_entry_sound_thm",
+                expected: verified.implements_thm_hash,
+                actual: claimed,
+            }),
+            None => Err(ObligationError::MissingTheorem {
+                role: "archive_entry_sound_thm",
+                expected: verified.implements_thm_hash,
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +194,9 @@ pub struct DeploymentSelection {
     pub champion_peak_cost: u64,
     pub sound_thm_hash: Option<Hash>,
     pub resource_bound_thm_hash: Option<Hash>,
+    pub verified_scope: Option<ProofScope>,
+    pub verified_thm_hash: Option<Hash>,
+    pub obligation_summary: Option<String>,
 }
 
 struct EvaluatedCandidate<'a> {
@@ -136,6 +204,7 @@ struct EvaluatedCandidate<'a> {
     breakdown: CostScoreBreakdown,
     peak_cost: u64,
     utility_score: i64,
+    verified: Option<VerifiedObligation>,
 }
 
 fn dominates_cost_metrics(a: &EvaluatedCandidate<'_>, b: &EvaluatedCandidate<'_>) -> bool {
@@ -188,6 +257,53 @@ pub fn select_for_deployment<F>(
 where
     F: FnMut(&ArchivePlanEntry, &CostModel) -> Result<(CostScoreBreakdown, u64), String>,
 {
+    select_for_deployment_inner(
+        archive,
+        cost_model,
+        utility,
+        |entry, cm| score_fn(entry, cm),
+        None::<&mut dyn FnMut(&ArchivePlanEntry) -> Result<VerifiedObligation, ObligationError>>,
+    )
+}
+
+pub fn select_for_deployment_checked<F, O>(
+    archive: &ParetoArchive,
+    core: &Core,
+    cost_model: &CostModel,
+    utility: &DeploymentUtility,
+    mut obligation_for: O,
+    mut score_fn: F,
+) -> Result<DeploymentSelection, String>
+where
+    F: FnMut(&ArchivePlanEntry, &CostModel) -> Result<(CostScoreBreakdown, u64), String>,
+    O: FnMut(&ArchivePlanEntry) -> Result<Obligation, ObligationError>,
+{
+    let mut check_fn = |entry: &ArchivePlanEntry| -> Result<VerifiedObligation, ObligationError> {
+        let ob = obligation_for(entry)?;
+        utility.check_obligation(core, entry, &ob)
+    };
+    select_for_deployment_inner(
+        archive,
+        cost_model,
+        utility,
+        |entry, cm| score_fn(entry, cm),
+        Some(&mut check_fn),
+    )
+}
+
+type ObligationCheckFn<'a> =
+    &'a mut dyn FnMut(&ArchivePlanEntry) -> Result<VerifiedObligation, ObligationError>;
+
+fn select_for_deployment_inner<F>(
+    archive: &ParetoArchive,
+    cost_model: &CostModel,
+    utility: &DeploymentUtility,
+    mut score_fn: F,
+    mut obligation_check: Option<ObligationCheckFn<'_>>,
+) -> Result<DeploymentSelection, String>
+where
+    F: FnMut(&ArchivePlanEntry, &CostModel) -> Result<(CostScoreBreakdown, u64), String>,
+{
     if archive.is_empty() {
         return Err("cannot select deployment champion from empty archive".to_owned());
     }
@@ -197,19 +313,37 @@ where
 
     for entry in archive.entries() {
         let (breakdown, peak_cost) = score_fn(entry, cost_model)?;
-        match utility.check_hard_constraints(entry, &breakdown, peak_cost) {
-            Ok(()) => {
-                let utility_score = utility.evaluate(&breakdown, peak_cost);
-                feasible.push(EvaluatedCandidate {
-                    entry,
-                    breakdown,
-                    peak_cost,
-                    utility_score,
-                });
+        let mut reasons = Vec::new();
+        if let Err(r) = utility.check_hard_constraints(entry, &breakdown, peak_cost) {
+            reasons.push(r);
+        }
+        let verified = if let Some(ref mut check) = obligation_check {
+            if utility.require_certified_proof {
+                match check(entry) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        reasons.push(format!("obligation failed: {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
             }
-            Err(reason) => {
-                ruled_out.push((entry.id.clone(), reason));
-            }
+        } else {
+            None
+        };
+
+        if reasons.is_empty() {
+            let utility_score = utility.evaluate(&breakdown, peak_cost);
+            feasible.push(EvaluatedCandidate {
+                entry,
+                breakdown,
+                peak_cost,
+                utility_score,
+                verified,
+            });
+        } else {
+            ruled_out.push((entry.id.clone(), reasons.join("; ")));
         }
     }
 
@@ -240,6 +374,10 @@ where
         })
         .expect("feasible is non-empty");
 
+    let verified_scope = champion.verified.as_ref().map(|v| v.scope);
+    let verified_thm_hash = champion.verified.as_ref().map(|v| v.primary_thm_hash);
+    let obligation_summary = champion.verified.as_ref().map(|v| v.summary.clone());
+
     let mut explain_text = String::new();
     let _ = writeln!(explain_text, "=== Deployment Selection Explanation ===");
     let _ = writeln!(
@@ -249,14 +387,18 @@ where
     );
     let _ = writeln!(
         explain_text,
-        "hard_constraints: max_code_size={} | max_peak_cost={} | require_certified_proof={}",
+        "hard_constraints: max_code_size={} | max_peak_cost={} | require_certified_proof={} | required_scope={} | allow_trace_only={}",
         utility
             .max_code_size
             .map_or_else(|| "none".to_owned(), |v| format!("{v}B")),
         utility
             .max_peak_cost
             .map_or_else(|| "none".to_owned(), |v| v.to_string()),
-        utility.require_certified_proof
+        utility.require_certified_proof,
+        utility
+            .required_scope
+            .map_or_else(|| "unspecified".to_owned(), |s| s.to_string()),
+        utility.allow_trace_only,
     );
     let _ = writeln!(
         explain_text,
@@ -306,6 +448,35 @@ where
             .as_ref()
             .map_or_else(|| "none".to_owned(), to_hex)
     );
+    if let Some(ref v) = champion.verified {
+        let _ = writeln!(
+            explain_text,
+            "verified_obligation: scope={} | primary_thm={} | implements_thm={} | spec_hash={} | abi={} | fuel={}/{}",
+            v.scope,
+            to_hex(&v.primary_thm_hash),
+            to_hex(&v.implements_thm_hash),
+            to_hex(&v.spec_hash),
+            v.abi,
+            v.candidate_fuel,
+            v.fuel_cap,
+        );
+        let _ = writeln!(
+            explain_text,
+            "obligation_observation: {} | migration_thm={} | migration_back_thm={}",
+            v.observation_summary,
+            v.migration_thm_hash
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), to_hex),
+            v.migration_back_thm_hash
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), to_hex),
+        );
+    } else {
+        let _ = writeln!(
+            explain_text,
+            "verified_obligation: unverified (no Core obligation context provided)"
+        );
+    }
     let _ = writeln!(explain_text, "feasible_pareto_frontier:");
     for f in &frontier {
         let marker = if f.entry.id == champion.entry.id { "*" } else { " " };
@@ -329,10 +500,20 @@ where
         }
     }
     let _ = writeln!(explain_text, "measured_vs_proved:");
-    let _ = writeln!(
-        explain_text,
-        "  PROVED  (holw-core kernel, foundational axioms only): Wasm semantics, refinement/soundness theorem, exact DetVm fuel bound"
-    );
+    if let Some(ref v) = champion.verified {
+        let _ = writeln!(
+            explain_text,
+            "  PROVED  (holw-core kernel, foundational axioms only, scope={}): {} [thm={}]",
+            v.scope,
+            v.observation_summary,
+            to_hex(&v.primary_thm_hash),
+        );
+    } else {
+        let _ = writeln!(
+            explain_text,
+            "  PROVED  (holw-core kernel, foundational axioms only): Wasm semantics, refinement/soundness theorem, exact DetVm fuel bound"
+        );
+    }
     let _ = writeln!(
         explain_text,
         "  MEASURED (decoupled CostModel `{}`): weighted ALU/stride/SIMD/branch score ({}), workload utility U_D ({})",
@@ -351,6 +532,9 @@ where
         champion_peak_cost: champion.peak_cost,
         sound_thm_hash: champion.entry.sound_thm_hash,
         resource_bound_thm_hash: champion.entry.resource_bound_thm_hash,
+        verified_scope,
+        verified_thm_hash,
+        obligation_summary,
     })
 }
 
@@ -659,5 +843,154 @@ mod tests {
         assert_eq!(sw_unit.champion_id, "scalar_lane_plan");
         assert_eq!(sw_simd.champion_id, "swar_packed_plan");
         assert!(sw_simd.champion_breakdown.simd_ops > 0);
+    }
+
+    #[test]
+    fn selection_checked_enforces_exact_obligation_and_scope() {
+        use std::path::PathBuf;
+
+        use archive_prelude::admit_prelude;
+        use holw_core::core::Core;
+        use holw_core::relation::Relationship;
+        use mini_rust_to_wasm::{
+            admit_eq_checker_spec, compile_file_to_wasm, load_eq_checker_spec,
+            prove_single_eq_checker_obligation,
+        };
+
+        use super::select_for_deployment_checked;
+        use crate::horizon::{certify_and_admit_checker, prepare_verification_domain, CertContext};
+        use crate::obligation::{Obligation, ProofScope};
+
+        let train = training_pairs();
+        let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../archive/specs/eq_checker.rs");
+        let v0_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../archive/checkers/eq_checker_v0.rs");
+        let spec = load_eq_checker_spec(&spec_path).expect("load spec");
+        let v0_wasm = compile_file_to_wasm(&v0_path).expect("compile v0");
+        let catalog = mine_all_families(&train, &held_out_pairs()).expect("mine");
+        let fast_cand = catalog
+            .candidates
+            .iter()
+            .min_by_key(|c| c.train_eval.total_fuel)
+            .expect("fast candidate");
+
+        let mut core = Core::in_memory();
+        let prelude = admit_prelude(&mut core).expect("prelude");
+        let spec_hash = admit_eq_checker_spec(&mut core, &spec).expect("admit spec");
+        let prepared = prepare_verification_domain(&mut core, &train).expect("prepare domain");
+        let ctx = CertContext {
+            prelude: &prelude,
+            spec: &spec,
+            prepared: &prepared,
+        };
+
+        let v0_verified =
+            certify_and_admit_checker(&mut core, &ctx, "v0_full".into(), v0_wasm.clone(), None)
+                .expect("certify v0 full");
+
+        let fast_hash = core.put_wasm(&fast_cand.wasm).expect("put fast");
+        let first = prepared.domain.accepted[0];
+        let singleton_holb = prove_single_eq_checker_obligation(
+            &spec,
+            fast_hash,
+            first.lhs_hash,
+            first.rhs_hash,
+            &first.input_bytes,
+            CHECKER_FUEL,
+        )
+        .expect("prove singleton for fast");
+        let singleton_thm = core
+            .admit(
+                &singleton_holb,
+                Relationship::SoundChecker {
+                    checker_hash: fast_hash,
+                    spec_hash,
+                },
+            )
+            .expect("admit singleton SoundChecker")
+            .thm_hash;
+
+        let mut archive = ParetoArchive::new();
+        archive.insert(ArchivePlanEntry {
+            id: "v0_full".to_owned(),
+            family: CandidateFamily::BaselineV0,
+            emitter: EmitterKind::MiniRustToWasm,
+            module_hash: v0_verified.module_hash,
+            wasm: v0_wasm,
+            metrics: PlanMetrics {
+                train_fuel: 50_000,
+                code_size: v0_verified.wasm.len(),
+                peak_pair_fuel: 3_000,
+                held_out_fuel: 50_000,
+            },
+            sound_thm_hash: Some(v0_verified.sound_thm_hash),
+            resource_bound_thm_hash: Some(v0_verified.resource_bound_thm_hash),
+        });
+        let mut fast_entry = fast_cand.to_archive_entry();
+        fast_entry.id = "fast_singleton_only".to_owned();
+        fast_entry.sound_thm_hash = Some(singleton_thm);
+        archive.insert(fast_entry);
+
+        let inputs: Vec<Vec<u8>> = train
+            .iter()
+            .map(|p| p.packed16().to_le_bytes().to_vec())
+            .collect();
+        let score_fn = |entry: &ArchivePlanEntry, cm: &CostModel| {
+            let (bd, peak, _) = score_module_trace(&entry.wasm, &inputs, CHECKER_FUEL, cm)
+                .map_err(|e| e.to_string())?;
+            Ok((bd, peak))
+        };
+
+        let util_finite =
+            DeploymentUtility::throughput(1_000_000, train.len() as u64)
+                .with_required_scope(ProofScope::FiniteDomain);
+        let sel = select_for_deployment_checked(
+            &archive,
+            &core,
+            &CostModel::unit_fuel(),
+            &util_finite,
+            |entry| {
+                Obligation::for_prog2_checker(
+                    &spec,
+                    prepared.domain.clone(),
+                    None,
+                    entry.module_hash,
+                    CHECKER_FUEL,
+                )
+            },
+            score_fn,
+        )
+        .expect("v0_full passes while fast_singleton_only is ruled out");
+
+        assert_eq!(sel.champion_id, "v0_full");
+        assert_eq!(sel.verified_scope, Some(ProofScope::FiniteDomain));
+        assert_eq!(sel.verified_thm_hash, Some(v0_verified.sound_thm_hash));
+        assert!(sel.explain_text.contains("scope=FiniteDomain"));
+        assert!(sel
+            .ruled_out
+            .iter()
+            .any(|(id, reason)| id == "fast_singleton_only" && reason.contains("obligation failed")));
+
+        let util_universal = DeploymentUtility::throughput(1_000_000, train.len() as u64)
+            .with_required_scope(ProofScope::UniversalTraceRefinement);
+        let err = select_for_deployment_checked(
+            &archive,
+            &core,
+            &CostModel::unit_fuel(),
+            &util_universal,
+            |entry| {
+                Obligation::for_prog2_checker(
+                    &spec,
+                    prepared.domain.clone(),
+                    None,
+                    entry.module_hash,
+                    CHECKER_FUEL,
+                )
+            },
+            score_fn,
+        )
+        .expect_err("FiniteDomain must not satisfy UniversalTraceRefinement");
+        assert!(err.contains("proof scope mismatch"));
     }
 }

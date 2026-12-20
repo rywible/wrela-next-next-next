@@ -19,6 +19,7 @@ use crate::activate::{
     SwitchCertificate,
 };
 use crate::domain::{PairTask, Prog2, CHECKER_FUEL};
+use crate::obligation::Obligation;
 use crate::search::CorpusEval;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -214,8 +215,22 @@ impl CheckerStack {
                 thm_hash: verified.sound_thm_hash,
             },
         };
+        let contract_obligation = Obligation::for_prog2_checker(
+            ctx.spec,
+            ctx.prepared.domain.clone(),
+            Some(self.active.module_hash),
+            verified.module_hash,
+            CHECKER_FUEL,
+        )
+        .map_err(|e| ActivationError::CoreAdmitFailed(format!("build prog2 obligation: {e}")))?;
         let outcome = rollout.evaluate(deployment, &snap);
-        let cert = SwitchCertificate::issue(&snap, &patch, &outcome);
+        let cert = SwitchCertificate::issue_with_obligation(
+            &snap,
+            &patch,
+            &outcome,
+            &contract_obligation,
+        )
+        .map_err(|e| ActivationError::CoreAdmitFailed(format!("issue v2 switch cert: {e}")))?;
         let obligation = CoreAdmitObligation {
             holb: &ref_holb,
             relationship: Relationship::Refines {
@@ -225,9 +240,15 @@ impl CheckerStack {
             },
         };
 
-        let record = self
-            .activator
-            .activate(core, deployment, rollout, &patch, &cert, Some(obligation))?;
+        let record = self.activator.activate_with_obligation(
+            core,
+            deployment,
+            rollout,
+            &patch,
+            &cert,
+            Some(obligation),
+            &contract_obligation,
+        )?;
         debug_assert_eq!(self.activator.active_module_hash(), verified.module_hash);
 
         self.last_refines_holb_len = ref_holb.len();
@@ -505,6 +526,18 @@ pub fn certify_and_admit_checker(
         )
         .map_err(|e| format!("admit ResourceBound: {e}"))?;
     assert_foundational_only(&rb_entry)?;
+
+    let checker_obligation = Obligation::for_prog2_checker(
+        ctx.spec,
+        ctx.prepared.domain.clone(),
+        None,
+        module_hash,
+        CHECKER_FUEL,
+    )
+    .map_err(|e| format!("build checker obligation: {e}"))?;
+    checker_obligation
+        .verify(core)
+        .map_err(|e| format!("checker obligation verify: {e}"))?;
 
     let (sound_eval_fuel, rb_eval_fuel) = measure_domain_eval_fuel(&checker_wasm, ctx.prepared)?;
 

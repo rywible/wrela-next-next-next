@@ -6,6 +6,7 @@ pub mod domain;
 pub mod frontier;
 pub mod horizon;
 pub mod miner;
+pub mod obligation;
 pub mod search;
 pub mod utility;
 
@@ -22,7 +23,21 @@ pub use cost_model::{
     CalibrationReport, CostEvalError, CostModel, CostScoreBreakdown, RescoredProofPreserving,
     ScoredRun, SimdV128Op, TraceModule, TraceScoringState,
 };
-pub use utility::{select_for_deployment, DeploymentSelection, DeploymentUtility};
+pub use obligation::{
+    expected_disjunctive_spec_def_hash, expected_encoded_trace_spec_def_hash,
+    expected_io_table_spec_def_hash, expected_named_spec_implements_thm_hash,
+    expected_named_spec_refines_thm_hash, expected_or_def_hash, expected_prog2_refines_thm_hash,
+    expected_prog2_sound_thm_hash, hash_checker_domain, hash_io_table_cases,
+    inspect_encoded_trace_spec_thm, inspect_io_table_spec_thm, inspect_prog2_domain_formula,
+    ContractObligation, EncodedTraceObligationSpec, FuelPolicy, MigrationObligation, Obligation,
+    ObligationDomain, ObligationError, ObservationRelation, PersistedObligation, ProofScope,
+    SeatsObligationSpec, VerifiedObligation, WasmAbi, C_SEATS_BITSET_SPEC,
+    C_SEATS_MIGRATE_BACK_SPEC, C_SEATS_MIGRATE_SPEC, C_SEATS_REF_SPEC, C_SEATS_SPEC,
+    C_STORE_TRACE_SPEC, C_UNIVERSE_TRACE_SPEC, C_WRELA_OR, POLICY_VER_V1, POLICY_VER_V2,
+};
+pub use utility::{
+    select_for_deployment, select_for_deployment_checked, DeploymentSelection, DeploymentUtility,
+};
 
 pub use domain::{
     assert_disjoint_corpora, held_out_pairs, training_pairs, Op4, PairTask, Prog2, CHECKER_FUEL,

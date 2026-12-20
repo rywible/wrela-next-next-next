@@ -5,6 +5,10 @@ use holw_core::core::Core;
 use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
 
+use crate::obligation::{
+    Obligation, ObligationError, PersistedObligation, ProofScope, POLICY_VER_V1, POLICY_VER_V2,
+};
+
 pub const ACTIVATION_AUDIT_SPLIT: &str = "godel_activation";
 
 pub fn compute_archive_root(entries: &[AdmitEntry]) -> Hash {
@@ -544,6 +548,30 @@ impl SwitchCertificate {
         sha256(&buf)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_digest_v2(
+        expected_snapshot_id: &Hash,
+        expected_cursor: u64,
+        expected_horizon: u64,
+        patch_hash: &Hash,
+        migration_tag: u8,
+        proven_install_lower_bound: u64,
+        proven_continue_upper_bound: u64,
+        obligation_digest: &Hash,
+    ) -> Hash {
+        let mut buf = Vec::with_capacity(160);
+        buf.extend_from_slice(b"wrela.switch_cert.v2");
+        buf.extend_from_slice(expected_snapshot_id);
+        buf.extend_from_slice(&expected_cursor.to_le_bytes());
+        buf.extend_from_slice(&expected_horizon.to_le_bytes());
+        buf.extend_from_slice(patch_hash);
+        buf.push(migration_tag);
+        buf.extend_from_slice(&proven_install_lower_bound.to_le_bytes());
+        buf.extend_from_slice(&proven_continue_upper_bound.to_le_bytes());
+        buf.extend_from_slice(obligation_digest);
+        sha256(&buf)
+    }
+
     pub fn issue(
         snapshot: &ActivationSnapshot,
         patch: &ActivationPatch,
@@ -555,6 +583,51 @@ impl SwitchCertificate {
             outcome.install_now,
             outcome.continue_current,
         )
+    }
+
+    pub fn issue_with_obligation(
+        snapshot: &ActivationSnapshot,
+        patch: &ActivationPatch,
+        outcome: &RolloutOutcome,
+        obligation: &Obligation,
+    ) -> Result<Self, ObligationError> {
+        Self::issue_with_bounds_and_obligation(
+            snapshot,
+            patch,
+            outcome.install_now,
+            outcome.continue_current,
+            obligation,
+        )
+    }
+
+    pub fn issue_with_bounds_and_obligation(
+        snapshot: &ActivationSnapshot,
+        patch: &ActivationPatch,
+        proven_install_lower_bound: u64,
+        proven_continue_upper_bound: u64,
+        obligation: &Obligation,
+    ) -> Result<Self, ObligationError> {
+        let patch_hash = patch.patch_hash();
+        let obligation_digest = obligation.digest()?;
+        let cert_digest = Self::compute_digest_v2(
+            &snapshot.snapshot_id,
+            snapshot.search_cursor,
+            snapshot.remaining_horizon,
+            &patch_hash,
+            patch.migration_status.tag_byte(),
+            proven_install_lower_bound,
+            proven_continue_upper_bound,
+            &obligation_digest,
+        );
+        Ok(Self {
+            expected_snapshot_id: snapshot.snapshot_id,
+            expected_cursor: snapshot.search_cursor,
+            expected_horizon: snapshot.remaining_horizon,
+            patch_hash,
+            proven_install_lower_bound,
+            proven_continue_upper_bound,
+            cert_digest,
+        })
     }
 
     pub fn issue_with_bounds(
@@ -631,6 +704,7 @@ pub struct CoreAdmitObligation<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivationRecord {
+    pub policy_ver: u32,
     pub kind_tag: String,
     pub label: String,
     pub prev_snapshot_id: Hash,
@@ -655,6 +729,7 @@ pub struct ActivationRecord {
     pub install_fuel: u64,
     pub migration_thm_hash: Option<Hash>,
     pub refines_thm_hash: Option<Hash>,
+    pub obligation: Option<PersistedObligation>,
 }
 
 impl ActivationRecord {
@@ -664,6 +739,17 @@ impl ActivationRecord {
         } else {
             self.new_policy_hash
         }
+    }
+
+    pub fn verified_scope(&self) -> Option<ProofScope> {
+        self.obligation.as_ref().map(|o| o.scope)
+    }
+
+    pub fn expected_thm_hash(&self) -> Option<Hash> {
+        self.obligation
+            .as_ref()
+            .map(|o| o.expected_thm_hash)
+            .or(self.refines_thm_hash)
     }
 
     pub fn to_score_record(&self) -> ScoreRecord {
@@ -676,7 +762,7 @@ impl ActivationRecord {
             .as_ref()
             .map_or_else(|| "none".to_owned(), to_hex);
         let safe_label = self.label.replace(';', "_");
-        let note = format!(
+        let mut note = format!(
             "kind={};prev_snap={};new_snap={};prev_mod={};new_mod={};prev_pol={};new_pol={};cursor={};horizon={};patch={};cert={};mig_tag={};install_lb={};continue_ub={};mig_thm={};ref_thm={};label={}",
             self.kind_tag,
             to_hex(&self.prev_snapshot_id),
@@ -696,6 +782,11 @@ impl ActivationRecord {
             ref_thm,
             safe_label,
         );
+        if self.policy_ver >= POLICY_VER_V2 {
+            if let Some(ref ob) = self.obligation {
+                ob.encode_fields(&mut note);
+            }
+        }
         ScoreRecord {
             module_hash: self.activated_hash(),
             split: ACTIVATION_AUDIT_SPLIT.to_owned(),
@@ -751,7 +842,19 @@ impl ActivationRecord {
             .parse::<u8>()
             .map_err(|_| "invalid u8 in field mig_tag".to_owned())?;
 
+        let (policy_ver, obligation) = match fields.get("policy_ver").copied() {
+            None | Some("1") => (POLICY_VER_V1, None),
+            Some("2") => (
+                POLICY_VER_V2,
+                Some(PersistedObligation::decode_fields(&fields)?),
+            ),
+            Some(other) => {
+                return Err(format!("unsupported activation policy_ver: {other}"));
+            }
+        };
+
         Ok(Self {
+            policy_ver,
             kind_tag: req("kind")?.to_owned(),
             label: req("label")?.to_owned(),
             prev_snapshot_id: req_hash("prev_snap")?,
@@ -776,6 +879,7 @@ impl ActivationRecord {
             install_fuel: score.install_fuel,
             migration_thm_hash: opt_hash("mig_thm")?,
             refines_thm_hash: opt_hash("ref_thm")?,
+            obligation,
         })
     }
 }
@@ -861,7 +965,6 @@ impl Activator {
         &self.snapshot
     }
 
-    /// Single snapshot-bound gate and writer for all worker and search-policy promotions.
     pub fn activate(
         &mut self,
         core: &mut Core,
@@ -870,6 +973,42 @@ impl Activator {
         patch: &ActivationPatch,
         cert: &SwitchCertificate,
         admit_obligation: Option<CoreAdmitObligation<'_>>,
+    ) -> Result<ActivationRecord, ActivationError> {
+        self.activate_inner(core, deployment, rollout, patch, cert, admit_obligation, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_with_obligation(
+        &mut self,
+        core: &mut Core,
+        deployment: &RolloutDeployment,
+        rollout: &ContinuationRollout,
+        patch: &ActivationPatch,
+        cert: &SwitchCertificate,
+        admit_obligation: Option<CoreAdmitObligation<'_>>,
+        contract_obligation: &Obligation,
+    ) -> Result<ActivationRecord, ActivationError> {
+        self.activate_inner(
+            core,
+            deployment,
+            rollout,
+            patch,
+            cert,
+            admit_obligation,
+            Some(contract_obligation),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn activate_inner(
+        &mut self,
+        core: &mut Core,
+        deployment: &RolloutDeployment,
+        rollout: &ContinuationRollout,
+        patch: &ActivationPatch,
+        cert: &SwitchCertificate,
+        admit_obligation: Option<CoreAdmitObligation<'_>>,
+        contract_obligation: Option<&Obligation>,
     ) -> Result<ActivationRecord, ActivationError> {
         if cert.expected_cursor != self.snapshot.search_cursor {
             return Err(ActivationError::StaleCursor);
@@ -886,15 +1025,30 @@ impl Activator {
             return Err(ActivationError::PatchHashMismatch);
         }
 
-        let expected_digest = SwitchCertificate::compute_digest(
-            &self.snapshot.snapshot_id,
-            self.snapshot.search_cursor,
-            self.snapshot.remaining_horizon,
-            &actual_patch_hash,
-            patch.migration_status.tag_byte(),
-            cert.proven_install_lower_bound,
-            cert.proven_continue_upper_bound,
-        );
+        let expected_digest = match contract_obligation {
+            Some(ob) => {
+                let ob_digest = ob.digest().map_err(map_obligation_err)?;
+                SwitchCertificate::compute_digest_v2(
+                    &self.snapshot.snapshot_id,
+                    self.snapshot.search_cursor,
+                    self.snapshot.remaining_horizon,
+                    &actual_patch_hash,
+                    patch.migration_status.tag_byte(),
+                    cert.proven_install_lower_bound,
+                    cert.proven_continue_upper_bound,
+                    &ob_digest,
+                )
+            }
+            None => SwitchCertificate::compute_digest(
+                &self.snapshot.snapshot_id,
+                self.snapshot.search_cursor,
+                self.snapshot.remaining_horizon,
+                &actual_patch_hash,
+                patch.migration_status.tag_byte(),
+                cert.proven_install_lower_bound,
+                cert.proven_continue_upper_bound,
+            ),
+        };
         if cert.cert_digest != expected_digest {
             return Err(ActivationError::ForgedCertificate);
         }
@@ -940,21 +1094,125 @@ impl Activator {
             )));
         }
 
-        let refines_thm_hash = match admit_obligation {
-            Some(obligation) => {
-                let entry = core
-                    .admit(obligation.holb, obligation.relationship)
-                    .map_err(|e| ActivationError::CoreAdmitFailed(e.to_string()))?;
-                let bad_axioms = entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS;
-                if bad_axioms != 0 {
+        let (policy_ver, persisted_obligation, refines_thm_hash, migration_thm_hash) =
+            if let Some(ob) = contract_obligation {
+                if ob.candidate_module_hash != patch.candidate_module_hash {
                     return Err(ActivationError::CoreAdmitFailed(format!(
-                        "forbidden axiom bits admitted: 0x{bad_axioms:x}"
+                        "obligation candidate module {} != patch module {}",
+                        to_hex(&ob.candidate_module_hash),
+                        to_hex(&patch.candidate_module_hash)
                     )));
                 }
-                Some(entry.thm_hash)
-            }
-            None => None,
-        };
+                let expected_prev = match &patch.kind {
+                    PatchKind::WorkerUpgrade => self.snapshot.active_module_hash,
+                    PatchKind::PolicySelfUpgrade { .. } => self.snapshot.active_policy_hash,
+                };
+                if let Some(old_m) = ob.old_module_hash {
+                    if old_m != expected_prev {
+                        return Err(ActivationError::CoreAdmitFailed(format!(
+                            "obligation old module {} != active incumbent {}",
+                            to_hex(&old_m),
+                            to_hex(&expected_prev)
+                        )));
+                    }
+                }
+                if ob.migration_required {
+                    let Some(ref mig) = ob.migration else {
+                        return Err(ActivationError::UnverifiedMigration);
+                    };
+                    let expected_fwd = mig
+                        .expected_forward_thm_hash()
+                        .map_err(map_obligation_err)?;
+                    match patch.migration_status {
+                        MigrationProofStatus::Verified {
+                            migration_hash,
+                            thm_hash,
+                        } if migration_hash == mig.forward_module_hash
+                            && thm_hash == expected_fwd => {}
+                        _ => return Err(ActivationError::UnverifiedMigration),
+                    }
+                } else if let (
+                    Some(ref mig),
+                    MigrationProofStatus::Verified {
+                        migration_hash,
+                        thm_hash,
+                    },
+                ) = (&ob.migration, patch.migration_status)
+                {
+                    let expected_fwd = mig
+                        .expected_forward_thm_hash()
+                        .map_err(map_obligation_err)?;
+                    if migration_hash != mig.forward_module_hash || thm_hash != expected_fwd {
+                        return Err(ActivationError::UnverifiedMigration);
+                    }
+                }
+
+                ob.verify_pre_admit(core).map_err(map_obligation_err)?;
+
+                if let Some(admit_ob) = admit_obligation {
+                    let expected_rel = ob.expected_relationship();
+                    if admit_ob.relationship != expected_rel {
+                        return Err(ActivationError::CoreAdmitFailed(format!(
+                            "admit relationship {} does not match obligation {}",
+                            admit_ob.relationship.format_cli(),
+                            expected_rel.format_cli()
+                        )));
+                    }
+                    let entry = core
+                        .admit(admit_ob.holb, admit_ob.relationship)
+                        .map_err(|e| ActivationError::CoreAdmitFailed(e.to_string()))?;
+                    let bad_axioms = entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS;
+                    if bad_axioms != 0 {
+                        return Err(ActivationError::CoreAdmitFailed(format!(
+                            "forbidden axiom bits admitted: 0x{bad_axioms:x}"
+                        )));
+                    }
+                    let expected_primary = ob
+                        .expected_primary_thm_hash()
+                        .map_err(map_obligation_err)?;
+                    if entry.thm_hash != expected_primary {
+                        return Err(ActivationError::CoreAdmitFailed(format!(
+                            "admitted theorem {} does not match expected obligation theorem {}",
+                            to_hex(&entry.thm_hash),
+                            to_hex(&expected_primary)
+                        )));
+                    }
+                }
+
+                let verified = ob.verify(core).map_err(map_obligation_err)?;
+                let persisted = ob.to_persisted().map_err(map_obligation_err)?;
+                let ref_thm = if ob.is_upgrade() {
+                    Some(verified.primary_thm_hash)
+                } else {
+                    None
+                };
+                let mig_thm = verified
+                    .migration_thm_hash
+                    .or_else(|| patch.migration_status.thm_hash());
+                (POLICY_VER_V2, Some(persisted), ref_thm, mig_thm)
+            } else {
+                let ref_thm = match admit_obligation {
+                    Some(obligation) => {
+                        let entry = core
+                            .admit(obligation.holb, obligation.relationship)
+                            .map_err(|e| ActivationError::CoreAdmitFailed(e.to_string()))?;
+                        let bad_axioms = entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS;
+                        if bad_axioms != 0 {
+                            return Err(ActivationError::CoreAdmitFailed(format!(
+                                "forbidden axiom bits admitted: 0x{bad_axioms:x}"
+                            )));
+                        }
+                        Some(entry.thm_hash)
+                    }
+                    None => None,
+                };
+                (
+                    POLICY_VER_V1,
+                    None,
+                    ref_thm,
+                    patch.migration_status.thm_hash(),
+                )
+            };
 
         let prev_snapshot = self.snapshot.clone();
         let (new_module_hash, new_policy_hash, next_prior_order) = match &patch.kind {
@@ -984,6 +1242,7 @@ impl Activator {
         );
 
         let record = ActivationRecord {
+            policy_ver,
             kind_tag: patch.kind.tag().to_owned(),
             label: patch.label.clone(),
             prev_snapshot_id: prev_snapshot.snapshot_id,
@@ -1006,8 +1265,9 @@ impl Activator {
             check_overhead_fuel: outcome.check_overhead_charged,
             migration_fuel: deployment.migration_fuel,
             install_fuel: deployment.install_fuel,
-            migration_thm_hash: patch.migration_status.thm_hash(),
+            migration_thm_hash,
             refines_thm_hash,
+            obligation: persisted_obligation,
         };
 
         core.record_score(record.to_score_record())
@@ -1020,8 +1280,15 @@ impl Activator {
     }
 }
 
-/// Replay-verify every logged Gödel switch activation in CAS against the
-/// replayed ledger entries and Wasm blobs from genesis.
+fn map_obligation_err(err: ObligationError) -> ActivationError {
+    match err {
+        ObligationError::MissingMigration(_) | ObligationError::MigrationMismatch(_) => {
+            ActivationError::UnverifiedMigration
+        }
+        other => ActivationError::CoreAdmitFailed(format!("obligation failed: {other}")),
+    }
+}
+
 pub fn verify_activation_audit_log(core: &Core) -> Result<Vec<ActivationRecord>, String> {
     let scores = core
         .scores()
@@ -1055,79 +1322,187 @@ pub fn verify_activation_audit_log(core: &Core) -> Result<Vec<ActivationRecord>,
             ));
         }
 
-        let expected_cert = SwitchCertificate::compute_digest(
-            &rec.prev_snapshot_id,
-            rec.search_cursor,
-            rec.remaining_horizon,
-            &rec.patch_hash,
-            rec.migration_tag,
-            rec.proven_install_lower_bound,
-            rec.proven_continue_upper_bound,
-        );
-        if expected_cert != rec.cert_digest {
-            return Err(format!(
-                "activation {} failed certificate digest verification",
-                rec.label
-            ));
-        }
-
-        let activated = rec.activated_hash();
-        core.get_wasm(&activated).map_err(|e| {
-            format!(
-                "activation {} references unknown wasm module {}: {e}",
-                rec.label,
-                to_hex(&activated)
-            )
-        })?;
-
-        if let Some(mig_thm) = rec.migration_thm_hash {
-            let entry = core.by_thm(&mig_thm).ok_or_else(|| {
+        if rec.policy_ver == POLICY_VER_V2 {
+            let persisted = rec.obligation.as_ref().ok_or_else(|| {
                 format!(
-                    "activation {} missing migration theorem {}",
-                    rec.label,
-                    to_hex(&mig_thm)
+                    "activation {} declares policy_ver=2 without persisted obligation",
+                    rec.label
                 )
             })?;
-            if entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS != 0 {
-                return Err(format!(
-                    "activation {} migration theorem uses forbidden axioms",
-                    rec.label
-                ));
-            }
-        }
-
-        if let Some(ref_thm) = rec.refines_thm_hash {
-            let entry = core.by_thm(&ref_thm).ok_or_else(|| {
-                format!(
-                    "activation {} missing Refines theorem {}",
-                    rec.label,
-                    to_hex(&ref_thm)
-                )
-            })?;
-            if entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS != 0 {
-                return Err(format!(
-                    "activation {} Refines theorem uses forbidden axioms",
-                    rec.label
-                ));
-            }
-            let (expected_old, expected_new) = if rec.kind_tag == PatchKind::WorkerUpgrade.tag() {
+            let (prev_hash, activated) = if rec.kind_tag == PatchKind::WorkerUpgrade.tag() {
                 (rec.prev_module_hash, rec.new_module_hash)
             } else {
                 (rec.prev_policy_hash, rec.new_policy_hash)
             };
-            match entry.relationship {
-                Relationship::Refines {
-                    old_module_hash,
-                    new_module_hash,
-                    ..
-                } if old_module_hash == expected_old && new_module_hash == expected_new => {}
-                _ => {
+            let old_opt = if rec.refines_thm_hash.is_some() {
+                Some(prev_hash)
+            } else {
+                if persisted.old_fuel != 0 {
                     return Err(format!(
-                        "activation {} Refines theorem does not bind {} -> {}",
-                        rec.label,
-                        to_hex(&expected_old),
-                        to_hex(&expected_new)
+                        "activation {} has nonzero old_fuel without Refines theorem",
+                        rec.label
                     ));
+                }
+                None
+            };
+            let ob_digest = persisted.digest(old_opt, activated);
+            let expected_cert = SwitchCertificate::compute_digest_v2(
+                &rec.prev_snapshot_id,
+                rec.search_cursor,
+                rec.remaining_horizon,
+                &rec.patch_hash,
+                rec.migration_tag,
+                rec.proven_install_lower_bound,
+                rec.proven_continue_upper_bound,
+                &ob_digest,
+            );
+            if expected_cert != rec.cert_digest {
+                return Err(format!(
+                    "activation {} failed v2 certificate digest verification",
+                    rec.label
+                ));
+            }
+
+            let obligation = persisted.to_obligation(old_opt, activated).map_err(|e| {
+                format!(
+                    "activation {} failed obligation reconstruction: {e}",
+                    rec.label
+                )
+            })?;
+            let checked = obligation.verify(core).map_err(|e| {
+                format!(
+                    "activation {} failed exact obligation verification: {e}",
+                    rec.label
+                )
+            })?;
+
+            if persisted.expected_thm_hash != checked.primary_thm_hash
+                || persisted.expected_implements_thm_hash != checked.implements_thm_hash
+            {
+                return Err(format!(
+                    "activation {} persisted theorem hash does not match verified obligation",
+                    rec.label
+                ));
+            }
+            if let Some(ref_thm) = rec.refines_thm_hash {
+                if ref_thm != checked.primary_thm_hash {
+                    return Err(format!(
+                        "activation {} ref_thm {} != verified primary theorem {}",
+                        rec.label,
+                        to_hex(&ref_thm),
+                        to_hex(&checked.primary_thm_hash)
+                    ));
+                }
+            }
+            if persisted.migration_required {
+                if rec.migration_tag != 2 || rec.migration_thm_hash != checked.migration_thm_hash {
+                    return Err(format!(
+                        "activation {} missing or mismatched required migration proof",
+                        rec.label
+                    ));
+                }
+            } else if let Some(mig_thm) = rec.migration_thm_hash {
+                if let Some(checked_mig) = checked.migration_thm_hash {
+                    if mig_thm != checked_mig {
+                        return Err(format!(
+                            "activation {} migration theorem {} != expected {}",
+                            rec.label,
+                            to_hex(&mig_thm),
+                            to_hex(&checked_mig)
+                        ));
+                    }
+                } else {
+                    let entry = core.by_thm(&mig_thm).ok_or_else(|| {
+                        format!(
+                            "activation {} missing migration theorem {}",
+                            rec.label,
+                            to_hex(&mig_thm)
+                        )
+                    })?;
+                    if entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS != 0 {
+                        return Err(format!(
+                            "activation {} migration theorem uses forbidden axioms",
+                            rec.label
+                        ));
+                    }
+                }
+            }
+        } else {
+            let expected_cert = SwitchCertificate::compute_digest(
+                &rec.prev_snapshot_id,
+                rec.search_cursor,
+                rec.remaining_horizon,
+                &rec.patch_hash,
+                rec.migration_tag,
+                rec.proven_install_lower_bound,
+                rec.proven_continue_upper_bound,
+            );
+            if expected_cert != rec.cert_digest {
+                return Err(format!(
+                    "activation {} failed certificate digest verification",
+                    rec.label
+                ));
+            }
+
+            let activated = rec.activated_hash();
+            core.get_wasm(&activated).map_err(|e| {
+                format!(
+                    "activation {} references unknown wasm module {}: {e}",
+                    rec.label,
+                    to_hex(&activated)
+                )
+            })?;
+
+            if let Some(mig_thm) = rec.migration_thm_hash {
+                let entry = core.by_thm(&mig_thm).ok_or_else(|| {
+                    format!(
+                        "activation {} missing migration theorem {}",
+                        rec.label,
+                        to_hex(&mig_thm)
+                    )
+                })?;
+                if entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS != 0 {
+                    return Err(format!(
+                        "activation {} migration theorem uses forbidden axioms",
+                        rec.label
+                    ));
+                }
+            }
+
+            if let Some(ref_thm) = rec.refines_thm_hash {
+                let entry = core.by_thm(&ref_thm).ok_or_else(|| {
+                    format!(
+                        "activation {} missing Refines theorem {}",
+                        rec.label,
+                        to_hex(&ref_thm)
+                    )
+                })?;
+                if entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS != 0 {
+                    return Err(format!(
+                        "activation {} Refines theorem uses forbidden axioms",
+                        rec.label
+                    ));
+                }
+                let (expected_old, expected_new) =
+                    if rec.kind_tag == PatchKind::WorkerUpgrade.tag() {
+                        (rec.prev_module_hash, rec.new_module_hash)
+                    } else {
+                        (rec.prev_policy_hash, rec.new_policy_hash)
+                    };
+                match entry.relationship {
+                    Relationship::Refines {
+                        old_module_hash,
+                        new_module_hash,
+                        ..
+                    } if old_module_hash == expected_old && new_module_hash == expected_new => {}
+                    _ => {
+                        return Err(format!(
+                            "activation {} Refines theorem does not bind {} -> {}",
+                            rec.label,
+                            to_hex(&expected_old),
+                            to_hex(&expected_new)
+                        ));
+                    }
                 }
             }
         }
@@ -1727,5 +2102,431 @@ mod tests {
                 continue_current: 0,
             })
         );
+    }
+
+    #[test]
+    fn historical_v1_activation_replay_fixture_remains_green() {
+        use holw_core::relation::ScoreRecord;
+        use holw_core::sha256::to_hex;
+
+        let cas_dir = temp_cas("legacy_v1_fixture");
+        let mut core = Core::open(&cas_dir).expect("open cas");
+        let prelude = admit_prelude(&mut core).expect("prelude");
+        let base_mod = core.put_wasm(&dummy_wasm(1)).expect("put base");
+        let new_mod = core.put_wasm(&dummy_wasm(2)).expect("put new");
+        let pol_hash = core.put_wasm(&dummy_wasm(3)).expect("put pol");
+
+        let snap0 = ActivationSnapshot::from_core(&core, base_mod, pol_hash, 0, 101);
+        let snap1 = ActivationSnapshot::from_core(&core, new_mod, pol_hash, 1, 90);
+        let patch = ActivationPatch {
+            candidate_module_hash: new_mod,
+            label: "legacy_v1_worker_upgrade".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::Verified {
+                migration_hash: new_mod,
+                thm_hash: prelude.refs.truth,
+            },
+        };
+        let patch_hash = patch.patch_hash();
+        let cert_digest = SwitchCertificate::compute_digest(
+            &snap0.snapshot_id,
+            snap0.search_cursor,
+            snap0.remaining_horizon,
+            &patch_hash,
+            patch.migration_status.tag_byte(),
+            40,
+            20,
+        );
+
+        let v1_note = format!(
+            "kind=worker_upgrade;prev_snap={};new_snap={};prev_mod={};new_mod={};prev_pol={};new_pol={};cursor=0;horizon=101;patch={};cert={};mig_tag=2;install_lb=40;continue_ub=20;mig_thm={};ref_thm=none;label=legacy_v1_worker_upgrade",
+            to_hex(&snap0.snapshot_id),
+            to_hex(&snap1.snapshot_id),
+            to_hex(&base_mod),
+            to_hex(&new_mod),
+            to_hex(&pol_hash),
+            to_hex(&pol_hash),
+            to_hex(&patch_hash),
+            to_hex(&cert_digest),
+            to_hex(&prelude.refs.truth),
+        );
+        assert!(!v1_note.contains("policy_ver="));
+
+        core.record_score(ScoreRecord {
+            module_hash: new_mod,
+            split: super::ACTIVATION_AUDIT_SPLIT.to_owned(),
+            solved: 40,
+            total: 20,
+            search_fuel: 10,
+            cert_prod_fuel: 2,
+            check_fuel: 1,
+            archive_fuel: 0,
+            install_fuel: 3,
+            wall_ns: 0,
+            note: v1_note,
+        })
+        .expect("record legacy v1 score");
+
+        let replayed = Core::replay(&cas_dir).expect("replay legacy cas");
+        let verified =
+            verify_activation_audit_log(&replayed).expect("legacy v1 fixture must replay green");
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].policy_ver, crate::obligation::POLICY_VER_V1);
+        assert!(verified[0].obligation.is_none());
+        assert_eq!(verified[0].new_module_hash, new_mod);
+
+        let _ = fs::remove_dir_all(&cas_dir);
+    }
+
+    #[test]
+    fn v2_activation_enforces_exact_obligation_migration_and_tamper_resistance() {
+        use holw_core::hol::{HolArena, TermKind};
+        use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+        use holw_sdk::{mk_eval_eq_term, ProofBuilder};
+
+        use crate::obligation::{
+            EncodedTraceObligationSpec, MigrationObligation, Obligation, ProofScope, WasmAbi,
+            C_SEATS_MIGRATE_SPEC, C_STORE_TRACE_SPEC, POLICY_VER_V2,
+        };
+
+        let cas_dir = temp_cas("v2_obligation_replay");
+        let mut core = Core::open(&cas_dir).expect("open cas");
+        let prelude = admit_prelude(&mut core).expect("prelude");
+
+        let trace = [1u8, 2, 3, 4];
+        let old_wasm = {
+            let mut wb = WasmBuilder::with_export("check");
+            wb.i32_const(55).i32_const(0).i32_add().i32_const(0).i32_add();
+            wb.finish_narrow_verified().expect("old wasm")
+        };
+        let new_wasm = dummy_wasm(55);
+        let other_wasm = dummy_wasm(99);
+        let old_hash = core.put_wasm(&old_wasm).expect("put old");
+        let new_hash = core.put_wasm(&new_wasm).expect("put new");
+        let other_hash = core.put_wasm(&other_wasm).expect("put other");
+        let pol_hash = core.put_wasm(&dummy_wasm(1)).expect("put pol");
+
+        let old_fuel = eval_module_bytes(&parse_det_wasm(&old_wasm).unwrap(), &trace, 1024).fuel_used;
+        let new_fuel = eval_module_bytes(&parse_det_wasm(&new_wasm).unwrap(), &trace, 1024).fuel_used;
+
+        let mk_spec_rhs = |arena: &mut HolArena, bytes: &[u8], dig: u32| {
+            let ty_h = arena.ty_hash();
+            let ty_u64 = arena.ty_u64();
+            let m = arena.mk_bvar(1, ty_h);
+            let f = arena.mk_bvar(0, ty_u64);
+            let inp = arena.intern_bytes(bytes);
+            let body = mk_eval_eq_term(arena, m, inp, f, VmOutcome::Ok(Some(Val::I32(dig))));
+            let af = arena.mk_abs(ty_u64, body);
+            arena.mk_abs(ty_h, af)
+        };
+        let spec_holb = {
+            let mut arena = HolArena::new();
+            let rhs = mk_spec_rhs(&mut arena, &trace, 55);
+            let mut pb = ProofBuilder::new(&mut arena);
+            pb.def_const(C_STORE_TRACE_SPEC, 0, rhs);
+            pb.encode_holb().unwrap()
+        };
+        let spec_hash = core
+            .admit(&spec_holb, Relationship::Theorem)
+            .expect("admit spec")
+            .thm_hash;
+
+        let prove_impl = |mod_h, fuel| {
+            let mut arena = HolArena::new();
+            let ty_b = arena.ty_bool();
+            let ty_u64 = arena.ty_u64();
+            let m_lit = arena.intern_term(TermKind::HashLit(mod_h));
+            let f_lit = arena.intern_term(TermKind::U64Lit(fuel));
+            let inp = arena.intern_bytes(&trace);
+            let spec_rhs = mk_spec_rhs(&mut arena, &trace, 55);
+            let f_bv = arena.mk_bvar(0, ty_u64);
+            let body_m =
+                mk_eval_eq_term(&mut arena, m_lit, inp, f_bv, VmOutcome::Ok(Some(Val::I32(55))));
+            let mid_abs = arena.mk_abs(ty_u64, body_m);
+            let c = arena.mk_const(C_STORE_TRACE_SPEC, Vec::new());
+            let cm = arena.mk_app(c, m_lit);
+            let spec_app = arena.mk_app(cm, f_lit);
+            let mut pb = ProofBuilder::new(&mut arena);
+            let sdef = pb.ref_thm(spec_hash);
+            let rm = pb.refl(m_lit);
+            let c1 = pb.mk_comb(sdef, rm);
+            let b1 = pb.beta_reduce(spec_rhs, m_lit);
+            let t1 = pb.trans(c1, b1);
+            let rf = pb.refl(f_lit);
+            let c2 = pb.mk_comb(t1, rf);
+            let b2 = pb.beta_reduce(mid_abs, f_lit);
+            let unfold = pb.trans(c2, b2);
+            let ev = pb.wasm_eval(mod_h, trace.to_vec(), fuel);
+            let fold = pb.sym(unfold, spec_app, ty_b);
+            let _ = pb.eq_mp(fold, ev);
+            pb.encode_holb().unwrap()
+        };
+
+        let old_impl_thm = core
+            .admit(
+                &prove_impl(old_hash, old_fuel),
+                Relationship::Implements {
+                    spec_hash,
+                    module_hash: old_hash,
+                },
+            )
+            .expect("admit old impl")
+            .thm_hash;
+        let new_impl_thm = core
+            .admit(
+                &prove_impl(new_hash, new_fuel),
+                Relationship::Implements {
+                    spec_hash,
+                    module_hash: new_hash,
+                },
+            )
+            .expect("admit new impl")
+            .thm_hash;
+        let rb_holb = {
+            let mut arena = HolArena::new();
+            let mut pb = ProofBuilder::new(&mut arena);
+            let _ = pb.wasm_eval(new_hash, trace.to_vec(), new_fuel);
+            pb.encode_holb().unwrap()
+        };
+        let _ = core
+            .admit(
+                &rb_holb,
+                Relationship::ResourceBound {
+                    module_hash: new_hash,
+                    max_fuel: new_fuel,
+                },
+            )
+            .expect("admit rb");
+
+        let refines_holb = {
+            let mut arena = HolArena::new();
+            let om = arena.intern_term(TermKind::HashLit(old_hash));
+            let of = arena.intern_term(TermKind::U64Lit(old_fuel));
+            let nm = arena.intern_term(TermKind::HashLit(new_hash));
+            let nf = arena.intern_term(TermKind::U64Lit(new_fuel));
+            let c = arena.mk_const(C_STORE_TRACE_SPEC, Vec::new());
+            let po1 = arena.mk_app(c, om);
+            let p_old = arena.mk_app(po1, of);
+            let pn1 = arena.mk_app(c, nm);
+            let p_new = arena.mk_app(pn1, nf);
+            let mut pb = ProofBuilder::new(&mut arena);
+            let truth = pb.ref_thm(prelude.refs.truth);
+            let and_def = pb.ref_thm(prelude.refs.and_def);
+            let to = pb.ref_thm(old_impl_thm);
+            let tn = pb.ref_thm(new_impl_thm);
+            let _ = pb.conj(to, p_old, tn, p_new, truth, and_def);
+            pb.encode_holb().unwrap()
+        };
+
+        let snap0 = ActivationSnapshot::from_core(&core, old_hash, pol_hash, 0, 100_000);
+        let mut activator = Activator::new(snap0.clone(), vec![1]);
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 10,
+            search_step_fuel: 5,
+            cert_check_fuel: 5,
+            migration_fuel: 0,
+            install_fuel: 5,
+            workload_cost_per_job: 10,
+            job_reward: 1,
+        };
+        let rollout = ContinuationRollout::for_worker_upgrade(20, 5, 1, 5, 0, 5);
+        let patch = ActivationPatch {
+            candidate_module_hash: new_hash,
+            label: "v2_trace_upgrade".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let outcome = rollout.evaluate(&deploy, &snap0);
+
+        let valid_ob = Obligation::for_encoded_trace(EncodedTraceObligationSpec {
+            contract_id: "store_narrow".to_owned(),
+            abi: WasmAbi::Narrow,
+            spec_const_id: C_STORE_TRACE_SPEC,
+            input_bytes: &trace,
+            expected_digest: 55,
+            trace_only_declared: true,
+            old_module_hash: Some(old_hash),
+            old_fuel: Some(old_fuel),
+            candidate_module_hash: new_hash,
+            candidate_fuel: new_fuel,
+            fuel_cap: 1024,
+        })
+        .expect("build valid v2 ob");
+
+        let mut undeclared_ob = valid_ob.clone();
+        undeclared_ob.trace_only_declared = false;
+        let undeclared_cert =
+            SwitchCertificate::issue_with_obligation(&snap0, &patch, &outcome, &undeclared_ob)
+                .unwrap();
+        assert!(activator
+            .activate_with_obligation(&mut core, &deploy, &rollout, &patch, &undeclared_cert, None, &undeclared_ob)
+            .is_err());
+        assert_eq!(activator.active_module_hash(), old_hash);
+
+        let mut missing_mig_ob = valid_ob.clone();
+        missing_mig_ob.migration_required = true;
+        let missing_mig_cert =
+            SwitchCertificate::issue_with_obligation(&snap0, &patch, &outcome, &missing_mig_ob)
+                .unwrap();
+        assert_eq!(
+            activator.activate_with_obligation(
+                &mut core,
+                &deploy,
+                &rollout,
+                &patch,
+                &missing_mig_cert,
+                None,
+                &missing_mig_ob,
+            ),
+            Err(ActivationError::UnverifiedMigration)
+        );
+        assert_eq!(activator.active_module_hash(), old_hash);
+
+        let mut wrong_mig_ob = valid_ob.clone();
+        wrong_mig_ob.migration_required = true;
+        wrong_mig_ob.migration = Some(MigrationObligation {
+            forward_spec_const_id: C_SEATS_MIGRATE_SPEC,
+            forward_spec_hash: [0x11; 32],
+            forward_module_hash: other_hash,
+            forward_fuel: 10,
+            forward_cases_digest: [0x22; 32],
+            forward_case_count: 16,
+            backward_spec_const_id: None,
+            backward_spec_hash: None,
+            backward_module_hash: None,
+            backward_fuel: None,
+            backward_cases_digest: None,
+            backward_case_count: None,
+        });
+        let wrong_mig_patch = ActivationPatch {
+            candidate_module_hash: new_hash,
+            label: "v2_wrong_mig".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::Verified {
+                migration_hash: other_hash,
+                thm_hash: prelude.refs.truth,
+            },
+        };
+        let wrong_mig_cert = SwitchCertificate::issue_with_obligation(
+            &snap0,
+            &wrong_mig_patch,
+            &outcome,
+            &wrong_mig_ob,
+        )
+        .unwrap();
+        assert_eq!(
+            activator.activate_with_obligation(
+                &mut core,
+                &deploy,
+                &rollout,
+                &wrong_mig_patch,
+                &wrong_mig_cert,
+                None,
+                &wrong_mig_ob,
+            ),
+            Err(ActivationError::UnverifiedMigration)
+        );
+        assert_eq!(activator.active_module_hash(), old_hash);
+
+        let v1_cert = SwitchCertificate::issue(&snap0, &patch, &outcome);
+        assert_eq!(
+            activator.activate_with_obligation(
+                &mut core,
+                &deploy,
+                &rollout,
+                &patch,
+                &v1_cert,
+                None,
+                &valid_ob,
+            ),
+            Err(ActivationError::ForgedCertificate)
+        );
+        assert_eq!(activator.active_module_hash(), old_hash);
+
+        let valid_cert =
+            SwitchCertificate::issue_with_obligation(&snap0, &patch, &outcome, &valid_ob).unwrap();
+        let mut stale_snap_cert = valid_cert.clone();
+        stale_snap_cert.expected_snapshot_id[0] ^= 0xaa;
+        assert_eq!(
+            activator.activate_with_obligation(
+                &mut core,
+                &deploy,
+                &rollout,
+                &patch,
+                &stale_snap_cert,
+                None,
+                &valid_ob,
+            ),
+            Err(ActivationError::StaleSnapshot)
+        );
+        let mut stale_cursor_cert = valid_cert.clone();
+        stale_cursor_cert.expected_cursor = 9;
+        assert_eq!(
+            activator.activate_with_obligation(
+                &mut core,
+                &deploy,
+                &rollout,
+                &patch,
+                &stale_cursor_cert,
+                None,
+                &valid_ob,
+            ),
+            Err(ActivationError::StaleCursor)
+        );
+        let mut stale_horizon_cert = valid_cert.clone();
+        stale_horizon_cert.expected_horizon = 99_999;
+        assert_eq!(
+            activator.activate_with_obligation(
+                &mut core,
+                &deploy,
+                &rollout,
+                &patch,
+                &stale_horizon_cert,
+                None,
+                &valid_ob,
+            ),
+            Err(ActivationError::StaleHorizon)
+        );
+        assert_eq!(activator.active_module_hash(), old_hash);
+
+        let admit_ob = CoreAdmitObligation {
+            holb: &refines_holb,
+            relationship: Relationship::Refines {
+                old_module_hash: old_hash,
+                new_module_hash: new_hash,
+                spec_hash,
+            },
+        };
+        let rec = activator
+            .activate_with_obligation(
+                &mut core,
+                &deploy,
+                &rollout,
+                &patch,
+                &valid_cert,
+                Some(admit_ob),
+                &valid_ob,
+            )
+            .expect("valid v2 activation must succeed");
+        assert_eq!(rec.policy_ver, POLICY_VER_V2);
+        assert_eq!(rec.verified_scope(), Some(ProofScope::ConcreteWitness));
+        assert_eq!(activator.active_module_hash(), new_hash);
+
+        let replayed = Core::replay(&cas_dir).expect("replay v2 cas");
+        let verified = verify_activation_audit_log(&replayed).expect("verify v2 log");
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0], rec);
+
+        let scores_path = cas_dir.join("scores.jsonl");
+        let original = fs::read_to_string(&scores_path).expect("read scores");
+        let tampered_scope = original.replacen("scope=ConcreteWitness", "scope=FiniteDomain", 1);
+        fs::write(&scores_path, &tampered_scope).expect("write tampered scope");
+        assert!(verify_activation_audit_log(&Core::replay(&cas_dir).unwrap()).is_err());
+
+        let downgraded_v1 = original.replacen("policy_ver=2", "policy_ver=1", 1);
+        fs::write(&scores_path, &downgraded_v1).expect("write downgraded v1");
+        assert!(verify_activation_audit_log(&Core::replay(&cas_dir).unwrap()).is_err());
+
+        let _ = fs::remove_dir_all(&cas_dir);
     }
 }
