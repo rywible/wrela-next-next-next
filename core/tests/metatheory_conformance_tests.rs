@@ -190,6 +190,7 @@ fn format_rust_run(res: &RunResult) -> String {
         VmOutcome::Ok(None) => format!("OK_NONE {}", res.fuel_used),
         VmOutcome::Ok(Some(Val::I32(v))) => format!("OK_I32 {} {}", v, res.fuel_used),
         VmOutcome::Ok(Some(Val::I64(v))) => format!("OK_I64 {} {}", v, res.fuel_used),
+        VmOutcome::Ok(Some(Val::V128(v))) => format!("OK_V128 {} {}", to_hex_lower(&v), res.fuel_used),
         VmOutcome::Trap(t) => format!("TRAP {} {}", trap_tag(t), res.fuel_used),
     }
 }
@@ -1754,4 +1755,930 @@ fn lean_vs_rust_wasm_mem_differential_conformance() {
         cases.len()
     );
     assert!(ok_i32 > 100 && traps > 25 && total_fuel > 1_000);
+}
+
+const WASM_V128: u8 = 0x7b;
+const SIMD_PREFIX: u8 = 0xfd;
+
+const SIMD_V128_LOAD: u32 = 0;
+const SIMD_V128_STORE: u32 = 11;
+const SIMD_V128_CONST: u32 = 12;
+const SIMD_I32X4_SPLAT: u32 = 17;
+const SIMD_I32X4_EXTRACT_LANE: u32 = 27;
+const SIMD_I32X4_REPLACE_LANE: u32 = 28;
+const SIMD_I32X4_EQ: u32 = 55;
+const SIMD_I32X4_NE: u32 = 56;
+const SIMD_I32X4_LT_S: u32 = 57;
+const SIMD_I32X4_LT_U: u32 = 58;
+const SIMD_V128_NOT: u32 = 77;
+const SIMD_V128_AND: u32 = 78;
+const SIMD_V128_OR: u32 = 80;
+const SIMD_V128_XOR: u32 = 81;
+const SIMD_V128_BITSELECT: u32 = 82;
+const SIMD_I32X4_SHL: u32 = 171;
+const SIMD_I32X4_SHR_S: u32 = 172;
+const SIMD_I32X4_SHR_U: u32 = 173;
+const SIMD_I32X4_ADD: u32 = 174;
+const SIMD_I32X4_SUB: u32 = 177;
+const SIMD_I32X4_MUL: u32 = 181;
+
+fn push_simd_op(out: &mut Vec<u8>, sub: u32) {
+    out.push(SIMD_PREFIX);
+    push_u32_leb(out, sub);
+}
+
+fn push_v128_const_lanes(out: &mut Vec<u8>, lanes: [u32; 4]) {
+    push_simd_op(out, SIMD_V128_CONST);
+    for lane in lanes {
+        out.extend_from_slice(&lane.to_le_bytes());
+    }
+}
+
+fn push_v128_load(out: &mut Vec<u8>, align: u32, offset: u32) {
+    push_simd_op(out, SIMD_V128_LOAD);
+    push_memarg(out, align, offset);
+}
+
+fn push_v128_store(out: &mut Vec<u8>, align: u32, offset: u32) {
+    push_simd_op(out, SIMD_V128_STORE);
+    push_memarg(out, align, offset);
+}
+
+fn lanes_to_bytes(lanes: [u32; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    for lane in lanes {
+        out.extend_from_slice(&lane.to_le_bytes());
+    }
+    out
+}
+
+fn build_simd_module(
+    params: &[u8],
+    result: Option<u8>,
+    local_groups: &[(u32, u8)],
+    mem_pages: Option<(u32, Option<u32>)>,
+    body_ops: &[u8],
+    data_segments: &[(u32, &[u8])],
+) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+
+    let mut type_sec = vec![1, 0x60];
+    push_u32_leb(&mut type_sec, params.len() as u32);
+    type_sec.extend_from_slice(params);
+    match result {
+        Some(r) => {
+            type_sec.push(1);
+            type_sec.push(r);
+        }
+        None => type_sec.push(0),
+    }
+    push_section(&mut m, 1, &type_sec);
+
+    push_section(&mut m, 3, &[1, 0]);
+
+    if let Some((min_p, max_p)) = mem_pages {
+        let mut mem_sec = vec![1];
+        match max_p {
+            None => {
+                mem_sec.push(0x00);
+                push_u32_leb(&mut mem_sec, min_p);
+            }
+            Some(mx) => {
+                mem_sec.push(0x01);
+                push_u32_leb(&mut mem_sec, min_p);
+                push_u32_leb(&mut mem_sec, mx);
+            }
+        }
+        push_section(&mut m, 5, &mem_sec);
+    }
+
+    let mut exp = vec![1, 5];
+    exp.extend_from_slice(b"check");
+    exp.push(0x00);
+    exp.push(0);
+    push_section(&mut m, 7, &exp);
+
+    let mut body = Vec::new();
+    push_u32_leb(&mut body, local_groups.len() as u32);
+    for &(cnt, ty) in local_groups {
+        push_u32_leb(&mut body, cnt);
+        body.push(ty);
+    }
+    body.extend_from_slice(body_ops);
+    body.push(OP_END);
+
+    let mut code = vec![1];
+    push_u32_leb(&mut code, body.len() as u32);
+    code.extend_from_slice(&body);
+    push_section(&mut m, 10, &code);
+
+    if !data_segments.is_empty() {
+        let mut data = Vec::new();
+        push_u32_leb(&mut data, data_segments.len() as u32);
+        for &(offset, seg_bytes) in data_segments {
+            push_u32_leb(&mut data, 0);
+            push_i32_const(&mut data, offset);
+            data.push(OP_END);
+            push_u32_leb(&mut data, seg_bytes.len() as u32);
+            data.extend_from_slice(seg_bytes);
+        }
+        push_section(&mut m, 11, &data);
+    }
+
+    m
+}
+
+fn generate_wasm_simd_cases() -> Vec<ConformanceCase> {
+    let mut rng = SplitMix64::new(0x5752_454c_4150_5215);
+    let mut builder = CaseBuilder::new();
+
+    let vec_samples: [[u32; 4]; 8] = [
+        [0, 0, 0, 0],
+        [1, 2, 3, 4],
+        [0xffff_ffff, 0x8000_0000, 0x7fff_ffff, 0],
+        [0xdead_beef, 0x1234_5678, 0x5555_aaaa, 0xaaaa_5555],
+        [(-1i32) as u32, (-2i32) as u32, (-100i32) as u32, 100],
+        [0x8000_0000, 0x8000_0001, 0x7fff_fffe, 0xffff_fffe],
+        [rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()],
+        [rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()],
+    ];
+
+    // 1. v128.const + i32x4.extract_lane (all 4 lanes) + direct v128 return: 12 cases.
+    for (i, &lanes) in vec_samples[..4].iter().enumerate() {
+        // Return v128 directly
+        let mut ops_ret = Vec::new();
+        push_v128_const_lanes(&mut ops_ret, lanes);
+        let wasm_ret = build_simd_module(&[], Some(WASM_V128), &[], None, &ops_ret, &[]);
+        builder.push(format!("simd_const_ret_{i}"), wasm_ret, Vec::new(), 64);
+
+        // Extract lanes (2 lanes per sample = 8 cases)
+        for lane in [i as u8 % 4, (i as u8 + 2) % 4] {
+            let mut ops = Vec::new();
+            push_v128_const_lanes(&mut ops, lanes);
+            push_simd_op(&mut ops, SIMD_I32X4_EXTRACT_LANE);
+            ops.push(lane);
+            let wasm = build_simd_module(&[], Some(WASM_I32), &[], None, &ops, &[]);
+            builder.push(format!("simd_extract_{i}_l{lane}"), wasm, Vec::new(), 64);
+        }
+    }
+
+    // 2. i32x4.splat + i32x4.replace_lane (all 4 lanes) + direct 16-byte v128 param ABI: 16 cases.
+    let splat_vals: [u32; 8] = [0, 1, 42, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x1357_2468, rng.next_u32()];
+    for (i, &v) in splat_vals.iter().enumerate() {
+        let mut ops = vec![OP_LOCAL_GET, 0];
+        push_simd_op(&mut ops, SIMD_I32X4_SPLAT);
+        let wasm = build_simd_module(&[WASM_I32], Some(WASM_V128), &[], None, &ops, &[]);
+        builder.push(format!("simd_splat_{i}"), wasm, v.to_le_bytes().to_vec(), 64);
+    }
+    for lane in 0..4u8 {
+        // Direct (param v128) -> (result v128) using 16-byte input ABI!
+        let mut ops = vec![OP_LOCAL_GET, 0];
+        push_i32_const(&mut ops, 0x1000_0000u32.wrapping_add(u32::from(lane) * 0x1111));
+        push_simd_op(&mut ops, SIMD_I32X4_REPLACE_LANE);
+        ops.push(lane);
+        let wasm = build_simd_module(&[WASM_V128], Some(WASM_V128), &[], None, &ops, &[]);
+        builder.push(
+            format!("simd_replace_param_l{lane}"),
+            wasm.clone(),
+            lanes_to_bytes(vec_samples[lane as usize]),
+            64,
+        );
+        builder.push(
+            format!("simd_replace_param_rand_l{lane}"),
+            wasm,
+            lanes_to_bytes(vec_samples[4 + lane as usize]),
+            64,
+        );
+    }
+
+    // 3. All 4 i32x4 comparison ops (eq, ne, lt_s, lt_u): 4 * 8 = 32 cases.
+    let cmp_ops: [(&str, u32); 4] = [
+        ("i32x4_eq", SIMD_I32X4_EQ),
+        ("i32x4_ne", SIMD_I32X4_NE),
+        ("i32x4_lt_s", SIMD_I32X4_LT_S),
+        ("i32x4_lt_u", SIMD_I32X4_LT_U),
+    ];
+    for (name, sub) in cmp_ops {
+        for i in 0..8usize {
+            let a = vec_samples[i];
+            let b = vec_samples[(i * 3 + 1) % vec_samples.len()];
+            let mut ops = Vec::new();
+            push_v128_const_lanes(&mut ops, a);
+            push_v128_const_lanes(&mut ops, b);
+            push_simd_op(&mut ops, sub);
+            let wasm = build_simd_module(&[], Some(WASM_V128), &[], None, &ops, &[]);
+            builder.push(format!("simd_{name}_{i}"), wasm, Vec::new(), 64);
+        }
+    }
+
+    // 4. All 5 v128 bitwise ops (not, and, or, xor, bitselect): 5 * 8 = 40 cases.
+    for i in 0..8usize {
+        let mut ops = vec![OP_LOCAL_GET, 0];
+        push_simd_op(&mut ops, SIMD_V128_NOT);
+        let wasm = build_simd_module(&[WASM_V128], Some(WASM_V128), &[], None, &ops, &[]);
+        builder.push(format!("simd_v128_not_{i}"), wasm, lanes_to_bytes(vec_samples[i]), 64);
+    }
+    let bit_bin_ops: [(&str, u32); 3] = [
+        ("v128_and", SIMD_V128_AND),
+        ("v128_or", SIMD_V128_OR),
+        ("v128_xor", SIMD_V128_XOR),
+    ];
+    for (name, sub) in bit_bin_ops {
+        for i in 0..8usize {
+            let a = vec_samples[i];
+            let b = vec_samples[(i + 3) % vec_samples.len()];
+            let mut ops = Vec::new();
+            push_v128_const_lanes(&mut ops, a);
+            push_v128_const_lanes(&mut ops, b);
+            push_simd_op(&mut ops, sub);
+            let wasm = build_simd_module(&[], Some(WASM_V128), &[], None, &ops, &[]);
+            builder.push(format!("simd_{name}_{i}"), wasm, Vec::new(), 64);
+        }
+    }
+    let masks: [[u32; 4]; 8] = [
+        [0, 0, 0, 0],
+        [u32::MAX, u32::MAX, u32::MAX, u32::MAX],
+        [u32::MAX, 0, u32::MAX, 0],
+        [0, u32::MAX, 0, u32::MAX],
+        [0x0f0f_0f0f, 0xf0f0_f0f0, 0x5555_5555, 0xaaaa_aaaa],
+        [0x0000_ffff, 0xffff_0000, 0x8000_0001, 0x7fff_fffe],
+        [rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()],
+        [rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()],
+    ];
+    for i in 0..8usize {
+        let mut ops = Vec::new();
+        push_v128_const_lanes(&mut ops, vec_samples[i]);
+        push_v128_const_lanes(&mut ops, vec_samples[(i + 1) % vec_samples.len()]);
+        push_v128_const_lanes(&mut ops, masks[i]);
+        push_simd_op(&mut ops, SIMD_V128_BITSELECT);
+        let wasm = build_simd_module(&[], Some(WASM_V128), &[], None, &ops, &[]);
+        builder.push(format!("simd_v128_bitselect_{i}"), wasm, Vec::new(), 64);
+    }
+
+    // 5. All 3 i32x4 shift ops (shl, shr_s, shr_u) across 10 edge shift counts: 30 cases.
+    let shift_ops: [(&str, u32); 3] = [
+        ("i32x4_shl", SIMD_I32X4_SHL),
+        ("i32x4_shr_s", SIMD_I32X4_SHR_S),
+        ("i32x4_shr_u", SIMD_I32X4_SHR_U),
+    ];
+    let shift_counts: [u32; 10] = [0, 1, 2, 7, 15, 16, 31, 32, 33, 0xffff_ffff];
+    let shift_vec: [u32; 4] = [0x8000_0000, 0x7fff_ffff, 0xffff_ffff, 0x1234_5678];
+    for (name, sub) in shift_ops {
+        let mut ops = Vec::new();
+        push_v128_const_lanes(&mut ops, shift_vec);
+        ops.extend_from_slice(&[OP_LOCAL_GET, 0]);
+        push_simd_op(&mut ops, sub);
+        let wasm = build_simd_module(&[WASM_I32], Some(WASM_V128), &[], None, &ops, &[]);
+        for (i, &s) in shift_counts.iter().enumerate() {
+            builder.push(format!("simd_{name}_{i}"), wasm.clone(), s.to_le_bytes().to_vec(), 64);
+        }
+    }
+
+    // 6. All 3 i32x4 arithmetic ops (add, sub, mul): 3 * 10 = 30 cases.
+    let arith_ops: [(&str, u32); 3] = [
+        ("i32x4_add", SIMD_I32X4_ADD),
+        ("i32x4_sub", SIMD_I32X4_SUB),
+        ("i32x4_mul", SIMD_I32X4_MUL),
+    ];
+    let arith_pairs: [([u32; 4], [u32; 4]); 10] = [
+        ([0, 0, 0, 0], [0, 0, 0, 0]),
+        ([0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 1], [1, 0xffff_ffff, 1, 0xffff_ffff]),
+        ([0x8000_0000, 0x8000_0000, 0x7fff_ffff, 0xffff_ffff], [0x8000_0000, 1, 0x7fff_ffff, 0xffff_ffff]),
+        ([10, 20, 30, 40], [100, 200, 300, 400]),
+        ([(-5i32) as u32, (-12345i32) as u32, 65536, 0x1234_5678], [7, (-6789i32) as u32, 65536, 0x9abc_def0]),
+        ([0x0001_0000, 0x0000_ffff, 0xffff_0000, 0xdead_beef], [0x0001_0000, 0x0000_ffff, 0x0001_0001, 0x0000_0003]),
+        ([rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()], [rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()]),
+        ([rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()], [rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()]),
+        ([rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()], [rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()]),
+        ([rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()], [rng.next_u32(), rng.next_u32(), rng.next_u32(), rng.next_u32()]),
+    ];
+    for (name, sub) in arith_ops {
+        for (i, &(a, b)) in arith_pairs.iter().enumerate() {
+            let mut ops = Vec::new();
+            push_v128_const_lanes(&mut ops, a);
+            push_v128_const_lanes(&mut ops, b);
+            push_simd_op(&mut ops, sub);
+            let wasm = build_simd_module(&[], Some(WASM_V128), &[], None, &ops, &[]);
+            builder.push(format!("simd_{name}_{i}"), wasm, Vec::new(), 64);
+        }
+    }
+
+    // 7. v128.load & v128.store (aligns 0..4, offsets, boundary 65520, OOB 65521, wraparound, bulk copy/fill + v128.load): 16 cases.
+    let load_mem_cases: [(&str, u32, u32, u32); 8] = [
+        ("v128_load_a0_o0", 0, 0, 0),
+        ("v128_load_a4_o0", 0, 4, 0),
+        ("v128_load_a2_o4", 0, 2, 4),
+        ("v128_load_a1_o16", 0, 1, 16),
+        ("v128_load_last_ok", 65520, 4, 0),
+        ("v128_load_oob_end", 65521, 0, 0),
+        ("v128_load_oob_off", 65505, 0, 16),
+        ("v128_load_oob_wrap", 0xffff_ffff, 0, 1),
+    ];
+    let mem_input: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(11).wrapping_add(3)).collect();
+    for (name, base, align, off) in load_mem_cases {
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, base);
+        push_v128_load(&mut ops, align, off);
+        let wasm = build_simd_module(&[WASM_I32, WASM_I32], Some(WASM_V128), &[], Some((1, Some(1))), &ops, &[]);
+        builder.push(format!("simd_{name}"), wasm, mem_input.clone(), 64);
+    }
+    // v128.store round-trips, data segment interaction, OOB store, bulk fill + v128.load
+    {
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, 128);
+        push_v128_const_lanes(&mut ops, [0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00]);
+        push_v128_store(&mut ops, 4, 16);
+        push_i32_const(&mut ops, 144);
+        push_v128_load(&mut ops, 4, 0);
+        let wasm = build_simd_module(&[], Some(WASM_V128), &[], Some((1, Some(1))), &ops, &[]);
+        builder.push("simd_store_load_roundtrip".to_string(), wasm, Vec::new(), 64);
+    }
+    {
+        // Store at exact last 16 bytes (65520) succeeds
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, 65520);
+        push_v128_const_lanes(&mut ops, [1, 2, 3, 4]);
+        push_v128_store(&mut ops, 4, 0);
+        push_i32_const(&mut ops, 65520);
+        push_v128_load(&mut ops, 4, 0);
+        let wasm = build_simd_module(&[], Some(WASM_V128), &[], Some((1, Some(1))), &ops, &[]);
+        builder.push("simd_store_last_ok".to_string(), wasm, Vec::new(), 64);
+    }
+    {
+        // Store OOB at 65521
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, 65521);
+        push_v128_const_lanes(&mut ops, [1, 2, 3, 4]);
+        push_v128_store(&mut ops, 0, 0);
+        let wasm = build_simd_module(&[], None, &[], Some((1, Some(1))), &ops, &[]);
+        builder.push("simd_store_oob_end".to_string(), wasm, Vec::new(), 64);
+    }
+    {
+        // Store OOB wraparound
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, 0xffff_fff0);
+        push_v128_const_lanes(&mut ops, [1, 2, 3, 4]);
+        push_v128_store(&mut ops, 0, 16);
+        let wasm = build_simd_module(&[], None, &[], Some((1, Some(1))), &ops, &[]);
+        builder.push("simd_store_oob_wrap".to_string(), wasm, Vec::new(), 64);
+    }
+    {
+        // Data segment -> v128.load -> i32x4.add -> memory.copy -> v128.load
+        let seg: [u8; 16] = [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0];
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, 64);
+        push_v128_load(&mut ops, 4, 0);
+        push_v128_const_lanes(&mut ops, [10, 20, 30, 40]);
+        push_simd_op(&mut ops, SIMD_I32X4_ADD);
+        ops.extend_from_slice(&[OP_LOCAL_SET, 0]);
+        push_i32_const(&mut ops, 96);
+        ops.extend_from_slice(&[OP_LOCAL_GET, 0]);
+        push_v128_store(&mut ops, 4, 0);
+        push_i32_const(&mut ops, 128);
+        push_i32_const(&mut ops, 96);
+        push_i32_const(&mut ops, 16);
+        push_mem_copy(&mut ops);
+        push_i32_const(&mut ops, 128);
+        push_v128_load(&mut ops, 4, 0);
+        let wasm = build_simd_module(&[], Some(WASM_V128), &[(1, WASM_V128)], Some((1, Some(1))), &ops, &[(64, &seg)]);
+        builder.push("simd_data_memcopy_roundtrip".to_string(), wasm, Vec::new(), 128);
+    }
+    {
+        // memory.fill + v128.load + bulk fuel boundary
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, 256);
+        push_i32_const(&mut ops, 0xab);
+        push_i32_const(&mut ops, 16);
+        push_mem_fill(&mut ops);
+        push_i32_const(&mut ops, 256);
+        push_v128_load(&mut ops, 4, 0);
+        let wasm = build_simd_module(&[], Some(WASM_V128), &[], Some((1, Some(1))), &ops, &[]);
+        builder.push("simd_memfill_load_ok".to_string(), wasm.clone(), Vec::new(), 128);
+        builder.push("simd_memfill_load_oof".to_string(), wasm, Vec::new(), 15);
+    }
+    {
+        // memory.grow + v128.store/load in page 1 (offset 65536)
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, 1);
+        ops.extend_from_slice(&[OP_MEM_GROW, 0x00, OP_DROP]);
+        push_i32_const(&mut ops, 65536);
+        push_v128_const_lanes(&mut ops, [0xaaaa, 0xbbbb, 0xcccc, 0xdddd]);
+        push_v128_store(&mut ops, 4, 0);
+        push_i32_const(&mut ops, 65536);
+        push_v128_load(&mut ops, 4, 0);
+        let wasm = build_simd_module(&[], Some(WASM_V128), &[], Some((1, Some(2))), &ops, &[]);
+        builder.push("simd_memgrow_page1_v128".to_string(), wasm, Vec::new(), 128);
+    }
+
+    // 8. v128 locals (zero init, local.get/set/tee), drop, select, block/if (result v128), br unwinding, void return: 16 cases.
+    {
+        // Verify declared v128 local starts at all-zero by adding it and teeing
+        let mut ops = Vec::new();
+        ops.extend_from_slice(&[OP_LOCAL_GET, 1]); // zero-init v128
+        push_v128_const_lanes(&mut ops, [7, 8, 9, 10]);
+        push_simd_op(&mut ops, SIMD_I32X4_ADD);
+        ops.extend_from_slice(&[OP_LOCAL_TEE, 2]);
+        push_v128_const_lanes(&mut ops, [100, 200, 300, 400]);
+        ops.extend_from_slice(&[OP_LOCAL_GET, 0, OP_SELECT]);
+        // drop a spare v128
+        push_v128_const_lanes(&mut ops, [999, 999, 999, 999]);
+        ops.push(OP_DROP);
+        let wasm = build_simd_module(&[WASM_I32], Some(WASM_V128), &[(2, WASM_V128)], None, &ops, &[]);
+        for cond in [0u32, 1, 42, 0xffff_ffff] {
+            builder.push(format!("simd_locals_select_drop_{cond}"), wasm.clone(), cond.to_le_bytes().to_vec(), 64);
+        }
+    }
+    {
+        // block (result v128) + if/else (result v128) + br unwinding junk v128/i32 values
+        let mut ops = Vec::new();
+        ops.extend_from_slice(&[OP_BLOCK, WASM_V128]);
+        // push junk i32 and v128 to unwind on br 0
+        push_i32_const(&mut ops, 123);
+        push_v128_const_lanes(&mut ops, [9, 9, 9, 9]);
+        ops.extend_from_slice(&[OP_LOCAL_GET, 0, OP_IF, WASM_V128]);
+        push_v128_const_lanes(&mut ops, [11, 22, 33, 44]);
+        ops.extend_from_slice(&[OP_BR, 1]); // break outer block with [11,22,33,44]
+        ops.push(OP_ELSE);
+        push_v128_const_lanes(&mut ops, [55, 66, 77, 88]);
+        ops.push(OP_END);
+        ops.extend_from_slice(&[OP_LOCAL_SET, 1, OP_DROP, OP_DROP, OP_LOCAL_GET, 1]);
+        ops.push(OP_END);
+        let wasm = build_simd_module(&[WASM_I32], Some(WASM_V128), &[(1, WASM_V128)], None, &ops, &[]);
+        for cond in [0u32, 1, 2, 0x8000_0000] {
+            builder.push(format!("simd_block_if_br_v128_{cond}"), wasm.clone(), cond.to_le_bytes().to_vec(), 64);
+        }
+    }
+    {
+        // Void (OK_NONE) SIMD function computing into memory + early return
+        let mut ops = Vec::new();
+        ops.extend_from_slice(&[OP_LOCAL_GET, 0, OP_IF, WASM_VOID, OP_RETURN, OP_END]);
+        push_i32_const(&mut ops, 0);
+        push_v128_const_lanes(&mut ops, [1, 2, 3, 4]);
+        push_v128_store(&mut ops, 4, 0);
+        let wasm = build_simd_module(&[WASM_I32], None, &[], Some((1, Some(1))), &ops, &[]);
+        builder.push("simd_void_empty_in".to_string(), wasm.clone(), Vec::new(), 64);
+        builder.push("simd_void_nonempty_in".to_string(), wasm, vec![1, 2, 3, 4], 64);
+    }
+    {
+        // Loop accumulating 4 lanes simultaneously: acc += [1, 2, 3, 4] for `n` iterations
+        let mut ops = Vec::new();
+        // param 0 = n, local 1 = acc (v128), local 2 = i (i32)
+        ops.extend_from_slice(&[OP_BLOCK, WASM_VOID, OP_LOOP, WASM_VOID]);
+        ops.extend_from_slice(&[
+            OP_LOCAL_GET, 2, OP_LOCAL_GET, 0, SymbolicAluOp::I32GeU.opcode_byte(), OP_BR_IF, 1,
+            OP_LOCAL_GET, 1,
+        ]);
+        push_v128_const_lanes(&mut ops, [1, 2, 3, 4]);
+        push_simd_op(&mut ops, SIMD_I32X4_ADD);
+        ops.extend_from_slice(&[
+            OP_LOCAL_SET, 1,
+            OP_LOCAL_GET, 2, OP_I32_CONST, 1, SymbolicAluOp::I32Add.opcode_byte(), OP_LOCAL_SET, 2,
+            OP_BR, 0,
+            OP_END, OP_END,
+            OP_LOCAL_GET, 1,
+        ]);
+        let wasm = build_simd_module(&[WASM_I32], Some(WASM_V128), &[(1, WASM_V128), (1, WASM_I32)], None, &ops, &[]);
+        for n in [0u32, 1, 5, 10, 25, 100] {
+            builder.push(format!("simd_loop_accum_{n}"), wasm.clone(), n.to_le_bytes().to_vec(), 5_000);
+        }
+    }
+
+    // 9. Runtime traps (TypeMismatch & StackUnderflow across v128/i32 ops): 16 cases.
+    let trap_programs: [(&str, Vec<u8>, Option<u8>, Vec<(u32, u8)>, Vec<u8>, Vec<u8>); 16] = [
+        // 0: v128 passed to i32.add -> TypeMismatch
+        ("trap_i32add_on_v128", vec![], Some(WASM_I32), vec![], {
+            let mut o = Vec::new();
+            push_v128_const_lanes(&mut o, [1, 2, 3, 4]);
+            push_v128_const_lanes(&mut o, [5, 6, 7, 8]);
+            o.push(SymbolicAluOp::I32Add.opcode_byte());
+            o
+        }, vec![]),
+        // 1: i32 passed to i32x4.add -> TypeMismatch
+        ("trap_v128add_on_i32", vec![], Some(WASM_V128), vec![], {
+            let mut o = Vec::new();
+            push_i32_const(&mut o, 1);
+            push_i32_const(&mut o, 2);
+            push_simd_op(&mut o, SIMD_I32X4_ADD);
+            o
+        }, vec![]),
+        // 2: i32 passed to i32x4.extract_lane -> TypeMismatch
+        ("trap_extract_on_i32", vec![], Some(WASM_I32), vec![], {
+            let mut o = vec![OP_I32_CONST, 7];
+            push_simd_op(&mut o, SIMD_I32X4_EXTRACT_LANE);
+            o.push(0);
+            o
+        }, vec![]),
+        // 3: v128 passed as shift amount to i32x4.shl -> TypeMismatch
+        ("trap_shl_v128_shift", vec![], Some(WASM_V128), vec![], {
+            let mut o = Vec::new();
+            push_v128_const_lanes(&mut o, [1, 2, 3, 4]);
+            push_v128_const_lanes(&mut o, [1, 1, 1, 1]);
+            push_simd_op(&mut o, SIMD_I32X4_SHL);
+            o
+        }, vec![]),
+        // 4: i32 stored into v128 local -> TypeMismatch
+        ("trap_localset_i32_into_v128", vec![], None, vec![(1, WASM_V128)], vec![OP_I32_CONST, 5, OP_LOCAL_SET, 0], vec![]),
+        // 5: v128 stored into i32 local -> TypeMismatch
+        ("trap_localset_v128_into_i32", vec![], None, vec![(1, WASM_I32)], {
+            let mut o = Vec::new();
+            push_v128_const_lanes(&mut o, [1, 2, 3, 4]);
+            o.extend_from_slice(&[OP_LOCAL_SET, 0]);
+            o
+        }, vec![]),
+        // 6: select with mismatched v128 and i32 arms -> TypeMismatch
+        ("trap_select_mismatch", vec![], Some(WASM_V128), vec![], {
+            let mut o = Vec::new();
+            push_v128_const_lanes(&mut o, [1, 2, 3, 4]);
+            o.extend_from_slice(&[OP_I32_CONST, 2, OP_I32_CONST, 1, OP_SELECT]);
+            o
+        }, vec![]),
+        // 7: select with v128 condition -> TypeMismatch
+        ("trap_select_v128_cond", vec![], Some(WASM_I32), vec![], {
+            let mut o = vec![OP_I32_CONST, 1, OP_I32_CONST, 2];
+            push_v128_const_lanes(&mut o, [1, 0, 0, 0]);
+            o.push(OP_SELECT);
+            o
+        }, vec![]),
+        // 8: if with v128 condition -> TypeMismatch
+        ("trap_if_v128_cond", vec![], None, vec![], {
+            let mut o = Vec::new();
+            push_v128_const_lanes(&mut o, [1, 0, 0, 0]);
+            o.extend_from_slice(&[OP_IF, WASM_VOID, OP_END]);
+            o
+        }, vec![]),
+        // 9: return v128 from function returning i32 -> TypeMismatch
+        ("trap_ret_v128_expect_i32", vec![], Some(WASM_I32), vec![], {
+            let mut o = Vec::new();
+            push_v128_const_lanes(&mut o, [1, 2, 3, 4]);
+            o
+        }, vec![]),
+        // 10: br carrying i32 to block (result v128) -> TypeMismatch
+        ("trap_br_type_mismatch", vec![], Some(WASM_V128), vec![], {
+            vec![OP_BLOCK, WASM_V128, OP_I32_CONST, 9, OP_BR, 0, OP_END]
+        }, vec![]),
+        // 11: entry ABI expects v128 (16 bytes), gets 4 bytes -> TypeMismatch (fuel=0)
+        ("trap_entry_v128_badlen", vec![WASM_V128], Some(WASM_V128), vec![], vec![OP_LOCAL_GET, 0], vec![1, 2, 3, 4]),
+        // 12: StackUnderflow on v128.not
+        ("trap_underflow_not", vec![], Some(WASM_V128), vec![], {
+            let mut o = Vec::new();
+            push_simd_op(&mut o, SIMD_V128_NOT);
+            o
+        }, vec![]),
+        // 13: StackUnderflow on v128.bitselect (only 2 operands)
+        ("trap_underflow_bitselect", vec![], Some(WASM_V128), vec![], {
+            let mut o = Vec::new();
+            push_v128_const_lanes(&mut o, [1, 2, 3, 4]);
+            push_v128_const_lanes(&mut o, [5, 6, 7, 8]);
+            push_simd_op(&mut o, SIMD_V128_BITSELECT);
+            o
+        }, vec![]),
+        // 14: StackUnderflow on i32x4.replace_lane (only i32 on stack)
+        ("trap_underflow_replace", vec![], Some(WASM_V128), vec![], {
+            let mut o = vec![OP_I32_CONST, 5];
+            push_simd_op(&mut o, SIMD_I32X4_REPLACE_LANE);
+            o.push(1);
+            o
+        }, vec![]),
+        // 15: TypeMismatch on v128.replace_lane (v128 on top instead of i32)
+        ("trap_type_replace_order", vec![], Some(WASM_V128), vec![], {
+            let mut o = Vec::new();
+            push_v128_const_lanes(&mut o, [1, 2, 3, 4]);
+            push_v128_const_lanes(&mut o, [5, 6, 7, 8]);
+            push_simd_op(&mut o, SIMD_I32X4_REPLACE_LANE);
+            o.push(2);
+            o
+        }, vec![]),
+    ];
+    for (name, params, res, locs, ops, inp) in trap_programs {
+        let wasm = build_simd_module(&params, res, &locs, None, &ops, &[]);
+        builder.push(format!("simd_{name}"), wasm, inp, 64);
+    }
+
+    // 10. 4-lane vectorized Q16 fixed-point multiply-add benchmark `(a * b) >> 16 + c`!
+    // Memory layout: offset 0..16 = a[4], offset 16..32 = b[4], offset 32..48 = c[4].
+    // Computes 4 exact Q16 signed multiplies in parallel using only `wasm.simd` v128 ops,
+    // stores the 4-lane result at offset 64, and returns the resulting `v128`!
+    let q16x4_fma_wasm = {
+        // params: 0=ptr, 1=len; locals: 2=a, 3=b, 4=ah, 5=al, 6=bh, 7=bl, 8=mask16
+        let mut ops = Vec::new();
+        // local 8 = splat(0xffff)
+        push_i32_const(&mut ops, 0xffff);
+        push_simd_op(&mut ops, SIMD_I32X4_SPLAT);
+        ops.extend_from_slice(&[OP_LOCAL_SET, 8]);
+        // a = v128.load(0); ah = a >>s 16; al = a & mask16
+        push_i32_const(&mut ops, 0);
+        push_v128_load(&mut ops, 4, 0);
+        ops.extend_from_slice(&[OP_LOCAL_TEE, 2, OP_I32_CONST, 16]);
+        push_simd_op(&mut ops, SIMD_I32X4_SHR_S);
+        ops.extend_from_slice(&[OP_LOCAL_SET, 4, OP_LOCAL_GET, 2, OP_LOCAL_GET, 8]);
+        push_simd_op(&mut ops, SIMD_V128_AND);
+        ops.extend_from_slice(&[OP_LOCAL_SET, 5]);
+        // b = v128.load(16); bh = b >>s 16; bl = b & mask16
+        push_i32_const(&mut ops, 16);
+        push_v128_load(&mut ops, 4, 0);
+        ops.extend_from_slice(&[OP_LOCAL_TEE, 3, OP_I32_CONST, 16]);
+        push_simd_op(&mut ops, SIMD_I32X4_SHR_S);
+        ops.extend_from_slice(&[OP_LOCAL_SET, 6, OP_LOCAL_GET, 3, OP_LOCAL_GET, 8]);
+        push_simd_op(&mut ops, SIMD_V128_AND);
+        ops.extend_from_slice(&[OP_LOCAL_SET, 7]);
+        // ((ah * bh) << 16) + (ah * bl) + (al * bh) + ((al * bl) >>> 16) + c
+        ops.extend_from_slice(&[OP_LOCAL_GET, 4, OP_LOCAL_GET, 6]);
+        push_simd_op(&mut ops, SIMD_I32X4_MUL);
+        ops.extend_from_slice(&[OP_I32_CONST, 16]);
+        push_simd_op(&mut ops, SIMD_I32X4_SHL);
+        ops.extend_from_slice(&[OP_LOCAL_GET, 4, OP_LOCAL_GET, 7]);
+        push_simd_op(&mut ops, SIMD_I32X4_MUL);
+        push_simd_op(&mut ops, SIMD_I32X4_ADD);
+        ops.extend_from_slice(&[OP_LOCAL_GET, 5, OP_LOCAL_GET, 6]);
+        push_simd_op(&mut ops, SIMD_I32X4_MUL);
+        push_simd_op(&mut ops, SIMD_I32X4_ADD);
+        ops.extend_from_slice(&[OP_LOCAL_GET, 5, OP_LOCAL_GET, 7]);
+        push_simd_op(&mut ops, SIMD_I32X4_MUL);
+        ops.extend_from_slice(&[OP_I32_CONST, 16]);
+        push_simd_op(&mut ops, SIMD_I32X4_SHR_U);
+        push_simd_op(&mut ops, SIMD_I32X4_ADD);
+        // + v128.load(32)
+        push_i32_const(&mut ops, 32);
+        push_v128_load(&mut ops, 4, 0);
+        push_simd_op(&mut ops, SIMD_I32X4_ADD);
+        // store at offset 64 and return
+        ops.extend_from_slice(&[OP_LOCAL_TEE, 2]);
+        push_i32_const(&mut ops, 64);
+        ops.extend_from_slice(&[OP_LOCAL_GET, 2]);
+        push_v128_store(&mut ops, 4, 0);
+        build_simd_module(
+            &[WASM_I32, WASM_I32],
+            Some(WASM_V128),
+            &[(7, WASM_V128)],
+            Some((1, Some(1))),
+            &ops,
+            &[],
+        )
+    };
+    let q16x4_inputs: [([i32; 4], [i32; 4], [i32; 4]); 10] = [
+        ([0, 65536, -65536, -1], [0, 65536, 32768, -1], [0, 0, 0, 0]),
+        ([i32::MIN, i32::MAX, i32::MIN, -1], [65536, -65536, i32::MIN, 1], [100, -200, 300, -400]),
+        ([123_456, -78_910, 987_654, -4_096], [-45_678, 32_768, -16_384, 65_536], [1, 2, 3, 4]),
+        ([65536, 131072, 196608, 262144], [32768, 32768, 32768, 32768], [-1000, -2000, -3000, -4000]),
+        ([-65536, -131072, -196608, -262144], [-65536, 65536, -32768, 16384], [i32::MAX, i32::MIN, 0, -1]),
+        (
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+        ),
+        (
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+        ),
+        (
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+        ),
+        (
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+        ),
+        (
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+            [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+        ),
+    ];
+    let q16x4_mod = parse_det_wasm(&q16x4_fma_wasm).expect("parse q16x4_fma");
+    for (i, &(a, b, c)) in q16x4_inputs.iter().enumerate() {
+        let mut inp = Vec::with_capacity(48);
+        for v in a { inp.extend_from_slice(&v.to_le_bytes()); }
+        for v in b { inp.extend_from_slice(&v.to_le_bytes()); }
+        for v in c { inp.extend_from_slice(&v.to_le_bytes()); }
+        let mut expected = [0u8; 16];
+        for lane in 0..4 {
+            let prod = ((i64::from(a[lane]) * i64::from(b[lane])) >> 16) as i32;
+            let res = prod.wrapping_add(c[lane]);
+            expected[lane * 4..lane * 4 + 4].copy_from_slice(&res.to_le_bytes());
+        }
+        let run = eval_module_bytes(&q16x4_mod, &inp, 512);
+        assert_eq!(run.outcome, VmOutcome::Ok(Some(Val::V128(expected))));
+        // Verify 4-lane Q16 FMA executes in well under 60 fuel (vs ~152+ fuel for 4 scalar Q16 multiplies!)
+        assert!(run.fuel_used < 60, "expected 4-lane Q16 SIMD fuel < 60, got {}", run.fuel_used);
+        builder.push(format!("simd_q16x4_fma_{i}"), q16x4_fma_wasm.clone(), inp.clone(), 512);
+
+        // Fuel boundary sweep on the first 6 Q16x4 inputs: f=0, exact-1, exact, exact+40 (24 cases)
+        if i < 6 {
+            let exact = run.fuel_used;
+            builder.push(format!("simd_q16x4_fma_{i}_f0"), q16x4_fma_wasm.clone(), inp.clone(), 0);
+            builder.push(format!("simd_q16x4_fma_{i}_fm1"), q16x4_fma_wasm.clone(), inp.clone(), exact - 1);
+            builder.push(format!("simd_q16x4_fma_{i}_fexact"), q16x4_fma_wasm.clone(), inp.clone(), exact);
+            builder.push(format!("simd_q16x4_fma_{i}_fover"), q16x4_fma_wasm.clone(), inp, exact + 40);
+        }
+    }
+
+    // 11. 4-lane vectorized clamp/conditional blend using i32x4.lt_s + v128.bitselect + extract_lane checksum: 8 cases.
+    let clamp4_wasm = {
+        // Input: 16 bytes = 4 signed i32 lanes (direct v128 param ABI), returns i32 sum of clamped lanes in [-100, 100].
+        // locals: 0=x (v128), 1=lo (v128), 2=hi (v128)
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, (-100i32) as u32);
+        push_simd_op(&mut ops, SIMD_I32X4_SPLAT);
+        ops.extend_from_slice(&[OP_LOCAL_SET, 1]);
+        push_i32_const(&mut ops, 100);
+        push_simd_op(&mut ops, SIMD_I32X4_SPLAT);
+        ops.extend_from_slice(&[OP_LOCAL_SET, 2]);
+        // x = bitselect(lo, x, x <s lo)
+        ops.extend_from_slice(&[OP_LOCAL_GET, 1, OP_LOCAL_GET, 0, OP_LOCAL_GET, 0, OP_LOCAL_GET, 1]);
+        push_simd_op(&mut ops, SIMD_I32X4_LT_S);
+        push_simd_op(&mut ops, SIMD_V128_BITSELECT);
+        ops.extend_from_slice(&[OP_LOCAL_SET, 0]);
+        // x = bitselect(hi, x, hi <s x)
+        ops.extend_from_slice(&[OP_LOCAL_GET, 2, OP_LOCAL_GET, 0, OP_LOCAL_GET, 2, OP_LOCAL_GET, 0]);
+        push_simd_op(&mut ops, SIMD_I32X4_LT_S);
+        push_simd_op(&mut ops, SIMD_V128_BITSELECT);
+        ops.extend_from_slice(&[OP_LOCAL_TEE, 0]);
+        // sum lanes 0..3
+        push_simd_op(&mut ops, SIMD_I32X4_EXTRACT_LANE);
+        ops.push(0);
+        ops.extend_from_slice(&[OP_LOCAL_GET, 0]);
+        push_simd_op(&mut ops, SIMD_I32X4_EXTRACT_LANE);
+        ops.push(1);
+        ops.push(SymbolicAluOp::I32Add.opcode_byte());
+        ops.extend_from_slice(&[OP_LOCAL_GET, 0]);
+        push_simd_op(&mut ops, SIMD_I32X4_EXTRACT_LANE);
+        ops.push(2);
+        ops.push(SymbolicAluOp::I32Add.opcode_byte());
+        ops.extend_from_slice(&[OP_LOCAL_GET, 0]);
+        push_simd_op(&mut ops, SIMD_I32X4_EXTRACT_LANE);
+        ops.push(3);
+        ops.push(SymbolicAluOp::I32Add.opcode_byte());
+        build_simd_module(&[WASM_V128], Some(WASM_I32), &[(2, WASM_V128)], None, &ops, &[])
+    };
+    let clamp_inputs: [[i32; 4]; 8] = [
+        [-500, -100, 100, 500],
+        [i32::MIN, -101, 101, i32::MAX],
+        [0, 1, -1, 50],
+        [-99, 99, -100, 100],
+        [-1000, -2000, -3000, -4000],
+        [1000, 2000, 3000, 4000],
+        [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+        [rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32, rng.next_u32() as i32],
+    ];
+    let clamp_mod = parse_det_wasm(&clamp4_wasm).expect("parse clamp4");
+    for (i, &lanes) in clamp_inputs.iter().enumerate() {
+        let inp = lanes_to_bytes([lanes[0] as u32, lanes[1] as u32, lanes[2] as u32, lanes[3] as u32]);
+        let expected_sum: i32 = lanes.iter().map(|&v| v.clamp(-100, 100)).sum();
+        let run = eval_module_bytes(&clamp_mod, &inp, 256);
+        assert_eq!(run.outcome, VmOutcome::Ok(Some(Val::I32(expected_sum as u32))));
+        builder.push(format!("simd_clamp4_{i}"), clamp4_wasm.clone(), inp, 256);
+    }
+
+    builder.cases
+}
+
+#[test]
+fn lean_vs_rust_wasm_simd_differential_conformance() {
+    let cli = ensure_conformance_cli();
+    let cases = generate_wasm_simd_cases();
+    assert!(
+        cases.len() >= 240,
+        "expected >=240 wasm.simd conformance cases, got {}",
+        cases.len()
+    );
+
+    for (idx, c) in cases.iter().enumerate() {
+        assert!(
+            parse_det_wasm(&c.wasm).is_ok(),
+            "wasm.simd case #{idx} ({}) failed Rust parse_det_wasm",
+            c.label
+        );
+    }
+
+    // Verify BOTH auto-dispatch protocol AND explicit `SIMD ` prefix protocol match Rust bit-for-bit!
+    let lean_auto = run_lean_batch_with_prefix(&cli, &cases, None);
+    let lean_simd = run_lean_batch_with_prefix(&cli, &cases, Some("SIMD"));
+    assert_eq!(
+        lean_auto, lean_simd,
+        "auto-dispatch and explicit SIMD mode must match identically"
+    );
+
+    if let Err(msg) = compare_batch(&cases, &lean_simd) {
+        panic!("wasm.simd differential conformance failed: {msg}");
+    }
+
+    let (mut ok_v128, mut ok_i32, mut ok_none, mut traps, mut total_fuel) =
+        (0usize, 0usize, 0usize, 0usize, 0u64);
+    for line in &lean_simd {
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("OK_V128") => {
+                ok_v128 += 1;
+                let _hex = parts.next();
+                total_fuel += parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            }
+            Some("OK_I32") => {
+                ok_i32 += 1;
+                let _v = parts.next();
+                total_fuel += parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            }
+            Some("OK_NONE") => {
+                ok_none += 1;
+                total_fuel += parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            }
+            Some("TRAP") => {
+                traps += 1;
+                let _t = parts.next();
+                total_fuel += parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            }
+            other => panic!("unexpected Lean wasm.simd output tag: {other:?} in `{line}`"),
+        }
+    }
+    eprintln!(
+        "PASS: {} / {} Lean-vs-Rust wasm.simd differential conformance cases matched identically (OK_V128={ok_v128}, OK_I32={ok_i32}, OK_NONE={ok_none}, TRAP={traps}, total_fuel={total_fuel}).",
+        cases.len(),
+        cases.len()
+    );
+    assert_eq!(ok_v128 + ok_i32 + ok_none + traps, cases.len());
+    assert!(ok_v128 > 180 && ok_i32 >= 16 && ok_none >= 2 && traps >= 30 && total_fuel > 3_000);
+}
+
+#[test]
+fn lean_vs_rust_wasm_simd_decode_rejection_and_negative_mutation() {
+    let cli = ensure_conformance_cli();
+
+    // 1. Differential decode-rejection parity: float SIMD -> ForbiddenFloat, unsupported 0xfd -> ForbiddenExtension(253).
+    let mut reject_cases = Vec::new();
+    for float_sub in [0x13u32, 0x14, 0x41, 0x47, 0x5e, 0x67, 0x74, 0x94, 0xe4, 0xf0, 0xf8, 0xff] {
+        let mut ops = Vec::new();
+        push_simd_op(&mut ops, float_sub);
+        let wasm = build_simd_module(&[], None, &[], None, &ops, &[]);
+        reject_cases.push(ConformanceCase {
+            label: format!("reject_float_simd_{float_sub:#x}"),
+            wasm,
+            input: Vec::new(),
+            fuel: 32,
+        });
+    }
+    for unsup_sub in [0x0du32, 0x0e, 0x15, 0x60, 0x80, 0xc0] {
+        let mut ops = Vec::new();
+        push_simd_op(&mut ops, unsup_sub);
+        let wasm = build_simd_module(&[], None, &[], None, &ops, &[]);
+        reject_cases.push(ConformanceCase {
+            label: format!("reject_unsup_simd_{unsup_sub:#x}"),
+            wasm,
+            input: Vec::new(),
+            fuel: 32,
+        });
+    }
+    let lean_rej = run_lean_batch_with_prefix(&cli, &reject_cases, Some("SIMD"));
+    if let Err(msg) = compare_batch(&reject_cases, &lean_rej) {
+        panic!("wasm.simd decode rejection parity failed: {msg}");
+    }
+    assert_eq!(lean_rej.iter().filter(|l| l.as_str() == "ERR ForbiddenFloat").count(), 12);
+    assert_eq!(lean_rej.iter().filter(|l| l.as_str() == "ERR ForbiddenExtension(253)").count(), 6);
+
+    // 2. Negative differential mutation checks on a real v128 program:
+    //    mutating i32x4.add (0xae 0x01) -> i32x4.sub (0xb1 0x01), flipping v128 hex, or shifting fuel MUST fail!
+    let mut ops = Vec::new();
+    push_v128_const_lanes(&mut ops, [10, 20, 30, 40]);
+    push_v128_const_lanes(&mut ops, [1, 2, 3, 4]);
+    push_simd_op(&mut ops, SIMD_I32X4_ADD);
+    let wasm_add = build_simd_module(&[], Some(WASM_V128), &[], None, &ops, &[]);
+    let orig_case = ConformanceCase {
+        label: "neg_simd_add_base".to_string(),
+        wasm: wasm_add.clone(),
+        input: Vec::new(),
+        fuel: 32,
+    };
+    let lean_lines = run_lean_batch_with_prefix(&cli, std::slice::from_ref(&orig_case), Some("SIMD"));
+    assert_eq!(lean_lines, vec!["OK_V128 0b00000016000000210000002c000000 4".to_string()]);
+    assert!(compare_batch(std::slice::from_ref(&orig_case), &lean_lines).is_ok());
+
+    // 2a. Mutate i32x4.add sub-opcode byte (0xae -> 0xb1 = i32x4.sub)
+    let mut mutated_wasm = wasm_add;
+    let pos = mutated_wasm
+        .windows(3)
+        .rposition(|w| w == [0xfd, 0xae, 0x01])
+        .expect("locate i32x4.add encoding");
+    mutated_wasm[pos + 1] = 0xb1;
+    let mutated_case = ConformanceCase {
+        label: "neg_simd_mutated_opcode".to_string(),
+        wasm: mutated_wasm,
+        input: Vec::new(),
+        fuel: 32,
+    };
+    let err_op = compare_batch(&[mutated_case], &lean_lines)
+        .expect_err("comparator must reject mutated SIMD opcode");
+    assert!(
+        err_op.contains("09000000120000001b00000024000000")
+            && err_op.contains("0b00000016000000210000002c000000"),
+        "unexpected SIMD opcode mismatch: {err_op}"
+    );
+
+    // 2b. Flip 1 byte in Lean's v128 hex response
+    let bad_hex = vec!["OK_V128 0c00000016000000210000002c000000 4".to_string()];
+    assert!(compare_batch(std::slice::from_ref(&orig_case), &bad_hex).is_err());
+
+    // 2c. Shift fuel_used by 1 (4 -> 5)
+    let bad_fuel = vec!["OK_V128 0b00000016000000210000002c000000 5".to_string()];
+    assert!(compare_batch(&[orig_case], &bad_fuel).is_err());
 }

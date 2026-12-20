@@ -85,6 +85,7 @@ impl StdHash for TermKind {
                     VmOutcome::Ok(None) => 0u8.hash(s),
                     VmOutcome::Ok(Some(Val::I32(v))) => { 1u8.hash(s); v.hash(s); }
                     VmOutcome::Ok(Some(Val::I64(v))) => { 2u8.hash(s); v.hash(s); }
+                    VmOutcome::Ok(Some(Val::V128(v))) => { 4u8.hash(s); v.hash(s); }
                     VmOutcome::Trap(t) => { 3u8.hash(s); trap_to_u8(*t).hash(s); }
                 }
             }

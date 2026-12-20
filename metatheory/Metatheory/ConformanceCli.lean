@@ -61,6 +61,13 @@ private def formatRunResult (res : RunResult) : String :=
   | .ok (some v) => s!"OK_I32 {v.toNat} {res.fuelUsed}"
   | .trap t => s!"TRAP {trapName t} {res.fuelUsed}"
 
+private def formatSimdRunResult (res : SimdRunResult) : String :=
+  match res.outcome with
+  | .ok none => s!"OK_NONE {res.fuelUsed}"
+  | .ok (some (.i32 v)) => s!"OK_I32 {v.toNat} {res.fuelUsed}"
+  | .ok (some (.v128 v)) => s!"OK_V128 {v.toHex} {res.fuelUsed}"
+  | .trap t => s!"TRAP {trapName t} {res.fuelUsed}"
+
 private def evalCaseLine (parts : List String) : String :=
   match parts with
   | ["MEM", wasmHex, inputHex, fuelStr] =>
@@ -70,6 +77,13 @@ private def evalCaseLine (parts : List String) : String :=
       | .error err => s!"ERR {decodeErrorTag err}"
       | .ok mod => formatRunResult (evalMemBytes mod inputBytes fuel)
     | _, _, _ => "ERR InvalidInputLine"
+  | ["SIMD", wasmHex, inputHex, fuelStr] =>
+    match parseHex wasmHex, parseHex inputHex, fuelStr.toNat? with
+    | some wasmBytes, some inputBytes, some fuel =>
+      match decodeSimdWasm wasmBytes with
+      | .error err => s!"ERR {decodeErrorTag err}"
+      | .ok mod => formatSimdRunResult (evalSimdBytes mod inputBytes fuel)
+    | _, _, _ => "ERR InvalidInputLine"
   | [wasmHex, inputHex, fuelStr] =>
     match parseHex wasmHex, parseHex inputHex, fuelStr.toNat? with
     | some wasmBytes, some inputBytes, some fuel =>
@@ -78,7 +92,10 @@ private def evalCaseLine (parts : List String) : String :=
       | .error _ =>
         match decodeMemWasm wasmBytes with
         | .ok mod => formatRunResult (evalMemBytes mod inputBytes fuel)
-        | .error err => s!"ERR {decodeErrorTag err}"
+        | .error _ =>
+          match decodeSimdWasm wasmBytes with
+          | .ok mod => formatSimdRunResult (evalSimdBytes mod inputBytes fuel)
+          | .error err => s!"ERR {decodeErrorTag err}"
     | _, _, _ => "ERR InvalidInputLine"
   | _ => "ERR InvalidFormat"
 

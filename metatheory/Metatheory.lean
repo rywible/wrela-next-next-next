@@ -25,6 +25,13 @@ export Metatheory.DetWasmRefl (
   mem_out_of_fuel_zero
   evalMemBytes_fuel_bound
   evalMemBytes_outOfFuel_exact
+  decodeSimdWasm_deterministic
+  simd_fuel_monotonicity
+  evalSimdBytes_fuel_preserve
+  simd_out_of_fuel_zero
+  evalSimdBytes_fuel_bound
+  evalSimdBytes_outOfFuel_exact
+  v128_extract_splat
 )
 
 export Metatheory.EqCheckerSpec (

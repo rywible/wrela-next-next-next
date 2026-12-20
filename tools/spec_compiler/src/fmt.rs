@@ -94,6 +94,7 @@ impl Fmt<'_> {
             Ok(TermKind::OutcomeLit(VmOutcome::Ok(None))) => self.out.push_str("Ok(())"),
             Ok(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(v))))) => { let _ = write!(self.out, "Ok(I32({v}))"); }
             Ok(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I64(v))))) => { let _ = write!(self.out, "Ok(I64({v}))"); }
+            Ok(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::V128(v))))) => { let _ = write!(self.out, "Ok(V128({v:02x?}))"); }
             Ok(TermKind::OutcomeLit(VmOutcome::Trap(tr))) => { let _ = write!(self.out, "Trap({tr:?})"); }
             Err(_) => self.out.push('?'),
         }
