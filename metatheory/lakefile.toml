@@ -1,0 +1,10 @@
+name = "metatheory"
+version = "0.1.0"
+defaultTargets = ["Metatheory", "conformance_cli"]
+
+[[lean_lib]]
+name = "Metatheory"
+
+[[lean_exe]]
+name = "conformance_cli"
+root = "Metatheory.ConformanceCli"
