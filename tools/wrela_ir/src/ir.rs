@@ -88,6 +88,8 @@ pub enum IrBinaryOp {
     SetSubsetEq,
     SetIn,
     SetNotIn,
+    MapIn,
+    MapNotIn,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +115,7 @@ pub enum IrExprKind {
     },
     DomainAll(IrType),
     SetLit(Vec<IrExpr>),
+    RecordLit(BTreeMap<String, IrExpr>),
     SetComp {
         elem: Box<IrExpr>,
         binders: Vec<(String, IrType)>,
@@ -125,6 +128,15 @@ pub enum IrExprKind {
     ViewCall {
         name: String,
         args: Vec<IrExpr>,
+    },
+    PartViewCall {
+        part: String,
+        view: String,
+        args: Vec<IrExpr>,
+    },
+    PartStateRef {
+        part: String,
+        field: String,
     },
     ReplyVariant(String),
     FieldAccess {
@@ -198,6 +210,7 @@ pub struct UnderspecChoice {
 pub enum TransitionUpdate {
     Assign(IrExpr),
     MapPut { key: IrExpr, value: IrExpr },
+    PartFieldAssign { part: String, field: String, value: IrExpr },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,11 +220,19 @@ pub struct Transition {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartEventCall {
+    pub part: String,
+    pub event: String,
+    pub args: Vec<IrExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventDecl {
     pub name: String,
     pub params: Vec<(String, IrType)>,
     pub choices: Vec<UnderspecChoice>,
     pub guards: Vec<Guard>,
+    pub part_calls: Vec<PartEventCall>,
     pub transitions: Vec<Transition>,
     pub reply: IrExpr,
 }

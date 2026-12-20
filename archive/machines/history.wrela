@@ -1,0 +1,29 @@
+machine History {
+  type Slot = 0..15
+
+  state count: U32 = 0
+  state capacity: U32 = 16
+  state latest: Q16 = 0
+  state samples: Map<U32, Q16> = {}
+
+  view recorded: U32 = count
+  view last_value: Q16 = latest
+  view is_full: Bool = count >= capacity
+
+  invariant count <= capacity
+
+  on record(sample: Q16) {
+    require count < capacity else Full
+    next samples[count] = sample
+    next count = count + 1
+    next latest = sample
+    reply Recorded
+  }
+
+  on clear() {
+    next samples = {}
+    next count = 0
+    next latest = 0
+    reply Cleared
+  }
+}

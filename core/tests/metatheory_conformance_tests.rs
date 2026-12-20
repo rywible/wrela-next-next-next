@@ -1197,3 +1197,561 @@ fn negative_differential_catches_opcode_mutation_and_response_flip() {
         "unexpected value mismatch message: {err_val}"
     );
 }
+
+const OP_I32_LOAD: u8 = 0x28;
+const OP_I32_LOAD8_S: u8 = 0x2c;
+const OP_I32_LOAD8_U: u8 = 0x2d;
+const OP_I32_LOAD16_S: u8 = 0x2e;
+const OP_I32_LOAD16_U: u8 = 0x2f;
+const OP_I32_STORE: u8 = 0x36;
+const OP_I32_STORE8: u8 = 0x3a;
+const OP_I32_STORE16: u8 = 0x3b;
+const OP_MEM_SIZE: u8 = 0x3f;
+const OP_MEM_GROW: u8 = 0x40;
+const OP_I32_LT_S: u8 = 0x48;
+const OP_I32_GT_S: u8 = 0x4a;
+const OP_I32_GT_U: u8 = 0x4b;
+const OP_I32_LE_U: u8 = 0x4d;
+const OP_I32_GE_S: u8 = 0x4e;
+const OP_I32_SHR_S: u8 = 0x75;
+
+fn push_memarg(out: &mut Vec<u8>, align: u32, offset: u32) {
+    push_u32_leb(out, align);
+    push_u32_leb(out, offset);
+}
+
+fn push_mem_copy(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0xfc, 0x0a, 0x00, 0x00]);
+}
+
+fn push_mem_fill(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0xfc, 0x0b, 0x00]);
+}
+
+fn build_mem_module(
+    param_count: u32,
+    has_result: bool,
+    extra_i32_locals: u32,
+    mem_min: u32,
+    mem_max: Option<u32>,
+    export_mem: bool,
+    body_ops: &[u8],
+    data_segments: &[(u32, &[u8])],
+) -> Vec<u8> {
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+
+    let mut type_sec = vec![1, 0x60];
+    push_u32_leb(&mut type_sec, param_count);
+    type_sec.extend(std::iter::repeat_n(WASM_I32, param_count as usize));
+    if has_result {
+        type_sec.push(1);
+        type_sec.push(WASM_I32);
+    } else {
+        type_sec.push(0);
+    }
+    push_section(&mut m, 1, &type_sec);
+
+    push_section(&mut m, 3, &[1, 0]);
+
+    let mut mem_sec = vec![1];
+    match mem_max {
+        None => {
+            mem_sec.push(0x00);
+            push_u32_leb(&mut mem_sec, mem_min);
+        }
+        Some(max) => {
+            mem_sec.push(0x01);
+            push_u32_leb(&mut mem_sec, mem_min);
+            push_u32_leb(&mut mem_sec, max);
+        }
+    }
+    push_section(&mut m, 5, &mem_sec);
+
+    let mut exp = Vec::new();
+    push_u32_leb(&mut exp, if export_mem { 2 } else { 1 });
+    push_u32_leb(&mut exp, 5);
+    exp.extend_from_slice(b"check");
+    exp.push(0x00);
+    exp.push(0);
+    if export_mem {
+        push_u32_leb(&mut exp, 6);
+        exp.extend_from_slice(b"memory");
+        exp.push(0x02);
+        exp.push(0);
+    }
+    push_section(&mut m, 7, &exp);
+
+    let mut body = Vec::new();
+    if extra_i32_locals == 0 {
+        body.push(0);
+    } else {
+        body.push(1);
+        push_u32_leb(&mut body, extra_i32_locals);
+        body.push(WASM_I32);
+    }
+    body.extend_from_slice(body_ops);
+    body.push(OP_END);
+
+    let mut code = vec![1];
+    push_u32_leb(&mut code, body.len() as u32);
+    code.extend_from_slice(&body);
+    push_section(&mut m, 10, &code);
+
+    if !data_segments.is_empty() {
+        let mut data = Vec::new();
+        push_u32_leb(&mut data, data_segments.len() as u32);
+        for &(offset, seg_bytes) in data_segments {
+            push_u32_leb(&mut data, 0);
+            push_i32_const(&mut data, offset);
+            data.push(OP_END);
+            push_u32_leb(&mut data, seg_bytes.len() as u32);
+            data.extend_from_slice(seg_bytes);
+        }
+        push_section(&mut m, 11, &data);
+    }
+
+    m
+}
+
+fn run_lean_batch_with_prefix(
+    cli_path: &Path,
+    cases: &[ConformanceCase],
+    prefix: Option<&str>,
+) -> Vec<String> {
+    let mut payload = String::with_capacity(cases.len() * 140);
+    for c in cases {
+        if let Some(p) = prefix {
+            payload.push_str(p);
+            payload.push(' ');
+        }
+        payload.push_str(&to_hex_lower(&c.wasm));
+        payload.push(' ');
+        payload.push_str(&to_hex_lower(&c.input));
+        payload.push(' ');
+        payload.push_str(&c.fuel.to_string());
+        payload.push('\n');
+    }
+
+    let mut child = Command::new(cli_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn Lean conformance_cli");
+
+    {
+        let mut stdin = child.stdin.take().expect("open stdin");
+        stdin
+            .write_all(payload.as_bytes())
+            .expect("write batch to conformance_cli");
+    }
+
+    let output = child.wait_with_output().expect("wait for conformance_cli");
+    assert!(
+        output.status.success(),
+        "conformance_cli exited with {}:\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("utf8 stdout")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn generate_wasm_mem_cases() -> Vec<ConformanceCase> {
+    let mut rng = SplitMix64::new(0x5752_454c_4150_5212);
+    let mut builder = CaseBuilder::new();
+
+    // 1. Load & store instructions (i32, 8s, 8u, 16s, 16u, store, store8, store16) + memarg offsets.
+    let load_ops = [
+        ("load32", OP_I32_LOAD, 2u32, 0u32),
+        ("load32_off4", OP_I32_LOAD, 0u32, 4u32),
+        ("load8s", OP_I32_LOAD8_S, 0u32, 1u32),
+        ("load8u", OP_I32_LOAD8_U, 0u32, 1u32),
+        ("load16s", OP_I32_LOAD16_S, 1u32, 2u32),
+        ("load16u", OP_I32_LOAD16_U, 1u32, 2u32),
+    ];
+    let sample_inputs: [Vec<u8>; 4] = [
+        vec![0x7f, 0x80, 0xff, 0x00, 0x12, 0x34, 0x56, 0x78],
+        vec![0x01, 0x7f, 0x00, 0x80, 0xfe, 0xff, 0x80, 0x7f],
+        vec![0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe],
+        vec![0x00, 0xff, 0x80, 0x7f, 0xff, 0xff, 0xff, 0xff],
+    ];
+    for (name, op, align, off) in load_ops {
+        let mut ops = vec![OP_LOCAL_GET, 0, op];
+        push_memarg(&mut ops, align, off);
+        let wasm = build_mem_module(2, true, 0, 1, Some(2), true, &ops, &[]);
+        for (i, inp) in sample_inputs.iter().enumerate() {
+            builder.push(format!("mem_{name}_{i}"), wasm.clone(), inp.clone(), 128);
+        }
+    }
+
+    // Store32 / Store8 / Store16 round-trip with read-back.
+    {
+        let mut ops = Vec::new();
+        // store32 at 256: 0xdead_beef
+        push_i32_const(&mut ops, 256);
+        push_i32_const(&mut ops, 0xdead_beef);
+        ops.push(OP_I32_STORE);
+        push_memarg(&mut ops, 2, 0);
+        // overwrite byte at 257 with 0x55
+        push_i32_const(&mut ops, 256);
+        push_i32_const(&mut ops, 0x1234_0055);
+        ops.push(OP_I32_STORE8);
+        push_memarg(&mut ops, 0, 1);
+        // overwrite u16 at 258 with 0x99aa
+        push_i32_const(&mut ops, 256);
+        push_i32_const(&mut ops, 0x7777_99aa);
+        ops.push(OP_I32_STORE16);
+        push_memarg(&mut ops, 1, 2);
+        // load32 back at 256
+        push_i32_const(&mut ops, 256);
+        ops.push(OP_I32_LOAD);
+        push_memarg(&mut ops, 2, 0);
+        let wasm = build_mem_module(2, true, 0, 1, Some(1), false, &ops, &[]);
+        builder.push("mem_store_roundtrip".to_string(), wasm, vec![1, 2, 3, 4], 128);
+    }
+
+    // 2. Section 11 active data segments (multiple segments, overlapping segments, input overwrite at 0).
+    {
+        let mut ops = Vec::new();
+        // load32(0) ^ load32(4) ^ load32(1024)
+        push_i32_const(&mut ops, 0);
+        ops.push(OP_I32_LOAD);
+        push_memarg(&mut ops, 2, 0);
+        push_i32_const(&mut ops, 4);
+        ops.push(OP_I32_LOAD);
+        push_memarg(&mut ops, 2, 0);
+        ops.push(SymbolicAluOp::I32Xor.opcode_byte());
+        push_i32_const(&mut ops, 1024);
+        ops.push(OP_I32_LOAD);
+        push_memarg(&mut ops, 2, 0);
+        ops.push(SymbolicAluOp::I32Xor.opcode_byte());
+        let segs: [(u32, &[u8]); 3] = [
+            (0, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]),
+            (2, &[0xaa, 0xbb]),
+            (1024, &[0xfe, 0xca, 0xef, 0xbe]),
+        ];
+        let wasm = build_mem_module(2, true, 0, 1, Some(2), true, &ops, &segs);
+        builder.push("mem_data_seg_empty_input".to_string(), wasm.clone(), Vec::new(), 128);
+        builder.push(
+            "mem_data_seg_partial_overwrite".to_string(),
+            wasm,
+            vec![0x99, 0x88, 0x77],
+            128,
+        );
+    }
+
+    // 3. memory.size & memory.grow (success, delta=0, exceeds max, u32 overflow, grow from 0 pages).
+    {
+        let mut ops = Vec::new();
+        // s0 = memory.size (1)
+        ops.extend_from_slice(&[OP_MEM_SIZE, 0x00, OP_LOCAL_SET, 2]);
+        // g1 = memory.grow(1) -> returns 1, now 2 pages
+        push_i32_const(&mut ops, 1);
+        ops.extend_from_slice(&[OP_MEM_GROW, 0x00, OP_LOCAL_SET, 3]);
+        // write & read at offset 65536 (page 1)
+        push_i32_const(&mut ops, 65536);
+        push_i32_const(&mut ops, 0x1357_2468);
+        ops.push(OP_I32_STORE);
+        push_memarg(&mut ops, 2, 0);
+        // g2 = memory.grow(0) -> returns 2
+        push_i32_const(&mut ops, 0);
+        ops.extend_from_slice(&[OP_MEM_GROW, 0x00, OP_DROP]);
+        // g3 = memory.grow(1) -> exceeds max=2 -> returns -1 (0xffff_ffff)
+        push_i32_const(&mut ops, 1);
+        ops.extend_from_slice(&[OP_MEM_GROW, 0x00, OP_LOCAL_SET, 4]);
+        // g4 = memory.grow(0xffff_ffff) -> u32 overflow -> returns -1
+        push_i32_const(&mut ops, 0xffff_ffff);
+        ops.extend_from_slice(&[OP_MEM_GROW, 0x00, OP_LOCAL_SET, 5]);
+        // return (s0 + g1 + memory.size) ^ g3 ^ g4 ^ load(65536)
+        ops.extend_from_slice(&[
+            OP_LOCAL_GET, 2,
+            OP_LOCAL_GET, 3,
+            SymbolicAluOp::I32Add.opcode_byte(),
+            OP_MEM_SIZE, 0x00,
+            SymbolicAluOp::I32Add.opcode_byte(),
+            OP_LOCAL_GET, 4,
+            SymbolicAluOp::I32Xor.opcode_byte(),
+            OP_LOCAL_GET, 5,
+            SymbolicAluOp::I32Xor.opcode_byte(),
+        ]);
+        push_i32_const(&mut ops, 65536);
+        ops.push(OP_I32_LOAD);
+        push_memarg(&mut ops, 2, 0);
+        ops.push(SymbolicAluOp::I32Xor.opcode_byte());
+        let wasm = build_mem_module(2, true, 4, 1, Some(2), true, &ops, &[]);
+        builder.push("mem_size_grow_limits".to_string(), wasm, Vec::new(), 256);
+    }
+    // Grow from 0 pages to 1 page and write/read.
+    {
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, 1);
+        ops.extend_from_slice(&[OP_MEM_GROW, 0x00, OP_DROP]);
+        push_i32_const(&mut ops, 0);
+        push_i32_const(&mut ops, 424242);
+        ops.push(OP_I32_STORE);
+        push_memarg(&mut ops, 2, 0);
+        push_i32_const(&mut ops, 0);
+        ops.push(OP_I32_LOAD);
+        push_memarg(&mut ops, 2, 0);
+        let wasm = build_mem_module(0, true, 0, 0, None, false, &ops, &[]);
+        builder.push("mem_grow_from_zero".to_string(), wasm.clone(), Vec::new(), 128);
+        // Non-empty input into mem_min=0 traps OutOfBounds at fuel=0!
+        builder.push("mem_min0_nonempty_oob".to_string(), wasm, vec![1], 128);
+    }
+
+    // 4. OutOfBounds traps (load/store at boundary, u32 wraparound ea=0xffff_ffff+1, entry ABI mismatches).
+    let oob_cases: [(&str, u32, u32, u8, u32); 6] = [
+        ("oob_load32_end", 65533, 0, OP_I32_LOAD, 2),
+        ("oob_load32_wrap", 0xffff_ffff, 1, OP_I32_LOAD, 0),
+        ("oob_load8u_end", 65536, 0, OP_I32_LOAD8_U, 0),
+        ("oob_load16s_end", 65535, 0, OP_I32_LOAD16_S, 0),
+        ("ok_load32_last", 65532, 0, OP_I32_LOAD, 2),
+        ("ok_load8u_last", 65535, 0, OP_I32_LOAD8_U, 0),
+    ];
+    for (name, base, off, op, align) in oob_cases {
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, base);
+        ops.push(op);
+        push_memarg(&mut ops, align, off);
+        let wasm = build_mem_module(0, true, 0, 1, Some(1), false, &ops, &[]);
+        builder.push(format!("mem_{name}"), wasm, Vec::new(), 64);
+    }
+    // Store OOB
+    {
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, 65534);
+        push_i32_const(&mut ops, 0x1234_5678);
+        ops.push(OP_I32_STORE);
+        push_memarg(&mut ops, 2, 0);
+        push_i32_const(&mut ops, 0);
+        let wasm = build_mem_module(0, true, 0, 1, Some(1), false, &ops, &[]);
+        builder.push("mem_oob_store32".to_string(), wasm, Vec::new(), 64);
+    }
+    // Entry ABI: 1-param (len), 0-param (), 2-param (ptr, len), 3-param (TypeMismatch)
+    {
+        let w1 = build_mem_module(1, true, 0, 1, Some(1), false, &[OP_LOCAL_GET, 0], &[]);
+        builder.push("mem_abi_1param".to_string(), w1, vec![1, 2, 3, 4, 5], 64);
+        let w3 = build_mem_module(3, true, 0, 1, Some(1), false, &[OP_LOCAL_GET, 0], &[]);
+        builder.push("mem_abi_3param_mismatch".to_string(), w3, vec![1, 2], 64);
+    }
+
+    // 5. Bulk memory.copy (non-overlapping, overlapping dst>src, overlapping dst<src, n=0 at end, OOB, bulk fuel boundaries!).
+    let copy_configs: [(&str, u32, u32, u32, u32); 6] = [
+        ("copy_disjoint", 0, 64, 16, 64),
+        ("copy_overlap_fwd", 4, 2, 8, 2),
+        ("copy_overlap_bwd", 2, 4, 8, 4),
+        ("copy_zero_end", 65536, 65536, 0, 0),
+        ("copy_oob_src", 65520, 0, 32, 0),
+        ("copy_oob_dst", 0, 65520, 32, 0),
+    ];
+    let init_pattern: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(7).wrapping_add(1)).collect();
+    for (name, src, dst, len, read_at) in copy_configs {
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, dst);
+        push_i32_const(&mut ops, src);
+        push_i32_const(&mut ops, len);
+        push_mem_copy(&mut ops);
+        push_i32_const(&mut ops, read_at);
+        ops.push(OP_I32_LOAD);
+        push_memarg(&mut ops, 0, 0);
+        let wasm = build_mem_module(2, true, 0, 1, Some(1), false, &ops, &[]);
+        let parsed = parse_det_wasm(&wasm).expect("valid copy wasm");
+        let full = eval_module_bytes(&parsed, &init_pattern, 10_000);
+        let exact = full.fuel_used;
+        builder.push(format!("mem_{name}_exact"), wasm.clone(), init_pattern.clone(), exact);
+        if exact > 1 {
+            builder.push(format!("mem_{name}_exact_m1"), wasm.clone(), init_pattern.clone(), exact - 1);
+        }
+        if len > 1 && exact > len as u64 + 1 {
+            builder.push(
+                format!("mem_{name}_pre_bulk"),
+                wasm.clone(),
+                init_pattern.clone(),
+                exact - len as u64,
+            );
+        }
+        builder.push(format!("mem_{name}_over"), wasm, init_pattern.clone(), exact + 50);
+    }
+
+    // 6. Bulk memory.fill (non-zero byte masking, n=0 at end, OOB, bulk fuel boundaries, OutOfFuel before OOB!).
+    let fill_configs: [(&str, u32, u32, u32, u32); 5] = [
+        ("fill_normal", 128, 0x1234_56ab, 32, 132),
+        ("fill_zero_end", 65536, 0xff, 0, 0),
+        ("fill_large_256", 256, 0x5a, 256, 508),
+        ("fill_oob", 65500, 0xee, 64, 0),
+        ("fill_oof_before_oob", 999_999, 0xcc, 500, 0),
+    ];
+    for (name, dst, val, len, read_at) in fill_configs {
+        let mut ops = Vec::new();
+        push_i32_const(&mut ops, dst);
+        push_i32_const(&mut ops, val);
+        push_i32_const(&mut ops, len);
+        push_mem_fill(&mut ops);
+        push_i32_const(&mut ops, read_at);
+        ops.push(OP_I32_LOAD);
+        push_memarg(&mut ops, 0, 0);
+        let wasm = build_mem_module(0, true, 0, 1, Some(1), false, &ops, &[]);
+        let parsed = parse_det_wasm(&wasm).expect("valid fill wasm");
+        let full = eval_module_bytes(&parsed, &[], 10_000);
+        let exact = full.fuel_used;
+        builder.push(format!("mem_{name}_f0"), wasm.clone(), Vec::new(), 0);
+        builder.push(format!("mem_{name}_exact"), wasm.clone(), Vec::new(), exact);
+        if exact > 1 {
+            builder.push(format!("mem_{name}_exact_m1"), wasm.clone(), Vec::new(), exact - 1);
+        }
+        if name == "fill_oof_before_oob" {
+            // Budget 100 < 500: must trap OutOfFuel (fuel_used=100) BEFORE OutOfBounds!
+            builder.push(format!("mem_{name}_budget100"), wasm.clone(), Vec::new(), 100);
+        }
+        builder.push(format!("mem_{name}_over"), wasm, Vec::new(), exact + 25);
+    }
+
+    // 7. Extra i32 ALU ops (lt_s, gt_s, gt_u, le_u, ge_s, shr_s) across signed/unsigned edge pairs.
+    let extra_alu: [(&str, u8); 6] = [
+        ("lt_s", OP_I32_LT_S),
+        ("gt_s", OP_I32_GT_S),
+        ("gt_u", OP_I32_GT_U),
+        ("le_u", OP_I32_LE_U),
+        ("ge_s", OP_I32_GE_S),
+        ("shr_s", OP_I32_SHR_S),
+    ];
+    let signed_pairs: [(u32, u32); 10] = [
+        (0, 0),
+        (0, 1),
+        (0xffff_ffff, 0),
+        (0x8000_0000, 1),
+        (0x8000_0000, 16),
+        (0x8000_0000, 31),
+        (0x8000_0000, 32),
+        (0x7fff_ffff, 0x8000_0000),
+        (0xffff_ffff, 16),
+        (0x1234_5678, 33),
+    ];
+    for (name, op) in extra_alu {
+        for (i, &(a, b)) in signed_pairs.iter().enumerate() {
+            let mut ops = Vec::new();
+            push_i32_const(&mut ops, 0);
+            ops.push(OP_I32_LOAD);
+            push_memarg(&mut ops, 2, 0);
+            push_i32_const(&mut ops, 4);
+            ops.push(OP_I32_LOAD);
+            push_memarg(&mut ops, 2, 0);
+            ops.push(op);
+            let wasm = build_mem_module(2, true, 0, 1, Some(1), false, &ops, &[]);
+            let mut inp = Vec::with_capacity(8);
+            inp.extend_from_slice(&a.to_le_bytes());
+            inp.extend_from_slice(&b.to_le_bytes());
+            builder.push(format!("mem_alu_{name}_{i}"), wasm, inp, 64);
+        }
+    }
+
+    // 8. Exact Q16 signed fixed-point multiply `(a * b) >> 16` in pure i32 wasm.mem.
+    let q16_mul_wasm = {
+        // Input: [a: i32, b: i32] at offset 0, 4.
+        // Locals: 0=ptr, 1=len, 2=a, 3=b, 4=ah, 5=al, 6=bh, 7=bl
+        let mut ops = Vec::new();
+        ops.extend_from_slice(&[OP_I32_CONST, 0, OP_I32_LOAD]);
+        push_memarg(&mut ops, 2, 0);
+        ops.extend_from_slice(&[OP_LOCAL_TEE, 2, OP_I32_CONST, 16, OP_I32_SHR_S, OP_LOCAL_SET, 4]);
+        ops.extend_from_slice(&[OP_LOCAL_GET, 2]);
+        push_i32_const(&mut ops, 0xffff);
+        ops.extend_from_slice(&[SymbolicAluOp::I32And.opcode_byte(), OP_LOCAL_SET, 5]);
+        ops.extend_from_slice(&[OP_I32_CONST, 4, OP_I32_LOAD]);
+        push_memarg(&mut ops, 2, 0);
+        ops.extend_from_slice(&[OP_LOCAL_TEE, 3, OP_I32_CONST, 16, OP_I32_SHR_S, OP_LOCAL_SET, 6]);
+        ops.extend_from_slice(&[OP_LOCAL_GET, 3]);
+        push_i32_const(&mut ops, 0xffff);
+        ops.extend_from_slice(&[SymbolicAluOp::I32And.opcode_byte(), OP_LOCAL_SET, 7]);
+        // ((ah * bh) << 16) + (ah * bl) + (al * bh) + ((al * bl) >>> 16)
+        ops.extend_from_slice(&[
+            OP_LOCAL_GET, 4, OP_LOCAL_GET, 6, SymbolicAluOp::I32Mul.opcode_byte(),
+            OP_I32_CONST, 16, SymbolicAluOp::I32Shl.opcode_byte(),
+            OP_LOCAL_GET, 4, OP_LOCAL_GET, 7, SymbolicAluOp::I32Mul.opcode_byte(),
+            SymbolicAluOp::I32Add.opcode_byte(),
+            OP_LOCAL_GET, 5, OP_LOCAL_GET, 6, SymbolicAluOp::I32Mul.opcode_byte(),
+            SymbolicAluOp::I32Add.opcode_byte(),
+            OP_LOCAL_GET, 5, OP_LOCAL_GET, 7, SymbolicAluOp::I32Mul.opcode_byte(),
+            OP_I32_CONST, 16, SymbolicAluOp::I32ShrU.opcode_byte(),
+            SymbolicAluOp::I32Add.opcode_byte(),
+        ]);
+        build_mem_module(2, true, 6, 1, Some(1), false, &ops, &[])
+    };
+    let q16_corners: [(i32, i32); 12] = [
+        (0, 0),
+        (65536, 65536),
+        (-65536, 32768),
+        (-1, -1),
+        (-1, 1),
+        (i32::MIN, 65536),
+        (i32::MAX, -65536),
+        (i32::MIN, i32::MIN),
+        (123_456, -78_910),
+        (-987_654, -4_096),
+        (rng.next_u32() as i32, rng.next_u32() as i32),
+        (rng.next_u32() as i32, rng.next_u32() as i32),
+    ];
+    for (i, &(a, b)) in q16_corners.iter().enumerate() {
+        let mut inp = Vec::with_capacity(8);
+        inp.extend_from_slice(&a.to_le_bytes());
+        inp.extend_from_slice(&b.to_le_bytes());
+        let expected = ((i64::from(a) * i64::from(b)) >> 16) as i32 as u32;
+        let parsed = parse_det_wasm(&q16_mul_wasm).expect("parse q16_mul");
+        let run = eval_module_bytes(&parsed, &inp, 256);
+        assert_eq!(run.outcome, VmOutcome::Ok(Some(Val::I32(expected))));
+        builder.push(format!("mem_q16_mul_{i}"), q16_mul_wasm.clone(), inp, 256);
+    }
+
+    builder.cases
+}
+
+#[test]
+fn lean_vs_rust_wasm_mem_differential_conformance() {
+    let cli = ensure_conformance_cli();
+    let cases = generate_wasm_mem_cases();
+    assert!(cases.len() >= 150, "expected >=150 wasm.mem conformance cases, got {}", cases.len());
+
+    for (idx, c) in cases.iter().enumerate() {
+        assert!(
+            parse_det_wasm(&c.wasm).is_ok(),
+            "wasm.mem case #{idx} ({}) failed Rust parse_det_wasm",
+            c.label
+        );
+    }
+
+    // Verify BOTH auto-dispatch protocol AND explicit `MEM ` prefix protocol match Rust bit-for-bit!
+    let lean_auto = run_lean_batch_with_prefix(&cli, &cases, None);
+    let lean_mem = run_lean_batch_with_prefix(&cli, &cases, Some("MEM"));
+    assert_eq!(lean_auto, lean_mem, "auto-dispatch and explicit MEM mode must match identically");
+
+    if let Err(msg) = compare_batch(&cases, &lean_mem) {
+        panic!("wasm.mem differential conformance failed: {msg}");
+    }
+
+    let (mut ok_i32, mut traps, mut total_fuel) = (0usize, 0usize, 0u64);
+    for line in &lean_mem {
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("OK_I32") => {
+                ok_i32 += 1;
+                let _v = parts.next();
+                total_fuel += parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            }
+            Some("TRAP") => {
+                traps += 1;
+                let _t = parts.next();
+                total_fuel += parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            }
+            other => panic!("unexpected Lean wasm.mem output tag: {other:?} in `{line}`"),
+        }
+    }
+    eprintln!(
+        "PASS: {} / {} Lean-vs-Rust wasm.mem differential conformance cases matched identically (OK_I32={ok_i32}, TRAP={traps}, total_fuel={total_fuel}).",
+        cases.len(),
+        cases.len()
+    );
+    assert!(ok_i32 > 100 && traps > 25 && total_fuel > 1_000);
+}

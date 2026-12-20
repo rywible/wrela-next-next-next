@@ -106,6 +106,12 @@ pub enum EventStmtAst {
         value: ExprAst,
         span: Span,
     },
+    PartCall {
+        part: String,
+        event: String,
+        args: Vec<ExprAst>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +124,7 @@ pub enum ChooseDomainAst {
 pub enum NextTargetAst {
     Field(String),
     Index { field: String, key: ExprAst },
+    PartField { part: String, field: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +159,7 @@ pub enum ExprAst {
     Ident(String),
     EmptyBraces,
     SetLit(Vec<ExprAst>),
+    RecordLit(Vec<(String, ExprAst)>),
     SetComp {
         elem: Box<ExprAst>,
         binders: Vec<String>,

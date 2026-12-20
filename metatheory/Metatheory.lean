@@ -19,6 +19,12 @@ export Metatheory.DetWasmRefl (
   alu_identity_sound
   alu_step_eval_sound
   wasm_eval_reflection_sound
+  decodeMemWasm_deterministic
+  mem_fuel_monotonicity
+  evalMemBytes_fuel_preserve
+  mem_out_of_fuel_zero
+  evalMemBytes_fuel_bound
+  evalMemBytes_outOfFuel_exact
 )
 
 export Metatheory.EqCheckerSpec (
