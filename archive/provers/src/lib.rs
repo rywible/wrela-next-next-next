@@ -6,6 +6,7 @@
 //! never mutate `Core`'s CAS store or admission ledger.
 
 pub mod seats;
+pub mod theory_reuse;
 pub mod trace;
 pub mod wasm_rewrite;
 
@@ -20,6 +21,13 @@ pub use seats::{
     prove_or_def, prove_seats_refines, prove_seats_shared_spec_def, prove_shared_seats_spec,
     SeatsSpecHashes, C_SEATS_BITSET_SPEC, C_SEATS_MIGRATE_BACK_SPEC, C_SEATS_MIGRATE_SPEC,
     C_SEATS_REF_SPEC, C_SEATS_SPEC, C_WRELA_OR,
+};
+pub use theory_reuse::{
+    admit_wrapping_i32_theory_library, benchmark_composite_wrapping_i32_expr,
+    discover_admitted_theory_library, lookup_admitted_rewrite_goal, pr10_lean_only_inventory,
+    prove_and_admit_rewrite_with_reuse, theory_expr_from_wrapping_i32,
+    wrapping_i32_from_theory_expr, AdmittedTheoryLibrary, ProducerProofResult,
+    TheoryLemmaDescriptor,
 };
 pub use trace::{
     expected_trace_spec_thm_hash, prove_trace_implements, prove_trace_refines,

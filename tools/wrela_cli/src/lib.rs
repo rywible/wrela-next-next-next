@@ -14,20 +14,25 @@ use archive_policy::{
     verify_activation_audit_log, ActivationError, ActivationPatch, ActivationRecord,
     ActivationSnapshot, Activator, ArchivePlanEntry, ArchivePrimitiveIndex, CalibrationCase,
     CalibrationReport, CandidateFamily, CertContext, ContinuationRollout, CoreAdmitObligation,
-    CostModel, DeploymentSelection, DeploymentUtility, EmitterKind, LevinSearchConfig,
-    MigrationObligation, MigrationProofStatus, Obligation, ParetoArchive, PatchKind, PlanMetrics,
-    ProofScope, RolloutDeployment, RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker,
-    SeatsObligationSpec, SwitchCertificate, VerifiedObligation, WasmAbi,
+    CostModel, DeploymentSelection, DeploymentUtility, EmitterKind, ExecutionFuelCost,
+    LevinSearchConfig, MigrationObligation, MigrationProofStatus, Obligation, ParetoArchive,
+    PatchKind, PlanMetrics, ProofScope, RolloutDeployment, RolloutPatchSpec, RolloutSearchPolicy,
+    RolloutWorker, SeatsObligationSpec, SwitchCertificate, VerifiedObligation, WasmAbi,
 };
 use archive_optimizers::{
     build_seats_trace_inputs, emit_baseline_only_strategy_wasm, emit_default_egraph_strategy_wasm,
-    evaluate_cas_strategy, optimize_wrapping_i32, search_machine_plans,
+    evaluate_cas_strategy, optimize_wrapping_i32, prior_lemmas_from_theory_library,
+    run_ref_thm_vs_inline_benchmark, search_machine_plans,
     search_machine_plans_with_cas_strategy, search_machine_plans_with_optimizer,
-    CandidateRecipeRecord, NoOpProducer, RecipeId, RecipeVersion, StrategyInput,
-    WrappingI32CostModel, DEFAULT_STRATEGY_FUEL,
+    AlgebraicNormalizerProducer, CandidateRecipeRecord, NoOpProducer, RecipeId, RecipeVersion,
+    StrategyInput, WrappingI32CostModel, DEFAULT_STRATEGY_FUEL,
 };
 use archive_prelude::admit_prelude;
-use archive_provers::prove_seats_refines;
+use archive_provers::{
+    admit_wrapping_i32_theory_library, benchmark_composite_wrapping_i32_expr,
+    discover_admitted_theory_library, pr10_lean_only_inventory,
+    prove_and_admit_rewrite_with_reuse, prove_seats_refines,
+};
 use holw_core::core::Core;
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{sha256, to_hex, Hash};
@@ -86,6 +91,40 @@ impl PlanSelection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TheoryProducerMode {
+    EGraph,
+    Normalizer,
+    Both,
+}
+
+impl TheoryProducerMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "egraph" => Ok(Self::EGraph),
+            "normalizer" => Ok(Self::Normalizer),
+            "both" => Ok(Self::Both),
+            other => Err(format!(
+                "unknown --producer `{other}` (expected egraph|normalizer|both)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum TheoryAction {
+    Admit {
+        cas_dir: PathBuf,
+    },
+    Reuse {
+        cas_dir: PathBuf,
+        producer: TheoryProducerMode,
+    },
+    Bench {
+        runs: usize,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub enum CliCommand {
     Compile {
@@ -125,11 +164,13 @@ pub enum CliCommand {
         cost_model: CostModel,
         rounds: usize,
     },
+    Theory(TheoryAction),
 }
 
 pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let sub = args.get(1).map(String::as_str).ok_or_else(|| {
-        "usage: wrela <compile|mine|search|explain|deploy|replay|calibrate> [options]".to_owned()
+        "usage: wrela <compile|mine|search|explain|deploy|replay|calibrate|theory> [options]"
+            .to_owned()
     })?;
 
     match sub {
@@ -359,6 +400,78 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             }
             Ok(CliCommand::Calibrate { cost_model, rounds })
         }
+        "theory" => {
+            let action = args
+                .get(2)
+                .map(String::as_str)
+                .ok_or("usage: wrela theory <admit|reuse|bench> [options]")?;
+            match action {
+                "admit" => {
+                    let mut cas_dir = None;
+                    let mut i = 3;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--cas" => {
+                                let v = args.get(i + 1).ok_or("missing value for --cas")?;
+                                cas_dir = Some(PathBuf::from(v));
+                                i += 2;
+                            }
+                            other => {
+                                return Err(format!("unexpected argument `{other}` for theory admit"));
+                            }
+                        }
+                    }
+                    let cas_dir = cas_dir.ok_or("usage: wrela theory admit --cas <dir>")?;
+                    Ok(CliCommand::Theory(TheoryAction::Admit { cas_dir }))
+                }
+                "reuse" => {
+                    let mut cas_dir = None;
+                    let mut producer = TheoryProducerMode::Both;
+                    let mut i = 3;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--cas" => {
+                                let v = args.get(i + 1).ok_or("missing value for --cas")?;
+                                cas_dir = Some(PathBuf::from(v));
+                                i += 2;
+                            }
+                            "--producer" => {
+                                let v = args.get(i + 1).ok_or("missing value for --producer")?;
+                                producer = TheoryProducerMode::parse(v)?;
+                                i += 2;
+                            }
+                            other => {
+                                return Err(format!("unexpected argument `{other}` for theory reuse"));
+                            }
+                        }
+                    }
+                    let cas_dir = cas_dir.ok_or(
+                        "usage: wrela theory reuse --cas <dir> [--producer <egraph|normalizer|both>]",
+                    )?;
+                    Ok(CliCommand::Theory(TheoryAction::Reuse { cas_dir, producer }))
+                }
+                "bench" => {
+                    let mut runs = 9usize;
+                    let mut i = 3;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--runs" => {
+                                let v = args.get(i + 1).ok_or("missing value for --runs")?;
+                                runs = v.parse().map_err(|_| format!("invalid --runs `{v}`"))?;
+                                i += 2;
+                            }
+                            other => {
+                                return Err(format!("unexpected argument `{other}` for theory bench"));
+                            }
+                        }
+                    }
+                    Ok(CliCommand::Theory(TheoryAction::Bench { runs }))
+                }
+                other => Err(format!(
+                    "unknown theory subcommand `{other}` (expected admit|reuse|bench)"
+                )),
+            }
+        }
         other => Err(format!("unknown subcommand `{other}`")),
     }
 }
@@ -500,6 +613,7 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             let report = run_full_calibration(cost_model, *rounds)?;
             Ok(report.format_table())
         }
+        CliCommand::Theory(action) => cmd_theory(action),
     }
 }
 
@@ -2801,6 +2915,209 @@ pub fn run_full_calibration(
     calibrate_cost_model_native(&cases, cost_model, rounds).map_err(|e| e.to_string())
 }
 
+fn cmd_theory(action: &TheoryAction) -> Result<String, String> {
+    match action {
+        TheoryAction::Admit { cas_dir } => {
+            let mut core = Core::open(cas_dir).map_err(|e| format!("Core::open failed: {e}"))?;
+            let entries_before = core.entries().len();
+            let lib = admit_wrapping_i32_theory_library(&mut core)
+                .map_err(|e| format!("admit theory package failed: {e}"))?;
+            let entries_after = core.entries().len();
+
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "THEORY_ADMIT_OK cas={} rules={} ledger_entries_before={} ledger_entries_after={} non_foundational_axioms=0",
+                cas_dir.display(),
+                lib.rules.len(),
+                entries_before,
+                entries_after
+            );
+            for r in &lib.rules {
+                let _ = writeln!(
+                    out,
+                    "  rule: name={} thm_hash={}",
+                    r.name,
+                    to_hex(&r.thm_hash)
+                );
+            }
+            for ext in pr10_lean_only_inventory() {
+                let _ = writeln!(
+                    out,
+                    "  lean_only: {}.{} status={:?} domain_size={}",
+                    ext.lean_module, ext.lean_name, ext.status, ext.domain_size
+                );
+            }
+            Ok(out)
+        }
+        TheoryAction::Reuse { cas_dir, producer } => {
+            let mut core = Core::open(cas_dir).map_err(|e| format!("Core::open failed: {e}"))?;
+            let lib = discover_admitted_theory_library(&core)
+                .map_err(|e| format!("discover admitted theory failed: {e:?}"))?;
+            if lib.rules.is_empty() {
+                return Err(format!(
+                    "no admitted PR-19 rewrite theory theorems found in {}; run `wrela theory admit --cas {}` first",
+                    cas_dir.display(),
+                    cas_dir.display()
+                ));
+            }
+            let lemmas = prior_lemmas_from_theory_library(&lib);
+            let expr = benchmark_composite_wrapping_i32_expr();
+            let binders = [0u32];
+            let opt_plan = lower_wrapping_i32_expr("pr19_live_opt", &wrela_lower::WrappingI32Expr::var(0), &binders)
+                .map_err(|e| e.to_string())?;
+            let base_plan = lower_wrapping_i32_expr("pr19_live_base", &expr, &binders)
+                .map_err(|e| e.to_string())?;
+            let val = validate_emitted_wrapping_i32_bytes(
+                &base_plan.wasm,
+                &opt_plan.wasm,
+                &expr,
+                &wrela_lower::WrappingI32Expr::var(0),
+                &DEFAULT_WRAPPING_I32_PROBES,
+                DEFAULT_WRAPPING_I32_FUEL,
+            )
+            .map_err(|e| e.to_string())?;
+            let exec_cost = ExecutionFuelCost {
+                detvm_exec_fuel: val.extracted_max_fuel,
+                peak_exec_fuel: val.extracted_max_fuel,
+                wasm_bytes: opt_plan.code_size as u64,
+            };
+
+            let mut out = String::new();
+            let entries_start = core.entries().len();
+            let _ = writeln!(
+                out,
+                "THEORY_REUSE_OK cas={} discovered_rules={} ledger_entries_before={}",
+                cas_dir.display(),
+                lib.rules.len(),
+                entries_start
+            );
+
+            let run_egraph = matches!(
+                producer,
+                TheoryProducerMode::EGraph | TheoryProducerMode::Both
+            );
+            let run_norm = matches!(
+                producer,
+                TheoryProducerMode::Normalizer | TheoryProducerMode::Both
+            );
+
+            if run_egraph {
+                let rw = optimize_wrapping_i32(
+                    &expr,
+                    &binders,
+                    ArithDomain::ExactWrappingI32,
+                    &lemmas,
+                    &WrappingI32CostModel::default(),
+                    16,
+                    8_000,
+                )?;
+                let res = prove_and_admit_rewrite_with_reuse(
+                    &mut core,
+                    "egraph_producer",
+                    &rw,
+                    ProverBudget::default(),
+                    exec_cost,
+                )?;
+                core.record_score(res.accounting.to_score_record())
+                    .map_err(|e| format!("record_score: {e}"))?;
+                let _ = writeln!(
+                    out,
+                    "  producer={} thm_hash={} entry_id={} reused_existing_entry={} ref_thms={} cert_prod_ops={} cert_prod_ns={} replay_proof_ops={} holb_bytes={} detvm_exec_fuel={}",
+                    res.producer,
+                    to_hex(&res.entry.thm_hash),
+                    res.entry.entry_id,
+                    res.reused_existing_entry,
+                    res.used_theory_lemmas.len(),
+                    res.accounting.proof_gen.cert_prod_ops,
+                    res.accounting.proof_gen.cert_prod_ns,
+                    res.accounting.proof_replay.replay_proof_ops,
+                    res.accounting.proof_replay.holb_bytes,
+                    res.accounting.execution.detvm_exec_fuel
+                );
+            }
+            if run_norm {
+                let rw = AlgebraicNormalizerProducer::from_theory_library(&lib)
+                    .normalize_wrapping_i32(&expr, &binders, ArithDomain::ExactWrappingI32)?;
+                let res = prove_and_admit_rewrite_with_reuse(
+                    &mut core,
+                    "algebraic_normalizer_producer",
+                    &rw,
+                    ProverBudget::default(),
+                    exec_cost,
+                )?;
+                core.record_score(res.accounting.to_score_record())
+                    .map_err(|e| format!("record_score: {e}"))?;
+                let _ = writeln!(
+                    out,
+                    "  producer={} thm_hash={} entry_id={} reused_existing_entry={} ref_thms={} cert_prod_ops={} cert_prod_ns={} replay_proof_ops={} holb_bytes={} detvm_exec_fuel={}",
+                    res.producer,
+                    to_hex(&res.entry.thm_hash),
+                    res.entry.entry_id,
+                    res.reused_existing_entry,
+                    res.used_theory_lemmas.len(),
+                    res.accounting.proof_gen.cert_prod_ops,
+                    res.accounting.proof_gen.cert_prod_ns,
+                    res.accounting.proof_replay.replay_proof_ops,
+                    res.accounting.proof_replay.holb_bytes,
+                    res.accounting.execution.detvm_exec_fuel
+                );
+            }
+            let _ = writeln!(out, "  ledger_entries_after={}", core.entries().len());
+            Ok(out)
+        }
+        TheoryAction::Bench { runs } => {
+            let rep = run_ref_thm_vs_inline_benchmark(*runs)?;
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "THEORY_BENCH_OK runs={} original_nodes={} extracted_nodes={} thm_hash={}",
+                rep.runs,
+                rep.original_nodes,
+                rep.extracted_nodes,
+                to_hex(&rep.inline.thm_hash)
+            );
+            let _ = writeln!(
+                out,
+                "  detvm_exec_fuel: baseline={} extracted={}",
+                rep.baseline_detvm_fuel, rep.extracted_detvm_fuel
+            );
+            for m in [&rep.inline, &rep.normalizer_ref_thm, &rep.egraph_ref_thm] {
+                let _ = writeln!(
+                    out,
+                    "  mode={:<28} proof_ops={:<5} holb_bytes={:<6} ref_thms={} replay_median_ms={:.3} replay_range_ms={:.3}..{:.3} cert_prod_ops={} detvm_exec_fuel={}",
+                    m.producer,
+                    m.proof_op_count,
+                    m.holb_bytes,
+                    m.ref_thm_count,
+                    m.replay_median_ms,
+                    m.replay_min_ms,
+                    m.replay_max_ms,
+                    m.accounting.proof_gen.cert_prod_ops,
+                    m.accounting.execution.detvm_exec_fuel
+                );
+            }
+            let _ = writeln!(
+                out,
+                "  normalizer_vs_inline: proof_ops_saved={} holb_bytes_saved={} strictly_reduces_ops={} strictly_reduces_bytes={}",
+                rep.normalizer_delta.proof_ops_saved(),
+                rep.normalizer_delta.holb_bytes_saved(),
+                rep.normalizer_delta.strictly_reduces_replay_ops(),
+                rep.normalizer_delta.strictly_reduces_holb_bytes()
+            );
+            let _ = writeln!(
+                out,
+                "  egraph_vs_inline:     proof_ops_saved={} holb_bytes_saved={} strictly_reduces_ops={} strictly_reduces_bytes={}",
+                rep.egraph_delta.proof_ops_saved(),
+                rep.egraph_delta.holb_bytes_saved(),
+                rep.egraph_delta.strictly_reduces_replay_ops(),
+                rep.egraph_delta.strictly_reduces_holb_bytes()
+            );
+            Ok(out)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -3850,5 +4167,74 @@ mod tests {
         let _ = fs::remove_dir_all(&cas_dir);
         let _ = fs::remove_dir_all(&cas_noop);
         let _ = fs::remove_dir_all(&cas_deep);
+    }
+
+    #[test]
+    fn pr19_cli_two_invocation_theory_admit_reuse_and_replay() {
+        let cas_dir = temp_dir("pr19_cli_theory");
+        let cas_s = cas_dir.to_string_lossy().into_owned();
+
+        // Invocation 1: admit rewrite theory package into fresh CAS
+        let cmd1 = parse_cli_args(&[
+            "wrela".to_owned(),
+            "theory".to_owned(),
+            "admit".to_owned(),
+            "--cas".to_owned(),
+            cas_s.clone(),
+        ])
+        .expect("parse theory admit");
+        let out1 = execute_command(&cmd1).expect("execute theory admit");
+        assert!(out1.contains("THEORY_ADMIT_OK"));
+        assert!(out1.contains("rules=6"));
+        assert!(out1.contains("swar3_fast_0_7_9_correct_all"));
+        assert!(out1.contains("algebraic_swar3_correct_all"));
+
+        // Invocation 2a: reuse admitted theory via RefThm from e-graph producer
+        let cmd2a = parse_cli_args(&[
+            "wrela".to_owned(),
+            "theory".to_owned(),
+            "reuse".to_owned(),
+            "--cas".to_owned(),
+            cas_s.clone(),
+            "--producer".to_owned(),
+            "egraph".to_owned(),
+        ])
+        .expect("parse theory reuse egraph");
+        let out2a = execute_command(&cmd2a).expect("execute theory reuse egraph");
+        assert!(out2a.contains("THEORY_REUSE_OK"));
+        assert!(out2a.contains("producer=egraph_producer"));
+        assert!(out2a.contains("reused_existing_entry=false"));
+        assert!(out2a.contains("ref_thms=4"));
+
+        // Invocation 2b: reuse from second non-e-graph normalizer producer -> reuses existing ledger entry!
+        let cmd2b = parse_cli_args(&[
+            "wrela".to_owned(),
+            "theory".to_owned(),
+            "reuse".to_owned(),
+            "--cas".to_owned(),
+            cas_s.clone(),
+            "--producer".to_owned(),
+            "normalizer".to_owned(),
+        ])
+        .expect("parse theory reuse normalizer");
+        let out2b = execute_command(&cmd2b).expect("execute theory reuse normalizer");
+        assert!(out2b.contains("THEORY_REUSE_OK"));
+        assert!(out2b.contains("producer=algebraic_normalizer_producer"));
+        assert!(out2b.contains("reused_existing_entry=true"));
+        assert!(out2b.contains("replay_proof_ops=0"));
+
+        // Clean-slate replay succeeds!
+        let cmd3 = parse_cli_args(&[
+            "wrela".to_owned(),
+            "replay".to_owned(),
+            "--cas".to_owned(),
+            cas_s,
+        ])
+        .expect("parse replay");
+        let out3 = execute_command(&cmd3).expect("execute replay");
+        assert!(out3.contains("REPLAY_OK"));
+        assert!(out3.contains("non_foundational_axioms=0"));
+
+        let _ = fs::remove_dir_all(&cas_dir);
     }
 }

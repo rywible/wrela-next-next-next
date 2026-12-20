@@ -8,6 +8,7 @@
 //! in CAS.
 
 pub mod egraph;
+pub mod normalizer;
 pub mod producer;
 pub mod search;
 pub mod strategy;
@@ -16,6 +17,10 @@ pub mod wrapping_i32;
 pub use egraph::{
     extract_best, EClass, EGraph, ExprCostModel, ExprOp, Id, OptExpr, RewriteConfig,
     SaturationReport,
+};
+pub use normalizer::{
+    prior_lemmas_from_theory_library, run_ref_thm_vs_inline_benchmark, AlgebraicNormalizerProducer,
+    RefThmBenchmarkReport, RewriteBenchMetrics,
 };
 pub use producer::{
     EGraphProducer, NoOpProducer, OptimizerProducer, ProducedPlan, ProducerContext, ProducerOutput,

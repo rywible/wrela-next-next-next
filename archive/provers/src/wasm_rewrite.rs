@@ -514,6 +514,7 @@ impl From<HolError> for ReconstructErr {
 struct BudgetedPb<'a> {
     pb: ProofBuilder<'a>,
     max_ops: usize,
+    ref_cache: BTreeMap<Hash, u32>,
 }
 
 impl<'a> BudgetedPb<'a> {
@@ -521,6 +522,7 @@ impl<'a> BudgetedPb<'a> {
         Self {
             pb: ProofBuilder::new(arena),
             max_ops,
+            ref_cache: BTreeMap::new(),
         }
     }
 
@@ -580,8 +582,13 @@ impl<'a> BudgetedPb<'a> {
     }
 
     fn ref_thm(&mut self, hash: Hash) -> Result<u32, ReconstructErr> {
+        if let Some(&id) = self.ref_cache.get(&hash) {
+            return Ok(id);
+        }
         self.ensure_room(1)?;
-        Ok(self.pb.ref_thm(hash))
+        let id = self.pb.ref_thm(hash);
+        self.ref_cache.insert(hash, id);
+        Ok(id)
     }
 
     fn sym(&mut self, eq_thm: u32, lhs: TermId, ty: holw_core::hol::TypeId) -> Result<u32, ReconstructErr> {

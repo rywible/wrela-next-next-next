@@ -7,3 +7,5 @@ edition = "2021"
 holw-core = { path = "../../core" }
 holw_sdk = { path = "../sdk/holw_sdk" }
 archive-prelude = { path = "../prelude" }
+archive-theories = { path = "../theories" }
+archive-policy = { path = "../policy" }
