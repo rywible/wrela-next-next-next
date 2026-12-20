@@ -1,0 +1,493 @@
+use holw_core::hol::{
+    FoundationalAxiomKind, HolArena, HolError, ProofOp, TermId, TermKind, TypeId, CONST_EQ,
+    CONST_EVAL_WASM,
+};
+use holw_core::holb::encode_holb;
+use holw_core::sha256::Hash;
+use holw_core::wasm::VmOutcome;
+
+pub const C_TRUE: u32 = 100;
+pub const C_AND: u32 = 101;
+pub const C_IMP: u32 = 102;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreludeRefs {
+    pub true_def: Hash,
+    pub truth: Hash,
+    pub and_def: Hash,
+    pub imp_def: Hash,
+    pub imp_true: Hash,
+}
+
+pub fn mk_c_true(arena: &mut HolArena) -> TermId {
+    arena.mk_const(C_TRUE, Vec::new())
+}
+
+pub fn mk_c_and_const(arena: &mut HolArena) -> TermId {
+    arena.mk_const(C_AND, Vec::new())
+}
+
+pub fn mk_c_imp_const(arena: &mut HolArena) -> TermId {
+    arena.mk_const(C_IMP, Vec::new())
+}
+
+pub fn mk_c_and(arena: &mut HolArena, p: TermId, q: TermId) -> TermId {
+    let c_and = mk_c_and_const(arena);
+    let ap = arena.mk_app(c_and, p);
+    arena.mk_app(ap, q)
+}
+
+pub fn mk_c_imp(arena: &mut HolArena, p: TermId, q: TermId) -> TermId {
+    let c_imp = mk_c_imp_const(arena);
+    let ip = arena.mk_app(c_imp, p);
+    arena.mk_app(ip, q)
+}
+
+pub fn mk_conj_list(arena: &mut HolArena, terms: &[TermId]) -> Result<TermId, HolError> {
+    let Some((&last, init)) = terms.split_last() else {
+        return Err(HolError::EmptyProof);
+    };
+    let mut acc = last;
+    for &t in init.iter().rev() {
+        acc = mk_c_and(arena, t, acc);
+    }
+    Ok(acc)
+}
+
+pub fn mk_and_rhs(arena: &mut HolArena) -> TermId {
+    let b = arena.ty_bool();
+    let bb = arena.ty_fun(b, b);
+    let bbb = arena.ty_fun(b, bb);
+    let c_true = mk_c_true(arena);
+    let p = arena.mk_bvar(2, b);
+    let q = arena.mk_bvar(1, b);
+    let f = arena.mk_bvar(0, bbb);
+    let fp = arena.mk_app(f, p);
+    let fpq = arena.mk_app(fp, q);
+    let lhs = arena.mk_abs(bbb, fpq);
+    let ft = arena.mk_app(f, c_true);
+    let ftt = arena.mk_app(ft, c_true);
+    let rhs = arena.mk_abs(bbb, ftt);
+    let pty = arena.ty_fun(bbb, b);
+    let eq = arena.mk_eq_typed(pty, lhs, rhs);
+    let abs_q = arena.mk_abs(b, eq);
+    arena.mk_abs(b, abs_q)
+}
+
+fn mk_and_body_applied_p(arena: &mut HolArena, p: TermId) -> TermId {
+    let b = arena.ty_bool();
+    let bb = arena.ty_fun(b, b);
+    let bbb = arena.ty_fun(b, bb);
+    let c_true = mk_c_true(arena);
+    let q = arena.mk_bvar(1, b);
+    let f = arena.mk_bvar(0, bbb);
+    let fp = arena.mk_app(f, p);
+    let fpq = arena.mk_app(fp, q);
+    let lhs = arena.mk_abs(bbb, fpq);
+    let ft = arena.mk_app(f, c_true);
+    let ftt = arena.mk_app(ft, c_true);
+    let rhs = arena.mk_abs(bbb, ftt);
+    let pty = arena.ty_fun(bbb, b);
+    let eq = arena.mk_eq_typed(pty, lhs, rhs);
+    arena.mk_abs(b, eq)
+}
+
+fn mk_and_expanded_sides(arena: &mut HolArena, truth_term: TermId, p: TermId, q: TermId) -> (TermId, TermId) {
+    let b = arena.ty_bool();
+    let bb = arena.ty_fun(b, b);
+    let bbb = arena.ty_fun(b, bb);
+    let f = arena.mk_bvar(0, bbb);
+    let fp = arena.mk_app(f, p);
+    let fpq = arena.mk_app(fp, q);
+    let lhs = arena.mk_abs(bbb, fpq);
+    let ft = arena.mk_app(f, truth_term);
+    let ftt = arena.mk_app(ft, truth_term);
+    let rhs = arena.mk_abs(bbb, ftt);
+    (lhs, rhs)
+}
+
+pub fn mk_imp_rhs(arena: &mut HolArena) -> TermId {
+    let b = arena.ty_bool();
+    let c_and = mk_c_and_const(arena);
+    let p = arena.mk_bvar(1, b);
+    let q = arena.mk_bvar(0, b);
+    let ap = arena.mk_app(c_and, p);
+    let apq = arena.mk_app(ap, q);
+    let eq = arena.mk_eq_typed(b, apq, p);
+    let abs_q = arena.mk_abs(b, eq);
+    arena.mk_abs(b, abs_q)
+}
+
+pub fn mk_le32_input(arena: &mut HolArena, x: u32) -> TermId {
+    arena.intern_bytes(&x.to_le_bytes())
+}
+
+pub fn mk_eval_wasm_term(
+    arena: &mut HolArena,
+    module_term: TermId,
+    input_term: TermId,
+    fuel_term: TermId,
+) -> TermId {
+    let eval_c = arena.mk_const0(CONST_EVAL_WASM);
+    let a1 = arena.mk_app(eval_c, module_term);
+    let a2 = arena.mk_app(a1, input_term);
+    arena.mk_app(a2, fuel_term)
+}
+
+pub fn mk_eval_eq_term(
+    arena: &mut HolArena,
+    module_term: TermId,
+    input_term: TermId,
+    fuel_term: TermId,
+    outcome: VmOutcome,
+) -> TermId {
+    let lhs = mk_eval_wasm_term(arena, module_term, input_term, fuel_term);
+    let rhs = arena.intern_term(TermKind::OutcomeLit(outcome));
+    arena.mk_eq_typed(arena.ty_outcome(), lhs, rhs)
+}
+
+pub struct ProofBuilder<'a> {
+    arena: &'a mut HolArena,
+    ops: Vec<ProofOp>,
+}
+
+impl<'a> ProofBuilder<'a> {
+    pub fn new(arena: &'a mut HolArena) -> Self {
+        Self {
+            arena,
+            ops: Vec::new(),
+        }
+    }
+
+    pub fn arena(&self) -> &HolArena {
+        self.arena
+    }
+
+    pub fn arena_mut(&mut self) -> &mut HolArena {
+        self.arena
+    }
+
+    pub fn ops(&self) -> &[ProofOp] {
+        &self.ops
+    }
+
+    pub fn into_ops(self) -> Vec<ProofOp> {
+        self.ops
+    }
+
+    pub fn encode_holb(&self) -> Result<Vec<u8>, HolError> {
+        encode_holb(self.arena, &self.ops)
+    }
+
+    pub fn emit(&mut self, op: ProofOp) -> u32 {
+        let idx = self.ops.len() as u32;
+        self.ops.push(op);
+        idx
+    }
+
+    pub fn refl(&mut self, t: TermId) -> u32 {
+        self.emit(ProofOp::Refl(t))
+    }
+
+    pub fn trans(&mut self, a: u32, b: u32) -> u32 {
+        self.emit(ProofOp::Trans(a, b))
+    }
+
+    pub fn mk_comb(&mut self, f: u32, a: u32) -> u32 {
+        self.emit(ProofOp::MkComb(f, a))
+    }
+
+    pub fn abs(&mut self, fvar_id: u32, ty: TypeId, thm: u32) -> u32 {
+        self.emit(ProofOp::Abs { fvar_id, ty, thm })
+    }
+
+    pub fn beta(&mut self, abs: TermId, arg: TermId) -> u32 {
+        self.emit(ProofOp::Beta { abs, arg })
+    }
+
+    pub fn beta_reduce(&mut self, abs: TermId, arg: TermId) -> u32 {
+        self.beta(abs, arg)
+    }
+
+    pub fn assume(&mut self, p: TermId) -> u32 {
+        self.emit(ProofOp::Assume(p))
+    }
+
+    pub fn eq_mp(&mut self, eq_thm: u32, p_thm: u32) -> u32 {
+        self.emit(ProofOp::EqMp { eq_thm, p_thm })
+    }
+
+    pub fn deduct(&mut self, a: u32, b: u32) -> u32 {
+        self.emit(ProofOp::DeductAntisym(a, b))
+    }
+
+    pub fn inst_type(&mut self, thm: u32, subst: Vec<(u16, TypeId)>) -> u32 {
+        self.emit(ProofOp::InstType { subst, thm })
+    }
+
+    pub fn inst_term(&mut self, thm: u32, subst: Vec<(u32, TypeId, TermId)>) -> u32 {
+        self.emit(ProofOp::InstTerm { subst, thm })
+    }
+
+    pub fn def_const(&mut self, id: u32, ty_arity: u16, rhs: TermId) -> u32 {
+        self.emit(ProofOp::DefConst { id, ty_arity, rhs })
+    }
+
+    pub fn def_type(
+        &mut self,
+        ty_id: u32,
+        ty_arity: u16,
+        abs_id: u32,
+        rep_id: u32,
+        witness_thm: u32,
+    ) -> u32 {
+        self.emit(ProofOp::DefType {
+            ty_id,
+            ty_arity,
+            abs_id,
+            rep_id,
+            witness_thm,
+        })
+    }
+
+    pub fn foundational_axiom(&mut self, kind: FoundationalAxiomKind) -> u32 {
+        self.emit(ProofOp::FoundationalAxiom(kind))
+    }
+
+    pub fn ref_thm(&mut self, hash: Hash) -> u32 {
+        self.emit(ProofOp::RefThm(hash))
+    }
+
+    pub fn wasm_eval(&mut self, wasm_hash: Hash, input_bytes: Vec<u8>, fuel: u64) -> u32 {
+        self.emit(ProofOp::WasmEval {
+            wasm_hash,
+            input_bytes,
+            fuel,
+        })
+    }
+
+    pub fn sym(&mut self, eq_thm: u32, lhs: TermId, ty: TypeId) -> u32 {
+        let eq_c = self.arena.mk_const(CONST_EQ, vec![ty]);
+        let r_eq = self.refl(eq_c);
+        let c1 = self.mk_comb(r_eq, eq_thm);
+        let r_lhs = self.refl(lhs);
+        let c2 = self.mk_comb(c1, r_lhs);
+        self.eq_mp(c2, r_lhs)
+    }
+
+    pub fn unfold_and(&mut self, and_def: u32, p: TermId, q: TermId) -> u32 {
+        let and_rhs = mk_and_rhs(self.arena);
+        let r_p = self.refl(p);
+        let c1 = self.mk_comb(and_def, r_p);
+        let b1 = self.beta_reduce(and_rhs, p);
+        let t1 = self.trans(c1, b1);
+        let r_q = self.refl(q);
+        let c2 = self.mk_comb(t1, r_q);
+        let mid_abs = mk_and_body_applied_p(self.arena, p);
+        let b2 = self.beta_reduce(mid_abs, q);
+        self.trans(c2, b2)
+    }
+
+    pub fn unfold_imp(&mut self, imp_def: u32, p: TermId, q: TermId) -> u32 {
+        let b = self.arena.ty_bool();
+        let imp_rhs = mk_imp_rhs(self.arena);
+        let c_and = mk_c_and_const(self.arena);
+        let r_p = self.refl(p);
+        let c1 = self.mk_comb(imp_def, r_p);
+        let b1 = self.beta_reduce(imp_rhs, p);
+        let t1 = self.trans(c1, b1);
+        let r_q = self.refl(q);
+        let c2 = self.mk_comb(t1, r_q);
+        let bv0 = self.arena.mk_bvar(0, b);
+        let ap = self.arena.mk_app(c_and, p);
+        let apq = self.arena.mk_app(ap, bv0);
+        let eq = self.arena.mk_eq_typed(b, apq, p);
+        let mid_abs = self.arena.mk_abs(b, eq);
+        let b2 = self.beta_reduce(mid_abs, q);
+        self.trans(c2, b2)
+    }
+
+    fn fresh_fvar_id(&self, ty: TypeId, p: TermId, q: TermId) -> u32 {
+        let mut id = 900_000u32;
+        while self.arena.contains_fvar(p, id, ty) || self.arena.contains_fvar(q, id, ty) {
+            id = id.wrapping_add(1);
+        }
+        id
+    }
+
+    pub fn conj(
+        &mut self,
+        th_p: u32,
+        p: TermId,
+        th_q: u32,
+        q: TermId,
+        truth: u32,
+        and_def: u32,
+    ) -> u32 {
+        let b = self.arena.ty_bool();
+        let bb = self.arena.ty_fun(b, b);
+        let bbb = self.arena.ty_fun(b, bb);
+        let p_eq_t = self.deduct(th_p, truth);
+        let q_eq_t = self.deduct(th_q, truth);
+        let f_id = self.fresh_fvar_id(bbb, p, q);
+        let f_var = self.arena.mk_fvar(f_id, bbb);
+        let r_f = self.refl(f_var);
+        let fp = self.mk_comb(r_f, p_eq_t);
+        let fpq = self.mk_comb(fp, q_eq_t);
+        let abs_eq = self.abs(f_id, bbb, fpq);
+        let unfold = self.unfold_and(and_def, p, q);
+        let and_pq = mk_c_and(self.arena, p, q);
+        let fold = self.sym(unfold, and_pq, b);
+        self.eq_mp(fold, abs_eq)
+    }
+
+    pub fn conj_elim_l(
+        &mut self,
+        th_and: u32,
+        p: TermId,
+        q: TermId,
+        truth: u32,
+        and_def: u32,
+    ) -> u32 {
+        let b = self.arena.ty_bool();
+        let c_true = mk_c_true(self.arena);
+        let unfold = self.unfold_and(and_def, p, q);
+        let lam_eq = self.eq_mp(unfold, th_and);
+
+        let bv1 = self.arena.mk_bvar(1, b);
+        let inner = self.arena.mk_abs(b, bv1);
+        let fst_fn = self.arena.mk_abs(b, inner);
+        let r_fst = self.refl(fst_fn);
+        let app_eq = self.mk_comb(lam_eq, r_fst);
+
+        let (lhs_lam, rhs_lam) = mk_and_expanded_sides(self.arena, c_true, p, q);
+
+        let l1 = self.beta_reduce(lhs_lam, fst_fn);
+        let fst_p = self.beta_reduce(fst_fn, p);
+        let r_q = self.refl(q);
+        let l2 = self.mk_comb(fst_p, r_q);
+        let const_p = self.arena.mk_abs(b, p);
+        let l3 = self.beta_reduce(const_p, q);
+        let l12 = self.trans(l1, l2);
+        let lhs_red = self.trans(l12, l3);
+        let lhs_app = self.arena.mk_app(lhs_lam, fst_fn);
+        let lhs_sym = self.sym(lhs_red, lhs_app, b);
+
+        let r1 = self.beta_reduce(rhs_lam, fst_fn);
+        let fst_t = self.beta_reduce(fst_fn, c_true);
+        let r_t = self.refl(c_true);
+        let r2 = self.mk_comb(fst_t, r_t);
+        let const_t = self.arena.mk_abs(b, c_true);
+        let r3 = self.beta_reduce(const_t, c_true);
+        let r12 = self.trans(r1, r2);
+        let rhs_red = self.trans(r12, r3);
+
+        let step1 = self.trans(lhs_sym, app_eq);
+        let p_eq_t = self.trans(step1, rhs_red);
+        let t_eq_p = self.sym(p_eq_t, p, b);
+        self.eq_mp(t_eq_p, truth)
+    }
+
+    fn proj_snd_from_lam_eq(
+        &mut self,
+        lam_eq: u32,
+        truth_thm: u32,
+        truth_term: TermId,
+        p: TermId,
+        q: TermId,
+    ) -> u32 {
+        let b = self.arena.ty_bool();
+        let bv0 = self.arena.mk_bvar(0, b);
+        let id_b = self.arena.mk_abs(b, bv0);
+        let snd_fn = self.arena.mk_abs(b, id_b);
+        let r_snd = self.refl(snd_fn);
+        let app_eq = self.mk_comb(lam_eq, r_snd);
+
+        let (lhs_lam, rhs_lam) = mk_and_expanded_sides(self.arena, truth_term, p, q);
+
+        let l1 = self.beta_reduce(lhs_lam, snd_fn);
+        let snd_p = self.beta_reduce(snd_fn, p);
+        let r_q = self.refl(q);
+        let l2 = self.mk_comb(snd_p, r_q);
+        let l3 = self.beta_reduce(id_b, q);
+        let l12 = self.trans(l1, l2);
+        let lhs_red = self.trans(l12, l3);
+        let lhs_app = self.arena.mk_app(lhs_lam, snd_fn);
+        let lhs_sym = self.sym(lhs_red, lhs_app, b);
+
+        let r1 = self.beta_reduce(rhs_lam, snd_fn);
+        let snd_t = self.beta_reduce(snd_fn, truth_term);
+        let r_t = self.refl(truth_term);
+        let r2 = self.mk_comb(snd_t, r_t);
+        let r3 = self.beta_reduce(id_b, truth_term);
+        let r12 = self.trans(r1, r2);
+        let rhs_red = self.trans(r12, r3);
+
+        let step1 = self.trans(lhs_sym, app_eq);
+        let q_eq_t = self.trans(step1, rhs_red);
+        let t_eq_q = self.sym(q_eq_t, q, b);
+        self.eq_mp(t_eq_q, truth_thm)
+    }
+
+    pub fn conj_elim_r(
+        &mut self,
+        th_and: u32,
+        p: TermId,
+        q: TermId,
+        truth: u32,
+        and_def: u32,
+    ) -> u32 {
+        let c_true = mk_c_true(self.arena);
+        let unfold = self.unfold_and(and_def, p, q);
+        let lam_eq = self.eq_mp(unfold, th_and);
+        self.proj_snd_from_lam_eq(lam_eq, truth, c_true, p, q)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mp(
+        &mut self,
+        th_imp: u32,
+        th_p: u32,
+        p: TermId,
+        q: TermId,
+        truth: u32,
+        and_def: u32,
+        imp_def: u32,
+    ) -> u32 {
+        let b = self.arena.ty_bool();
+        let unfold = self.unfold_imp(imp_def, p, q);
+        let and_eq_p = self.eq_mp(unfold, th_imp);
+        let and_pq = mk_c_and(self.arena, p, q);
+        let p_eq_and = self.sym(and_eq_p, and_pq, b);
+        let th_and = self.eq_mp(p_eq_and, th_p);
+        self.conj_elim_r(th_and, p, q, truth, and_def)
+    }
+
+    pub fn mp_prim(&mut self, th_imp: u32, th_p: u32, p: TermId, q: TermId) -> u32 {
+        let b = self.arena.ty_bool();
+        let and_pq = self.arena.mk_and(p, q);
+        let p_eq_and = self.sym(th_imp, and_pq, b);
+        let lam_eq = self.eq_mp(p_eq_and, th_p);
+        let bv0 = self.arena.mk_bvar(0, b);
+        let id_b = self.arena.mk_abs(b, bv0);
+        let truth_prim = self.refl(id_b);
+        let true_prim = self.arena.mk_true();
+        self.proj_snd_from_lam_eq(lam_eq, truth_prim, true_prim, p, q)
+    }
+
+    pub fn conj_all(
+        &mut self,
+        items: &[(u32, TermId)],
+        truth: u32,
+        and_def: u32,
+    ) -> Result<(u32, TermId), HolError> {
+        let Some((&(mut acc_th, mut acc_tm), init)) = items.split_last() else {
+            return Err(HolError::EmptyProof);
+        };
+        for &(th, tm) in init.iter().rev() {
+            acc_th = self.conj(th, tm, acc_th, acc_tm, truth, and_def);
+            acc_tm = mk_c_and(self.arena, tm, acc_tm);
+        }
+        Ok((acc_th, acc_tm))
+    }
+}

@@ -1,15 +1,22 @@
+#![forbid(unsafe_code)]
+
+pub mod proof;
+pub mod proofs;
+pub mod wasm_asm;
+
 pub const SDK_VERSION: u32 = 1;
 
 pub const fn sdk_version() -> u32 {
     SDK_VERSION
 }
 
-#[cfg(test)]
-mod tests {
-    use super::sdk_version;
-
-    #[test]
-    fn sdk_version_is_v1() {
-        assert_eq!(sdk_version(), 1);
-    }
-}
+pub use proof::{
+    mk_and_rhs, mk_c_and, mk_c_imp, mk_c_true, mk_conj_list, mk_eval_eq_term, mk_eval_wasm_term,
+    mk_imp_rhs, mk_le32_input, PreludeRefs, ProofBuilder, C_AND, C_IMP, C_TRUE,
+};
+pub use proofs::{
+    checker_spec_formula, policy_surjective_formula, prove_policy_refines,
+    prove_policy_surjective, prove_resource_bound, prove_sound_checker,
+    prove_truth_table_implements, truth_table_spec_formula, CheckerCase,
+};
+pub use wasm_asm::WasmBuilder;

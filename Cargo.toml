@@ -4,6 +4,8 @@ members = [
     "core",
     "tools/spec_compiler",
     "archive/sdk/holw_sdk",
+    "archive/prelude",
+    "archive/experiment",
 ]
 
 [profile.release]
