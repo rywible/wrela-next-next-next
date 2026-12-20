@@ -6,3 +6,4 @@
 /scripts/check-core-gate.sh @ryanwible
 /docs/tcb.lock @ryanwible
 /archive/policy/src/activate.rs @ryanwible
+/tcb-targets/ @ryanwible

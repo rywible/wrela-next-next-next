@@ -9,7 +9,7 @@ Wrela splits trust into four layers.
 1. **Proof and replay TCB (`core/`).** Determines which theorems, definitions, and WebAssembly evaluations enter the content-addressed store (CAS) ledger. Locked by SHA-256 manifest in `docs/tcb.lock` and verified on every CI run by `scripts/check-core-gate.sh`.
 2. **Host deployment and activation boundary (`archive/policy/src/activate.rs`, `archive/policy/src/obligation.rs`, and `tools/wrela_cli/`).** Reconstructs deployment obligations, checks evidence against replayed entries, enforces hash-chained activation records, and writes the active system pointer. `Core::replay` does not verify `scores.jsonl` activation records by itself. Layer 2 is covered by `.github/CODEOWNERS` but intentionally stays outside `docs/tcb.lock` while PR-16, PR-21, and PR-31 evolve it.
 3. **Platform and toolchain TCB.** Compiles and runs `holw-core` and the host deployment binary.
-4. **Optional native execution TCB.** Applies only when an operator runs an admitted `.wasm` module on an external ahead-of-time or just-in-time runtime instead of `DetVm`.
+4. **Optional native execution TCB (`tcb-targets/`).** Pay-per-target Layer-4 boundary (covered by `.github/CODEOWNERS`) holding opt-in audited target specs and thin external runtimes/launchers (`tcb-targets/wasm/`, with placeholders for `arm64/`, `x86_64/`, and `webgpu/`). Applies only when an operator runs an admitted artifact on an external runtime or hardware target instead of `core/`'s internal `DetVm`, keeping `archive/` 100% untrusted.
 
 ## Layer 1: proof and replay TCB (`core/`)
 
@@ -129,7 +129,7 @@ PR-21 ports the bounded `GodelSwitch` continuation-comparison formalization into
 ## Layer 3 & Layer 4
 
 - **Layer 3 (platform and toolchain TCB):** Rust compiler (`rustc`), LLVM, `std`, OS kernel/memory/filesystem durability (`fsync`/`sync_all`), CPU hardware, and CI gate enforcement (`scripts/check-core-gate.sh`, `.github/workflows/ci.yml`).
-- **Layer 4 (optional native execution TCB):** Calibration runs on Wasmtime/Cranelift/V8 are outside the TCB. Optional native production execution of admitted `.wasm` modules expands Layer 4 to that runtime; high-assurance deployments run `DetVm` directly.
+- **Layer 4 (optional per-target native execution TCB, `tcb-targets/`):** Governed under `/tcb-targets/` in `.github/CODEOWNERS` (see `tcb-targets/README.md`). Calibration runs on Wasmtime/Cranelift/V8 are outside the TCB. Optional native or browser production execution of admitted `.wasm` modules and host effect runners expands Layer 4 to `tcb-targets/wasm/` (distinct from `core/`'s internal proof-kernel `DetVm`); high-assurance deployments run `DetVm` directly. Placeholder directories `tcb-targets/{arm64,x86_64,webgpu}/` reserve future pay-per-target boundaries with no ISAs implemented yet.
 
 ## Explicitly outside the TCB
 
@@ -265,7 +265,7 @@ PR-39 is the final Stage-3 Layer 1 change (`core/src/{cas.rs,core.rs,hol.rs,holb
 ### Governance & sign-off
 
 - **Layer 1 lockfile:** `docs/tcb.lock` pins SHA-256 digests of `core/Cargo.toml` and all 13 files in `core/src/*.rs`.
-- **Code ownership:** `.github/CODEOWNERS` covers `/core/`, `/scripts/check-core-gate.sh`, `/docs/tcb.lock`, and `/archive/policy/src/activate.rs`.
+- **Code ownership:** `.github/CODEOWNERS` covers `/core/`, `/scripts/check-core-gate.sh`, `/docs/tcb.lock`, `/archive/policy/src/activate.rs`, and `/tcb-targets/`.
 - **Status:** PR-23 audit/lock complete; PR-24 Lean retirement complete (`metatheory/` and historical `docs/trust-gap.md` deleted; `docs/tcb.md` is now the sole TCB specification, awaiting final operator review sign-off on the explicit assurance trade-off below).
 
 ## Lean Retirement Ledger (PR-24)
