@@ -1,0 +1,10 @@
+[package]
+name = "archive-submit"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+holw-core = { path = "../../core" }
+archive-prelude = { path = "../prelude" }
+mini_rust_to_wasm = { path = "../compilers/mini_rust_to_wasm" }
+archive-policy = { path = "../policy" }
