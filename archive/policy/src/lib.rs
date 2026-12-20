@@ -49,6 +49,7 @@ pub use domain::{
 };
 pub use frontier::{
     ArchivePlanEntry, BehavioralNiche, CandidateFamily, DeploymentConstraints, EmitterKind,
+    LemmaArchive, LemmaEntry, LemmaFrontier, LemmaMetrics, LemmaNiche, LemmaStructuralClass,
     ParetoArchive, PlanMetrics, SizeTier,
 };
 pub use horizon::{

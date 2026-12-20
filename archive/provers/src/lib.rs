@@ -5,6 +5,7 @@
 //! Producers in this crate emit `.holb` proof artifacts from read-only inputs and
 //! never mutate `Core`'s CAS store or admission ledger.
 
+pub mod proof_search;
 pub mod seats;
 pub mod theory_reuse;
 pub mod trace;
@@ -15,6 +16,15 @@ use holw_core::holb::hash_thm_concl;
 use holw_core::sha256::Hash;
 use holw_sdk::ProofBuilder;
 
+pub use proof_search::{
+    admit_proved_batch, admit_proved_theorem, detect_ref_thm_cycle, estimate_inline_proof_ops,
+    inspect_holb_ref_thm_deps, prove_finite_domain_case_split,
+    reject_unproved_empirical_conjecture, search_proof_levin, validate_admission_invariants,
+    validate_batch_ref_thm_acyclic, validate_candidate_ref_thm_acyclic, AdmissionRejection,
+    AdmittedLemma, AdmittedTheoremRecord, FiniteCaseSplitArtifact, LemmaLibrary,
+    LevinSearchBudget, ProofGoal, ProofGoalSource, ProofSearchOutcome, ProofSearchSuccess,
+    TacticAttemptRecord, TacticKind, TacticPriors,
+};
 pub use seats::{
     expected_io_table_spec_thm_hash, expected_or_def_thm_hash, expected_seats_shared_spec_thm_hash,
     prove_io_table_implements, prove_io_table_resource_bound, prove_io_table_spec_def,
