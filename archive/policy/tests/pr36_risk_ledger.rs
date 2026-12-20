@@ -10,26 +10,30 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use archive_policy::{
-    derive_sz_challenges_from_digest, expected_continuation_utility_dominates_u64,
-    expected_switch_utility_dominates, proof_scope_satisfies_minimum,
-    reconstruct_risk_ledger_summary, tag_probabilistic_theorem_in_core,
-    verify_activation_audit_log, verify_deductive_thm_isolation, verify_holb_deductive_isolation,
-    ActivationError, ActivationMode, ActivationPatch, ActivationSnapshot, Activator,
-    CalibratedErrorBand, CandidateCommitment, ChallengeReceipt, ContinuationRollout,
-    CoreAdmitObligation, CostInterval, DyadicRisk, EscalationJobStatus, EscalationTrigger,
-    MigrationProofStatus, Obligation, ObligationError, ObligationScope, OsHostEntropy, PatchKind,
-    PinnedUtilityAnchor, ProbabilisticCheckerKind, ProbabilisticPromotionEvidence, ProofScope,
-    RiskLedgerError, RiskPolicySpec, RolloutDeployment, ScriptedHostEntropy, SwitchCertificate,
-    UtilityInterval, WasmAbi,
+    derive_freivalds_challenges_from_digest, derive_sz_challenges_from_digest,
+    expected_continuation_utility_dominates_u64, expected_switch_utility_dominates,
+    proof_scope_satisfies_minimum, reconstruct_risk_ledger_summary,
+    tag_probabilistic_theorem_in_core, verify_activation_audit_log,
+    verify_deductive_thm_isolation, verify_holb_deductive_isolation,
+    verify_probabilistic_checker_binding, ActivationError, ActivationMode, ActivationPatch,
+    ActivationSnapshot, Activator, CalibratedErrorBand, CandidateCommitment, ChallengeReceipt,
+    ContinuationRollout, CoreAdmitObligation, CostInterval, DyadicRisk, EscalationJobStatus,
+    EscalationTrigger, MigrationProofStatus, Obligation, ObligationError, ObligationScope,
+    OsHostEntropy, PatchKind, PinnedUtilityAnchor, ProbabilisticCheckerKind,
+    ProbabilisticPromotionEvidence, ProofScope, RiskLedgerError, RiskPolicySpec, RolloutDeployment,
+    ScriptedHostEntropy, SwitchCertificate, UtilityInterval, WasmAbi,
 };
 use archive_prelude::admit_prelude;
-use archive_theories::godel_switch::{admit_switch_gate_base, mk_nat_le, mk_nat_lt, mk_nat_mul};
-use archive_theories::logic::{mk_c_not, mk_lam};
+use archive_theories::godel_switch::{
+    admit_switch_gate_base, mk_nat_le, mk_nat_lt, mk_nat_mul, C_NAT_LT,
+};
+use archive_theories::logic::{mk_app2, mk_c_forall, mk_c_not, mk_lam, mk_lam_many};
 use archive_theories::nat_list::{mk_nat_suc, mk_nat_zero, ty_list, ty_nat};
 use archive_theories::probability::{
-    admit_probability_theories, admit_thm_prob, mk_equiv_mpoly, mk_fin_range, mk_is_mpoly_deg_le,
-    mk_is_prime, mk_mpoly_add, mk_mpoly_mul, mk_mpoly_sub, mk_mpoly_var, mk_nat_pow, mk_pr_le,
-    mk_trial_space, prove_bignat_add, prove_bignat_lt, prove_bignat_suc,
+    admit_probability_theories, admit_thm_prob, mk_equiv_mpoly, mk_fin_range, mk_is_mat_mod,
+    mk_is_mpoly_deg_le, mk_is_prime, mk_mat_mul_mod, mk_mat_vec_mod, mk_mk_mat, mk_mpoly_add,
+    mk_mpoly_mul, mk_mpoly_sub, mk_mpoly_var, mk_nat_pow, mk_pr_le, mk_trial_space,
+    prove_bignat_add, prove_bignat_lt, prove_bignat_suc, prove_freivalds_pow2_error_bound,
     prove_sz_pow2_error_bound, BigNat, ProbabilityTheoryHashes, C_ALL_PASS, C_IS_MPOLY_DEG_LE,
 };
 use holw_core::core::Core;
@@ -271,23 +275,75 @@ fn build_io_table_refines_holb(
     pb.encode_holb().expect("encode refines holb")
 }
 
-/// Real PR-35 Schwartz-Zippel prover bound to a post-commit PR-36 `challenge_digest`:
-/// proves `(x0 + x1) * (x0 - x1) == x0*x0 - x1*x1` over `F_65521` with `trials = 9`
-/// (`(2 / 65521)^9 < 2^-135 <= 2^-target_neg_log2`), admitting:
-/// 1. `target_bound_thm_hash` from `schwartz_zippel_amplified_sound` + `prove_sz_pow2_error_bound`,
-/// 2. `wasm_eval_thm_hash` from `ProofOp::WasmEval` on `emit_schwartz_zippel_checker_wasm()`
-///    evaluated on `derive_sz_challenges_from_digest(challenge_digest, 65521, 2, 9)`.
-fn prove_real_pr35_sz_bound_to_challenge(
+fn admit_real_pr35_sz_wasm_eval(
+    core: &mut Core,
+    challenge_digest: &Hash,
+    prime: u64,
+    trials: u64,
+) -> (Hash, Hash) {
+    let num_vars: usize = 2;
+    let sz_wasm = pr35_checkers::emit_schwartz_zippel_checker_wasm().expect("emit sz checker");
+    let p_ops = [
+        pr35_checkers::RpnOp::Var(0),
+        pr35_checkers::RpnOp::Var(1),
+        pr35_checkers::RpnOp::Add,
+        pr35_checkers::RpnOp::Var(0),
+        pr35_checkers::RpnOp::Var(1),
+        pr35_checkers::RpnOp::Sub,
+        pr35_checkers::RpnOp::Mul,
+    ];
+    let q_ops = [
+        pr35_checkers::RpnOp::Var(0),
+        pr35_checkers::RpnOp::Var(0),
+        pr35_checkers::RpnOp::Mul,
+        pr35_checkers::RpnOp::Var(1),
+        pr35_checkers::RpnOp::Var(1),
+        pr35_checkers::RpnOp::Mul,
+        pr35_checkers::RpnOp::Sub,
+    ];
+    let challenges =
+        derive_sz_challenges_from_digest(challenge_digest, prime as u32, num_vars, trials as usize);
+    let input =
+        pr35_checkers::encode_sz_input(prime as u32, num_vars as u32, &p_ops, &q_ops, &challenges);
+    let (verdict, fuel_used) =
+        pr35_checkers::run_probabilistic_checker_wasm(&sz_wasm, &input, 500_000)
+            .expect("run sz checker");
+    assert_eq!(verdict, 1);
+
+    let checker_wasm_hash = core.put_wasm(&sz_wasm).expect("put sz checker");
+    let eval_holb = {
+        let mut arena = HolArena::new();
+        let mut pb = ProofBuilder::new(&mut arena);
+        let _ = pb.wasm_eval(checker_wasm_hash, input, fuel_used);
+        pb.encode_holb().expect("encode sz wasm_eval")
+    };
+    let wasm_eval_thm_hash = core
+        .admit(&eval_holb, Relationship::Theorem)
+        .expect("admit sz wasm_eval")
+        .thm_hash;
+    (wasm_eval_thm_hash, checker_wasm_hash)
+}
+
+/// Real PR-35 Schwartz-Zippel prover bound to a post-commit PR-36 `challenge_digest`
+/// for explicit `(prime, trials, target_neg_log2)`:
+/// proves `(x0 + x1) * (x0 - x1) == x0*x0 - x1*x1` over `F_prime` with `trials` rounds,
+/// admitting both `target_bound_thm_hash` (via `schwartz_zippel_amplified_sound`) and
+/// `wasm_eval_thm_hash` evaluated on `derive_sz_challenges_from_digest`.
+fn prove_real_pr35_sz_with_params(
     core: &mut Core,
     th: &ProbabilityTheoryHashes,
     challenge_digest: &Hash,
+    prime: u64,
+    trials: u64,
     target_neg_log2: u16,
 ) -> (Hash, Hash, Hash, Hash) {
-    let prime: u64 = 65_521;
     let num_vars: usize = 2;
     let max_deg: u64 = 2;
-    let trials: u64 = 9;
-    assert!(target_neg_log2 <= 135);
+    let prime_thm_hash = match prime {
+        251 => th.pf.is_prime_251,
+        65_521 => th.pf.is_prime_65521,
+        other => panic!("unsupported test prime {other}"),
+    };
 
     // 1. Admit target-specific HOL-W soundness theorem via `schwartz_zippel_amplified_sound`!
     let target_bound_thm_hash = admit_thm_prob(core, |tp| {
@@ -309,7 +365,7 @@ fn prove_real_pr35_sz_bound_to_challenge(
         let ed_tm = mk_nat_pow(tp.arena_mut(), two_tm, t_tm);
 
         let pr_s = mk_is_prime(tp.arena_mut(), q_tm);
-        let pr_step = tp.ref_thm_concl(th.pf.is_prime_65521, pr_s);
+        let pr_step = tp.ref_thm_concl(prime_thm_hash, pr_s);
         let q_pos = prove_bignat_lt(tp, na, &BigNat::zero(), &BigNat::from_u128(u128::from(prime)));
 
         // Prove `IS_MPOLY_DEG_LE q 2 1 (MPOLY_VAR q idx)` for idx=0,1
@@ -504,48 +560,214 @@ fn prove_real_pr35_sz_bound_to_challenge(
     .expect("admit PR-35 SZ target bound theorem");
 
     // 2. Execute PR-35 Schwartz-Zippel DetWasm checker on exact post-commit challenges!
-    let sz_wasm = pr35_checkers::emit_schwartz_zippel_checker_wasm().expect("emit sz checker");
-    let p_ops = [
-        pr35_checkers::RpnOp::Var(0),
-        pr35_checkers::RpnOp::Var(1),
-        pr35_checkers::RpnOp::Add,
-        pr35_checkers::RpnOp::Var(0),
-        pr35_checkers::RpnOp::Var(1),
-        pr35_checkers::RpnOp::Sub,
-        pr35_checkers::RpnOp::Mul,
-    ];
-    let q_ops = [
-        pr35_checkers::RpnOp::Var(0),
-        pr35_checkers::RpnOp::Var(0),
-        pr35_checkers::RpnOp::Mul,
-        pr35_checkers::RpnOp::Var(1),
-        pr35_checkers::RpnOp::Var(1),
-        pr35_checkers::RpnOp::Mul,
-        pr35_checkers::RpnOp::Sub,
-    ];
-    let challenges =
-        derive_sz_challenges_from_digest(challenge_digest, prime as u32, num_vars, trials as usize);
-    let input =
-        pr35_checkers::encode_sz_input(prime as u32, num_vars as u32, &p_ops, &q_ops, &challenges);
+    let (wasm_eval_thm_hash, checker_wasm_hash) =
+        admit_real_pr35_sz_wasm_eval(core, challenge_digest, prime, trials);
+
+    (
+        th.sz.schwartz_zippel_amplified_sound,
+        target_bound_thm_hash,
+        wasm_eval_thm_hash,
+        checker_wasm_hash,
+    )
+}
+
+/// Real PR-35 Schwartz-Zippel prover bound to a post-commit PR-36 `challenge_digest`:
+/// proves `(x0 + x1) * (x0 - x1) == x0*x0 - x1*x1` over `F_65521` with `trials = 9`
+/// (`(2 / 65521)^9 < 2^-135 <= 2^-target_neg_log2`).
+fn prove_real_pr35_sz_bound_to_challenge(
+    core: &mut Core,
+    th: &ProbabilityTheoryHashes,
+    challenge_digest: &Hash,
+    target_neg_log2: u16,
+) -> (Hash, Hash, Hash, Hash) {
+    assert!(target_neg_log2 <= 135);
+    prove_real_pr35_sz_with_params(core, th, challenge_digest, 65_521, 9, target_neg_log2)
+}
+
+/// Real PR-35 Freivalds prover bound to a post-commit PR-36 `challenge_digest`:
+/// proves `0 * 0 == 0` for `n x n` zero matrices over `F_prime` with `trials` rounds
+/// via `freivalds_amplified_sound` + `prove_freivalds_pow2_error_bound`, and executes
+/// `emit_freivalds_u16_checker_wasm()` on `derive_freivalds_challenges_from_digest`.
+fn prove_real_pr35_freivalds_with_params(
+    core: &mut Core,
+    th: &ProbabilityTheoryHashes,
+    challenge_digest: &Hash,
+    prime: u64,
+    n: usize,
+    trials: u64,
+    target_neg_log2: u16,
+) -> (Hash, Hash, Hash, Hash) {
+    let prime_thm_hash = match prime {
+        251 => th.pf.is_prime_251,
+        65_521 => th.pf.is_prime_65521,
+        other => panic!("unsupported test prime {other}"),
+    };
+
+    let target_bound_thm_hash = admit_thm_prob(core, |tp| {
+        let l = &th.fp.na.nl.logic;
+        let na = &th.fp.na;
+        let nat = ty_nat(tp.arena_mut());
+        let lnat = ty_list(tp.arena_mut(), nat);
+        let mat_ty = ty_list(tp.arena_mut(), lnat);
+        let n_n = tp.arena_mut().ty_fun(nat, nat);
+        let fty = tp.arena_mut().ty_fun(nat, n_n);
+        let nz = mk_nat_zero(tp.arena_mut());
+
+        let q_tm = BigNat::from_u128(u128::from(prime)).to_nat_term(tp.arena_mut());
+        let n_tm = BigNat::from_u128(n as u128).to_nat_term(tp.arena_mut());
+        let k_tm = BigNat::from_u128(u128::from(trials)).to_nat_term(tp.arena_mut());
+        let en_tm = BigNat::one().to_nat_term(tp.arena_mut());
+        let two_tm = BigNat::from_u128(2).to_nat_term(tp.arena_mut());
+        let t_tm = BigNat::from_u128(u128::from(target_neg_log2)).to_nat_term(tp.arena_mut());
+        let ed_tm = mk_nat_pow(tp.arena_mut(), two_tm, t_tm);
+
+        let pr_s = mk_is_prime(tp.arena_mut(), q_tm);
+        let pr_step = tp.ref_thm_concl(prime_thm_hash, pr_s);
+        let q_pos = prove_bignat_lt(tp, na, &BigNat::zero(), &BigNat::from_u128(u128::from(prime)));
+
+        // Zero matrix `M = MK_MAT n (\i j. 0)` with `IS_MAT_MOD q n M`
+        let vi = tp.arena_mut().mk_fvar(20, nat);
+        let vj = tp.arena_mut().mk_fvar(21, nat);
+        let f_inner = mk_lam(tp.arena_mut(), 21, nat, nz);
+        let f_tm = mk_lam_many(tp.arena_mut(), &[(20, nat), (21, nat)], nz);
+        let mat_tm = mk_mk_mat(tp.arena_mut(), n_tm, f_tm);
+
+        let bnd_all = {
+            let b1 = tp.beta(f_tm, vi);
+            let r_vj = tp.refl(vj);
+            let c1 = tp.mk_comb(b1, r_vj);
+            let b2 = tp.beta(f_inner, vj);
+            let app_eq = tp.trans(c1, b2);
+            let lt_c = tp.arena_mut().mk_const0(C_NAT_LT);
+            let r_q = tp.refl(q_tm);
+            let lt_eq = tp.app2_eq(lt_c, app_eq, r_q);
+            let fij_lt = tp.eq_mp_rev(lt_eq, q_pos);
+            let hi = mk_nat_lt(tp.arena_mut(), vi, n_tm);
+            let hj = mk_nat_lt(tp.arena_mut(), vj, n_tm);
+            let imp1 = tp.disch(l, hj, fij_lt);
+            let imp2 = tp.disch(l, hi, imp1);
+            let all_j = tp.forall_intro(l, 21, nat, imp2);
+            tp.forall_intro(l, 20, nat, all_j)
+        };
+        let is_mat = {
+            let v0 = tp.arena_mut().mk_fvar(0, nat);
+            let v1 = tp.arena_mut().mk_fvar(1, nat);
+            let v2 = tp.arena_mut().mk_fvar(2, fty);
+            let v3 = tp.arena_mut().mk_fvar(3, nat);
+            let v4 = tp.arena_mut().mk_fvar(4, nat);
+            let app_f = mk_app2(tp.arena_mut(), v2, v3, v4);
+            let hj_s = mk_nat_lt(tp.arena_mut(), v4, v1);
+            let hlt_s = mk_nat_lt(tp.arena_mut(), app_f, v0);
+            let hi_s = mk_nat_lt(tp.arena_mut(), v3, v1);
+            let i2 = mk_c_imp(tp.arena_mut(), hj_s, hlt_s);
+            let i1 = mk_c_imp(tp.arena_mut(), hi_s, i2);
+            let a4 = mk_c_forall(tp.arena_mut(), 4, nat, i1);
+            let h_bnd = mk_c_forall(tp.arena_mut(), 3, nat, a4);
+            let mk_s = mk_mk_mat(tp.arena_mut(), v1, v2);
+            let g = mk_is_mat_mod(tp.arena_mut(), v0, v1, mk_s);
+            let s = mk_c_imp(tp.arena_mut(), h_bnd, g);
+            let r = tp.ref_thm_concl(th.fv.is_mat_mod_mk_mat, s);
+            let inst = tp.inst_term(r, vec![(0, nat, q_tm), (1, nat, n_tm), (2, fty, f_tm)]);
+            tp.mp(l, inst, bnd_all)
+        };
+
+        let rat_step =
+            prove_freivalds_pow2_error_bound(tp, &th.fp, prime, trials, u32::from(target_neg_log2))
+                .expect("exact BigNat Freivalds error bound");
+
+        let v0 = tp.arena_mut().mk_fvar(0, nat);
+        let v1 = tp.arena_mut().mk_fvar(1, nat);
+        let v2 = tp.arena_mut().mk_fvar(2, mat_ty);
+        let v3 = tp.arena_mut().mk_fvar(3, mat_ty);
+        let v4 = tp.arena_mut().mk_fvar(4, mat_ty);
+        let v5 = tp.arena_mut().mk_fvar(5, nat);
+        let v6 = tp.arena_mut().mk_fvar(6, nat);
+        let v7 = tp.arena_mut().mk_fvar(7, nat);
+        let h_pr = mk_is_prime(tp.arena_mut(), v0);
+        let h_ma = mk_is_mat_mod(tp.arena_mut(), v0, v1, v2);
+        let h_mb = mk_is_mat_mod(tp.arena_mut(), v0, v1, v3);
+        let h_mc = mk_is_mat_mod(tp.arena_mut(), v0, v1, v4);
+        let ab = mk_mat_mul_mod(tp.arena_mut(), v0, v1, v2, v3);
+        let eq_ab = tp.arena_mut().mk_eq_typed(mat_ty, ab, v4);
+        let h_neq = mk_c_not(tp.arena_mut(), eq_ab);
+        let qk = mk_nat_pow(tp.arena_mut(), v0, v5);
+        let rmul = mk_nat_mul(tp.arena_mut(), v6, qk);
+        let h_rat = mk_nat_le(tp.arena_mut(), v7, rmul);
+
+        let wr = tp.arena_mut().mk_fvar(12, lnat);
+        let br = mk_mat_vec_mod(tp.arena_mut(), v0, v3, wr);
+        let abr = mk_mat_vec_mod(tp.arena_mut(), v0, v2, br);
+        let cr = mk_mat_vec_mod(tp.arena_mut(), v0, v4, wr);
+        let ev_eq = tp.arena_mut().mk_eq_typed(lnat, abr, cr);
+        let ev_fv = mk_lam(tp.arena_mut(), 12, lnat, ev_eq);
+        let ap_c = tp.arena_mut().mk_const(C_ALL_PASS, vec![lnat]);
+        let ap_f = tp.arena_mut().mk_app(ap_c, ev_fv);
+        let fr = mk_fin_range(tp.arena_mut(), v0);
+        let tsn = mk_trial_space(tp.arena_mut(), nat, fr, v1);
+        let tsk = mk_trial_space(tp.arena_mut(), lnat, tsn, v5);
+        let goal = mk_pr_le(tp.arena_mut(), mat_ty, ap_f, tsk, v6, v7);
+
+        let i6 = mk_c_imp(tp.arena_mut(), h_rat, goal);
+        let i5 = mk_c_imp(tp.arena_mut(), h_neq, i6);
+        let i4 = mk_c_imp(tp.arena_mut(), h_mc, i5);
+        let i3 = mk_c_imp(tp.arena_mut(), h_mb, i4);
+        let i2 = mk_c_imp(tp.arena_mut(), h_ma, i3);
+        let s = mk_c_imp(tp.arena_mut(), h_pr, i2);
+        let r = tp.ref_thm_concl(th.fv.freivalds_amplified_sound, s);
+        let inst = tp.inst_term(
+            r,
+            vec![
+                (0, nat, q_tm),
+                (1, nat, n_tm),
+                (2, mat_ty, mat_tm),
+                (3, mat_ty, mat_tm),
+                (4, mat_ty, mat_tm),
+                (5, nat, k_tm),
+                (6, nat, en_tm),
+                (7, nat, ed_tm),
+            ],
+        );
+        let step_imp = tp.mp_many(l, inst, &[pr_step, is_mat, is_mat, is_mat]);
+        let ab_c = mk_mat_mul_mod(tp.arena_mut(), q_tm, n_tm, mat_tm, mat_tm);
+        let eq_c = tp.arena_mut().mk_eq_typed(mat_ty, ab_c, mat_tm);
+        let neq_c = mk_c_not(tp.arena_mut(), eq_c);
+        let a_neq = tp.assume(neq_c);
+        let step_pr = tp.mp_many(l, step_imp, &[a_neq, rat_step]);
+        tp.disch(l, neq_c, step_pr)
+    })
+    .expect("admit PR-35 Freivalds target bound theorem");
+
+    let fv_wasm = pr35_checkers::emit_freivalds_u16_checker_wasm().expect("emit fv checker");
+    let zero_mat = vec![0u16; n * n];
+    let chals =
+        derive_freivalds_challenges_from_digest(challenge_digest, prime as u32, n, trials as usize);
+    let input = pr35_checkers::encode_freivalds_input(
+        prime as u32,
+        n as u32,
+        &zero_mat,
+        &zero_mat,
+        &zero_mat,
+        &chals,
+    );
     let (verdict, fuel_used) =
-        pr35_checkers::run_probabilistic_checker_wasm(&sz_wasm, &input, 500_000)
-            .expect("run sz checker");
+        pr35_checkers::run_probabilistic_checker_wasm(&fv_wasm, &input, 500_000)
+            .expect("run fv checker");
     assert_eq!(verdict, 1);
 
-    let checker_wasm_hash = core.put_wasm(&sz_wasm).expect("put sz checker");
+    let checker_wasm_hash = core.put_wasm(&fv_wasm).expect("put fv checker");
     let eval_holb = {
         let mut arena = HolArena::new();
         let mut pb = ProofBuilder::new(&mut arena);
         let _ = pb.wasm_eval(checker_wasm_hash, input, fuel_used);
-        pb.encode_holb().expect("encode sz wasm_eval")
+        pb.encode_holb().expect("encode fv wasm_eval")
     };
     let wasm_eval_thm_hash = core
         .admit(&eval_holb, Relationship::Theorem)
-        .expect("admit sz wasm_eval")
+        .expect("admit fv wasm_eval")
         .thm_hash;
 
     (
-        th.sz.schwartz_zippel_amplified_sound,
+        th.fv.freivalds_amplified_sound,
         target_bound_thm_hash,
         wasm_eval_thm_hash,
         checker_wasm_hash,
@@ -1501,6 +1723,409 @@ fn pr36_negative_control_4_expected_utility_rejection_and_automatic_fallback_esc
     assert_eq!(summary.active_incumbent_mode, "risk_fallback_to_deductive");
     assert_eq!(summary.queued_escalation_jobs.len(), 1);
     assert_eq!(summary.queued_escalation_jobs[0], job);
+}
+
+// ============================================================================
+// Negative Control 5: Forged `⊢ TRUE`, Weaker Epsilon Bound, Wrong Checker Kind,
+// and `(prime, trials)` Mismatch Rejected by ALL Verification Surfaces!
+// ============================================================================
+
+#[test]
+fn pr36_negative_control_5_rejects_forged_true_weaker_eps_and_param_mismatch() {
+    let mut core = Core::in_memory();
+    let _ = admit_switch_gate_base(&mut core).expect("admit switch gate base");
+    let prelude = admit_prelude(&mut core).expect("admit prelude");
+    let truth_thm = prelude.refs.truth; // closed admitted `⊢ TRUE`!
+
+    let cases = [(0u32, 1u32), (1u32, 2u32), (7u32, 8u32)];
+    let spec_hash = admit_io_table_spec(&mut core, TEST_SPEC_CONST_ID, &cases);
+    let inc_wasm = emit_inc_worker_wasm(4);
+    let cand_wasm = emit_inc_worker_wasm(0);
+    let (inc_hash, _) =
+        admit_io_table_implements(&mut core, TEST_SPEC_CONST_ID, spec_hash, &inc_wasm, &cases, 64);
+    let cand_hash = core.put_wasm(&cand_wasm).expect("put cand");
+    let pol_hash = core.put_wasm(&dummy_wasm(91)).expect("put pol");
+
+    let budget = DyadicRisk::from_neg_log2(128);
+    let policy = RiskPolicySpec::new(1_000_000, budget, 10_000, 128).unwrap();
+    let snap0 = ActivationSnapshot::from_core(&core, inc_hash, pol_hash, 0, 20_000_000);
+    let mut act = Activator::new(snap0, vec![1])
+        .with_risk_policy(policy)
+        .unwrap();
+
+    let cold_ob = Obligation::for_io_table(
+        "inc_worker".to_owned(),
+        WasmAbi::Narrow,
+        TEST_SPEC_CONST_ID,
+        &cases,
+        None,
+        None,
+        inc_hash,
+        64,
+        64,
+    )
+    .unwrap();
+    act.cold_install(
+        &mut core,
+        "nc5_cold_inc".to_owned(),
+        inc_hash,
+        MigrationProofStatus::NotRequired,
+        &cold_ob,
+    )
+    .expect("cold install");
+
+    let prob_th = admit_probability_theories(&mut core).expect("admit PR-35 theories");
+    let commitment = act.commit_candidate(&core, cand_hash).expect("commit cand");
+    let mut ent = ScriptedHostEntropy::from_host_salt(b"nc5_structural_audit", 4);
+    let receipt = act
+        .draw_host_challenge(&commitment, &mut ent)
+        .expect("draw host challenge");
+
+    // Admit genuine PR-35 theorems bound to `receipt.challenge_digest`:
+    // 1. SZ (prime=65521, trials=9, eps<=2^-128)
+    let (sz_snd, sz_bnd_128_t9, sz_eval_65521_t9, sz_wasm) =
+        prove_real_pr35_sz_with_params(&mut core, &prob_th, &receipt.challenge_digest, 65_521, 9, 128);
+    // 2. SZ (prime=65521, trials=9, eps<=2^-64) — weaker than claimed 2^-128!
+    let (_, sz_bnd_64_t9, _, _) =
+        prove_real_pr35_sz_with_params(&mut core, &prob_th, &receipt.challenge_digest, 65_521, 9, 64);
+    // 3. SZ (prime=65521, trials=10, eps<=2^-128) — different trials from `sz_eval_65521_t9`!
+    let (_, sz_bnd_128_t10, _, _) =
+        prove_real_pr35_sz_with_params(&mut core, &prob_th, &receipt.challenge_digest, 65_521, 10, 128);
+    // 4. SZ WasmEval with different prime (`prime=251, trials=10`) bound to same `challenge_digest`!
+    let (sz_eval_251_t10, _) =
+        admit_real_pr35_sz_wasm_eval(&mut core, &receipt.challenge_digest, 251, 10);
+    // 5. Real PR-35 Freivalds (prime=65521, n=2, trials=9, eps<=2^-128)!
+    let (fv_snd, fv_bnd_128_t9, fv_eval_65521_t9, fv_wasm) = prove_real_pr35_freivalds_with_params(
+        &mut core,
+        &prob_th,
+        &receipt.challenge_digest,
+        65_521,
+        2,
+        9,
+        128,
+    );
+
+    let deploy = default_deploy();
+    let rollout = ContinuationRollout::for_worker_upgrade(1_000, 400, 64, 100, 50, 100);
+    act.sync_observation(&core, 0, act.snapshot().remaining_horizon);
+    let snap = act.snapshot().clone();
+    let out = rollout.evaluate(&deploy, &snap);
+
+    let mut check_forged_rejected =
+        |label: &str,
+         kind: ProbabilisticCheckerKind,
+         claimed_eps: u16,
+         snd: Hash,
+         bnd: Hash,
+         eval: Hash,
+         chk_wasm: Hash,
+         expect_obligation_reject: bool| {
+            let scores_before = core.scores().unwrap().len();
+            let active_before = act.active_module_hash();
+
+            // Surface 1: `verify_probabilistic_checker_binding` MUST hard-reject!
+            let bind_err = verify_probabilistic_checker_binding(
+                &core,
+                kind,
+                chk_wasm,
+                snd,
+                bnd,
+                eval,
+                &receipt.challenge_digest,
+                claimed_eps,
+            )
+            .expect_err(&format!("{label}: verify_probabilistic_checker_binding must reject"));
+            assert!(
+                matches!(bind_err, RiskLedgerError::ChallengeBindingMismatch(_)),
+                "{label}: unexpected binding error {bind_err:?}"
+            );
+
+            // Surface 2: `Obligation::verify` MUST hard-reject!
+            let ob = Obligation::for_probabilistic_bound(
+                "inc_worker".to_owned(),
+                claimed_eps,
+                WasmAbi::Narrow,
+                cand_hash,
+                64,
+                64,
+                snd,
+                bnd,
+                eval,
+                chk_wasm,
+                receipt.challenge_digest,
+                label.to_owned(),
+            )
+            .unwrap();
+            if expect_obligation_reject {
+                let ob_err = ob
+                    .verify(&core)
+                    .expect_err(&format!("{label}: Obligation::verify must reject"));
+                assert!(
+                    matches!(
+                        ob_err,
+                        ObligationError::SpecMismatch(_) | ObligationError::RelationshipMismatch(_)
+                    ),
+                    "{label}: unexpected Obligation::verify error {ob_err:?}"
+                );
+            }
+
+            // Surface 3: `Activator::activate_probabilistic` AND `Activator::activate_with_obligation` MUST hard-reject!
+            let patch = ActivationPatch {
+                candidate_module_hash: cand_hash,
+                label: format!("nc5_{label}"),
+                kind: PatchKind::WorkerUpgrade,
+                migration_status: MigrationProofStatus::NotRequired,
+            };
+            let cert =
+                SwitchCertificate::issue_with_obligation(&snap, &patch, &out, &ob).unwrap();
+            let ev = ProbabilisticPromotionEvidence {
+                checker_kind: kind,
+                max_eps_neg_log2: claimed_eps,
+                blast_radius: 100,
+                soundness_thm_hash: snd,
+                target_bound_thm_hash: bnd,
+                wasm_eval_thm_hash: eval,
+                checker_wasm_hash: chk_wasm,
+                challenge_receipt: receipt.clone(),
+            };
+            let act_err = act
+                .activate_probabilistic(
+                    &mut core, &deploy, &rollout, &patch, &cert, &ob, &ev, None, None,
+                )
+                .expect_err(&format!("{label}: activate_probabilistic must reject"));
+            assert!(
+                matches!(
+                    act_err,
+                    ActivationError::RiskLedger(RiskLedgerError::ChallengeBindingMismatch(_))
+                ),
+                "{label}: unexpected activate_probabilistic error {act_err:?}"
+            );
+
+            // Standard deductive `activate_with_obligation` must ALSO reject ProbabilisticBound!
+            let ded_act_err = act
+                .activate_with_obligation(&mut core, &deploy, &rollout, &patch, &cert, None, &ob)
+                .expect_err(&format!("{label}: activate_with_obligation must reject"));
+            assert!(
+                matches!(
+                    ded_act_err,
+                    ActivationError::RiskLedger(RiskLedgerError::ScopeViolation(_))
+                ),
+                "{label}: unexpected activate_with_obligation error {ded_act_err:?}"
+            );
+
+            assert_eq!(
+                core.scores().unwrap().len(),
+                scores_before,
+                "{label}: rejected attempt must not mutate audit scores"
+            );
+            assert_eq!(
+                act.active_module_hash(),
+                active_before,
+                "{label}: rejected attempt must not change active module"
+            );
+        };
+
+    // Attack 5a: Passing `⊢ TRUE` for `soundness_thm_hash`
+    check_forged_rejected(
+        "forged_true_soundness",
+        ProbabilisticCheckerKind::SchwartzZippel,
+        128,
+        truth_thm,
+        sz_bnd_128_t9,
+        sz_eval_65521_t9,
+        sz_wasm,
+        true,
+    );
+
+    // Attack 5b: Passing `⊢ TRUE` for `target_bound_thm_hash`
+    check_forged_rejected(
+        "forged_true_target_bound",
+        ProbabilisticCheckerKind::SchwartzZippel,
+        128,
+        sz_snd,
+        truth_thm,
+        sz_eval_65521_t9,
+        sz_wasm,
+        true,
+    );
+
+    // Attack 5b-both: Passing `⊢ TRUE` for BOTH soundness AND target_bound
+    check_forged_rejected(
+        "forged_true_both",
+        ProbabilisticCheckerKind::SchwartzZippel,
+        128,
+        truth_thm,
+        truth_thm,
+        sz_eval_65521_t9,
+        sz_wasm,
+        true,
+    );
+
+    // Attack 5c: Real PR-35 SZ theorem proved ONLY to `eps <= 2^-64` when claiming `ProbabilisticBound(128)`!
+    check_forged_rejected(
+        "weaker_eps_64_claiming_128",
+        ProbabilisticCheckerKind::SchwartzZippel,
+        128,
+        sz_snd,
+        sz_bnd_64_t9,
+        sz_eval_65521_t9,
+        sz_wasm,
+        true,
+    );
+
+    // Attack 5d-i: Real PR-35 Freivalds soundness + Freivalds target bound alongside SZ WasmEval when `checker_kind == SchwartzZippel`!
+    check_forged_rejected(
+        "freivalds_thms_with_sz_eval",
+        ProbabilisticCheckerKind::SchwartzZippel,
+        128,
+        fv_snd,
+        fv_bnd_128_t9,
+        sz_eval_65521_t9,
+        sz_wasm,
+        true,
+    );
+
+    // Attack 5d-ii: Real PR-35 SZ soundness + Freivalds target bound when `checker_kind == SchwartzZippel`!
+    check_forged_rejected(
+        "sz_soundness_with_freivalds_bound",
+        ProbabilisticCheckerKind::SchwartzZippel,
+        128,
+        sz_snd,
+        fv_bnd_128_t9,
+        sz_eval_65521_t9,
+        sz_wasm,
+        true,
+    );
+
+    // Attack 5d-iii: Full real PR-35 Freivalds bundle supplied when `checker_kind == SchwartzZippel`!
+    check_forged_rejected(
+        "freivalds_bundle_claiming_sz_kind",
+        ProbabilisticCheckerKind::SchwartzZippel,
+        128,
+        fv_snd,
+        fv_bnd_128_t9,
+        fv_eval_65521_t9,
+        fv_wasm,
+        false, // ObligationDomain::ProbabilisticClaim infers Freivalds (which IS valid for Freivalds); checker_kind mismatch is caught by verify_probabilistic_checker_binding & Activator!
+    );
+
+    // Attack 5e-i: Real PR-35 SZ target bound for `(prime=65521, trials=10)` alongside WasmEval for `(prime=65521, trials=9)`!
+    check_forged_rejected(
+        "sz_trials_mismatch_10_vs_9",
+        ProbabilisticCheckerKind::SchwartzZippel,
+        128,
+        sz_snd,
+        sz_bnd_128_t10,
+        sz_eval_65521_t9,
+        sz_wasm,
+        true,
+    );
+
+    // Attack 5e-ii: Real PR-35 SZ target bound for `(prime=65521, trials=10)` alongside WasmEval for `(prime=251, trials=10)`!
+    check_forged_rejected(
+        "sz_prime_mismatch_65521_vs_251",
+        ProbabilisticCheckerKind::SchwartzZippel,
+        128,
+        sz_snd,
+        sz_bnd_128_t10,
+        sz_eval_251_t10,
+        sz_wasm,
+        true,
+    );
+
+    // Positive controls:
+    // 1. Genuine Freivalds bundle PASSES when `checker_kind == Freivalds` AND passes `Obligation::verify`!
+    verify_probabilistic_checker_binding(
+        &core,
+        ProbabilisticCheckerKind::Freivalds,
+        fv_wasm,
+        fv_snd,
+        fv_bnd_128_t9,
+        fv_eval_65521_t9,
+        &receipt.challenge_digest,
+        128,
+    )
+    .expect("genuine Freivalds 2^-128 binding must succeed");
+    let fv_ob = Obligation::for_probabilistic_bound(
+        "inc_worker".to_owned(),
+        128,
+        WasmAbi::Narrow,
+        cand_hash,
+        64,
+        64,
+        fv_snd,
+        fv_bnd_128_t9,
+        fv_eval_65521_t9,
+        fv_wasm,
+        receipt.challenge_digest,
+        "genuine_freivalds_128".to_owned(),
+    )
+    .unwrap();
+    fv_ob
+        .verify(&core)
+        .expect("genuine Freivalds 2^-128 Obligation::verify must succeed");
+
+    // 2. Genuine SZ `(prime=65521, trials=9, eps<=2^-128)` bundle PASSES all three surfaces!
+    verify_probabilistic_checker_binding(
+        &core,
+        ProbabilisticCheckerKind::SchwartzZippel,
+        sz_wasm,
+        sz_snd,
+        sz_bnd_128_t9,
+        sz_eval_65521_t9,
+        &receipt.challenge_digest,
+        128,
+    )
+    .expect("genuine SZ 2^-128 binding must succeed");
+    let good_ob = Obligation::for_probabilistic_bound(
+        "inc_worker".to_owned(),
+        128,
+        WasmAbi::Narrow,
+        cand_hash,
+        64,
+        64,
+        sz_snd,
+        sz_bnd_128_t9,
+        sz_eval_65521_t9,
+        sz_wasm,
+        receipt.challenge_digest,
+        "genuine_sz_128".to_owned(),
+    )
+    .unwrap();
+    good_ob
+        .verify(&core)
+        .expect("genuine SZ 2^-128 Obligation::verify must succeed");
+    let good_patch = ActivationPatch {
+        candidate_module_hash: cand_hash,
+        label: "nc5_genuine_sz_128_ok".to_owned(),
+        kind: PatchKind::WorkerUpgrade,
+        migration_status: MigrationProofStatus::NotRequired,
+    };
+    let good_cert =
+        SwitchCertificate::issue_with_obligation(&snap, &good_patch, &out, &good_ob).unwrap();
+    let good_ev = ProbabilisticPromotionEvidence {
+        checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
+        max_eps_neg_log2: 128,
+        blast_radius: 100,
+        soundness_thm_hash: sz_snd,
+        target_bound_thm_hash: sz_bnd_128_t9,
+        wasm_eval_thm_hash: sz_eval_65521_t9,
+        checker_wasm_hash: sz_wasm,
+        challenge_receipt: receipt,
+    };
+    act.activate_probabilistic(
+        &mut core,
+        &deploy,
+        &rollout,
+        &good_patch,
+        &good_cert,
+        &good_ob,
+        &good_ev,
+        None,
+        None,
+    )
+    .expect("genuine SZ 2^-128 activate_probabilistic must succeed");
+    assert_eq!(act.active_module_hash(), cand_hash);
 }
 
 // ============================================================================

@@ -1737,12 +1737,33 @@ impl Obligation {
             | ObligationDomain::Prog2DigestSummary { .. }
             | ObligationDomain::UniversalClaim { .. } => {}
             ObligationDomain::ProbabilisticClaim {
+                max_eps_neg_log2,
                 soundness_thm_hash,
                 target_bound_thm_hash,
                 wasm_eval_thm_hash,
                 checker_wasm_hash,
+                challenge_digest,
                 ..
             } => {
+                let ProofScope::ProbabilisticBound {
+                    max_eps_neg_log2: scope_eps_neg_log2,
+                } = self.scope
+                else {
+                    return Err(ObligationError::ScopeMismatch {
+                        offered: self.scope,
+                        required: ProofScope::ProbabilisticBound {
+                            max_eps_neg_log2: *max_eps_neg_log2,
+                        },
+                    });
+                };
+                if scope_eps_neg_log2 != *max_eps_neg_log2 {
+                    return Err(ObligationError::ScopeMismatch {
+                        offered: self.scope,
+                        required: ProofScope::ProbabilisticBound {
+                            max_eps_neg_log2: *max_eps_neg_log2,
+                        },
+                    });
+                }
                 if *soundness_thm_hash != self.spec_hash {
                     return Err(ObligationError::SpecMismatch(
                         "ProbabilisticClaim soundness_thm_hash != spec_hash".to_owned(),
@@ -1773,32 +1794,26 @@ impl Obligation {
                 if core.get_wasm(&actual_checker).is_err() {
                     return Err(ObligationError::MissingModule(actual_checker));
                 }
+                crate::risk_ledger::verify_probabilistic_claim_binding(
+                    core,
+                    actual_checker,
+                    *soundness_thm_hash,
+                    *target_bound_thm_hash,
+                    *wasm_eval_thm_hash,
+                    challenge_digest,
+                    scope_eps_neg_log2,
+                )
+                .map_err(|e| ObligationError::SpecMismatch(e.to_string()))?;
             }
         }
         Ok(())
     }
 
     fn verify_implements_clause(&self, core: &Core) -> Result<(), ObligationError> {
-        if let ObligationDomain::ProbabilisticClaim {
-            target_bound_thm_hash,
-            wasm_eval_thm_hash,
-            ..
-        } = &self.domain
-        {
-            let tb_entry =
-                core.by_thm(target_bound_thm_hash)
-                    .ok_or(ObligationError::MissingTheorem {
-                        role: "prob_target_bound",
-                        expected: *target_bound_thm_hash,
-                    })?;
-            verify_entry_foundational_and_closed(core, tb_entry, "prob_target_bound")?;
-            let eval_entry =
-                core.by_thm(wasm_eval_thm_hash)
-                    .ok_or(ObligationError::MissingTheorem {
-                        role: "prob_wasm_eval",
-                        expected: *wasm_eval_thm_hash,
-                    })?;
-            verify_entry_foundational_and_closed(core, eval_entry, "prob_wasm_eval")?;
+        if matches!(self.domain, ObligationDomain::ProbabilisticClaim { .. }) {
+            // Structural soundness, epsilon target bound, parameter equality, and WasmEval
+            // challenge binding are verified by `verify_spec_and_domain` via
+            // `risk_ledger::verify_probabilistic_claim_binding`.
             return Ok(());
         }
         let expected_impl = self.expected_implements_thm_hash()?;

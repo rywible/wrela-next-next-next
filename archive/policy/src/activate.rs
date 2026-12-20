@@ -3696,6 +3696,7 @@ impl Activator {
             evidence.target_bound_thm_hash,
             evidence.wasm_eval_thm_hash,
             &evidence.challenge_receipt.challenge_digest,
+            evidence.max_eps_neg_log2,
         )?;
 
         let actual_patch_hash = patch.patch_hash();
@@ -5512,6 +5513,7 @@ fn verify_activation_audit_log_full(
                     bnd_thm,
                     eval_thm,
                     &receipt.challenge_digest,
+                    max_eps_neg_log2,
                 )
                 .map_err(|e| {
                     format!(
