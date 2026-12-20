@@ -10,11 +10,12 @@ use archive_policy::{
     precheck_against_prepared, prepare_verification_domain, project_switch_from_training,
     project_switch_overhead_costs, render_reject_all_source, render_train_overfitter_source,
     render_unsound_x0_only_source, run_levin_search, search_best_challenger,
-    switch_overhead_costs, training_pairs, verify_checker_exhaustive_65536, ArchivePlanEntry,
-    ArchivePrimitiveIndex, CandidateFamily, CertContext, CheckerStack, CorpusEval, CostBreakdown,
-    DeploymentConstraints, EmitterKind, FrictionNote, HorizonArmResult, HorizonDecision,
-    HorizonEvaluation, LevinSearchConfig, LevinSearchReport, ParetoArchive, PlanMetrics,
-    TrainingHorizonProjection, VerifiedChecker, CHECKER_FUEL,
+    switch_overhead_costs, training_pairs, verify_checker_exhaustive_65536, ActivationError,
+    ArchivePlanEntry, ArchivePrimitiveIndex, CandidateFamily, CertContext, CheckerStack,
+    ContinuationRollout, CorpusEval, CostBreakdown, DeploymentConstraints, EmitterKind,
+    FrictionNote, HorizonArmResult, HorizonDecision, HorizonEvaluation, LevinSearchConfig,
+    LevinSearchReport, ParetoArchive, PlanMetrics, RolloutDeployment, TrainingHorizonProjection,
+    VerifiedChecker, CHECKER_FUEL,
 };
 use archive_prelude::admit_prelude;
 use holw_core::core::Core;
@@ -139,6 +140,40 @@ fn record_arm_score(
     .map_err(|e| format!("record_score({split}): {e}"))
 }
 
+const SUBMIT_SWITCH_CHECK_OVERHEAD_FUEL: u64 = 64;
+
+fn build_submit_switch_gate(
+    incumbent_sweep_fuel: u64,
+    challenger_sweep_fuel: u64,
+    pairs_per_sweep: u64,
+    upfront: CostBreakdown,
+) -> (RolloutDeployment, ContinuationRollout) {
+    let cert_and_search = upfront
+        .search_fuel
+        .saturating_add(upfront.cert_prod_fuel)
+        .saturating_add(upfront.check_fuel);
+    let deployment = RolloutDeployment {
+        check_overhead_fuel: SUBMIT_SWITCH_CHECK_OVERHEAD_FUEL,
+        search_step_fuel: upfront.search_fuel,
+        cert_check_fuel: upfront
+            .cert_prod_fuel
+            .saturating_add(upfront.check_fuel),
+        migration_fuel: upfront.archive_fuel,
+        install_fuel: upfront.install_fuel,
+        workload_cost_per_job: (incumbent_sweep_fuel / pairs_per_sweep.max(1)).max(1),
+        job_reward: 1,
+    };
+    let rollout = ContinuationRollout::for_worker_upgrade(
+        incumbent_sweep_fuel,
+        challenger_sweep_fuel,
+        pairs_per_sweep,
+        cert_and_search,
+        upfront.archive_fuel,
+        upfront.install_fuel,
+    );
+    (deployment, rollout)
+}
+
 pub fn run_submit_pipeline(cfg: &SubmitConfig) -> Result<SubmitReport, String> {
     let t_start = Instant::now();
 
@@ -201,20 +236,36 @@ pub fn run_submit_pipeline(cfg: &SubmitConfig) -> Result<SubmitReport, String> {
     );
     debug_assert_eq!(short_decision, short_projection.decision);
 
+    let (switch_deployment, switch_rollout) = build_submit_switch_gate(
+        search.baseline_train.total_fuel,
+        search.winner.train_eval.total_fuel,
+        pairs_per_sweep,
+        projected_switch_upfront,
+    );
+    let search_cursor = search.candidates_evaluated as u64;
+
     if short_decision == HorizonDecision::Switch {
-        let verified = stack
-            .try_promote(
-                &mut core,
-                &cert_ctx,
-                search.winner.label.clone(),
-                search.winner.wasm.clone(),
-                None,
-            )?
-            .clone();
-        let (ref_len, ref_ops) = stack.last_refines_cost();
-        switch_upfront =
-            switch_overhead_costs(search.total_search_fuel, &verified, ref_len, ref_ops);
-        promoted_challenger = Some(verified);
+        match stack.try_promote_gated(
+            &mut core,
+            &cert_ctx,
+            search.winner.label.clone(),
+            search.winner.wasm.clone(),
+            None,
+            &switch_deployment,
+            &switch_rollout,
+            search_cursor,
+            cfg.h_short,
+        ) {
+            Ok((verified, _record)) => {
+                let verified = verified.clone();
+                let (ref_len, ref_ops) = stack.last_refines_cost();
+                switch_upfront =
+                    switch_overhead_costs(search.total_search_fuel, &verified, ref_len, ref_ops);
+                promoted_challenger = Some(verified);
+            }
+            Err(ActivationError::ContinuationNotBetter { .. }) => {}
+            Err(e) => return Err(format!("short-horizon activation failed: {e}")),
+        }
     }
     let short_promoted = promoted_challenger.is_some();
     let short_active_hash = stack.active().module_hash;
@@ -257,19 +308,27 @@ pub fn run_submit_pipeline(cfg: &SubmitConfig) -> Result<SubmitReport, String> {
     debug_assert_eq!(long_decision, long_projection.decision);
 
     if long_decision == HorizonDecision::Switch && promoted_challenger.is_none() {
-        let verified = stack
-            .try_promote(
-                &mut core,
-                &cert_ctx,
-                search.winner.label.clone(),
-                search.winner.wasm.clone(),
-                None,
-            )?
-            .clone();
-        let (ref_len, ref_ops) = stack.last_refines_cost();
-        switch_upfront =
-            switch_overhead_costs(search.total_search_fuel, &verified, ref_len, ref_ops);
-        promoted_challenger = Some(verified);
+        match stack.try_promote_gated(
+            &mut core,
+            &cert_ctx,
+            search.winner.label.clone(),
+            search.winner.wasm.clone(),
+            None,
+            &switch_deployment,
+            &switch_rollout,
+            search_cursor,
+            cfg.h_long,
+        ) {
+            Ok((verified, _record)) => {
+                let verified = verified.clone();
+                let (ref_len, ref_ops) = stack.last_refines_cost();
+                switch_upfront =
+                    switch_overhead_costs(search.total_search_fuel, &verified, ref_len, ref_ops);
+                promoted_challenger = Some(verified);
+            }
+            Err(ActivationError::ContinuationNotBetter { .. }) => {}
+            Err(e) => return Err(format!("long-horizon activation failed: {e}")),
+        }
     }
     let long_promoted = long_decision == HorizonDecision::Switch && promoted_challenger.is_some();
     let (long_active_wasm, long_active_hash) = match long_decision {
@@ -1185,13 +1244,29 @@ mod tests {
             assert_eq!(entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS, 0);
         }
         let scores = replayed.scores().expect("read scores");
-        assert_eq!(scores.len(), 8);
+        let horizon_scores: Vec<_> = scores
+            .iter()
+            .filter(|s| s.split != archive_policy::ACTIVATION_AUDIT_SPLIT)
+            .collect();
+        assert_eq!(horizon_scores.len(), 8);
         assert_eq!(
-            scores
+            horizon_scores
                 .iter()
                 .filter(|s| s.split.ends_with("_counterfactual_only"))
                 .count(),
             4
+        );
+        let activations = archive_policy::verify_activation_audit_log(&replayed)
+            .expect("verify activation audit log from genesis");
+        assert_eq!(activations.len(), 1);
+        assert_eq!(activations[0].prev_module_hash, rep_a.incumbent_hash);
+        assert_eq!(activations[0].new_module_hash, rep_a.challenger_hash);
+        assert!(activations[0].refines_thm_hash.is_some());
+        assert!(activations[0].install_now_value > activations[0].continue_current_value);
+        assert!(activations[0].check_overhead_fuel > 0);
+        assert!(
+            activations[0].check_overhead_fuel * 100 < activations[0].remaining_horizon,
+            "submit switch check overhead must stay under 1% of rollout horizon"
         );
 
         let report_txt = format_report(&rep_a);
@@ -1235,6 +1310,9 @@ mod tests {
             0,
             "when decision is ContinueIncumbent, zero Refines entries may be admitted"
         );
+        let activations = archive_policy::verify_activation_audit_log(&replayed)
+            .expect("verify zero activations on short-only CAS");
+        assert!(activations.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

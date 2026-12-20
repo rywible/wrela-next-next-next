@@ -13,6 +13,11 @@ use mini_rust_to_wasm::{
     DomainCheckInput, EqCheckerSpec, RefinesPair,
 };
 
+use crate::activate::{
+    ActivationError, ActivationPatch, ActivationRecord, ActivationSnapshot, Activator,
+    ContinuationRollout, CoreAdmitObligation, MigrationProofStatus, PatchKind, RolloutDeployment,
+    SwitchCertificate,
+};
 use crate::domain::{PairTask, Prog2, CHECKER_FUEL};
 use crate::search::CorpusEval;
 
@@ -111,6 +116,7 @@ pub struct VerifiedChecker {
 pub struct CheckerStack {
     active: VerifiedChecker,
     fallbacks: Vec<VerifiedChecker>,
+    activator: Activator,
     last_refines_holb_len: usize,
     last_refines_ops: u64,
 }
@@ -123,9 +129,13 @@ pub struct CertContext<'a> {
 
 impl CheckerStack {
     pub fn new(incumbent: VerifiedChecker) -> Self {
+        let policy_hash = sha256(b"wrela.checker_search_policy.v1");
+        let initial_snapshot =
+            ActivationSnapshot::new(incumbent.module_hash, policy_hash, 0, 0, 0, [0u8; 32]);
         Self {
             active: incumbent,
             fallbacks: Vec::new(),
+            activator: Activator::new(initial_snapshot, Vec::new()),
             last_refines_holb_len: 0,
             last_refines_ops: 0,
         }
@@ -139,20 +149,43 @@ impl CheckerStack {
         &self.fallbacks
     }
 
+    pub fn activator(&self) -> &Activator {
+        &self.activator
+    }
+
+    pub fn snapshot(&self) -> &ActivationSnapshot {
+        self.activator.snapshot()
+    }
+
+    pub fn activations(&self) -> &[ActivationRecord] {
+        self.activator.history()
+    }
+
     pub fn last_refines_cost(&self) -> (usize, u64) {
         (self.last_refines_holb_len, self.last_refines_ops)
     }
 
-    pub fn try_promote(
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_promote_gated(
         &mut self,
         core: &mut Core,
         ctx: &CertContext<'_>,
         label: String,
         challenger_wasm: Vec<u8>,
         override_sound_holb: Option<Vec<u8>>,
-    ) -> Result<&VerifiedChecker, String> {
-        let verified =
-            certify_and_admit_checker(core, ctx, label, challenger_wasm, override_sound_holb)?;
+        deployment: &RolloutDeployment,
+        rollout: &ContinuationRollout,
+        search_cursor: u64,
+        remaining_horizon: u64,
+    ) -> Result<(&VerifiedChecker, ActivationRecord), ActivationError> {
+        let verified = certify_and_admit_checker(
+            core,
+            ctx,
+            label,
+            challenger_wasm,
+            override_sound_holb,
+        )
+        .map_err(ActivationError::CoreAdmitFailed)?;
         let ref_holb = prove_checker_refines(
             &ctx.prelude.refs,
             ctx.spec,
@@ -165,25 +198,78 @@ impl CheckerStack {
             &ctx.prepared.domain,
             CHECKER_FUEL,
         )
-        .map_err(|e| format!("prove_checker_refines: {e:?}"))?;
+        .map_err(|e| ActivationError::CoreAdmitFailed(format!("prove_checker_refines: {e:?}")))?;
         let ref_ops = holb_op_count(&ref_holb);
-        let entry = core
-            .admit(
-                &ref_holb,
-                Relationship::Refines {
-                    old_module_hash: self.active.module_hash,
-                    new_module_hash: verified.module_hash,
-                    spec_hash: ctx.spec.spec_thm_hash,
-                },
-            )
-            .map_err(|e| format!("admit Refines: {e}"))?;
-        assert_foundational_only(&entry)?;
+
+        let snap = self
+            .activator
+            .sync_observation(core, search_cursor, remaining_horizon)
+            .clone();
+        let patch = ActivationPatch {
+            candidate_module_hash: verified.module_hash,
+            label: verified.label.clone(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::Verified {
+                migration_hash: verified.module_hash,
+                thm_hash: verified.sound_thm_hash,
+            },
+        };
+        let outcome = rollout.evaluate(deployment, &snap);
+        let cert = SwitchCertificate::issue(&snap, &patch, &outcome);
+        let obligation = CoreAdmitObligation {
+            holb: &ref_holb,
+            relationship: Relationship::Refines {
+                old_module_hash: self.active.module_hash,
+                new_module_hash: verified.module_hash,
+                spec_hash: ctx.spec.spec_thm_hash,
+            },
+        };
+
+        let record = self
+            .activator
+            .activate(core, deployment, rollout, &patch, &cert, Some(obligation))?;
+        debug_assert_eq!(self.activator.active_module_hash(), verified.module_hash);
 
         self.last_refines_holb_len = ref_holb.len();
         self.last_refines_ops = ref_ops;
         let prev = std::mem::replace(&mut self.active, verified);
         self.fallbacks.push(prev);
-        Ok(&self.active)
+        Ok((&self.active, record))
+    }
+
+    pub fn try_promote(
+        &mut self,
+        core: &mut Core,
+        ctx: &CertContext<'_>,
+        label: String,
+        challenger_wasm: Vec<u8>,
+        override_sound_holb: Option<Vec<u8>>,
+    ) -> Result<&VerifiedChecker, String> {
+        let deployment = RolloutDeployment {
+            check_overhead_fuel: 1,
+            search_step_fuel: 0,
+            cert_check_fuel: 0,
+            migration_fuel: 0,
+            install_fuel: 0,
+            workload_cost_per_job: 2,
+            job_reward: 1,
+        };
+        let rollout = ContinuationRollout::for_worker_upgrade(2, 1, 1, 0, 0, 0);
+        let cursor = self.activator.snapshot().search_cursor;
+        let (active, _) = self
+            .try_promote_gated(
+                core,
+                ctx,
+                label,
+                challenger_wasm,
+                override_sound_holb,
+                &deployment,
+                &rollout,
+                cursor,
+                100_000,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(active)
     }
 }
 

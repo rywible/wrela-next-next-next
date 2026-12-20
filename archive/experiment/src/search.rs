@@ -1,7 +1,14 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
+use archive_policy::activate::{
+    ActivationError, ActivationPatch, ActivationRecord, Activator, ContinuationRollout,
+    CoreAdmitObligation, MigrationProofStatus, PatchKind, RolloutDeployment, RolloutPatchSpec,
+    RolloutSearchPolicy, RolloutWorker, SwitchCertificate,
+};
+use holw_core::core::Core;
 use holw_core::hol::HolArena;
 use holw_core::holb::decode_holb;
+use holw_core::relation::Relationship;
 use holw_core::sha256::{sha256, Hash};
 use holw_sdk::{
     prove_policy_refines, prove_policy_surjective, prove_resource_bound,
@@ -543,4 +550,131 @@ pub fn evaluate_tasks_budgeted(
         hits,
         budget_exhausted,
     })
+}
+
+pub const POLICY_SWITCH_CHECK_OVERHEAD_FUEL: u64 = 64;
+
+const POLICY_UPGRADE_CATALOG_ID: u64 = 1;
+
+pub fn policy_continuation_utility(eval: &EvalOutcome, horizon_fuel: u64) -> u64 {
+    let remaining = horizon_fuel.saturating_sub(eval.fuel.total());
+    1u64.saturating_add(
+        eval.solved
+            .saturating_mul(horizon_fuel.saturating_add(1))
+            .saturating_add(remaining),
+    )
+}
+
+pub fn build_policy_self_upgrade_rollout(
+    incumbent_eval: &EvalOutcome,
+    candidate_eval: &EvalOutcome,
+    candidate_order: &[Op4; 16],
+    candidate_install_fuel: u64,
+    meta_search_fuel: u64,
+    horizon_fuel: u64,
+) -> (RolloutDeployment, ContinuationRollout, Vec<u64>) {
+    let chk = POLICY_SWITCH_CHECK_OVERHEAD_FUEL;
+    let after_check = horizon_fuel.saturating_sub(chk);
+    let inc_utility = policy_continuation_utility(incumbent_eval, horizon_fuel);
+    let cand_utility = policy_continuation_utility(candidate_eval, horizon_fuel);
+
+    let deployment = RolloutDeployment {
+        check_overhead_fuel: chk,
+        search_step_fuel: meta_search_fuel,
+        cert_check_fuel: candidate_eval.fuel.cert_prod_fuel,
+        migration_fuel: candidate_eval.fuel.archive_fuel,
+        install_fuel: candidate_install_fuel,
+        workload_cost_per_job: (after_check / candidate_eval.total.max(1)).max(1),
+        job_reward: 1,
+    };
+
+    let current_worker = RolloutWorker::per_sweep(after_check.max(1), inc_utility, true);
+    let after_cand_probe = after_check
+        .saturating_sub(candidate_install_fuel)
+        .saturating_sub(1)
+        .saturating_sub(chk);
+    let cand_worker = RolloutWorker::per_sweep(after_cand_probe.max(1), cand_utility, true);
+
+    let mut catalog = BTreeMap::new();
+    catalog.insert(
+        POLICY_UPGRADE_CATALOG_ID,
+        RolloutPatchSpec::WorkerUpgrade {
+            new_worker: cand_worker,
+            install_cost: 0,
+            migration_cost: 0,
+            proof_check_cost: 0,
+            next_policy: Some(RolloutSearchPolicy::halted(2)),
+        },
+    );
+
+    let new_prior_order: Vec<u64> = candidate_order.iter().map(|op| *op as u64).collect();
+    let rollout = ContinuationRollout {
+        current_worker,
+        current_policy: RolloutSearchPolicy::halted(1),
+        candidate_patch: RolloutPatchSpec::PolicySelfUpgrade {
+            new_policy: RolloutSearchPolicy {
+                policy_id: 2,
+                order: vec![POLICY_UPGRADE_CATALOG_ID],
+                prior_weights: vec![16],
+                step_cost: 1,
+                search_budget_cap: 1,
+            },
+            install_cost: candidate_install_fuel,
+            proof_check_cost: 0,
+        },
+        catalog,
+    };
+
+    (deployment, rollout, new_prior_order)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn activate_policy_upgrade(
+    core: &mut Core,
+    activator: &mut Activator,
+    incumbent_eval: &EvalOutcome,
+    candidate_eval: &EvalOutcome,
+    candidate_order: &[Op4; 16],
+    candidate_label: String,
+    candidate_module_hash: Hash,
+    candidate_surj_thm_hash: Hash,
+    old_policy_hash: Hash,
+    policy_spec_hash: Hash,
+    refines_holb: &[u8],
+    candidate_install_fuel: u64,
+    meta_search_fuel: u64,
+    search_cursor: u64,
+    horizon_fuel: u64,
+) -> Result<ActivationRecord, ActivationError> {
+    let (deployment, rollout, new_prior_order) = build_policy_self_upgrade_rollout(
+        incumbent_eval,
+        candidate_eval,
+        candidate_order,
+        candidate_install_fuel,
+        meta_search_fuel,
+        horizon_fuel,
+    );
+    let snap = activator
+        .sync_observation(core, search_cursor, horizon_fuel)
+        .clone();
+    let patch = ActivationPatch {
+        candidate_module_hash,
+        label: candidate_label,
+        kind: PatchKind::PolicySelfUpgrade { new_prior_order },
+        migration_status: MigrationProofStatus::Verified {
+            migration_hash: candidate_module_hash,
+            thm_hash: candidate_surj_thm_hash,
+        },
+    };
+    let outcome = rollout.evaluate(&deployment, &snap);
+    let cert = SwitchCertificate::issue(&snap, &patch, &outcome);
+    let obligation = CoreAdmitObligation {
+        holb: refines_holb,
+        relationship: Relationship::Refines {
+            old_module_hash: old_policy_hash,
+            new_module_hash: candidate_module_hash,
+            spec_hash: policy_spec_hash,
+        },
+    };
+    activator.activate(core, &deployment, &rollout, &patch, &cert, Some(obligation))
 }
