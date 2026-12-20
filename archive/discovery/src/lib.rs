@@ -26,11 +26,15 @@ pub mod separating;
 pub mod store;
 
 pub use catalog::{
-    build_mechanical_catalog, build_seeded_catalog_cas, compute_statement_digest,
-    const_display_name, count_term_nodes, format_canonical_term, format_canonical_type,
-    parse_mechanical_jsonl, serialize_mechanical_jsonl, sync_mechanical_catalog,
-    type_display_name, CatalogProofScope, CatalogSyncReport, MechanicalCatalogRow,
-    CATALOG_SCHEMA_VERSION, DEFAULT_DIGEST_ALG, STATEMENT_DIGEST_DOMAIN,
+    build_curation_queue, build_mechanical_catalog, build_seeded_catalog_cas,
+    compute_statement_digest, const_display_name, count_term_nodes, format_canonical_term,
+    format_canonical_type, format_curated_card_json, is_valid_canonical_name, is_valid_digest_hex,
+    load_curated_cards, parse_curated_card_json, parse_mechanical_jsonl,
+    serialize_mechanical_jsonl, sync_mechanical_catalog, type_display_name, validate_catalog,
+    BlindCurationDossier, CatalogProofScope, CatalogSyncReport, CatalogValidationDiagnostic,
+    CatalogValidationReport, CuratedCard, CuratedCardStatus, CurationQueueReport,
+    DirectDepStatement, MechanicalCatalogRow, UnfoldedConstDef, CATALOG_SCHEMA_VERSION,
+    DEFAULT_CURATION_QUEUE_LIMIT, DEFAULT_DIGEST_ALG, STATEMENT_DIGEST_DOMAIN,
 };
 pub use constraint_profiler::{
     apply_unified_diff, build_unified_diff, evaluate_relaxation_proposal,

@@ -1,10 +1,11 @@
-//! CLI handlers for `wrela catalog` subcommands (Stage 4 PR-44).
+//! CLI handlers for `wrela catalog` subcommands (Stage 4 PR-44 / PR-45).
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use archive_discovery::{
-    build_seeded_catalog_cas, push_json_str, sync_mechanical_catalog, CATALOG_SCHEMA_VERSION,
+    build_curation_queue, build_seeded_catalog_cas, push_json_str, sync_mechanical_catalog,
+    validate_catalog, CATALOG_SCHEMA_VERSION, DEFAULT_CURATION_QUEUE_LIMIT,
 };
 use holw_core::core::Core;
 use holw_core::sha256::to_hex;
@@ -23,18 +24,33 @@ pub enum CatalogAction {
         cas_dir: PathBuf,
         json: bool,
     },
+    Queue {
+        cas_dir: PathBuf,
+        catalog_dir: PathBuf,
+        limit: usize,
+        json: bool,
+    },
+    Validate {
+        catalog_dir: PathBuf,
+        cas_dir: Option<PathBuf>,
+        json: bool,
+    },
 }
 
 pub const CATALOG_HELP_TEXT: &str = "\
 usage: wrela catalog <subcommand> [options]
 
 subcommands:
-  sync  --cas <dir> --out <path> [--check] [--commit <sha>] [--json]
-        Replay CAS read-only and generate (or --check) mechanical.jsonl.
-  seed  --cas <dir> [--json]
-        Initialize a clean CAS directory with deterministic seeded Wrela theories.
+  sync      --cas <dir> --out <path> [--check] [--commit <sha>] [--json]
+            Replay CAS read-only and generate (or --check) mechanical.jsonl.
+  seed      --cas <dir> [--json]
+            Initialize a clean CAS directory with deterministic seeded Wrela theories.
+  queue     --cas <dir> --catalog <dir> [--limit <n>] [--json]
+            Emit blinded mathematical curation dossiers for uncurated theorems.
+  validate  --catalog <dir> [--cas <dir>] [--json]
+            Validate curated overlay cards against mechanical.jsonl (and optional CAS replay).
   --help
-        Show this help message.
+            Show this help message.
 ";
 
 pub fn parse_catalog_args(rest: &[String]) -> Result<CatalogAction, String> {
@@ -119,8 +135,94 @@ pub fn parse_catalog_args(rest: &[String]) -> Result<CatalogAction, String> {
             let cas_dir = cas_dir.ok_or("usage: wrela catalog seed --cas <dir> [--json]")?;
             Ok(CatalogAction::Seed { cas_dir, json })
         }
+        "queue" => {
+            let mut cas_dir: Option<PathBuf> = None;
+            let mut catalog_dir: Option<PathBuf> = None;
+            let mut limit = DEFAULT_CURATION_QUEUE_LIMIT;
+            let mut json = false;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-h" | "--help" => return Ok(CatalogAction::Help),
+                    "--cas" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --cas")?;
+                        cas_dir = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--catalog" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --catalog")?;
+                        catalog_dir = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--limit" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --limit")?;
+                        limit = v.parse::<usize>().map_err(|_| {
+                            format!("invalid --limit `{v}` (expected non-negative integer)")
+                        })?;
+                        i += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unexpected argument `{other}` for catalog queue"));
+                    }
+                }
+            }
+            let cas_dir = cas_dir.ok_or(
+                "usage: wrela catalog queue --cas <dir> --catalog <dir> [--limit <n>] [--json]",
+            )?;
+            let catalog_dir = catalog_dir.ok_or(
+                "usage: wrela catalog queue --cas <dir> --catalog <dir> [--limit <n>] [--json]",
+            )?;
+            Ok(CatalogAction::Queue {
+                cas_dir,
+                catalog_dir,
+                limit,
+                json,
+            })
+        }
+        "validate" => {
+            let mut catalog_dir: Option<PathBuf> = None;
+            let mut cas_dir: Option<PathBuf> = None;
+            let mut json = false;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-h" | "--help" => return Ok(CatalogAction::Help),
+                    "--catalog" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --catalog")?;
+                        catalog_dir = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--cas" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --cas")?;
+                        cas_dir = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unexpected argument `{other}` for catalog validate"
+                        ));
+                    }
+                }
+            }
+            let catalog_dir = catalog_dir.ok_or(
+                "usage: wrela catalog validate --catalog <dir> [--cas <dir>] [--json]",
+            )?;
+            Ok(CatalogAction::Validate {
+                catalog_dir,
+                cas_dir,
+                json,
+            })
+        }
         other => Err(format!(
-            "unknown catalog subcommand `{other}` (expected sync|seed|--help)"
+            "unknown catalog subcommand `{other}` (expected sync|seed|queue|validate|--help)"
         )),
     }
 }
@@ -176,6 +278,48 @@ pub fn execute_catalog_action(action: &CatalogAction) -> Result<String, String> 
                     core.entries().len(),
                     core.wasm_count(),
                 ))
+            }
+        }
+        CatalogAction::Queue {
+            cas_dir,
+            catalog_dir,
+            limit,
+            json,
+        } => {
+            let core = Core::replay(cas_dir)
+                .map_err(|e| format!("failed to replay CAS {}: {e}", cas_dir.display()))?;
+            let report = build_curation_queue(&core, catalog_dir, *limit)?;
+            if *json {
+                let mut out = report.to_json();
+                out.push('\n');
+                Ok(out)
+            } else {
+                Ok(report.to_text())
+            }
+        }
+        CatalogAction::Validate {
+            catalog_dir,
+            cas_dir,
+            json,
+        } => {
+            let core = match cas_dir {
+                Some(dir) => Some(
+                    Core::replay(dir)
+                        .map_err(|e| format!("failed to replay CAS {}: {e}", dir.display()))?,
+                ),
+                None => None,
+            };
+            let report = validate_catalog(catalog_dir, core.as_ref())?;
+            if report.ok {
+                if *json {
+                    Ok(format!("{}\n", report.to_json()))
+                } else {
+                    Ok(format!("{}\n", report.to_text()))
+                }
+            } else if *json {
+                Err(report.to_json())
+            } else {
+                Err(report.to_text())
             }
         }
     }

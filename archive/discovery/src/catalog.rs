@@ -40,6 +40,7 @@ use crate::store::ensure_outside_cas_ledger;
 
 pub const CATALOG_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_DIGEST_ALG: &str = "v1:sha256";
+pub const DEFAULT_CURATION_QUEUE_LIMIT: usize = 20;
 
 /// Domain separation prefix hashed before `canonical_statement` UTF-8 bytes when
 /// computing `MechanicalCatalogRow::statement_digest`:
@@ -864,9 +865,9 @@ fn extract_binders_and_type_signature(
     Ok((binder_arity, sig))
 }
 
-/// Iteratively computes `(term_nodes, head_symbols)` over the hash-consed term DAG
+/// Iteratively computes `(term_nodes, const_ids)` over the hash-consed term DAG
 /// with explicit depth and visit bounds.
-fn analyze_term_dag(arena: &HolArena, root: TermId) -> Result<(usize, Vec<String>), String> {
+fn collect_term_const_ids(arena: &HolArena, root: TermId) -> Result<(usize, BTreeSet<u32>), String> {
     let mut stack: Vec<(TermId, usize)> = vec![(root, 0)];
     let mut visited: HashSet<TermId> = HashSet::new();
     let mut const_ids: BTreeSet<u32> = BTreeSet::new();
@@ -906,12 +907,18 @@ fn analyze_term_dag(arena: &HolArena, root: TermId) -> Result<(usize, Vec<String
         }
     }
 
+    Ok((visited.len(), const_ids))
+}
+
+/// Iteratively computes `(term_nodes, head_symbols)` over the hash-consed term DAG
+/// with explicit depth and visit bounds.
+fn analyze_term_dag(arena: &HolArena, root: TermId) -> Result<(usize, Vec<String>), String> {
+    let (nodes, const_ids) = collect_term_const_ids(arena, root)?;
     let mut symbols: BTreeSet<String> = BTreeSet::new();
     for id in const_ids {
         symbols.insert(const_display_name(id));
     }
-
-    Ok((visited.len(), symbols.into_iter().collect()))
+    Ok((nodes, symbols.into_iter().collect()))
 }
 
 /// Counts unique AST nodes in a term DAG iteratively with explicit depth and visit guards.
@@ -1737,6 +1744,16 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
+    fn opt_str(&mut self) -> Result<Option<String>, String> {
+        self.ws();
+        if self.s.get(self.pos..self.pos + 4) == Some(b"null") {
+            self.pos += 4;
+            Ok(None)
+        } else {
+            Ok(Some(self.str()?))
+        }
+    }
+
     fn string_array(&mut self) -> Result<Vec<String>, String> {
         self.expect_byte(b'[')?;
         let mut out = Vec::new();
@@ -1751,4 +1768,1117 @@ impl<'a> JsonCursor<'a> {
             }
         }
     }
+}
+
+// ============================================================================
+// Stage 4 PR-45: Curated Card Overlay, Blind Curation Dossiers, and Validator
+// ============================================================================
+
+/// Lifecycle status of a curated semantic catalog card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CuratedCardStatus {
+    Curated,
+    Deprecated,
+    Superseded,
+}
+
+impl CuratedCardStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Curated => "curated",
+            Self::Deprecated => "deprecated",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "curated" => Ok(Self::Curated),
+            "deprecated" => Ok(Self::Deprecated),
+            "superseded" => Ok(Self::Superseded),
+            other => Err(format!("unknown curated card status `{other}`")),
+        }
+    }
+}
+
+/// Per-theorem curated semantic overlay stored at
+/// `<catalog_dir>/curated/<domain>/<thm_hash_16>.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CuratedCard {
+    pub schema_version: u32,
+    pub digest_alg: String,
+    pub thm_hash: String,
+    pub statement_digest: String,
+    pub canonical_name: String,
+    pub aliases: Vec<String>,
+    pub meaning: String,
+    pub tags: Vec<String>,
+    pub status: CuratedCardStatus,
+    pub superseded_by: Option<String>,
+    pub curated_by: String,
+    pub curated_commit: String,
+}
+
+impl CuratedCard {
+    /// Returns true if this card participates in global active `canonical_name` uniqueness.
+    pub fn is_active(&self) -> bool {
+        self.status != CuratedCardStatus::Superseded && self.superseded_by.is_none()
+    }
+}
+
+/// Checks whether `name` matches `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`.
+pub fn is_valid_canonical_name(name: &str) -> bool {
+    let mut seg_count = 0usize;
+    for seg in name.split('.') {
+        let bytes = seg.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return false;
+        };
+        if !first.is_ascii_lowercase() {
+            return false;
+        }
+        if !bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return false;
+        }
+        seg_count += 1;
+    }
+    seg_count >= 2
+}
+
+/// Checks whether `s` is a valid lowercase hex cryptographic digest (`[0-9a-f]{64,128}`, even length).
+pub fn is_valid_digest_hex(s: &str) -> bool {
+    let len = s.len();
+    (64..=128).contains(&len)
+        && len.is_multiple_of(2)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn push_pretty_string_array(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        push_json_str(out, s);
+    }
+    out.push(']');
+}
+
+/// Serializes a `CuratedCard` into deterministic pretty-printed canonical JSON.
+pub fn format_curated_card_json(card: &CuratedCard) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"schema_version\": {},", card.schema_version);
+    out.push_str("  \"digest_alg\": ");
+    push_json_str(&mut out, &card.digest_alg);
+    out.push_str(",\n  \"thm_hash\": ");
+    push_json_str(&mut out, &card.thm_hash);
+    out.push_str(",\n  \"statement_digest\": ");
+    push_json_str(&mut out, &card.statement_digest);
+    out.push_str(",\n  \"canonical_name\": ");
+    push_json_str(&mut out, &card.canonical_name);
+    out.push_str(",\n  \"aliases\": ");
+    push_pretty_string_array(&mut out, &card.aliases);
+    out.push_str(",\n  \"meaning\": ");
+    push_json_str(&mut out, &card.meaning);
+    out.push_str(",\n  \"tags\": ");
+    push_pretty_string_array(&mut out, &card.tags);
+    out.push_str(",\n  \"status\": ");
+    push_json_str(&mut out, card.status.as_str());
+    out.push_str(",\n  \"superseded_by\": ");
+    match &card.superseded_by {
+        Some(target) => push_json_str(&mut out, target),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\n  \"curated_by\": ");
+    push_json_str(&mut out, &card.curated_by);
+    out.push_str(",\n  \"curated_commit\": ");
+    push_json_str(&mut out, &card.curated_commit);
+    out.push_str("\n}\n");
+    out
+}
+
+/// Strictly parses a `CuratedCard` from JSON with zero external crates.
+/// Rejects malformed syntax, unknown fields, duplicate fields, missing fields,
+/// unsupported `schema_version`, and invalid `status`.
+pub fn parse_curated_card_json(raw: &str) -> Result<CuratedCard, String> {
+    let mut c = JsonCursor::new(raw);
+    let mut schema_version = 0u32;
+    let mut digest_alg = String::new();
+    let mut thm_hash = String::new();
+    let mut statement_digest = String::new();
+    let mut canonical_name = String::new();
+    let mut aliases = Vec::new();
+    let mut meaning = String::new();
+    let mut tags = Vec::new();
+    let mut status = CuratedCardStatus::Curated;
+    let mut superseded_by = None;
+    let mut curated_by = String::new();
+    let mut curated_commit = String::new();
+
+    let mask = c.obj(|k, c| match k {
+        "schema_version" => {
+            schema_version = u32::try_from(c.u64()?)
+                .map_err(|_| "schema_version overflow".to_owned())?;
+            Ok(0)
+        }
+        "digest_alg" => {
+            digest_alg = c.str()?;
+            Ok(1)
+        }
+        "thm_hash" => {
+            thm_hash = c.str()?;
+            Ok(2)
+        }
+        "statement_digest" => {
+            statement_digest = c.str()?;
+            Ok(3)
+        }
+        "canonical_name" => {
+            canonical_name = c.str()?;
+            Ok(4)
+        }
+        "aliases" => {
+            aliases = c.string_array()?;
+            Ok(5)
+        }
+        "meaning" => {
+            meaning = c.str()?;
+            Ok(6)
+        }
+        "tags" => {
+            tags = c.string_array()?;
+            Ok(7)
+        }
+        "status" => {
+            status = CuratedCardStatus::parse(&c.str()?)?;
+            Ok(8)
+        }
+        "superseded_by" => {
+            superseded_by = c.opt_str()?;
+            Ok(9)
+        }
+        "curated_by" => {
+            curated_by = c.str()?;
+            Ok(10)
+        }
+        "curated_commit" => {
+            curated_commit = c.str()?;
+            Ok(11)
+        }
+        other => Err(format!("unknown curated card field `{other}`")),
+    })?;
+    c.finish()?;
+
+    const REQUIRED_MASK: u32 = (1u32 << 12) - 1;
+    if mask != REQUIRED_MASK {
+        return Err("missing required field in CuratedCard".to_owned());
+    }
+    if schema_version != CATALOG_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported curated card schema_version {schema_version} (expected {CATALOG_SCHEMA_VERSION})"
+        ));
+    }
+
+    Ok(CuratedCard {
+        schema_version,
+        digest_alg,
+        thm_hash,
+        statement_digest,
+        canonical_name,
+        aliases,
+        meaning,
+        tags,
+        status,
+        superseded_by,
+        curated_by,
+        curated_commit,
+    })
+}
+
+struct WalkedCuratedEntry {
+    full_path: PathBuf,
+    rel_path: String,
+    is_symlink: bool,
+}
+
+fn normalize_rel_path(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        parts.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+    parts.join("/")
+}
+
+/// Iteratively walks `<curated_dir>` and returns all non-directory entries sorted
+/// deterministically by normalized POSIX relative path.
+fn walk_curated_entries(curated_dir: &Path) -> Result<Vec<WalkedCuratedEntry>, String> {
+    if !curated_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let root_meta = fs::symlink_metadata(curated_dir)
+        .map_err(|e| format!("stat {}: {e}", curated_dir.display()))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(format!(
+            "curated directory {} must not be a symlink",
+            curated_dir.display()
+        ));
+    }
+    if !root_meta.is_dir() {
+        return Err(format!(
+            "curated path {} is not a directory",
+            curated_dir.display()
+        ));
+    }
+
+    let mut files = Vec::new();
+    let mut stack = vec![curated_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = fs::read_dir(&dir).map_err(|e| format!("read_dir({}): {e}", dir.display()))?;
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("read_dir entry({}): {e}", dir.display()))?;
+            children.push(entry.path());
+        }
+        children.sort();
+
+        for child in children.into_iter().rev() {
+            let meta = fs::symlink_metadata(&child)
+                .map_err(|e| format!("symlink_metadata({}): {e}", child.display()))?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                files.push(WalkedCuratedEntry {
+                    rel_path: normalize_rel_path(curated_dir, &child),
+                    full_path: child,
+                    is_symlink: true,
+                });
+            } else if ft.is_dir() {
+                stack.push(child);
+            } else {
+                files.push(WalkedCuratedEntry {
+                    rel_path: normalize_rel_path(curated_dir, &child),
+                    full_path: child,
+                    is_symlink: false,
+                });
+            }
+        }
+    }
+
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(files)
+}
+
+/// Loads all curated cards under `<catalog_dir>/curated/**/*.json`, sorted
+/// deterministically by relative path. Returns `(path, raw_json, card)` tuples.
+pub fn load_curated_cards(catalog_dir: &Path) -> Result<Vec<(PathBuf, String, CuratedCard)>, String> {
+    let curated_dir = catalog_dir.join("curated");
+    let entries = walk_curated_entries(&curated_dir)?;
+    let mut cards = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        if entry.is_symlink {
+            return Err(format!(
+                "symlink not allowed under curated/: {}",
+                entry.rel_path
+            ));
+        }
+        if !entry.rel_path.ends_with(".json") {
+            continue;
+        }
+        let raw = fs::read_to_string(&entry.full_path)
+            .map_err(|e| format!("read curated card {}: {e}", entry.full_path.display()))?;
+        let card = parse_curated_card_json(&raw)
+            .map_err(|e| format!("parse curated card {}: {e}", entry.rel_path))?;
+        cards.push((entry.full_path, raw, card));
+    }
+
+    Ok(cards)
+}
+
+/// Unfolded `DefConst` definition extracted strictly from `Kernel::const_def`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfoldedConstDef {
+    pub const_id: u32,
+    pub symbol: String,
+    pub definition: String,
+}
+
+/// Direct admitted theorem dependency statement included in a blind curation dossier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectDepStatement {
+    pub thm_hash: Hash,
+    pub canonical_statement: String,
+}
+
+/// Blind mathematical curation dossier built strictly from `Core::replay` data.
+/// Contains zero commit messages, PR notes, source file paths, or Rust identifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlindCurationDossier {
+    pub digest_alg: String,
+    pub thm_hash: Hash,
+    pub statement_digest: Hash,
+    pub entry_id: u64,
+    pub reuse_count: usize,
+    pub canonical_statement: String,
+    pub type_signature: String,
+    pub used_axioms: u32,
+    pub proof_scope: CatalogProofScope,
+    pub relationship: Relationship,
+    pub const_defs: Vec<UnfoldedConstDef>,
+    pub used_thms: Vec<DirectDepStatement>,
+}
+
+impl BlindCurationDossier {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(512);
+        self.write_json_into(&mut out);
+        out
+    }
+
+    fn write_json_into(&self, out: &mut String) {
+        out.push_str(r#"{"digest_alg":"#);
+        push_json_str(out, &self.digest_alg);
+        let _ = write!(
+            out,
+            r#","thm_hash":"{}","statement_digest":"{}","entry_id":{},"reuse_count":{},"canonical_statement":"#,
+            to_hex(&self.thm_hash),
+            to_hex(&self.statement_digest),
+            self.entry_id,
+            self.reuse_count,
+        );
+        push_json_str(out, &self.canonical_statement);
+        out.push_str(r#","type_signature":"#);
+        push_json_str(out, &self.type_signature);
+        let _ = write!(
+            out,
+            r#","used_axioms":{},"proof_scope":"{}","relationship":"#,
+            self.used_axioms,
+            self.proof_scope.as_str(),
+        );
+        write_relationship_json(out, &self.relationship);
+        out.push_str(r#","const_defs":["#);
+        for (i, def) in self.const_defs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, r#"{{"const_id":{},"symbol":"#, def.const_id);
+            push_json_str(out, &def.symbol);
+            out.push_str(r#","definition":"#);
+            push_json_str(out, &def.definition);
+            out.push('}');
+        }
+        out.push_str(r#"],"used_thms":["#);
+        for (i, dep) in self.used_thms.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                r#"{{"thm_hash":"{}","canonical_statement":"#,
+                to_hex(&dep.thm_hash)
+            );
+            push_json_str(out, &dep.canonical_statement);
+            out.push('}');
+        }
+        out.push_str("]}");
+    }
+}
+
+/// Top-level blinded curation queue response returned by `build_curation_queue`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurationQueueReport {
+    pub schema_version: u32,
+    pub digest_alg: String,
+    pub total_admitted: usize,
+    pub curated_count: usize,
+    pub uncurated_count: usize,
+    pub limit: usize,
+    pub dossiers: Vec<BlindCurationDossier>,
+}
+
+impl CurationQueueReport {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(256 + self.dossiers.len() * 512);
+        let _ = write!(
+            out,
+            r#"{{"schema_version":{},"digest_alg":"#,
+            self.schema_version
+        );
+        push_json_str(&mut out, &self.digest_alg);
+        let _ = write!(
+            out,
+            r#","total_admitted":{},"curated_count":{},"uncurated_count":{},"limit":{},"dossiers":["#,
+            self.total_admitted, self.curated_count, self.uncurated_count, self.limit,
+        );
+        for (i, dossier) in self.dossiers.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            dossier.write_json_into(&mut out);
+        }
+        out.push_str("]}");
+        out
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::with_capacity(128 + self.dossiers.len() * 160);
+        let _ = writeln!(
+            out,
+            "OK: catalog queue total_admitted={} curated={} uncurated={} shown={}",
+            self.total_admitted,
+            self.curated_count,
+            self.uncurated_count,
+            self.dossiers.len(),
+        );
+        for (idx, d) in self.dossiers.iter().enumerate() {
+            let hex = to_hex(&d.thm_hash);
+            let _ = writeln!(
+                out,
+                "  [{}] entry_id={} reuse={} scope={} axioms={} thm={} type=\"{}\" stmt=\"{}\" const_defs={} used_thms={}",
+                idx + 1,
+                d.entry_id,
+                d.reuse_count,
+                d.proof_scope.as_str(),
+                d.used_axioms,
+                &hex[..16],
+                d.type_signature,
+                d.canonical_statement,
+                d.const_defs.len(),
+                d.used_thms.len(),
+            );
+        }
+        out
+    }
+}
+
+fn format_term_cached(
+    arena: &HolArena,
+    tid: TermId,
+    type_cache: &mut HashMap<TypeId, String>,
+    term_cache: &mut HashMap<TermId, String>,
+) -> Result<String, String> {
+    if let Some(existing) = term_cache.get(&tid) {
+        return Ok(existing.clone());
+    }
+    let formatted = format_canonical_term_with_cache(arena, tid, type_cache)?;
+    term_cache.insert(tid, formatted.clone());
+    Ok(formatted)
+}
+
+/// Builds a ranked, blinded curation queue strictly from `&Core` while excluding
+/// every `thm_hash` that already has a curated card under `<catalog_dir>/curated/**/*.json`.
+///
+/// Ranked deterministically by `reuse_count` descending, then `entry_id` ascending,
+/// truncated to `limit`.
+pub fn build_curation_queue(
+    core: &Core,
+    catalog_dir: &Path,
+    limit: usize,
+) -> Result<CurationQueueReport, String> {
+    let curated_cards = load_curated_cards(catalog_dir)?;
+    let mut curated_hashes: HashSet<Hash> = HashSet::with_capacity(curated_cards.len());
+    for (_, _, card) in &curated_cards {
+        if let Some(h) = from_hex(&card.thm_hash) {
+            curated_hashes.insert(h);
+        }
+    }
+
+    let mut ordered_entries: Vec<&AdmitEntry> = core.entries().iter().collect();
+    ordered_entries.sort_by_key(|e| e.entry_id);
+
+    let mut seen_thms: HashSet<Hash> = HashSet::with_capacity(ordered_entries.len());
+    let mut total_admitted = 0usize;
+    let mut candidates: Vec<(usize, &AdmitEntry)> = Vec::new();
+
+    for entry in ordered_entries {
+        if !seen_thms.insert(entry.thm_hash) {
+            continue;
+        }
+        total_admitted += 1;
+        if curated_hashes.contains(&entry.thm_hash) {
+            continue;
+        }
+        let reuse_count = core.dependents_of(&entry.thm_hash).len();
+        candidates.push((reuse_count, entry));
+    }
+
+    let uncurated_count = candidates.len();
+    let curated_count = total_admitted - uncurated_count;
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.entry_id.cmp(&b.1.entry_id)));
+    candidates.truncate(limit);
+
+    let prob_hashes = collect_probabilistic_thm_hashes_from_core(core);
+    let kernel = core.kernel();
+    let arena = kernel.arena();
+
+    let mut type_cache: HashMap<TypeId, String> = HashMap::new();
+    let mut term_cache: HashMap<TermId, String> = HashMap::new();
+    let mut const_def_cache: HashMap<u32, String> = HashMap::new();
+    let mut dossiers = Vec::with_capacity(candidates.len());
+
+    for (reuse_count, entry) in candidates {
+        let thm = kernel.get_thm(&entry.thm_hash).ok_or_else(|| {
+            format!(
+                "kernel missing admitted theorem {} for entry_id {}",
+                to_hex(&entry.thm_hash),
+                entry.entry_id
+            )
+        })?;
+
+        let canonical_statement =
+            format_term_cached(arena, thm.concl, &mut type_cache, &mut term_cache)?;
+        let statement_digest = compute_statement_digest(&canonical_statement);
+        let (_, type_signature) =
+            extract_binders_and_type_signature(arena, thm.concl, &mut type_cache)?;
+        let proof_scope = if prob_hashes.contains(&entry.thm_hash) {
+            CatalogProofScope::Probabilistic
+        } else {
+            CatalogProofScope::Deductive
+        };
+
+        let (_, const_ids) = collect_term_const_ids(arena, thm.concl)?;
+        let mut const_defs = Vec::new();
+        for cid in const_ids {
+            let Some(rhs_tid) = kernel.const_def(cid) else {
+                continue;
+            };
+            let definition = if let Some(cached) = const_def_cache.get(&cid) {
+                cached.clone()
+            } else {
+                let formatted =
+                    format_term_cached(arena, rhs_tid, &mut type_cache, &mut term_cache)?;
+                const_def_cache.insert(cid, formatted.clone());
+                formatted
+            };
+            const_defs.push(UnfoldedConstDef {
+                const_id: cid,
+                symbol: const_display_name(cid),
+                definition,
+            });
+        }
+
+        let mut dep_hashes = entry.used_thms.clone();
+        dep_hashes.sort_unstable();
+        dep_hashes.dedup();
+        let mut used_thms = Vec::with_capacity(dep_hashes.len());
+        for dep_hash in dep_hashes {
+            let dep_thm = kernel.get_thm(&dep_hash).ok_or_else(|| {
+                format!(
+                    "kernel missing dependency theorem {} referenced by entry_id {}",
+                    to_hex(&dep_hash),
+                    entry.entry_id
+                )
+            })?;
+            let dep_stmt =
+                format_term_cached(arena, dep_thm.concl, &mut type_cache, &mut term_cache)?;
+            used_thms.push(DirectDepStatement {
+                thm_hash: dep_hash,
+                canonical_statement: dep_stmt,
+            });
+        }
+
+        dossiers.push(BlindCurationDossier {
+            digest_alg: DEFAULT_DIGEST_ALG.to_owned(),
+            thm_hash: entry.thm_hash,
+            statement_digest,
+            entry_id: entry.entry_id,
+            reuse_count,
+            canonical_statement,
+            type_signature,
+            used_axioms: entry.used_axioms,
+            proof_scope,
+            relationship: entry.relationship.clone(),
+            const_defs,
+            used_thms,
+        });
+    }
+
+    Ok(CurationQueueReport {
+        schema_version: CATALOG_SCHEMA_VERSION,
+        digest_alg: DEFAULT_DIGEST_ALG.to_owned(),
+        total_admitted,
+        curated_count,
+        uncurated_count,
+        limit,
+        dossiers,
+    })
+}
+
+/// Structured diagnostic item emitted by `validate_catalog`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogValidationDiagnostic {
+    pub code: String,
+    pub path: String,
+    pub message: String,
+}
+
+/// Structured validation verdict returned by `validate_catalog`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogValidationReport {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub mechanical_rows: usize,
+    pub curated_cards: usize,
+    pub active_curated_cards: usize,
+    pub cas_checked: bool,
+    pub diagnostics: Vec<CatalogValidationDiagnostic>,
+}
+
+impl CatalogValidationReport {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(256 + self.diagnostics.len() * 160);
+        let _ = write!(
+            out,
+            r#"{{"schema_version":{},"ok":{},"mechanical_rows":{},"curated_cards":{},"active_curated_cards":{},"cas_checked":{},"diagnostics":["#,
+            self.schema_version,
+            if self.ok { "true" } else { "false" },
+            self.mechanical_rows,
+            self.curated_cards,
+            self.active_curated_cards,
+            if self.cas_checked { "true" } else { "false" },
+        );
+        for (i, d) in self.diagnostics.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(r#"{"code":"#);
+            push_json_str(&mut out, &d.code);
+            out.push_str(r#","path":"#);
+            push_json_str(&mut out, &d.path);
+            out.push_str(r#","message":"#);
+            push_json_str(&mut out, &d.message);
+            out.push('}');
+        }
+        out.push_str("]}");
+        out
+    }
+
+    pub fn to_text(&self) -> String {
+        let status = if self.ok { "OK" } else { "FAIL" };
+        let mut out = String::with_capacity(160 + self.diagnostics.len() * 128);
+        let _ = write!(
+            out,
+            "{status}: catalog validate mechanical_rows={} curated_cards={} active_curated_cards={} cas_checked={} diagnostics={}",
+            self.mechanical_rows,
+            self.curated_cards,
+            self.active_curated_cards,
+            self.cas_checked,
+            self.diagnostics.len(),
+        );
+        for d in &self.diagnostics {
+            let _ = write!(out, "\n  [{}] {}: {}", d.code, d.path, d.message);
+        }
+        out
+    }
+}
+
+fn rows_match_kernel_fields(a: &MechanicalCatalogRow, b: &MechanicalCatalogRow) -> bool {
+    a.schema_version == b.schema_version
+        && a.digest_alg == b.digest_alg
+        && a.entry_id == b.entry_id
+        && a.thm_hash == b.thm_hash
+        && a.proof_hash == b.proof_hash
+        && a.checker_id == b.checker_id
+        && a.relationship == b.relationship
+        && a.used_axioms == b.used_axioms
+        && a.proof_scope == b.proof_scope
+        && a.used_thms == b.used_thms
+        && a.used_modules == b.used_modules
+        && a.canonical_statement == b.canonical_statement
+        && a.statement_digest == b.statement_digest
+        && a.type_signature == b.type_signature
+        && a.head_symbols == b.head_symbols
+        && a.binder_arity == b.binder_arity
+        && a.term_nodes == b.term_nodes
+        && a.reuse_count == b.reuse_count
+}
+
+fn push_diag(
+    diagnostics: &mut Vec<CatalogValidationDiagnostic>,
+    code: &str,
+    path: impl Into<String>,
+    message: impl Into<String>,
+) {
+    diagnostics.push(CatalogValidationDiagnostic {
+        code: code.to_owned(),
+        path: path.into(),
+        message: message.into(),
+    });
+}
+
+/// Validates `<catalog_dir>/mechanical.jsonl` (optionally cross-checked against a
+/// replayed `&Core`) and every curated overlay file under `<catalog_dir>/curated/`.
+pub fn validate_catalog(
+    catalog_dir: &Path,
+    core: Option<&Core>,
+) -> Result<CatalogValidationReport, String> {
+    let mut diagnostics = Vec::new();
+    let mech_path = catalog_dir.join("mechanical.jsonl");
+    let mech_raw = match fs::read_to_string(&mech_path) {
+        Ok(s) => s,
+        Err(e) => {
+            push_diag(
+                &mut diagnostics,
+                "mechanical_jsonl_missing",
+                "mechanical.jsonl",
+                format!("cannot read {}: {e}", mech_path.display()),
+            );
+            return Ok(CatalogValidationReport {
+                schema_version: CATALOG_SCHEMA_VERSION,
+                ok: false,
+                mechanical_rows: 0,
+                curated_cards: 0,
+                active_curated_cards: 0,
+                cas_checked: core.is_some(),
+                diagnostics,
+            });
+        }
+    };
+
+    let mech_rows = match parse_mechanical_jsonl(&mech_raw) {
+        Ok(rows) => rows,
+        Err(e) => {
+            push_diag(
+                &mut diagnostics,
+                "mechanical_jsonl_invalid",
+                "mechanical.jsonl",
+                e,
+            );
+            return Ok(CatalogValidationReport {
+                schema_version: CATALOG_SCHEMA_VERSION,
+                ok: false,
+                mechanical_rows: 0,
+                curated_cards: 0,
+                active_curated_cards: 0,
+                cas_checked: core.is_some(),
+                diagnostics,
+            });
+        }
+    };
+
+    let mut mech_by_hash: HashMap<Hash, usize> = HashMap::with_capacity(mech_rows.len());
+    for (idx, row) in mech_rows.iter().enumerate() {
+        if mech_by_hash.insert(row.thm_hash, idx).is_some() {
+            push_diag(
+                &mut diagnostics,
+                "duplicate_mechanical_thm_hash",
+                "mechanical.jsonl",
+                format!(
+                    "duplicate thm_hash {} in mechanical.jsonl",
+                    to_hex(&row.thm_hash)
+                ),
+            );
+        }
+    }
+
+    if let Some(replayed_core) = core {
+        let canonical_mech = serialize_mechanical_jsonl(&mech_rows);
+        if mech_raw != canonical_mech {
+            push_diag(
+                &mut diagnostics,
+                "cas_mechanical_mismatch",
+                "mechanical.jsonl",
+                format!(
+                    "mechanical.jsonl formatting drift: {}",
+                    describe_byte_drift(canonical_mech.as_bytes(), mech_raw.as_bytes())
+                ),
+            );
+        }
+        let replayed_rows = build_mechanical_catalog(replayed_core, "")?;
+        if mech_rows.len() != replayed_rows.len() {
+            push_diag(
+                &mut diagnostics,
+                "cas_mechanical_mismatch",
+                "mechanical.jsonl",
+                format!(
+                    "mechanical.jsonl has {} rows, but replayed CAS has {} rows",
+                    mech_rows.len(),
+                    replayed_rows.len()
+                ),
+            );
+        } else {
+            for (idx, (m, r)) in mech_rows.iter().zip(replayed_rows.iter()).enumerate() {
+                if !rows_match_kernel_fields(m, r) {
+                    push_diag(
+                        &mut diagnostics,
+                        "cas_mechanical_mismatch",
+                        "mechanical.jsonl",
+                        format!(
+                            "row {} (entry_id={}, thm_hash={}) diverges from replayed CAS (expected entry_id={}, thm_hash={})",
+                            idx + 1,
+                            m.entry_id,
+                            to_hex(&m.thm_hash),
+                            r.entry_id,
+                            to_hex(&r.thm_hash),
+                        ),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    let curated_dir = catalog_dir.join("curated");
+    let entries = match walk_curated_entries(&curated_dir) {
+        Ok(e) => e,
+        Err(e) => {
+            push_diag(&mut diagnostics, "curated_dir_invalid", "curated", e);
+            return Ok(CatalogValidationReport {
+                schema_version: CATALOG_SCHEMA_VERSION,
+                ok: false,
+                mechanical_rows: mech_rows.len(),
+                curated_cards: 0,
+                active_curated_cards: 0,
+                cas_checked: core.is_some(),
+                diagnostics,
+            });
+        }
+    };
+
+    let mut curated_cards = 0usize;
+    let mut active_curated_cards = 0usize;
+    let mut seen_card_thms: HashMap<String, String> = HashMap::with_capacity(entries.len());
+    let mut active_names: HashMap<String, String> = HashMap::with_capacity(entries.len());
+
+    for entry in entries {
+        let diag_path = format!("curated/{}", entry.rel_path);
+        if entry.is_symlink {
+            push_diag(
+                &mut diagnostics,
+                "symlink_not_allowed",
+                diag_path,
+                "symlinks are forbidden under curated/",
+            );
+            continue;
+        }
+        if !entry.rel_path.ends_with(".json") {
+            push_diag(
+                &mut diagnostics,
+                "non_json_file",
+                diag_path,
+                "non-.json file is forbidden under curated/",
+            );
+            continue;
+        }
+
+        let raw = match fs::read_to_string(&entry.full_path) {
+            Ok(s) => s,
+            Err(e) => {
+                push_diag(
+                    &mut diagnostics,
+                    "unreadable_card",
+                    diag_path,
+                    format!("failed reading curated card: {e}"),
+                );
+                continue;
+            }
+        };
+
+        let card = match parse_curated_card_json(&raw) {
+            Ok(c) => c,
+            Err(e) => {
+                push_diag(&mut diagnostics, "malformed_card_json", diag_path, e);
+                continue;
+            }
+        };
+
+        curated_cards += 1;
+
+        let valid_thm_hex = is_valid_digest_hex(&card.thm_hash);
+        if !valid_thm_hex {
+            push_diag(
+                &mut diagnostics,
+                "invalid_thm_hash",
+                &diag_path,
+                format!("invalid lowercase hex thm_hash `{}`", card.thm_hash),
+            );
+        }
+
+        let valid_stmt_hex = is_valid_digest_hex(&card.statement_digest);
+        if !valid_stmt_hex {
+            push_diag(
+                &mut diagnostics,
+                "invalid_statement_digest",
+                &diag_path,
+                format!(
+                    "invalid lowercase hex statement_digest `{}`",
+                    card.statement_digest
+                ),
+            );
+        }
+
+        let actual_fname = entry
+            .full_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if valid_thm_hex {
+            let expected_fname = format!("{}.json", &card.thm_hash[..16]);
+            if actual_fname != expected_fname {
+                push_diag(
+                    &mut diagnostics,
+                    "filename_hash_mismatch",
+                    &diag_path,
+                    format!(
+                        "filename `{actual_fname}` does not match expected `{expected_fname}` for thm_hash `{}`",
+                        card.thm_hash
+                    ),
+                );
+            }
+        } else {
+            push_diag(
+                &mut diagnostics,
+                "filename_hash_mismatch",
+                &diag_path,
+                format!(
+                    "filename `{actual_fname}` cannot match invalid thm_hash `{}`",
+                    card.thm_hash
+                ),
+            );
+        }
+
+        if let Some(prev_path) = seen_card_thms.insert(card.thm_hash.clone(), diag_path.clone()) {
+            push_diag(
+                &mut diagnostics,
+                "duplicate_curated_thm_hash",
+                &diag_path,
+                format!(
+                    "duplicate curated card for thm_hash `{}` (already curated in {prev_path})",
+                    card.thm_hash
+                ),
+            );
+        }
+
+        let parsed_thm_hash = if valid_thm_hex {
+            from_hex(&card.thm_hash)
+        } else {
+            None
+        };
+        if let Some(mech_row) = parsed_thm_hash
+            .and_then(|h| mech_by_hash.get(&h))
+            .map(|&idx| &mech_rows[idx])
+        {
+            if card.digest_alg != mech_row.digest_alg {
+                push_diag(
+                    &mut diagnostics,
+                    "digest_alg_mismatch",
+                    &diag_path,
+                    format!(
+                        "card digest_alg `{}` does not match mechanical row `{}`",
+                        card.digest_alg, mech_row.digest_alg
+                    ),
+                );
+            }
+            let expected_stmt = to_hex(&mech_row.statement_digest);
+            if card.statement_digest != expected_stmt {
+                push_diag(
+                    &mut diagnostics,
+                    "statement_digest_mismatch",
+                    &diag_path,
+                    format!(
+                        "card statement_digest `{}` does not match mechanical row `{expected_stmt}`",
+                        card.statement_digest
+                    ),
+                );
+            }
+        } else {
+            push_diag(
+                &mut diagnostics,
+                "unknown_thm_hash",
+                &diag_path,
+                format!(
+                    "thm_hash `{}` is not present in mechanical.jsonl",
+                    card.thm_hash
+                ),
+            );
+        }
+
+        if card.meaning.trim().is_empty() {
+            push_diag(
+                &mut diagnostics,
+                "empty_meaning",
+                &diag_path,
+                "curated card meaning must be non-empty",
+            );
+        }
+
+        if !is_valid_canonical_name(&card.canonical_name) {
+            push_diag(
+                &mut diagnostics,
+                "invalid_canonical_name",
+                &diag_path,
+                format!(
+                    "canonical_name `{}` must match ^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
+                    card.canonical_name
+                ),
+            );
+        } else if card.is_active() {
+            active_curated_cards += 1;
+            if let Some(prev_path) = active_names.insert(card.canonical_name.clone(), diag_path.clone())
+            {
+                push_diag(
+                    &mut diagnostics,
+                    "duplicate_active_canonical_name",
+                    &diag_path,
+                    format!(
+                        "duplicate active canonical_name `{}` (already active in {prev_path})",
+                        card.canonical_name
+                    ),
+                );
+            }
+        }
+
+        if let Some(target) = &card.superseded_by {
+            if target == &card.thm_hash {
+                push_diag(
+                    &mut diagnostics,
+                    "self_supersede",
+                    &diag_path,
+                    format!("superseded_by must not equal card thm_hash `{target}`"),
+                );
+            } else {
+                let target_exists = is_valid_digest_hex(target)
+                    && from_hex(target).is_some_and(|h| mech_by_hash.contains_key(&h));
+                if !target_exists {
+                    push_diag(
+                        &mut diagnostics,
+                        "dangling_superseded_by",
+                        &diag_path,
+                        format!(
+                            "superseded_by `{target}` is not an admitted thm_hash in mechanical.jsonl"
+                        ),
+                    );
+                }
+            }
+        }
+
+        let canonical = format_curated_card_json(&card);
+        if raw != canonical {
+            push_diag(
+                &mut diagnostics,
+                "non_canonical_json",
+                &diag_path,
+                format!(
+                    "curated card JSON is not in canonical pretty-printed format ({})",
+                    describe_byte_drift(canonical.as_bytes(), raw.as_bytes())
+                ),
+            );
+        }
+    }
+
+    Ok(CatalogValidationReport {
+        schema_version: CATALOG_SCHEMA_VERSION,
+        ok: diagnostics.is_empty(),
+        mechanical_rows: mech_rows.len(),
+        curated_cards,
+        active_curated_cards,
+        cas_checked: core.is_some(),
+        diagnostics,
+    })
 }
