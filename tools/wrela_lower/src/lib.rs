@@ -726,7 +726,7 @@ mod tests {
             scan_perf.fuel_used as f64 / ivm_perf.fuel_used as f64
         );
 
-        // 4. Lean differential conformance on BOTH Store wasm.mem modules (including unit + random + perf)!
+        // 4. Versioned DetWasm fixture conformance on BOTH Store wasm.mem modules (including unit + random + perf)!
         let unit_encoded = encode_store_trace(&unit_events);
         lean_cases.push((scan_plan.wasm.clone(), unit_encoded.clone(), 1_000_000));
         lean_cases.push((ivm_plan.wasm.clone(), unit_encoded, 1_000_000));
@@ -916,7 +916,7 @@ mod tests {
             observed_pos_err
         );
 
-        // 6. Lean differential conformance on ALL THREE Universe wasm.mem modules (including bench trace)!
+        // 6. Versioned DetWasm fixture conformance on ALL THREE Universe wasm.mem modules (including bench trace)!
         let bench_enc = encode_universe_trace(&bench);
         lean_cases.push((aos_plan.wasm.clone(), bench_enc.clone(), 10_000_000));
         lean_cases.push((soa_plan.wasm.clone(), bench_enc.clone(), 10_000_000));
