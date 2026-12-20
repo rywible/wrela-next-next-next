@@ -8,45 +8,54 @@ pub struct OpcodeSpec {
     pub arity: u8,
 }
 
-#[inline(always)]
-fn u1<A, R>(f: impl FnOnce(A) -> R, a: A) -> R { f(a) }
-
-#[inline(always)]
-fn u2<A, R>(f: impl FnOnce(A, A) -> R, a: A, b: A) -> R { f(a, b) }
+// Count the low zero bits as the bit width of (low_bit - 1), including
+// the all-zero case. The parallel sums below count bits in 2, 4, then 8-bit
+// lanes before summing the lanes in the high byte of the product.
+#[inline]
+fn popcount(mut x: u64) -> u32 {
+    x = x.wrapping_sub(x.wrapping_shr(1) & 0x5555_5555_5555_5555);
+    x = (x & 0x3333_3333_3333_3333).wrapping_add(x.wrapping_shr(2) & 0x3333_3333_3333_3333);
+    x = x.wrapping_add(x.wrapping_shr(4)) & 0x0f0f_0f0f_0f0f_0f0f;
+    x.wrapping_mul(0x0101_0101_0101_0101).wrapping_shr(56) as u32
+}
 
 #[inline]
 fn div_s32(a: u32, b: u32) -> Result<u32, Trap> {
-    match (a as i32, b as i32) {
-        (_, 0) => Err(Trap::DivByZero),
-        (i32::MIN, -1) => Err(Trap::IntOverflow),
-        (x, y) => Ok(x.wrapping_div(y) as u32),
+    if b == 0 { return Err(Trap::DivByZero); }
+    if a == i32::MIN as u32 && b == u32::MAX { return Err(Trap::IntOverflow); }
+    match (a as i32).checked_div(b as i32) {
+        Some(q) => Ok(q as u32),
+        None => Err(Trap::IntOverflow),
     }
 }
 
 #[inline]
 fn rem_s32(a: u32, b: u32) -> Result<u32, Trap> {
-    match (a as i32, b as i32) {
-        (_, 0) => Err(Trap::DivByZero),
-        (i32::MIN, -1) => Ok(0),
-        (x, y) => Ok(x.wrapping_rem(y) as u32),
+    if b == 0 { return Err(Trap::DivByZero); }
+    if a == i32::MIN as u32 && b == u32::MAX { return Ok(0); }
+    match (a as i32).checked_rem(b as i32) {
+        Some(r) => Ok(r as u32),
+        None => Ok(0), // MIN % -1
     }
 }
 
 #[inline]
 fn div_s64(a: u64, b: u64) -> Result<u64, Trap> {
-    match (a as i64, b as i64) {
-        (_, 0) => Err(Trap::DivByZero),
-        (i64::MIN, -1) => Err(Trap::IntOverflow),
-        (x, y) => Ok(x.wrapping_div(y) as u64),
+    if b == 0 { return Err(Trap::DivByZero); }
+    if a == i64::MIN as u64 && b == u64::MAX { return Err(Trap::IntOverflow); }
+    match (a as i64).checked_div(b as i64) {
+        Some(q) => Ok(q as u64),
+        None => Err(Trap::IntOverflow),
     }
 }
 
 #[inline]
 fn rem_s64(a: u64, b: u64) -> Result<u64, Trap> {
-    match (a as i64, b as i64) {
-        (_, 0) => Err(Trap::DivByZero),
-        (i64::MIN, -1) => Ok(0),
-        (x, y) => Ok(x.wrapping_rem(y) as u64),
+    if b == 0 { return Err(Trap::DivByZero); }
+    if a == i64::MIN as u64 && b == u64::MAX { return Ok(0); }
+    match (a as i64).checked_rem(b as i64) {
+        Some(r) => Ok(r as u64),
+        None => Ok(0), // MIN % -1
     }
 }
 
@@ -61,17 +70,23 @@ macro_rules! define_det_wasm_isa {
     (@arity u64_2_try) => { 2 };
     (@arity u32_to_u64) => { 1 };
 
-    (@eval u32_1, $s:ident, $fl:ident, $f:expr) => {{ let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I32(a) => { $s[n - 1] = Val::I32(u1::<u32, u32>($f, a)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
-    (@eval u32_2, $s:ident, $fl:ident, $f:expr) => {{ let b = pop_i32($s, $fl)?; let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I32(a) => { $s[n - 1] = Val::I32(u2::<u32, u32>($f, a, b)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
-    (@eval u32_2_try, $s:ident, $fl:ident, $f:expr) => {{ let b = pop_i32($s, $fl)?; let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I32(a) => { $s[n - 1] = Val::I32(u2::<u32, Result<u32, Trap>>($f, a, b)?); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
-    (@eval u64_to_u32, $s:ident, $fl:ident, $f:expr) => {{ let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I64(a) => { $s[n - 1] = Val::I32(u1::<u64, u32>($f, a)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
-    (@eval u64_2_to_u32, $s:ident, $fl:ident, $f:expr) => {{ let b = pop_i64($s, $fl)?; let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I64(a) => { $s[n - 1] = Val::I32(u2::<u64, u32>($f, a, b)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
-    (@eval u64_1, $s:ident, $fl:ident, $f:expr) => {{ let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I64(a) => { $s[n - 1] = Val::I64(u1::<u64, u64>($f, a)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
-    (@eval u64_2, $s:ident, $fl:ident, $f:expr) => {{ let b = pop_i64($s, $fl)?; let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I64(a) => { $s[n - 1] = Val::I64(u2::<u64, u64>($f, a, b)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
-    (@eval u64_2_try, $s:ident, $fl:ident, $f:expr) => {{ let b = pop_i64($s, $fl)?; let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I64(a) => { $s[n - 1] = Val::I64(u2::<u64, Result<u64, Trap>>($f, a, b)?); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
-    (@eval u32_to_u64, $s:ident, $fl:ident, $f:expr) => {{ let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I32(a) => { $s[n - 1] = Val::I64(u1::<u32, u64>($f, a)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
+    (@wide u32_1) => { false };
+    (@wide u32_2) => { false };
+    (@wide u32_2_try) => { false };
+    (@wide u32_to_u64) => { false };
+    (@wide $other:ident) => { true };
 
-    ($( $byte:literal => $name:ident ($sym:literal) : $sig:ident => $body:expr ),* $(,)?) => {
+    (@eval u32_1, $x:ident, $y:ident, $a:ident, $e:expr) => {{ let $a = $x as u32; Val::I32($e) }};
+    (@eval u32_2, $x:ident, $y:ident, $a:ident, $b:ident, $e:expr) => {{ let ($a, $b) = ($x as u32, $y as u32); Val::I32($e) }};
+    (@eval u32_2_try, $x:ident, $y:ident, $a:ident, $b:ident, $e:expr) => {{ let ($a, $b) = ($x as u32, $y as u32); Val::I32($e?) }};
+    (@eval u64_to_u32, $x:ident, $y:ident, $a:ident, $e:expr) => {{ let $a = $x; Val::I32($e) }};
+    (@eval u64_2_to_u32, $x:ident, $y:ident, $a:ident, $b:ident, $e:expr) => {{ let ($a, $b) = ($x, $y); Val::I32($e) }};
+    (@eval u64_1, $x:ident, $y:ident, $a:ident, $e:expr) => {{ let $a = $x; Val::I64($e) }};
+    (@eval u64_2, $x:ident, $y:ident, $a:ident, $b:ident, $e:expr) => {{ let ($a, $b) = ($x, $y); Val::I64($e) }};
+    (@eval u64_2_try, $x:ident, $y:ident, $a:ident, $b:ident, $e:expr) => {{ let ($a, $b) = ($x, $y); Val::I64($e?) }};
+    (@eval u32_to_u64, $x:ident, $y:ident, $a:ident, $e:expr) => {{ let $a = $x as u32; Val::I64($e) }};
+
+    ($( $byte:literal => $name:ident ($sym:literal) : $sig:ident => |$a:ident $(, $b:ident)?| $body:expr ),* $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum AluOp { $( $name, )* }
 
@@ -85,8 +100,28 @@ macro_rules! define_det_wasm_isa {
         }
 
         #[inline(always)]
+        fn operands(op: AluOp) -> (bool, bool) {
+            match op { $( AluOp::$name => (define_det_wasm_isa!(@wide $sig), define_det_wasm_isa!(@arity $sig) == 2), )* }
+        }
+
+        #[inline(always)]
+        fn eval_bits(op: AluOp, x: u64, y: u64) -> Result<Val, Trap> {
+            Ok(match op { $( AluOp::$name => define_det_wasm_isa!(@eval $sig, x, y, $a, $($b,)? $body), )* })
+        }
+
+        #[inline(always)]
         pub(crate) fn eval_alu_floor(op: AluOp, stack: &mut Vec<Val>, floor: usize) -> Result<(), Trap> {
-            match op { $( AluOp::$name => define_det_wasm_isa!(@eval $sig, stack, floor, $body), )* }
+            let (wide, binary) = operands(op);
+            let y = if !binary { 0 } else if wide { pop_i64(stack, floor)? } else { pop_i32(stack, floor)? as u64 };
+            let n = stack.len();
+            if n <= floor { return Err(Trap::StackUnderflow); }
+            let x = match (wide, stack[n - 1]) {
+                (false, Val::I32(v)) => v as u64,
+                (true, Val::I64(v)) => v,
+                _ => return Err(Trap::TypeMismatch),
+            };
+            stack[n - 1] = eval_bits(op, x, y)?;
+            Ok(())
         }
 
         #[inline(always)]
@@ -122,14 +157,14 @@ define_det_wasm_isa! {
     0x5a => I64GeU("i64.ge_u") : u64_2_to_u32 => |a, b| u32::from(a >= b),
 
     0x67 => I32Clz("i32.clz") : u32_1 => |a| a.leading_zeros(),
-    0x68 => I32Ctz("i32.ctz") : u32_1 => |a| a.trailing_zeros(),
-    0x69 => I32Popcnt("i32.popcnt") : u32_1 => |a| a.count_ones(),
+    0x68 => I32Ctz("i32.ctz") : u32_1 => |a| 32u32.wrapping_sub((a & 0u32.wrapping_sub(a)).wrapping_sub(1).leading_zeros()),
+    0x69 => I32Popcnt("i32.popcnt") : u32_1 => |a| popcount(a as u64),
     0x6a => I32Add("i32.add") : u32_2 => |a, b| a.wrapping_add(b),
     0x6b => I32Sub("i32.sub") : u32_2 => |a, b| a.wrapping_sub(b),
     0x6c => I32Mul("i32.mul") : u32_2 => |a, b| a.wrapping_mul(b),
-    0x6d => I32DivS("i32.div_s") : u32_2_try => div_s32,
+    0x6d => I32DivS("i32.div_s") : u32_2_try => |a, b| div_s32(a, b),
     0x6e => I32DivU("i32.div_u") : u32_2_try => |a, b| a.checked_div(b).ok_or(Trap::DivByZero),
-    0x6f => I32RemS("i32.rem_s") : u32_2_try => rem_s32,
+    0x6f => I32RemS("i32.rem_s") : u32_2_try => |a, b| rem_s32(a, b),
     0x70 => I32RemU("i32.rem_u") : u32_2_try => |a, b| a.checked_rem(b).ok_or(Trap::DivByZero),
     0x71 => I32And("i32.and") : u32_2 => |a, b| a & b,
     0x72 => I32Or("i32.or") : u32_2 => |a, b| a | b,
@@ -141,14 +176,14 @@ define_det_wasm_isa! {
     0x78 => I32Rotr("i32.rotr") : u32_2 => |a, b| a.rotate_right(b),
 
     0x79 => I64Clz("i64.clz") : u64_1 => |a| a.leading_zeros() as u64,
-    0x7a => I64Ctz("i64.ctz") : u64_1 => |a| a.trailing_zeros() as u64,
-    0x7b => I64Popcnt("i64.popcnt") : u64_1 => |a| a.count_ones() as u64,
+    0x7a => I64Ctz("i64.ctz") : u64_1 => |a| 64u32.wrapping_sub((a & 0u64.wrapping_sub(a)).wrapping_sub(1).leading_zeros()) as u64,
+    0x7b => I64Popcnt("i64.popcnt") : u64_1 => |a| popcount(a) as u64,
     0x7c => I64Add("i64.add") : u64_2 => |a, b| a.wrapping_add(b),
     0x7d => I64Sub("i64.sub") : u64_2 => |a, b| a.wrapping_sub(b),
     0x7e => I64Mul("i64.mul") : u64_2 => |a, b| a.wrapping_mul(b),
-    0x7f => I64DivS("i64.div_s") : u64_2_try => div_s64,
+    0x7f => I64DivS("i64.div_s") : u64_2_try => |a, b| div_s64(a, b),
     0x80 => I64DivU("i64.div_u") : u64_2_try => |a, b| a.checked_div(b).ok_or(Trap::DivByZero),
-    0x81 => I64RemS("i64.rem_s") : u64_2_try => rem_s64,
+    0x81 => I64RemS("i64.rem_s") : u64_2_try => |a, b| rem_s64(a, b),
     0x82 => I64RemU("i64.rem_u") : u64_2_try => |a, b| a.checked_rem(b).ok_or(Trap::DivByZero),
     0x83 => I64And("i64.and") : u64_2 => |a, b| a & b,
     0x84 => I64Or("i64.or") : u64_2 => |a, b| a | b,

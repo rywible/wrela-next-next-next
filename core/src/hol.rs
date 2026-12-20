@@ -217,7 +217,23 @@ pub enum HolError {
 }
 
 #[derive(Debug, Clone)]
-struct TypeEntry { kind: TypeKind, max_tyvar: i32, depth: u16 }
+pub(crate) struct TypeEntry { kind: TypeKind, max_tyvar: i32, depth: u16 }
+
+#[inline]
+pub(crate) fn type_kind(nodes: &[TypeEntry], id: TypeId) -> Result<&TypeKind, HolError> {
+    match nodes.get(id.0 as usize) {
+        Some(e) => Ok(&e.kind),
+        None => Err(HolError::InvalidTypeId(id)),
+    }
+}
+
+#[inline]
+fn dest_fun(nodes: &[TypeEntry], ty: TypeId) -> Result<(TypeId, TypeId), HolError> {
+    match type_kind(nodes, ty)? {
+        TypeKind::App(TY_FUN, args) if args.len() == 2 => Ok((args[0], args[1])),
+        _ => Err(HolError::NotFunctionType),
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct TypeArena { nodes: Vec<TypeEntry>, map: FxMap<TypeKind, TypeId>, fun_cache: FxMap<(TypeId, TypeId), TypeId> }
@@ -229,7 +245,10 @@ impl TypeArena {
             TypeKind::Var(v) => (i32::from(*v), 1u16),
             TypeKind::App(_, args) => (
                 args.iter().map(|a| self.max_tyvar(*a)).max().unwrap_or(-1),
-                args.iter().map(|a| self.depth(*a)).max().unwrap_or(0).saturating_add(1),
+                // A scratch caller can supply the next ID itself. Never let a
+                // forward edge acquire a small depth and enter recursion.
+                args.iter().map(|a| self.nodes.get(a.0 as usize).map_or(u16::MAX, |e| e.depth))
+                    .max().unwrap_or(0).saturating_add(1),
             ),
         };
         let id = TypeId(self.nodes.len() as u32);
@@ -241,7 +260,8 @@ impl TypeArena {
     #[inline] pub fn intern_fun(&mut self, dom: TypeId, cod: TypeId) -> TypeId {
         self.fun_cache.get(&(dom, cod)).copied().unwrap_or_else(|| self.intern(TypeKind::App(TY_FUN, vec![dom, cod])))
     }
-    #[inline] pub fn get(&self, id: TypeId) -> Result<&TypeKind, HolError> { self.nodes.get(id.0 as usize).map(|e| &e.kind).ok_or(HolError::InvalidTypeId(id)) }
+    #[inline] pub fn get(&self, id: TypeId) -> Result<&TypeKind, HolError> { type_kind(&self.nodes, id) }
+    #[inline] pub(crate) fn entries(&self) -> &[TypeEntry] { &self.nodes }
     #[inline] pub fn lookup(&self, kind: &TypeKind) -> Option<TypeId> { self.map.get(kind).copied() }
     #[inline] pub fn max_tyvar(&self, id: TypeId) -> i32 { self.nodes.get(id.0 as usize).map_or(-1, |e| e.max_tyvar) }
     #[inline] pub(crate) fn depth(&self, id: TypeId) -> u16 { self.nodes.get(id.0 as usize).map_or(0, |e| e.depth) }
@@ -258,7 +278,31 @@ impl TypeArena {
 }
 
 #[derive(Debug, Clone)]
-struct TermEntry { kind: TermKind, cached_ty: Option<TypeId>, has_fvar: bool, max_tyvar: i32, bvar_depth: u32, depth: u16 }
+pub(crate) struct TermEntry { kind: TermKind, cached_ty: Option<TypeId>, has_fvar: bool, max_tyvar: i32, bvar_depth: u32, depth: u16 }
+
+#[inline]
+pub(crate) fn term_kind(nodes: &[TermEntry], id: TermId) -> Result<&TermKind, HolError> {
+    match nodes.get(id.0 as usize) {
+        Some(e) => Ok(&e.kind),
+        None => Err(HolError::InvalidTermId(id)),
+    }
+}
+
+#[inline]
+fn dest_eq(nodes: &[TermEntry], t: TermId) -> Result<(TypeId, TermId, TermId), HolError> {
+    let TermKind::App(eq_l, rhs) = *term_kind(nodes, t)? else { return Err(HolError::NotEquality); };
+    let TermKind::App(eq_c, lhs) = *term_kind(nodes, eq_l)? else { return Err(HolError::NotEquality); };
+    let TermKind::Const(CONST_EQ, args) = term_kind(nodes, eq_c)? else { return Err(HolError::NotEquality); };
+    if args.len() != 1 { return Err(HolError::NotEquality); }
+    Ok((args[0], lhs, rhs))
+}
+
+#[inline]
+fn check_definition(has_fvar: bool, term_max: i32, type_max: i32, arity: u16) -> Result<(), HolError> {
+    if has_fvar { return Err(HolError::NonClosedDef); }
+    if term_max >= arity as i32 || type_max >= arity as i32 { return Err(HolError::FreeTypeVarInDef); }
+    Ok(())
+}
 
 #[derive(Debug, Default)]
 pub struct TermArena {
@@ -285,7 +329,11 @@ impl TermArena {
         self.map.insert(kind, id);
         (id, true)
     }
-    #[inline] pub fn get(&self, id: TermId) -> Result<&TermKind, HolError> { self.nodes.get(id.0 as usize).map(|e| &e.kind).ok_or(HolError::InvalidTermId(id)) }
+    #[inline] pub fn get(&self, id: TermId) -> Result<&TermKind, HolError> { term_kind(&self.nodes, id) }
+    #[inline] pub(crate) fn entries(&self) -> &[TermEntry] { &self.nodes }
+    #[inline] fn child_depth(&self, id: TermId) -> u16 {
+        self.nodes.get(id.0 as usize).map_or(u16::MAX, |e| e.depth)
+    }
     #[inline] pub fn cached_ty(&self, id: TermId) -> Option<TypeId> { self.nodes.get(id.0 as usize).and_then(|e| e.cached_ty) }
     #[inline] pub fn has_fvar(&self, id: TermId) -> bool { self.nodes.get(id.0 as usize).is_some_and(|e| e.has_fvar) }
     #[inline] pub fn max_tyvar(&self, id: TermId) -> i32 { self.nodes.get(id.0 as usize).map_or(-1, |e| e.max_tyvar) }
@@ -484,10 +532,7 @@ impl HolArena {
     }
 
     pub fn dest_fun(&self, ty: TypeId) -> Result<(TypeId, TypeId), HolError> {
-        match self.types.get(ty)? {
-            TypeKind::App(TY_FUN, args) if args.len() == 2 => Ok((args[0], args[1])),
-            _ => Err(HolError::NotFunctionType),
-        }
+        dest_fun(&self.types.nodes, ty)
     }
 
     fn subst_type_lookup(&self, ty: TypeId, args: &[TypeId]) -> Result<TypeId, HolError> {
@@ -562,13 +607,13 @@ impl HolArena {
                 self.terms.has_fvar(*f) || self.terms.has_fvar(*a),
                 self.terms.max_tyvar(*f).max(self.terms.max_tyvar(*a)),
                 self.terms.bvar_depth(*f).max(self.terms.bvar_depth(*a)),
-                self.terms.depth(*f).max(self.terms.depth(*a)).saturating_add(1),
+                self.terms.child_depth(*f).max(self.terms.child_depth(*a)).saturating_add(1),
             ),
             TermKind::Abs(ty, b) => (
                 self.terms.has_fvar(*b),
                 self.types.max_tyvar(*ty).max(self.terms.max_tyvar(*b)),
                 self.terms.bvar_depth(*b).saturating_sub(1),
-                self.terms.depth(*b).saturating_add(1),
+                self.terms.child_depth(*b).saturating_add(1),
             ),
             TermKind::HashLit(_) | TermKind::BytesLit(_) | TermKind::U32Lit(_)
             | TermKind::U64Lit(_) | TermKind::OutcomeLit(_) => (false, -1, 0, 1),
@@ -680,11 +725,7 @@ impl HolArena {
     }
 
     pub fn dest_eq(&self, t: TermId) -> Result<(TypeId, TermId, TermId), HolError> {
-        let TermKind::App(eq_l, rhs) = *self.terms.get(t)? else { return Err(HolError::NotEquality); };
-        let TermKind::App(eq_c, lhs) = *self.terms.get(eq_l)? else { return Err(HolError::NotEquality); };
-        let TermKind::Const(CONST_EQ, args) = self.terms.get(eq_c)? else { return Err(HolError::NotEquality); };
-        if args.len() != 1 { return Err(HolError::NotEquality); }
-        Ok((args[0], lhs, rhs))
+        dest_eq(&self.terms.nodes, t)
     }
 
     pub fn contains_fvar(&self, t: TermId, fvar_id: u32, ty: TypeId) -> bool {
@@ -960,15 +1001,14 @@ pub(crate) fn pack_wchk_input_into(
     cert_bytes: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<Hash, HolError> {
-    let total_len = 40usize
-        .checked_add(claim_bytes.len())
-        .and_then(|n| n.checked_add(cert_bytes.len()))
-        .filter(|&n| n <= MAX_HOLB_BYTES && u32::try_from(n).is_ok())
-        .ok_or(HolError::InvalidHolb("wchk vm input too large"))?;
-    // Both component lengths fit u32 since their sum plus 40 does.
+    // Both lengths fit u32 under the 16 MiB envelope cap. Subtract only
+    // after checking the first length, so no host-size sum can overflow.
+    if claim_bytes.len() > MAX_HOLB_BYTES - 40 || cert_bytes.len() > MAX_HOLB_BYTES - 40 - claim_bytes.len() {
+        return Err(HolError::InvalidHolb("wchk vm input too large"));
+    }
     let claim_hash = hash_canonical_term_bytes(claim_bytes);
-    out.clear();
-    out.reserve(total_len);
+    #[expect(clippy::vec_resize_to_zero, reason = "use the same modeled resize operation as stack pops")]
+    out.resize(0, 0);
     crate::decisions::append_envelope(out, &claim_hash, claim_bytes, cert_bytes);
     Ok(claim_hash)
 }
@@ -996,6 +1036,16 @@ pub(crate) enum WchkVerifyErr {
     CheckerFallback { checker_id: u32 },
     CheckerTrap { checker_id: u32, trap: Trap },
     CheckerInvalidOutcome { checker_id: u32 },
+}
+
+fn check_wchk_outcome(checker_id: u32, outcome: VmOutcome) -> Result<(), WchkVerifyErr> {
+    match outcome {
+        VmOutcome::Ok(Some(Val::I32(1))) => Ok(()),
+        VmOutcome::Ok(Some(Val::I32(2))) => Err(WchkVerifyErr::CheckerFallback { checker_id }),
+        VmOutcome::Ok(Some(Val::I32(code))) => Err(WchkVerifyErr::CheckerRejected { checker_id, code: code as i32 }),
+        VmOutcome::Trap(trap) => Err(WchkVerifyErr::CheckerTrap { checker_id, trap }),
+        _ => Err(WchkVerifyErr::CheckerInvalidOutcome { checker_id }),
+    }
 }
 
 pub struct Kernel {
@@ -1233,20 +1283,8 @@ impl Kernel {
             decoded.fuel,
             self.vm_mem_cfg,
         );
-        match run.outcome {
-            VmOutcome::Ok(Some(Val::I32(1))) => {}
-            VmOutcome::Ok(Some(Val::I32(2))) => {
-                return Err(rb(self, WchkVerifyErr::CheckerFallback { checker_id }));
-            }
-            VmOutcome::Ok(Some(Val::I32(code))) => {
-                return Err(rb(self, WchkVerifyErr::CheckerRejected { checker_id, code: code as i32 }));
-            }
-            VmOutcome::Trap(trap) => {
-                return Err(rb(self, WchkVerifyErr::CheckerTrap { checker_id, trap }));
-            }
-            _ => {
-                return Err(rb(self, WchkVerifyErr::CheckerInvalidOutcome { checker_id }));
-            }
+        if let Err(e) = check_wchk_outcome(checker_id, run.outcome) {
+            return Err(rb(self, e));
         }
 
         let thm = Thm {
@@ -1386,10 +1424,8 @@ impl Kernel {
             ProofOp::DefConst { id, ty_arity, rhs } => {
                 if self.arena.consts.contains_key(id) { return Err(HolError::DuplicateConst(*id)); }
                 let rhs_ty = self.arena.type_of_mut(*rhs)?;
-                if self.arena.terms.has_fvar(*rhs) { return Err(HolError::NonClosedDef); }
-                if self.arena.terms.max_tyvar(*rhs) >= i32::from(*ty_arity) || self.arena.types.max_tyvar(rhs_ty) >= i32::from(*ty_arity) {
-                    return Err(HolError::FreeTypeVarInDef);
-                }
+                check_definition(self.arena.terms.has_fvar(*rhs), self.arena.terms.max_tyvar(*rhs),
+                    self.arena.types.max_tyvar(rhs_ty), *ty_arity)?;
                 self.arena.consts.insert(*id, ConstSig { ty_arity: *ty_arity, ty: rhs_ty });
                 self.const_defs.insert(*id, *rhs);
                 sc.consts.push(*id);
@@ -1405,13 +1441,11 @@ impl Kernel {
                 let wthm = get(sc, *witness_thm)?;
                 if !wthm.hyps.is_empty() { return Err(HolError::UnclosedHypotheses); }
                 let TermKind::App(pred, _) = *self.arena.terms.get(wthm.concl)? else { return Err(HolError::NotApplication); };
-                if self.arena.terms.has_fvar(pred) { return Err(HolError::NonClosedDef); }
                 let pred_ty = self.arena.type_of_mut(pred)?;
                 let (rep_ty, cod) = self.arena.dest_fun(pred_ty)?;
                 if cod != self.arena.ty_bool() { return Err(HolError::NotBool); }
-                if self.arena.terms.max_tyvar(pred) >= i32::from(*ty_arity) || self.arena.types.max_tyvar(rep_ty) >= i32::from(*ty_arity) {
-                    return Err(HolError::FreeTypeVarInDef);
-                }
+                check_definition(self.arena.terms.has_fvar(pred), self.arena.terms.max_tyvar(pred),
+                    self.arena.types.max_tyvar(rep_ty), *ty_arity)?;
                 self.arena.type_arities.insert(*ty_id, *ty_arity);
                 sc.types.push(*ty_id);
                 let ty_args: Vec<_> = (0..*ty_arity).map(|v| self.arena.ty_var(v)).collect();

@@ -1,6 +1,6 @@
 use crate::hol::{
     trap_from_u8, trap_to_u8, FoundationalAxiomKind, FxMap, HolArena, HolError, ProofOp, TermId,
-    TermKind, TypeId, TypeKind, MAX_AST_DEPTH,
+    term_kind, type_kind, TermEntry, TermKind, TypeEntry, TypeId, TypeKind, MAX_AST_DEPTH,
 };
 use crate::sha256::{Hash, Sha256};
 use crate::wasm::{Val, VmOutcome};
@@ -61,18 +61,27 @@ impl<'a> Reader<'a> {
         let b0 = self.read_u8()?;
         if b0 & 0x80 == 0 { return Ok(u64::from(b0)); }
         let (mut res, mut shift) = (u64::from(b0 & 0x7f), 7u32);
-        for _ in 1..10 {
-            let b = self.read_u8()?;
-            if shift == 63 && b > 0x01 { return Err(HolError::InvalidHolb("u64 varint overflow")); }
+        let mut result = Err(HolError::UnexpectedEof);
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if shift == 63 && b > 1 {
+                result = Err(HolError::InvalidHolb("u64 varint overflow"));
+                break;
+            }
             res |= u64::from(b & 0x7f) << shift;
-            if b & 0x80 == 0 { return Ok(res); }
+            if b & 0x80 == 0 {
+                result = Ok(res);
+                break;
+            }
             shift += 7;
         }
-        Err(HolError::InvalidHolb("u64 varint too long"))
+        result
     }
     #[inline]
     fn read_u32(&mut self) -> Result<u32, HolError> {
-        u32::try_from(self.read_u64()?).map_err(|_| HolError::InvalidHolb("u32 varint overflow"))
+        let n = self.read_u64()?;
+        if n > u32::MAX as u64 { Err(HolError::InvalidHolb("u32 varint overflow")) } else { Ok(n as u32) }
     }
     #[inline]
     fn read_u16(&mut self) -> Result<u16, HolError> {
@@ -150,36 +159,48 @@ impl CanonSink for HashSink {
 }
 
 fn len_u32(len: usize) -> Result<u32, HolError> {
-    u32::try_from(len).map_err(|_| HolError::InvalidHolb("length overflow"))
+    if len > u32::MAX as usize { Err(HolError::InvalidHolb("length overflow")) } else { Ok(len as u32) }
 }
 
-fn encode_type_canon<S: CanonSink>(arena: &HolArena, ty: TypeId, depth: u16, out: &mut S) -> Result<(), HolError> {
+fn encode_args<S: CanonSink>(types: &[TypeEntry], args: &[TypeId], depth: u16, out: &mut S) -> Result<(), HolError> {
+    out.write(&len_u32(args.len())?.to_le_bytes())?;
+    let mut i = 0;
+    let mut result = Ok(());
+    while i < args.len() {
+        if let Err(e) = encode_type_canon(types, args[i], depth, out) {
+            result = Err(e);
+            break;
+        }
+        i += 1;
+    }
+    result
+}
+
+fn encode_type_canon<S: CanonSink>(types: &[TypeEntry], ty: TypeId, depth: u16, out: &mut S) -> Result<(), HolError> {
     if depth > MAX_AST_DEPTH { return Err(HolError::InvalidHolb("canonical depth limit exceeded")); }
-    match arena.types.get(ty)? {
+    match type_kind(types, ty)? {
         TypeKind::Var(v) => { out.push(0)?; out.write(&v.to_le_bytes())?; }
         TypeKind::App(ctor, args) => {
             out.push(1)?;
             out.write(&ctor.to_le_bytes())?;
-            out.write(&len_u32(args.len())?.to_le_bytes())?;
-            for &a in args { encode_type_canon(arena, a, depth + 1, out)?; }
+            encode_args(types, args, depth + 1, out)?;
         }
     }
     Ok(())
 }
 
-fn encode_term_canon<S: CanonSink>(arena: &HolArena, t: TermId, depth: u16, out: &mut S) -> Result<(), HolError> {
+fn encode_term_canon<S: CanonSink>(types: &[TypeEntry], terms: &[TermEntry], t: TermId, depth: u16, out: &mut S) -> Result<(), HolError> {
     if depth > MAX_AST_DEPTH { return Err(HolError::InvalidHolb("canonical depth limit exceeded")); }
-    match arena.terms.get(t)? {
-        TermKind::BVar(i, ty) => { out.push(0)?; out.write(&i.to_le_bytes())?; encode_type_canon(arena, *ty, depth + 1, out)?; }
-        TermKind::FVar(id, ty) => { out.push(1)?; out.write(&id.to_le_bytes())?; encode_type_canon(arena, *ty, depth + 1, out)?; }
+    match term_kind(terms, t)? {
+        TermKind::BVar(i, ty) => { out.push(0)?; out.write(&i.to_le_bytes())?; encode_type_canon(types, *ty, depth + 1, out)?; }
+        TermKind::FVar(id, ty) => { out.push(1)?; out.write(&id.to_le_bytes())?; encode_type_canon(types, *ty, depth + 1, out)?; }
         TermKind::Const(id, args) => {
             out.push(2)?;
             out.write(&id.to_le_bytes())?;
-            out.write(&len_u32(args.len())?.to_le_bytes())?;
-            for &a in args { encode_type_canon(arena, a, depth + 1, out)?; }
+            encode_args(types, args, depth + 1, out)?;
         }
-        TermKind::App(f, a) => { out.push(3)?; encode_term_canon(arena, *f, depth + 1, out)?; encode_term_canon(arena, *a, depth + 1, out)?; }
-        TermKind::Abs(ty, b) => { out.push(4)?; encode_type_canon(arena, *ty, depth + 1, out)?; encode_term_canon(arena, *b, depth + 1, out)?; }
+        TermKind::App(f, a) => { out.push(3)?; encode_term_canon(types, terms, *f, depth + 1, out)?; encode_term_canon(types, terms, *a, depth + 1, out)?; }
+        TermKind::Abs(ty, b) => { out.push(4)?; encode_type_canon(types, *ty, depth + 1, out)?; encode_term_canon(types, terms, *b, depth + 1, out)?; }
         TermKind::HashLit(h) => { out.push(5)?; out.write(h)?; }
         TermKind::BytesLit(b) => { out.push(6)?; out.write(&len_u32(b.len())?.to_le_bytes())?; out.write(b)?; }
         TermKind::U32Lit(v) => { out.push(7)?; out.write(&v.to_le_bytes())?; }
@@ -199,14 +220,18 @@ fn encode_term_canon<S: CanonSink>(arena: &HolArena, t: TermId, depth: u16, out:
 }
 
 pub fn encode_term_canonical(arena: &HolArena, term: TermId) -> Result<Vec<u8>, HolError> {
+    encode_from_nodes(arena.types.entries(), arena.terms.entries(), term)
+}
+
+fn encode_from_nodes(types: &[TypeEntry], terms: &[TermEntry], term: TermId) -> Result<Vec<u8>, HolError> {
     let mut sink = VecSink { buf: Vec::with_capacity(64), rem: MAX_CANON_BYTES };
-    encode_term_canon(arena, term, 0, &mut sink)?;
+    encode_term_canon(types, terms, term, 0, &mut sink)?;
     Ok(sink.buf)
 }
 
 pub fn hash_thm_concl(arena: &HolArena, concl: TermId) -> Result<Hash, HolError> {
     let mut sink = HashSink::new();
-    encode_term_canon(arena, concl, 0, &mut sink)?;
+    encode_term_canon(arena.types.entries(), arena.terms.entries(), concl, 0, &mut sink)?;
     Ok(sink.finish())
 }
 

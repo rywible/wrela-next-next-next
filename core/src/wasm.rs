@@ -241,22 +241,21 @@ fn mark_range_dirty(dirty: &mut [u64; DIRTY_WORDS], start: usize, len: usize) {
 }
 
 fn reset_dirty_pages_raw(mem: &mut [u8], dirty: &mut [u64; DIRTY_WORDS]) {
-    for (word_idx, slot) in dirty.iter_mut().enumerate() {
-        let mut bits = *slot;
-        if bits == 0 {
-            continue;
-        }
-        *slot = 0;
+    let mut word_idx = 0;
+    while word_idx < DIRTY_WORDS {
+        let mut bits = dirty[word_idx];
+        dirty[word_idx] = 0;
         while bits != 0 {
-            let tz = bits.trailing_zeros() as usize;
-            let page = (word_idx << 6) + tz;
+            let bit = 63 - bits.leading_zeros();
+            let page = (word_idx << 6) + bit as usize;
             let start = page * PAGE_SIZE;
             let end = start + PAGE_SIZE;
             if let Some(slice) = mem.get_mut(start..end) {
                 crate::decisions::clear_page(slice);
             }
-            bits &= bits - 1;
+            bits ^= 1u64 << bit;
         }
+        word_idx += 1;
     }
 }
 
@@ -1043,26 +1042,26 @@ fn push_val(stack: &mut Vec<Val>, v: Val) -> Result<(), Trap> {
 
 #[inline(always)]
 fn pop_val(stack: &mut Vec<Val>, floor: usize) -> Result<Val, Trap> {
-    if stack.len() <= floor { return Err(Trap::StackUnderflow); }
-    stack.pop().ok_or(Trap::StackUnderflow)
+    let n = stack.len();
+    if n <= floor { return Err(Trap::StackUnderflow); }
+    let v = stack[n - 1];
+    stack.resize(n - 1, v);
+    Ok(v)
 }
 
 #[inline(always)]
 pub(crate) fn pop_i32(stack: &mut Vec<Val>, floor: usize) -> Result<u32, Trap> {
-    if stack.len() <= floor { return Err(Trap::StackUnderflow); }
-    if let Some(Val::I32(v)) = stack.pop() { Ok(v) } else { Err(Trap::TypeMismatch) }
+    if let Val::I32(v) = pop_val(stack, floor)? { Ok(v) } else { Err(Trap::TypeMismatch) }
 }
 
 #[inline(always)]
 pub(crate) fn pop_i64(stack: &mut Vec<Val>, floor: usize) -> Result<u64, Trap> {
-    if stack.len() <= floor { return Err(Trap::StackUnderflow); }
-    if let Some(Val::I64(v)) = stack.pop() { Ok(v) } else { Err(Trap::TypeMismatch) }
+    if let Val::I64(v) = pop_val(stack, floor)? { Ok(v) } else { Err(Trap::TypeMismatch) }
 }
 
 #[inline(always)]
 fn pop_v128(stack: &mut Vec<Val>, floor: usize) -> Result<[u8; 16], Trap> {
-    if stack.len() <= floor { return Err(Trap::StackUnderflow); }
-    if let Some(Val::V128(v)) = stack.pop() { Ok(v) } else { Err(Trap::TypeMismatch) }
+    if let Val::V128(v) = pop_val(stack, floor)? { Ok(v) } else { Err(Trap::TypeMismatch) }
 }
 
 #[inline(always)]
@@ -1254,8 +1253,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>, floor: usize) -> Result<(), Trap>
 #[inline(always)]
 fn read_bytes<const N: usize>(mem: &[u8], base: u32, offset: u32) -> Result<[u8; N], Trap> {
     let ea = u64::from(base) + u64::from(offset);
-    let width = u32::try_from(N).map_err(|_| Trap::OutOfBounds)?;
-    ensure_trap(crate::decisions::access_ok(base, offset, width, mem.len() as u64), Trap::OutOfBounds)?;
+    if N > u32::MAX as usize { return Err(Trap::OutOfBounds); }
+    ensure_trap(crate::decisions::access_ok(base, offset, N as u32, mem.len() as u64), Trap::OutOfBounds)?;
     let mut out = [0u8; N];
     out.copy_from_slice(&mem[ea as usize..ea as usize + N]);
     Ok(out)
@@ -1270,18 +1269,11 @@ fn write_bytes<const N: usize>(
     bytes: [u8; N],
 ) -> Result<(), Trap> {
     let ea = u64::from(base) + u64::from(offset);
-    let width = u32::try_from(N).map_err(|_| Trap::OutOfBounds)?;
-    ensure_trap(crate::decisions::access_ok(base, offset, width, mem.len() as u64), Trap::OutOfBounds)?;
+    if N > u32::MAX as usize { return Err(Trap::OutOfBounds); }
+    ensure_trap(crate::decisions::access_ok(base, offset, N as u32, mem.len() as u64), Trap::OutOfBounds)?;
     let start = ea as usize;
     mem[start..start + N].copy_from_slice(&bytes);
-    let p0 = start / PAGE_SIZE;
-    mark_page_dirty(dirty, p0);
-    if N > 1 {
-        let p1 = (start + N - 1) / PAGE_SIZE;
-        if p1 != p0 {
-            mark_page_dirty(dirty, p1);
-        }
-    }
+    mark_range_dirty(dirty, start, N);
     Ok(())
 }
 
@@ -1341,7 +1333,7 @@ fn check_block_end(stack: &[Val], label: Label) -> Result<(), Trap> {
 
 #[inline(always)]
 fn write_slot(slots: &mut [Val], idx: usize, v: Val, missing: Trap) -> Result<(), Trap> {
-    let slot = slots.get_mut(idx).ok_or(missing)?;
+    let Some(slot) = slots.get_mut(idx) else { return Err(missing) };
     ensure_trap(v.val_type() == slot.val_type(), Trap::TypeMismatch)?;
     *slot = v;
     Ok(())
@@ -1358,6 +1350,23 @@ fn charge_bulk_fuel(used: &mut u64, fuel: u64, n: u32) -> Result<u64, Trap> {
     Ok(n64)
 }
 
+#[inline(always)]
+fn charge_step(used: u64, fuel: u64) -> Result<u64, Trap> {
+    if used < fuel { Ok(used + 1) } else { Err(Trap::OutOfFuel) }
+}
+
+#[inline]
+fn charge_pages(used: u64, fuel: u64, pages: u32, rate: u64) -> Result<u64, Trap> {
+    let Some(cost) = (pages as u64).checked_mul(rate) else { return Err(Trap::OutOfFuel) };
+    crate::decisions::charge(used, cost, fuel).ok_or(Trap::OutOfFuel)
+}
+
+#[inline]
+fn initial_memory(min: u32, cfg: VmMemoryConfig, fuel: u64) -> Result<u64, Trap> {
+    if min > cfg.max_mem_pages || min > MAX_MEM_PAGES { return Err(Trap::OutOfBounds); }
+    charge_pages(0, fuel, min, cfg.page_alloc_fuel)
+}
+
 fn run_vm(
     scratch: &mut VmScratch,
     module: &DetModule,
@@ -1372,17 +1381,13 @@ fn run_vm(
     let mut used = 0u64;
     let res: Result<Option<Val>, Trap> = (|| {
         if module.has_memory {
-            if module.mem_min > eff_max_pages {
-                scratch.active_pages = 0;
-                return Err(Trap::OutOfBounds);
-            }
-            if module.mem_min > 0 && cfg.page_alloc_fuel > 0 {
-                let Some(alloc_fuel) = u64::from(module.mem_min).checked_mul(cfg.page_alloc_fuel).filter(|&v| v <= fuel) else {
+            match initial_memory(module.mem_min, cfg, fuel) {
+                Ok(cost) => used = cost,
+                Err(trap) => {
                     scratch.active_pages = 0;
-                    used = fuel;
-                    return Err(Trap::OutOfFuel);
-                };
-                used = alloc_fuel;
+                    if trap == Trap::OutOfFuel { used = fuel; }
+                    return Err(trap);
+                }
             }
             scratch.prepare_memory(module.mem_min);
         } else {
@@ -1519,8 +1524,7 @@ fn run_vm(
         }
 
         loop {
-            ensure_trap(used < fuel, Trap::OutOfFuel)?;
-            used += 1;
+            used = charge_step(used, fuel)?;
             let op = ops[pc];
             pc += 1;
 
@@ -1610,8 +1614,7 @@ fn run_vm(
                     match cur.checked_add(delta) {
                         Some(new_p) if new_p <= eff_max => {
                             if delta > 0 && cfg.page_alloc_fuel > 0 {
-                                let Some(next) = u64::from(delta).checked_mul(cfg.page_alloc_fuel)
-                                    .and_then(|cost| crate::decisions::charge(used, cost, fuel)) else {
+                                let Ok(next) = charge_pages(used, fuel, delta, cfg.page_alloc_fuel) else {
                                     used = fuel;
                                     return Err(Trap::OutOfFuel);
                                 };
