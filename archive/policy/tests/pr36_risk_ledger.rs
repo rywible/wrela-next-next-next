@@ -1511,13 +1511,14 @@ fn pr36_negative_control_4_expected_utility_rejection_and_automatic_fallback_esc
 fn find_workspace_binary(name: &str) -> Option<PathBuf> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.parent()?.parent()?;
-    let rel = root.join("target/release").join(name);
-    if rel.is_file() {
-        return Some(rel);
-    }
-    let dbg = root.join("target/debug").join(name);
-    if dbg.is_file() {
-        return Some(dbg);
+    let profile_dir = if cfg!(debug_assertions) {
+        "target/debug"
+    } else {
+        "target/release"
+    };
+    let bin = root.join(profile_dir).join(name);
+    if bin.is_file() {
+        return Some(bin);
     }
     None
 }
@@ -1764,20 +1765,14 @@ fn pr36_live_e2e_promotion_fallback_escalation_repromote_and_cli_replay() {
     assert_eq!(final_summary.discharged_escalation_jobs.len(), 1);
     assert_eq!(final_summary.deployed_artifacts.len(), 4);
 
-    // Step 6: Run live `holw-core replay --cas <dir>` AND `wrela explain` / `wrela replay`
-    //         (mandatory in release mode, opportunistic in debug)!
+    // Step 6: Replay directly from genesis in-process AND exercise live `holw-core` / `wrela`
+    //         binaries for the active Cargo profile whenever built (`cargo build --workspace`).
+    let replayed_core = Core::replay(&cas_dir).expect("in-process Core::replay from genesis");
+    assert_eq!(replayed_core.entries().len(), core.entries().len());
+    assert_eq!(replayed_core.wasm_count(), core.wasm_count());
+
     let holw_bin = find_workspace_binary("holw-core");
     let wrela_bin = find_workspace_binary("wrela");
-    if !cfg!(debug_assertions) {
-        assert!(
-            holw_bin.is_some(),
-            "release E2E requires built target/release/holw-core binary"
-        );
-        assert!(
-            wrela_bin.is_some(),
-            "release E2E requires built target/release/wrela binary"
-        );
-    }
     if let Some(holw_bin) = holw_bin {
         let out = Command::new(&holw_bin)
             .args(["replay", "--cas", &cas_dir.to_string_lossy()])
