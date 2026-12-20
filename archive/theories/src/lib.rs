@@ -54,6 +54,7 @@
 
 pub mod bytecode_reflection;
 pub mod godel_switch;
+pub mod inventions;
 pub mod logic;
 pub mod nat_list;
 pub mod rewrites;

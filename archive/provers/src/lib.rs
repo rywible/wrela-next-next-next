@@ -5,6 +5,7 @@
 //! Producers in this crate emit `.holb` proof artifacts from read-only inputs and
 //! never mutate `Core`'s CAS store or admission ledger.
 
+pub mod def_compress;
 pub mod proof_search;
 pub mod seats;
 pub mod theory_reuse;
@@ -16,6 +17,16 @@ use holw_core::holb::hash_thm_concl;
 use holw_core::sha256::Hash;
 use holw_sdk::ProofBuilder;
 
+pub use def_compress::{
+    admit_expect_core_err, admit_invented_def_const, build_def_type_missing_witness_holb,
+    build_def_type_non_app_witness_holb, build_def_type_open_hyp_witness_holb,
+    build_def_type_open_pred_witness_holb, build_free_tyvar_def_const_holb,
+    build_open_fvar_def_const_holb, build_self_cyclic_def_const_holb,
+    extract_wasm_step_theorem_from_kernel, match_expr_pattern, prove_expr_uncompressed,
+    prove_expr_with_def_consts, scan_admitted_wasm_step_corpus,
+    simplify_wrapping_i32_foundational, AdmittedWasmStepTheorem, CompressedProofArtifact,
+    DefConstAbstraction, DefConstRegistry,
+};
 pub use proof_search::{
     admit_proved_batch, admit_proved_theorem, detect_ref_thm_cycle, estimate_inline_proof_ops,
     inspect_holb_ref_thm_deps, prove_finite_domain_case_split,
