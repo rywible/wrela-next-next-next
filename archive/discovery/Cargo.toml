@@ -15,4 +15,5 @@ archive-policy = { path = "../policy" }
 archive-theories = { path = "../theories" }
 archive-provers = { path = "../provers" }
 archive-optimizers = { path = "../optimizers" }
+wrela-ir = { path = "../../tools/wrela_ir" }
 wrela-lower = { path = "../../tools/wrela_lower" }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod activate;
+pub mod constraint_advisory;
 pub mod cost_model;
 pub mod domain;
 pub mod effect_obligation;
@@ -20,6 +21,10 @@ pub use activate::{
     IntervalRolloutOutcome, MigrationProofStatus, PatchKind, PinnedUtilityAnchor,
     RolloutDeployment, RolloutOutcome, RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker,
     SwitchCertificate, SwitchProofEvidence, UtilityAnchorError, ACTIVATION_AUDIT_SPLIT,
+};
+pub use constraint_advisory::{
+    validate_advisory_relaxation, AdvisoryBoundaryStatus, AdvisoryRelaxationCertificate,
+    AdvisoryRelaxationGateError, AdvisoryRelaxationGateInput, CasStoreIntegritySnapshot,
 };
 pub use cost_model::{
     calibrate_cost_model_native, calibrate_cost_model_native_with_mode,

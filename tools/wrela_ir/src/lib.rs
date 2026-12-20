@@ -19,9 +19,9 @@ pub use compose::{
     ComposeError, CompositeMachine, CompositeStepOutcome, CompositeTraceOutcome,
 };
 pub use eval::{
-    eval_invariants, eval_machine_step, eval_machine_step_allowed, eval_machine_trace, eval_view,
-    initial_state, EmittedEffect, EvalError, EventCall, MachineState, StepOutcome, TraceOutcome,
-    Value,
+    eval_bool_expr, eval_invariants, eval_machine_step, eval_machine_step_allowed,
+    eval_machine_trace, eval_view, initial_state, EmittedEffect, EvalError, EventCall,
+    MachineState, StepOutcome, TraceOutcome, Value,
 };
 pub use explain::{explain, explain_deploy, explain_program, format_expr};
 pub use ir::{
@@ -31,7 +31,7 @@ pub use ir::{
     ProgramIr, ProofObligation, ResourceLimit, StateField, Transition, TransitionUpdate,
     UnderspecChoice, ViewDecl,
 };
-pub use lexer::{lex, LexError, Span, Token, TokenKind};
+pub use lexer::{lex, line_col_at_offset, source_line_at, LexError, SourceLocation, Span, Token, TokenKind};
 pub use parser::{parse_program, ParseError};
 pub use typecheck::{elaborate_program, TypeError};
 

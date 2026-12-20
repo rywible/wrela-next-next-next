@@ -11,17 +11,25 @@
 //! - Empirical agreement generates conjectures only — NEVER admissions or
 //!   `RefThm` authority.
 
+pub mod constraint_profiler;
 pub mod decider_discovery;
 pub mod expr;
 pub mod filter;
 pub mod generator;
 pub mod invention;
+pub mod machine_check;
 pub mod mining;
 pub mod policy;
 pub mod probes;
 pub mod separating;
 pub mod store;
 
+pub use constraint_profiler::{
+    apply_unified_diff, build_unified_diff, evaluate_relaxation_proposal,
+    profile_machine_constraints, profile_wrela_constraints, profile_wrela_file, BindingConstraint,
+    BudgetUsage, CandidateRelaxationProposal, ConstraintProfileReport, ConstraintProfilerBudget,
+    DistinguishingTrace, DistinguishingTraceStep, ProvedRelaxation, RejectedRelaxation,
+};
 pub use decider_discovery::{
     benchmark_certified_vs_brute_force, check_general_tactic_search_on_modular_target,
     discover_fragment_separating_bases, mask_xor_bv8_tables, pr29_target_equivalence_suite,
@@ -47,6 +55,12 @@ pub use invention::{
     CorpusTheoremGoal, DefConstInventionConfig, DefConstPerfReport, DiscoveredDefConstCandidate,
     FullInventionReport, SeatsRepCandidateKind, SeatsRepresentationInventionReport,
     WasmStepInventionReport,
+};
+pub use machine_check::{
+    check_machine_ir, check_wrela_file, check_wrela_source, format_value, push_json_str,
+    push_str_array_json, push_string_map_json, CheckDiagnostic, CheckReport, ContractSummary,
+    CounterexampleStep, DiagnosticKind, DiagnosticSeverity, EmittedEffectTrace, MachineCheckConfig,
+    SourceSpan, CHECK_SCHEMA_VERSION,
 };
 pub use mining::{
     benchmark_mining_before_vs_after, classify_lemma_niche, conjecture_to_proof_goal,

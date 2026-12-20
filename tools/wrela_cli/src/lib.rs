@@ -2,6 +2,7 @@
 
 pub mod cas_admit;
 pub mod effects_host;
+pub mod explain_json;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -9,7 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use archive_discovery::{
-    benchmark_recursive_policy_perf, run_recursive_policy_evolution, RecursiveEvolutionConfig,
+    benchmark_recursive_policy_perf, check_wrela_file, profile_wrela_constraints,
+    run_recursive_policy_evolution, ConstraintProfilerBudget, MachineCheckConfig,
+    RecursiveEvolutionConfig,
 };
 use archive_policy::{
     calibrate_cost_model_native, calibrate_cost_model_native_with_mode,
@@ -160,6 +163,11 @@ impl JointWorkloadKind {
 
 #[derive(Debug, Clone)]
 pub enum CliCommand {
+    Check {
+        machine_path: PathBuf,
+        json: bool,
+        max_depth: Option<usize>,
+    },
     Compile {
         machine_path: PathBuf,
         plan: PlanSelection,
@@ -187,6 +195,10 @@ pub enum CliCommand {
         cas_dir: Option<PathBuf>,
         optimizer: OptimizerMode,
         band_path: Option<PathBuf>,
+        json: bool,
+        profile_constraints: bool,
+        profile_max_fuel: Option<u64>,
+        profile_max_wall_ms: Option<u64>,
     },
     Deploy {
         machine_path: PathBuf,
@@ -237,11 +249,41 @@ pub enum CliCommand {
 
 pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let sub = args.get(1).map(String::as_str).ok_or_else(|| {
-        "usage: wrela <compile|mine|search|explain|deploy|replay|calibrate|calibrate-band|theory|evolve> [options]"
+        "usage: wrela <check|compile|mine|search|explain|deploy|replay|run-effects|calibrate|calibrate-band|theory|evolve> [options]"
             .to_owned()
     })?;
 
     match sub {
+        "check" => {
+            let machine_path = PathBuf::from(args.get(2).ok_or(
+                "usage: wrela check <machine.wrela> [--json] [--max-depth <usize>]",
+            )?);
+            let mut json = false;
+            let mut max_depth = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    "--max-depth" => {
+                        let v = args.get(i + 1).ok_or("missing value for --max-depth")?;
+                        max_depth = Some(
+                            v.parse::<usize>()
+                                .map_err(|_| format!("invalid --max-depth `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    other => return Err(format!("unexpected argument `{other}` for check")),
+                }
+            }
+            Ok(CliCommand::Check {
+                machine_path,
+                json,
+                max_depth,
+            })
+        }
         "compile" => {
             let mut machine_path: Option<PathBuf> = None;
             let mut plan = PlanSelection::All;
@@ -385,16 +427,44 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         }
         "explain" => {
             let machine_path = PathBuf::from(args.get(2).ok_or(
-                "usage: wrela explain <machine.wrela> [--cost-model <unit|throughput|locality|simd|compact>] [--max-code-size <bytes>] [--cas <dir>] [--optimizer <egraph|noop>] [--band <manifest.json>]",
+                "usage: wrela explain <machine.wrela> [--json] [--profile-constraints] [--max-fuel <u64>] [--max-wall-ms <u64>] [--cost-model <unit|throughput|locality|simd|compact>] [--max-code-size <bytes>] [--cas <dir>] [--optimizer <egraph|noop>] [--band <manifest.json>]",
             )?);
             let mut cost_model = CostModel::throughput_x86();
             let mut max_code_size = None;
             let mut cas_dir = None;
             let mut optimizer = OptimizerMode::EGraph;
             let mut band_path = None;
+            let mut json = false;
+            let mut profile_constraints = false;
+            let mut profile_max_fuel = None;
+            let mut profile_max_wall_ms = None;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    "--profile-constraints" => {
+                        profile_constraints = true;
+                        i += 1;
+                    }
+                    "--max-fuel" => {
+                        let v = args.get(i + 1).ok_or("missing value for --max-fuel")?;
+                        profile_max_fuel = Some(
+                            v.parse::<u64>()
+                                .map_err(|_| format!("invalid --max-fuel `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    "--max-wall-ms" => {
+                        let v = args.get(i + 1).ok_or("missing value for --max-wall-ms")?;
+                        profile_max_wall_ms = Some(
+                            v.parse::<u64>()
+                                .map_err(|_| format!("invalid --max-wall-ms `{v}`"))?,
+                        );
+                        i += 2;
+                    }
                     "--cost-model" => {
                         let v = args.get(i + 1).ok_or("missing value for --cost-model")?;
                         cost_model = CostModel::from_preset_name(v)?;
@@ -433,6 +503,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 cas_dir,
                 optimizer,
                 band_path,
+                json,
+                profile_constraints,
+                profile_max_fuel,
+                profile_max_wall_ms,
             })
         }
         "deploy" => {
@@ -843,7 +917,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     }
 }
 
-fn primary_machine(prog: &ProgramIr) -> Result<(&MachineIr, Option<&DeploySpec>), String> {
+pub(crate) fn primary_machine(prog: &ProgramIr) -> Result<(&MachineIr, Option<&DeploySpec>), String> {
     if let Some(d) = prog.deploys.first() {
         let m = prog
             .machines
@@ -869,7 +943,7 @@ fn abi_from_deploy(deploy: Option<&DeploySpec>, default_abi: WasmAbi) -> Result<
     }
 }
 
-fn utility_from_deploy(
+pub(crate) fn utility_from_deploy(
     machine: &MachineIr,
     deploy: Option<&DeploySpec>,
     override_max_code_size: Option<usize>,
@@ -934,8 +1008,48 @@ fn repo_eq_checker_spec_path() -> PathBuf {
     }
 }
 
+pub fn execute_command_with_status(cmd: &CliCommand) -> Result<(String, i32), String> {
+    if let CliCommand::Check {
+        machine_path,
+        json,
+        max_depth,
+    } = cmd
+    {
+        let mut cfg = MachineCheckConfig::default();
+        if let Some(d) = max_depth {
+            cfg.max_depth = *d;
+        }
+        let report = check_wrela_file(machine_path, cfg)?;
+        let out = if *json {
+            report.to_json()
+        } else {
+            report.to_text()
+        };
+        let exit_code = if report.ok { 0 } else { EXIT_CODE_ERROR };
+        return Ok((out, exit_code));
+    }
+    let out = execute_command(cmd)?;
+    Ok((out, 0))
+}
+
 pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
     match cmd {
+        CliCommand::Check {
+            machine_path,
+            json,
+            max_depth,
+        } => {
+            let mut cfg = MachineCheckConfig::default();
+            if let Some(d) = max_depth {
+                cfg.max_depth = *d;
+            }
+            let report = check_wrela_file(machine_path, cfg)?;
+            Ok(if *json {
+                report.to_json()
+            } else {
+                report.to_text()
+            })
+        }
         CliCommand::Compile {
             machine_path,
             plan,
@@ -978,14 +1092,79 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             cas_dir,
             optimizer,
             band_path,
-        } => cmd_explain(
-            machine_path,
-            cost_model,
-            *max_code_size,
-            cas_dir.as_deref(),
-            *optimizer,
-            band_path.as_deref(),
-        ),
+            json,
+            profile_constraints,
+            profile_max_fuel,
+            profile_max_wall_ms,
+        } => {
+            let mut budget = ConstraintProfilerBudget::default();
+            if let Some(f) = profile_max_fuel {
+                budget.max_fuel = *f;
+            }
+            if let Some(ms) = profile_max_wall_ms {
+                budget.max_wall_ms = *ms;
+            }
+            if *json {
+                explain_json::cmd_explain_json(
+                    machine_path,
+                    cost_model,
+                    *max_code_size,
+                    cas_dir.as_deref(),
+                    *optimizer,
+                    band_path.as_deref(),
+                    budget,
+                )
+            } else {
+                let mut text = cmd_explain(
+                    machine_path,
+                    cost_model,
+                    *max_code_size,
+                    cas_dir.as_deref(),
+                    *optimizer,
+                    band_path.as_deref(),
+                )?;
+                if *profile_constraints {
+                    let src = fs::read_to_string(machine_path)
+                        .map_err(|e| format!("read {}: {e}", machine_path.display()))?;
+                    let band = match band_path {
+                        Some(path) => CalibrationBandManifest::load_from_file(path)?.band(),
+                        None => default_calibrated_band_for(cost_model),
+                    };
+                    let prof = profile_wrela_constraints(
+                        &machine_path.to_string_lossy(),
+                        &src,
+                        &band,
+                        budget,
+                    )?;
+                    let _ = writeln!(text, "\n=== Counterfactual Constraint Profiler (Diagnostic Only) ===");
+                    let _ = writeln!(
+                        text,
+                        "diagnostic_only={} ledger_mutated={} activator_invoked={} used_fuel={}/{} used_ms={:.3}/{} within_budget={}",
+                        prof.boundary.diagnostic_only,
+                        prof.boundary.ledger_mutated,
+                        prof.boundary.activator_invoked,
+                        prof.budget.used_fuel,
+                        prof.budget.max_fuel,
+                        prof.budget.used_ms,
+                        prof.budget.max_wall_ms,
+                        prof.budget.within_budget,
+                    );
+                    for rel in &prof.relaxations {
+                        let _ = writeln!(
+                            text,
+                            "  relaxation {}: {} ==> {} | reduction={:.2}x | gen_thm={} | safety_thm={}",
+                            rel.id,
+                            rel.strict_clause,
+                            rel.weak_clause,
+                            rel.effect_reduction_ratio,
+                            &to_hex(&rel.generalization_thm_hash)[..16],
+                            &to_hex(&rel.safety_thm_hash)[..16],
+                        );
+                    }
+                }
+                Ok(text)
+            }
+        }
         CliCommand::Deploy {
             machine_path,
             cas_dir,
@@ -5898,6 +6077,239 @@ mod tests {
         let cal_out = execute_command(&cal_cmd).expect("execute v8 warm calibrate");
         assert!(cal_out.contains("node-v8-wasm-jit"));
         assert!(cal_out.contains("parity_errors=0"));
+
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn pr41_check_and_explain_json_live_patch_deploy_replay_and_cas_immutability() {
+        use archive_discovery::apply_unified_diff;
+        use archive_policy::CasStoreIntegritySnapshot;
+        use holw_core::core::Core;
+
+        use super::execute_command_with_status;
+
+        let work_dir = temp_dir("pr41_cli");
+        fs::create_dir_all(&work_dir).expect("mkdir work_dir");
+
+        // 1. All 5 reference machines pass `wrela check --json` cleanly with exit code 0!
+        for fname in [
+            "seats.wrela",
+            "store.wrela",
+            "universe.wrela",
+            "durable_store.wrela",
+            "renderer.wrela",
+        ] {
+            let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../archive/machines")
+                .join(fname);
+            let cmd = parse_cli_args(&[
+                "wrela".to_owned(),
+                "check".to_owned(),
+                p.to_string_lossy().into_owned(),
+                "--json".to_owned(),
+            ])
+            .expect("parse check --json");
+            let (out, code) = execute_command_with_status(&cmd).expect("execute check --json");
+            assert_eq!(code, 0, "clean {fname} must exit 0");
+            assert!(out.contains(r#""schema_version":1"#));
+            assert!(out.contains(r#""ok":true"#));
+            assert!(out.contains(r#""diagnostics":[]"#));
+        }
+
+        // 2. Broken machine with missing `require` guard returns `ok: false`, exit code 1,
+        //    exact line span, and shortest failing concrete event trace.
+        let broken_path = work_dir.join("broken_guard.wrela");
+        fs::write(
+            &broken_path,
+            r#"machine BrokenGuard {
+  type Id = 0..7
+  type User = 0..3
+  type Task = { owner: User, done: Bool }
+  state tasks: Map<Id, Task> = {}
+  on assign(id: Id, owner: User) {
+    next tasks[id] = { owner: owner, done: tasks[id].done }
+    reply Assigned
+  }
+}
+"#,
+        )
+        .expect("write broken_guard.wrela");
+        let broken_cmd = parse_cli_args(&[
+            "wrela".to_owned(),
+            "check".to_owned(),
+            broken_path.to_string_lossy().into_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("parse broken check");
+        let (broken_out, broken_code) =
+            execute_command_with_status(&broken_cmd).expect("execute broken check");
+        assert_eq!(broken_code, 1);
+        assert!(broken_out.contains(r#""ok":false"#));
+        assert!(broken_out.contains(r#""kind":"missing_require_guard""#));
+        assert!(broken_out.contains(r#""line":7"#));
+        assert!(broken_out.contains(r#""event":"assign""#));
+
+        // 3. Live end-to-end: overspecified DurableStore -> `wrela explain --json` ->
+        //    extract unified diff -> apply patch -> `wrela check --json` ->
+        //    `wrela deploy` -> `wrela replay` (6.80x Fsync reduction, 0 forbidden axioms!).
+        let overspec_src = r#"machine DurableStore {
+  type Key = 0..63
+  type Val = U32
+  type ReqId = U32
+
+  state lsn: U32 = 0
+  state durable_lsn: U32 = 0
+  state pending_count: U32 = 0
+  state kv: Map<Key, Val> = {}
+  state durable_kv: Map<Key, Val> = {}
+
+  effect WalAppend(lsn: U32, key: Key, val: Val)
+  effect Fsync(upto_lsn: U32)
+  effect Respond(req_id: ReqId, status: U32)
+
+  view committed_lsn: U32 = durable_lsn
+  view inflight_writes: U32 = pending_count
+  view current_lsn: U32 = lsn
+
+  invariant durable_never_exceeds_lsn: durable_lsn <= lsn
+
+  on write(req_id: ReqId, key: Key, val: Val) {
+    next lsn = lsn + 1
+    next pending_count = pending_count + 1
+    next kv[key] = val
+    emit WalAppend(lsn + 1, key, val)
+    emit Fsync(lsn + 1)
+    reply Pending
+  }
+
+  on fsync_done(upto_lsn: U32) {
+    require upto_lsn <= lsn else InvalidLsn
+    next durable_lsn = if upto_lsn > durable_lsn then upto_lsn else durable_lsn
+    next pending_count = if upto_lsn >= lsn then 0 else lsn - upto_lsn
+    next durable_kv = kv
+    emit Respond(upto_lsn, 1)
+    reply Acked
+  }
+
+  on crash() {
+    next lsn = durable_lsn
+    next pending_count = 0
+    next kv = durable_kv
+    reply Recovered
+  }
+}
+
+deploy DurableStore on wasm.mem {
+  require code_size <= 8 KiB
+  minimize fsync_count over burst_wal_trace within 10_000_000 fuel
+}
+"#;
+        let overspec_path = work_dir.join("overspecified_durable_store.wrela");
+        fs::write(&overspec_path, overspec_src).expect("write overspecified DurableStore");
+
+        // Seed an existing CAS directory and assert `wrela explain --json --cas <dir>` makes ZERO writes!
+        let existing_cas = work_dir.join("existing_cas");
+        let deploy_existing_cmd = parse_cli_args(&[
+            "wrela".to_owned(),
+            "deploy".to_owned(),
+            overspec_path.to_string_lossy().into_owned(),
+            "--cas".to_owned(),
+            existing_cas.to_string_lossy().into_owned(),
+        ])
+        .expect("parse deploy existing");
+        let _ = execute_command(&deploy_existing_cmd).expect("seed existing cas");
+        let cas_before =
+            CasStoreIntegritySnapshot::capture(&existing_cas).expect("capture existing cas");
+
+        let explain_cmd = parse_cli_args(&[
+            "wrela".to_owned(),
+            "explain".to_owned(),
+            overspec_path.to_string_lossy().into_owned(),
+            "--json".to_owned(),
+            "--cas".to_owned(),
+            existing_cas.to_string_lossy().into_owned(),
+        ])
+        .expect("parse explain --json --cas");
+        let explain_json = execute_command(&explain_cmd).expect("execute explain --json --cas");
+
+        // Verify exact byte-for-byte immutability of existing CAS!
+        cas_before
+            .verify_unmutated(&existing_cas)
+            .expect("wrela explain --json --cas must make ZERO writes to CAS");
+
+        assert!(explain_json.contains(r#""schema_version":1"#));
+        assert!(explain_json.contains(r#""machine":"DurableStore""#));
+        assert!(explain_json.contains(r#""diagnostic_only":true"#));
+        assert!(explain_json.contains(r#""ledger_mutated":false"#));
+        assert!(explain_json.contains(r#""activator_invoked":false"#));
+        assert!(explain_json.contains(r#""strict_fsync_count":2"#));
+        assert!(explain_json.contains(r#""weak_fsync_count":1"#));
+        assert!(explain_json.contains(r#"durable_before_reply(max_batch_ticks = 8)"#));
+
+        // Extract `unified_diff` JSON string field verbatim, unescape, apply cleanly!
+        let marker = r#""unified_diff":""#;
+        let start = explain_json
+            .find(marker)
+            .expect("unified_diff field present")
+            + marker.len();
+        let bytes = explain_json.as_bytes();
+        let mut i = start;
+        let mut diff_unescaped = String::new();
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'n' => diff_unescaped.push('\n'),
+                    b'r' => diff_unescaped.push('\r'),
+                    b't' => diff_unescaped.push('\t'),
+                    b'"' => diff_unescaped.push('"'),
+                    b'\\' => diff_unescaped.push('\\'),
+                    other => diff_unescaped.push(other as char),
+                }
+                i += 2;
+            } else if bytes[i] == b'"' {
+                break;
+            } else {
+                diff_unescaped.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        let patched_src =
+            apply_unified_diff(overspec_src, &diff_unescaped).expect("apply emitted unified diff");
+        let patched_path = work_dir.join("patched_durable_store.wrela");
+        fs::write(&patched_path, &patched_src).expect("write patched DurableStore");
+
+        // Check patched `.wrela` -> ok: true!
+        let check_patched = parse_cli_args(&[
+            "wrela".to_owned(),
+            "check".to_owned(),
+            patched_path.to_string_lossy().into_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("parse check patched");
+        let (check_patched_out, check_patched_rc) =
+            execute_command_with_status(&check_patched).expect("check patched");
+        assert_eq!(check_patched_rc, 0);
+        assert!(check_patched_out.contains(r#""ok":true"#));
+
+        // Deploy patched `.wrela` to a fresh CAS store and verify group_commit (fsyncs=5)!
+        let fresh_cas = work_dir.join("fresh_patched_cas");
+        let deploy_patched = parse_cli_args(&[
+            "wrela".to_owned(),
+            "deploy".to_owned(),
+            patched_path.to_string_lossy().into_owned(),
+            "--cas".to_owned(),
+            fresh_cas.to_string_lossy().into_owned(),
+        ])
+        .expect("parse deploy patched");
+        let deploy_out = execute_command(&deploy_patched).expect("deploy patched DurableStore");
+        assert!(deploy_out.contains("champion=durable_store_group_commit"));
+        assert!(deploy_out.contains("fsyncs=5"));
+        assert!(deploy_out.contains("non_foundational_axioms=0"));
+
+        // Replay fresh CAS cleanly from genesis!
+        let replayed = Core::replay(&fresh_cas).expect("Core::replay fresh patched CAS");
+        assert!(replayed.entries().len() >= 10);
 
         let _ = fs::remove_dir_all(&work_dir);
     }
