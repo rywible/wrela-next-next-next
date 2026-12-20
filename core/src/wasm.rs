@@ -7,20 +7,28 @@ const MAX_TABLE_ELEMS: u32 = 16_384;
 const MAX_LOCALS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ValType { I32, I64 }
+pub enum ValType { I32, I64, V128 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Val { I32(u32), I64(u64) }
+pub enum Val { I32(u32), I64(u64), V128([u8; 16]) }
 
 impl Val {
     #[inline(always)]
     pub fn val_type(self) -> ValType {
-        match self { Val::I32(_) => ValType::I32, Val::I64(_) => ValType::I64 }
+        match self {
+            Val::I32(_) => ValType::I32,
+            Val::I64(_) => ValType::I64,
+            Val::V128(_) => ValType::V128,
+        }
     }
 
     #[inline(always)]
     pub fn zero(ty: ValType) -> Val {
-        match ty { ValType::I32 => Val::I32(0), ValType::I64 => Val::I64(0) }
+        match ty {
+            ValType::I32 => Val::I32(0),
+            ValType::I64 => Val::I64(0),
+            ValType::V128 => Val::V128([0u8; 16]),
+        }
     }
 }
 
@@ -79,11 +87,33 @@ struct Export { name: String, kind: ExportKind, index: u32 }
 
 #[derive(Debug, Clone, Copy)]
 enum LoadKind {
-    I32, I64, I32S8, I32U8, I32S16, I32U16, I64S8, I64U8, I64S16, I64U16, I64S32, I64U32,
+    I32, I64, I32S8, I32U8, I32S16, I32U16, I64S8, I64U8, I64S16, I64U16, I64S32, I64U32, V128,
 }
 
 #[derive(Debug, Clone, Copy)]
-enum StoreKind { I32, I64, I32_8, I32_16, I64_8, I64_16, I64_32 }
+enum StoreKind { I32, I64, I32_8, I32_16, I64_8, I64_16, I64_32, V128 }
+
+#[derive(Debug, Clone, Copy)]
+enum SimdOp {
+    I32x4Splat,
+    I32x4ExtractLane(u8),
+    I32x4ReplaceLane(u8),
+    I32x4Eq,
+    I32x4Ne,
+    I32x4LtS,
+    I32x4LtU,
+    V128Not,
+    V128And,
+    V128Or,
+    V128Xor,
+    V128Bitselect,
+    I32x4Shl,
+    I32x4ShrS,
+    I32x4ShrU,
+    I32x4Add,
+    I32x4Sub,
+    I32x4Mul,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Op {
@@ -115,7 +145,9 @@ enum Op {
     MemFill,
     I32Const(u32),
     I64Const(u64),
+    V128Const(u32),
     Alu(AluOp),
+    Simd(SimdOp),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -135,6 +167,7 @@ pub struct DetModule {
     func_locals: Vec<ValType>,
     ops: Vec<Op>,
     br_tables: Vec<u32>,
+    v128_consts: Vec<[u8; 16]>,
     globals: Vec<GlobalDef>,
     exports: Vec<Export>,
     table: Vec<Option<u32>>,
@@ -251,8 +284,8 @@ impl<'a> Reader<'a> {
         match self.read_u8()? {
             0x7f => Ok(ValType::I32),
             0x7e => Ok(ValType::I64),
+            0x7b => Ok(ValType::V128),
             0x7d | 0x7c => Err(ParseError::ForbiddenFloat),
-            0x7b => Err(ParseError::ForbiddenExtension(0xfd)),
             _ => Err(ParseError::BadModule("unsupported value type")),
         }
     }
@@ -294,6 +327,16 @@ fn eval_const_expr(r: &mut Reader<'_>, globals: &[GlobalDef], expected: ValType)
             g.init
         }
         0x43 | 0x44 => return Err(ParseError::ForbiddenFloat),
+        0xfd => {
+            let sub = r.read_u32()?;
+            if is_forbidden_float_simd_op(sub) {
+                return Err(ParseError::ForbiddenFloat);
+            }
+            ensure(sub == 12, "unsupported v128 const expr")?;
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(r.read_slice(16)?);
+            Val::V128(bytes)
+        }
         _ => return Err(ParseError::BadModule("unsupported const expr opcode")),
     };
     ensure(r.read_u8()? == 0x0b, "const expr missing end")?;
@@ -304,6 +347,27 @@ fn eval_const_expr(r: &mut Reader<'_>, globals: &[GlobalDef], expected: ValType)
 #[inline(always)]
 fn is_forbidden_float_op(op: u8) -> bool {
     matches!(op, 0x2a | 0x2b | 0x38 | 0x39 | 0x43 | 0x44 | 0x5b..=0x66 | 0x8b..=0xa6 | 0xa8..=0xab | 0xae..=0xbf)
+}
+
+#[inline(always)]
+fn is_forbidden_float_simd_op(sub: u32) -> bool {
+    matches!(
+        sub,
+        0x13
+            | 0x14
+            | 0x1f..=0x22
+            | 0x41..=0x4c
+            | 0x5e
+            | 0x5f
+            | 0x67..=0x6a
+            | 0x74
+            | 0x75
+            | 0x7a
+            | 0x94
+            | 0xe0..=0xff
+            | 0x101..=0x108
+            | 0x10d..=0x110
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -317,8 +381,8 @@ fn read_block_type(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Option<ValT
         0x40 => Ok(None),
         0x7f => Ok(Some(ValType::I32)),
         0x7e => Ok(Some(ValType::I64)),
+        0x7b => Ok(Some(ValType::V128)),
         0x7d | 0x7c => Err(ParseError::ForbiddenFloat),
-        0x7b => Err(ParseError::ForbiddenExtension(0xfd)),
         _ => {
             r.pos -= 1;
             let idx = r.read_signed(33)?;
@@ -334,6 +398,7 @@ struct ParsePools {
     ops: Vec<Op>,
     func_locals: Vec<ValType>,
     br_tables: Vec<u32>,
+    v128_consts: Vec<[u8; 16]>,
     ctrl: Vec<CtrlFrame>,
 }
 
@@ -486,7 +551,56 @@ fn parse_func_body(
                 }
                 _ => return Err(ParseError::ForbiddenExtension(0xfc)),
             },
-            0xfd => return Err(ParseError::ForbiddenExtension(0xfd)),
+            0xfd => {
+                let sub = r.read_u32()?;
+                if is_forbidden_float_simd_op(sub) {
+                    return Err(ParseError::ForbiddenFloat);
+                }
+                match sub {
+                    0 => {
+                        ensure(ctx.has_memory, "memory load without memory")?;
+                        pools.ops.push(Op::Load(LoadKind::V128, r.read_memarg(4)?));
+                    }
+                    11 => {
+                        ensure(ctx.has_memory, "memory store without memory")?;
+                        pools.ops.push(Op::Store(StoreKind::V128, r.read_memarg(4)?));
+                    }
+                    12 => {
+                        let mut bytes = [0u8; 16];
+                        bytes.copy_from_slice(r.read_slice(16)?);
+                        let idx = pools.v128_consts.len() as u32;
+                        pools.v128_consts.push(bytes);
+                        pools.ops.push(Op::V128Const(idx));
+                    }
+                    17 => pools.ops.push(Op::Simd(SimdOp::I32x4Splat)),
+                    27 => {
+                        let lane = r.read_u8()?;
+                        ensure(lane < 4, "invalid v128 lane index")?;
+                        pools.ops.push(Op::Simd(SimdOp::I32x4ExtractLane(lane)));
+                    }
+                    28 => {
+                        let lane = r.read_u8()?;
+                        ensure(lane < 4, "invalid v128 lane index")?;
+                        pools.ops.push(Op::Simd(SimdOp::I32x4ReplaceLane(lane)));
+                    }
+                    55 => pools.ops.push(Op::Simd(SimdOp::I32x4Eq)),
+                    56 => pools.ops.push(Op::Simd(SimdOp::I32x4Ne)),
+                    57 => pools.ops.push(Op::Simd(SimdOp::I32x4LtS)),
+                    58 => pools.ops.push(Op::Simd(SimdOp::I32x4LtU)),
+                    77 => pools.ops.push(Op::Simd(SimdOp::V128Not)),
+                    78 => pools.ops.push(Op::Simd(SimdOp::V128And)),
+                    80 => pools.ops.push(Op::Simd(SimdOp::V128Or)),
+                    81 => pools.ops.push(Op::Simd(SimdOp::V128Xor)),
+                    82 => pools.ops.push(Op::Simd(SimdOp::V128Bitselect)),
+                    171 => pools.ops.push(Op::Simd(SimdOp::I32x4Shl)),
+                    172 => pools.ops.push(Op::Simd(SimdOp::I32x4ShrS)),
+                    173 => pools.ops.push(Op::Simd(SimdOp::I32x4ShrU)),
+                    174 => pools.ops.push(Op::Simd(SimdOp::I32x4Add)),
+                    177 => pools.ops.push(Op::Simd(SimdOp::I32x4Sub)),
+                    181 => pools.ops.push(Op::Simd(SimdOp::I32x4Mul)),
+                    _ => return Err(ParseError::ForbiddenExtension(0xfd)),
+                }
+            }
             0xfe => return Err(ParseError::ForbiddenExtension(0xfe)),
             other => pools.ops.push(Op::Alu(decode_alu(other).ok_or(ParseError::UnsupportedOpcode(other))?)),
         }
@@ -509,7 +623,7 @@ pub fn parse_det_wasm(bytes: &[u8]) -> Result<DetModule, ParseError> {
     let mut r = Reader::new(&bytes[8..]);
     let (mut types, mut type_params, mut func_types, mut funcs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut globals, mut exports, mut table, mut data_segments) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut pools = ParsePools { ops: Vec::new(), func_locals: Vec::new(), br_tables: Vec::new(), ctrl: Vec::new() };
+    let mut pools = ParsePools { ops: Vec::new(), func_locals: Vec::new(), br_tables: Vec::new(), v128_consts: Vec::new(), ctrl: Vec::new() };
     let (mut has_table, mut has_memory, mut mem_min, mut mem_max, mut last_section) = (false, false, 0u32, 0u32, 0u8);
 
     while !r.is_eof() {
@@ -662,6 +776,7 @@ pub fn parse_det_wasm(bytes: &[u8]) -> Result<DetModule, ParseError> {
         func_locals: pools.func_locals,
         ops: pools.ops,
         br_tables: pools.br_tables,
+        v128_consts: pools.v128_consts,
         globals,
         exports,
         table,
@@ -715,6 +830,201 @@ pub(crate) fn pop_i64(stack: &mut Vec<Val>) -> Result<u64, Trap> {
 }
 
 #[inline(always)]
+fn pop_v128(stack: &mut Vec<Val>) -> Result<[u8; 16], Trap> {
+    match stack.pop() {
+        Some(Val::V128(v)) => Ok(v),
+        Some(_) => Err(Trap::TypeMismatch),
+        None => Err(Trap::StackUnderflow),
+    }
+}
+
+#[inline(always)]
+fn v128_to_i32x4(v: [u8; 16]) -> [u32; 4] {
+    [
+        u32::from_le_bytes([v[0], v[1], v[2], v[3]]),
+        u32::from_le_bytes([v[4], v[5], v[6], v[7]]),
+        u32::from_le_bytes([v[8], v[9], v[10], v[11]]),
+        u32::from_le_bytes([v[12], v[13], v[14], v[15]]),
+    ]
+}
+
+#[inline(always)]
+fn i32x4_to_v128(lanes: [u32; 4]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&lanes[0].to_le_bytes());
+    out[4..8].copy_from_slice(&lanes[1].to_le_bytes());
+    out[8..12].copy_from_slice(&lanes[2].to_le_bytes());
+    out[12..16].copy_from_slice(&lanes[3].to_le_bytes());
+    out
+}
+
+#[inline]
+fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
+    match op {
+        SimdOp::I32x4Splat => {
+            let x = pop_i32(stack)?;
+            stack.push(Val::V128(i32x4_to_v128([x, x, x, x])));
+        }
+        SimdOp::I32x4ExtractLane(lane) => {
+            let v = v128_to_i32x4(pop_v128(stack)?);
+            stack.push(Val::I32(v[lane as usize]));
+        }
+        SimdOp::I32x4ReplaceLane(lane) => {
+            let x = pop_i32(stack)?;
+            let mut v = v128_to_i32x4(pop_v128(stack)?);
+            v[lane as usize] = x;
+            stack.push(Val::V128(i32x4_to_v128(v)));
+        }
+        SimdOp::I32x4Eq => {
+            let b = v128_to_i32x4(pop_v128(stack)?);
+            let a = v128_to_i32x4(pop_v128(stack)?);
+            stack.push(Val::V128(i32x4_to_v128([
+                if a[0] == b[0] { u32::MAX } else { 0 },
+                if a[1] == b[1] { u32::MAX } else { 0 },
+                if a[2] == b[2] { u32::MAX } else { 0 },
+                if a[3] == b[3] { u32::MAX } else { 0 },
+            ])));
+        }
+        SimdOp::I32x4Ne => {
+            let b = v128_to_i32x4(pop_v128(stack)?);
+            let a = v128_to_i32x4(pop_v128(stack)?);
+            stack.push(Val::V128(i32x4_to_v128([
+                if a[0] != b[0] { u32::MAX } else { 0 },
+                if a[1] != b[1] { u32::MAX } else { 0 },
+                if a[2] != b[2] { u32::MAX } else { 0 },
+                if a[3] != b[3] { u32::MAX } else { 0 },
+            ])));
+        }
+        SimdOp::I32x4LtS => {
+            let b = v128_to_i32x4(pop_v128(stack)?);
+            let a = v128_to_i32x4(pop_v128(stack)?);
+            stack.push(Val::V128(i32x4_to_v128([
+                if (a[0] as i32) < (b[0] as i32) { u32::MAX } else { 0 },
+                if (a[1] as i32) < (b[1] as i32) { u32::MAX } else { 0 },
+                if (a[2] as i32) < (b[2] as i32) { u32::MAX } else { 0 },
+                if (a[3] as i32) < (b[3] as i32) { u32::MAX } else { 0 },
+            ])));
+        }
+        SimdOp::I32x4LtU => {
+            let b = v128_to_i32x4(pop_v128(stack)?);
+            let a = v128_to_i32x4(pop_v128(stack)?);
+            stack.push(Val::V128(i32x4_to_v128([
+                if a[0] < b[0] { u32::MAX } else { 0 },
+                if a[1] < b[1] { u32::MAX } else { 0 },
+                if a[2] < b[2] { u32::MAX } else { 0 },
+                if a[3] < b[3] { u32::MAX } else { 0 },
+            ])));
+        }
+        SimdOp::V128Not => {
+            let a = pop_v128(stack)?;
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                out[i] = !a[i];
+            }
+            stack.push(Val::V128(out));
+        }
+        SimdOp::V128And => {
+            let b = pop_v128(stack)?;
+            let a = pop_v128(stack)?;
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                out[i] = a[i] & b[i];
+            }
+            stack.push(Val::V128(out));
+        }
+        SimdOp::V128Or => {
+            let b = pop_v128(stack)?;
+            let a = pop_v128(stack)?;
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                out[i] = a[i] | b[i];
+            }
+            stack.push(Val::V128(out));
+        }
+        SimdOp::V128Xor => {
+            let b = pop_v128(stack)?;
+            let a = pop_v128(stack)?;
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                out[i] = a[i] ^ b[i];
+            }
+            stack.push(Val::V128(out));
+        }
+        SimdOp::V128Bitselect => {
+            let c = pop_v128(stack)?;
+            let v2 = pop_v128(stack)?;
+            let v1 = pop_v128(stack)?;
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                out[i] = (v1[i] & c[i]) | (v2[i] & !c[i]);
+            }
+            stack.push(Val::V128(out));
+        }
+        SimdOp::I32x4Shl => {
+            let s = pop_i32(stack)? & 31;
+            let a = v128_to_i32x4(pop_v128(stack)?);
+            stack.push(Val::V128(i32x4_to_v128([
+                a[0].wrapping_shl(s),
+                a[1].wrapping_shl(s),
+                a[2].wrapping_shl(s),
+                a[3].wrapping_shl(s),
+            ])));
+        }
+        SimdOp::I32x4ShrS => {
+            let s = pop_i32(stack)? & 31;
+            let a = v128_to_i32x4(pop_v128(stack)?);
+            stack.push(Val::V128(i32x4_to_v128([
+                ((a[0] as i32).wrapping_shr(s)) as u32,
+                ((a[1] as i32).wrapping_shr(s)) as u32,
+                ((a[2] as i32).wrapping_shr(s)) as u32,
+                ((a[3] as i32).wrapping_shr(s)) as u32,
+            ])));
+        }
+        SimdOp::I32x4ShrU => {
+            let s = pop_i32(stack)? & 31;
+            let a = v128_to_i32x4(pop_v128(stack)?);
+            stack.push(Val::V128(i32x4_to_v128([
+                a[0].wrapping_shr(s),
+                a[1].wrapping_shr(s),
+                a[2].wrapping_shr(s),
+                a[3].wrapping_shr(s),
+            ])));
+        }
+        SimdOp::I32x4Add => {
+            let b = v128_to_i32x4(pop_v128(stack)?);
+            let a = v128_to_i32x4(pop_v128(stack)?);
+            stack.push(Val::V128(i32x4_to_v128([
+                a[0].wrapping_add(b[0]),
+                a[1].wrapping_add(b[1]),
+                a[2].wrapping_add(b[2]),
+                a[3].wrapping_add(b[3]),
+            ])));
+        }
+        SimdOp::I32x4Sub => {
+            let b = v128_to_i32x4(pop_v128(stack)?);
+            let a = v128_to_i32x4(pop_v128(stack)?);
+            stack.push(Val::V128(i32x4_to_v128([
+                a[0].wrapping_sub(b[0]),
+                a[1].wrapping_sub(b[1]),
+                a[2].wrapping_sub(b[2]),
+                a[3].wrapping_sub(b[3]),
+            ])));
+        }
+        SimdOp::I32x4Mul => {
+            let b = v128_to_i32x4(pop_v128(stack)?);
+            let a = v128_to_i32x4(pop_v128(stack)?);
+            stack.push(Val::V128(i32x4_to_v128([
+                a[0].wrapping_mul(b[0]),
+                a[1].wrapping_mul(b[1]),
+                a[2].wrapping_mul(b[2]),
+                a[3].wrapping_mul(b[3]),
+            ])));
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
 fn read_bytes<const N: usize>(mem: &[u8], base: u32, offset: u32) -> Result<[u8; N], Trap> {
     let ea = u64::from(base) + u64::from(offset);
     ensure_trap(ea + (N as u64) <= mem.len() as u64, Trap::OutOfBounds)?;
@@ -747,6 +1057,7 @@ fn exec_load(kind: LoadKind, offset: u32, stack: &mut Vec<Val>, mem: &[u8]) -> R
         LoadKind::I64U16 => Val::I64(u64::from(u16::from_le_bytes(read_bytes(mem, b, offset)?))),
         LoadKind::I64S32 => Val::I64((i32::from_le_bytes(read_bytes(mem, b, offset)?) as i64) as u64),
         LoadKind::I64U32 => Val::I64(u64::from(u32::from_le_bytes(read_bytes(mem, b, offset)?))),
+        LoadKind::V128 => Val::V128(read_bytes(mem, b, offset)?),
     };
     stack.push(val);
     Ok(())
@@ -762,6 +1073,7 @@ fn exec_store(kind: StoreKind, offset: u32, stack: &mut Vec<Val>, mem: &mut [u8]
         StoreKind::I64_8 => { let v = pop_i64(stack)?; write_bytes(mem, pop_i32(stack)?, offset, [v as u8]) }
         StoreKind::I64_16 => { let v = pop_i64(stack)?; write_bytes(mem, pop_i32(stack)?, offset, (v as u16).to_le_bytes()) }
         StoreKind::I64_32 => { let v = pop_i64(stack)?; write_bytes(mem, pop_i32(stack)?, offset, (v as u32).to_le_bytes()) }
+        StoreKind::V128 => { let v = pop_v128(stack)?; write_bytes(mem, pop_i32(stack)?, offset, v) }
     }
 }
 
@@ -1016,7 +1328,9 @@ fn run_vm(
             }
             Op::I32Const(v) => stack.push(Val::I32(v)),
             Op::I64Const(v) => stack.push(Val::I64(v)),
+            Op::V128Const(idx) => stack.push(Val::V128(module.v128_consts[idx as usize])),
             Op::Alu(alu) => eval_alu(alu, &mut stack)?,
+            Op::Simd(simd) => eval_simd(simd, &mut stack)?,
         }
     })();
     *fuel_used = used;
@@ -1069,6 +1383,10 @@ pub fn eval_module_bytes(module: &DetModule, input_bytes: &[u8], fuel: u64) -> R
             [ValType::I32, ValType::I32] => eval_func(module, fidx, &[Val::I32(0), len], Some(input_bytes), fuel),
             _ => eval_func(module, fidx, &[len], Some(input_bytes), fuel),
         }
+    } else if params == [ValType::V128] && input_bytes.len() == 16 {
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(input_bytes);
+        eval_func(module, fidx, &[Val::V128(arr)], None, fuel)
     } else if input_bytes.len() == 4 {
         let v = u32::from_le_bytes([input_bytes[0], input_bytes[1], input_bytes[2], input_bytes[3]]);
         eval_func(module, fidx, &[Val::I32(v)], None, fuel)

@@ -110,6 +110,7 @@ fn encode_term_canon(arena: &HolArena, t: TermId, out: &mut Vec<u8>) -> Result<(
                 VmOutcome::Ok(None) => out.push(0),
                 VmOutcome::Ok(Some(Val::I32(v))) => { out.push(1); out.extend_from_slice(&v.to_le_bytes()); }
                 VmOutcome::Ok(Some(Val::I64(v))) => { out.push(2); out.extend_from_slice(&v.to_le_bytes()); }
+                VmOutcome::Ok(Some(Val::V128(v))) => { out.push(4); out.extend_from_slice(v); }
                 VmOutcome::Trap(tr) => { out.push(3); out.push(trap_to_u8(*tr)); }
             }
         }
@@ -220,6 +221,7 @@ pub fn encode_holb(arena: &HolArena, ops: &[ProofOp]) -> Result<Vec<u8>, HolErro
                     VmOutcome::Ok(None) => out.push(0),
                     VmOutcome::Ok(Some(Val::I32(v))) => { out.push(1); write_var32(&mut out, *v); }
                     VmOutcome::Ok(Some(Val::I64(v))) => { out.push(2); write_var64(&mut out, *v); }
+                    VmOutcome::Ok(Some(Val::V128(v))) => { out.push(4); out.extend_from_slice(v); }
                     VmOutcome::Trap(tr) => { out.push(3); out.push(trap_to_u8(*tr)); }
                 }
             }
@@ -351,6 +353,11 @@ pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, H
                 1 => VmOutcome::Ok(Some(Val::I32(r.read_u32()?))),
                 2 => VmOutcome::Ok(Some(Val::I64(r.read_u64()?))),
                 3 => { let t = r.read_u8()?; VmOutcome::Trap(trap_from_u8(t).ok_or(HolError::UnknownTag(t))?) }
+                4 => {
+                    let mut b = [0u8; 16];
+                    b.copy_from_slice(r.read_slice(16)?);
+                    VmOutcome::Ok(Some(Val::V128(b)))
+                }
                 tag => return Err(HolError::UnknownTag(tag)),
             })),
             tag => return Err(HolError::UnknownTag(tag)),

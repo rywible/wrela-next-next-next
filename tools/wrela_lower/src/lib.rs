@@ -152,6 +152,7 @@ mod tests {
             VmOutcome::Ok(None) => format!("OK_NONE {fuel_used}"),
             VmOutcome::Ok(Some(Val::I32(v))) => format!("OK_I32 {v} {fuel_used}"),
             VmOutcome::Ok(Some(Val::I64(v))) => format!("OK_I64 {v} {fuel_used}"),
+            VmOutcome::Ok(Some(Val::V128(v))) => format!("OK_V128 {} {fuel_used}", to_hex_lower(&v)),
             VmOutcome::Trap(t) => format!("TRAP {} {fuel_used}", trap_tag(t)),
         }
     }

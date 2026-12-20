@@ -808,8 +808,27 @@ fn parser_rejects_floats_imports_and_extensions() {
     let fc_float = single_func_module(&[], None, &[0xfc, 0x00]);
     assert_eq!(parse_det_wasm(&fc_float).unwrap_err(), ParseError::ForbiddenFloat);
 
-    let simd = single_func_module(&[], None, &[0xfd, 0x00]);
-    assert_eq!(parse_det_wasm(&simd).unwrap_err(), ParseError::ForbiddenExtension(0xfd));
+    // Unsupported integer SIMD opcode (e.g. i8x16.shuffle = 0xfd 0x0d) -> ForbiddenExtension(0xfd)
+    let unsupported_simd = single_func_module(&[], None, &[0xfd, 0x0d]);
+    assert_eq!(
+        parse_det_wasm(&unsupported_simd).unwrap_err(),
+        ParseError::ForbiddenExtension(0xfd)
+    );
+
+    // Float SIMD opcodes (f32x4.*, f64x2.*, float-to-int saturating conversions) -> ForbiddenFloat
+    for float_sub in [
+        0x13u32, 0x14, 0x1f, 0x20, 0x21, 0x22, 0x41, 0x46, 0x47, 0x4c, 0x5e, 0x5f, 0x67, 0x6a,
+        0x74, 0x75, 0x7a, 0x94, 0xe0, 0xe4, 0xe6, 0xeb, 0xec, 0xf0, 0xf7, 0xf8, 0xff,
+    ] {
+        let mut ops = vec![0xfd];
+        push_u32_leb(&mut ops, float_sub);
+        let m = single_func_module(&[], None, &ops);
+        assert_eq!(
+            parse_det_wasm(&m).unwrap_err(),
+            ParseError::ForbiddenFloat,
+            "float SIMD sub-opcode {float_sub:#x}"
+        );
+    }
 
     let threads = single_func_module(&[], None, &[0xfe, 0x00]);
     assert_eq!(parse_det_wasm(&threads).unwrap_err(), ParseError::ForbiddenExtension(0xfe));
@@ -1107,4 +1126,191 @@ fn perf_260_byte_checker_parse_and_run_under_5us() {
         "expected median parse+run latency < 5000ns, got {}ns",
         median_ns
     );
+}
+
+#[test]
+fn wat2wasm_live_v128_simd_integer_subset_and_float_rejection() {
+    let wasm = wat_to_wasm(
+        r#"
+        (module
+          (memory 1 1)
+          (global $mask v128 (v128.const i32x4 0xffffffff 0 0xffffffff 0))
+
+          (func (export "simd_all") (param $off i32) (result i32)
+            (local $a v128)
+            (local $b v128)
+            (local $c v128)
+            ;; v128.load + v128.const + i32x4.add/sub/mul
+            (local.set $a (v128.load (local.get $off)))
+            (local.set $b (v128.const i32x4 10 -20 30 -40))
+            (local.set $c (i32x4.add (local.get $a) (local.get $b)))
+            (local.set $c (i32x4.sub (local.get $c) (i32x4.splat (i32.const 1))))
+            (local.set $c (i32x4.mul (local.get $c) (v128.const i32x4 2 3 4 5)))
+            ;; shifts + bitwise + bitselect + replace_lane + select + drop
+            (local.set $c (i32x4.shl (local.get $c) (i32.const 1)))
+            (local.set $c (i32x4.shr_s (local.get $c) (i32.const 1)))
+            (local.set $c (i32x4.shr_u (local.get $c) (i32.const 0)))
+            (local.set $c
+              (v128.bitselect
+                (v128.xor (local.get $c) (v128.not (local.get $b)))
+                (v128.or (v128.and (local.get $c) (local.get $b)) (local.get $a))
+                (global.get $mask)
+              )
+            )
+            (local.set $c (select (local.get $c) (local.get $a) (i32.const 1)))
+            (drop (i32x4.eq (local.get $a) (local.get $b)))
+            (drop (i32x4.ne (local.get $a) (local.get $b)))
+            (drop (i32x4.lt_s (local.get $a) (local.get $b)))
+            (drop (i32x4.lt_u (local.get $a) (local.get $b)))
+            (local.set $c (i32x4.replace_lane 2 (local.get $c) (i32.const 777)))
+            (v128.store offset=64 (i32.const 0) (local.get $c))
+            (i32.add
+              (i32.add (i32x4.extract_lane 0 (local.get $c)) (i32x4.extract_lane 1 (local.get $c)))
+              (i32.add (i32x4.extract_lane 2 (local.get $c)) (i32x4.extract_lane 3 (local.get $c)))
+            )
+          )
+
+          (func (export "oob_v128_load") (result v128)
+            (v128.load (i32.const 65521))
+          )
+
+          (func (export "oob_v128_store")
+            (v128.store (i32.const 65521) (i32x4.splat (i32.const 1)))
+          )
+
+          (func (export "ret_v128") (param $x v128) (result v128)
+            (i32x4.add (local.get $x) (v128.const i32x4 1 2 3 4))
+          )
+        )
+        "#,
+    );
+    let m = parse_det_wasm(&wasm).expect("parse live wat2wasm v128 module");
+
+    let mut init = Vec::new();
+    for lane in [5i32, -3, 12, -100] {
+        init.extend_from_slice(&lane.to_le_bytes());
+    }
+    let run = eval_export(&m, "simd_all", &[Val::I32(0)], Some(&init), 10_000);
+    // Compute exact expected result in Rust
+    let a = [5u32, (-3i32) as u32, 12, (-100i32) as u32];
+    let b = [10u32, (-20i32) as u32, 30, (-40i32) as u32];
+    let mul_c = [2u32, 3, 4, 5];
+    let mask = [u32::MAX, 0, u32::MAX, 0];
+    let mut c = [0u32; 4];
+    for i in 0..4 {
+        let mut x = a[i].wrapping_add(b[i]).wrapping_sub(1).wrapping_mul(mul_c[i]);
+        x = ((x.wrapping_shl(1) as i32).wrapping_shr(1)) as u32;
+        let left = x ^ !b[i];
+        let right = (x & b[i]) | a[i];
+        c[i] = (left & mask[i]) | (right & !mask[i]);
+    }
+    c[2] = 777;
+    let expected_sum = c[0].wrapping_add(c[1]).wrapping_add(c[2]).wrapping_add(c[3]);
+    assert_eq!(run.outcome, VmOutcome::Ok(Some(Val::I32(expected_sum))));
+    for i in 0..4 {
+        let stored = u32::from_le_bytes(run.memory[64 + i * 4..68 + i * 4].try_into().unwrap());
+        assert_eq!(stored, c[i]);
+    }
+
+    assert_eq!(
+        eval_export(&m, "oob_v128_load", &[], None, 1000).outcome,
+        VmOutcome::Trap(Trap::OutOfBounds)
+    );
+    assert_eq!(
+        eval_export(&m, "oob_v128_store", &[], None, 1000).outcome,
+        VmOutcome::Trap(Trap::OutOfBounds)
+    );
+
+    let mut in_v = [0u8; 16];
+    in_v[0..4].copy_from_slice(&10u32.to_le_bytes());
+    in_v[4..8].copy_from_slice(&20u32.to_le_bytes());
+    in_v[8..12].copy_from_slice(&30u32.to_le_bytes());
+    in_v[12..16].copy_from_slice(&40u32.to_le_bytes());
+    let mut exp_v = [0u8; 16];
+    exp_v[0..4].copy_from_slice(&11u32.to_le_bytes());
+    exp_v[4..8].copy_from_slice(&22u32.to_le_bytes());
+    exp_v[8..12].copy_from_slice(&33u32.to_le_bytes());
+    exp_v[12..16].copy_from_slice(&44u32.to_le_bytes());
+    assert_eq!(
+        eval_export(&m, "ret_v128", &[Val::V128(in_v)], None, 1000).outcome,
+        VmOutcome::Ok(Some(Val::V128(exp_v)))
+    );
+
+    // Float SIMD module compiled with wat2wasm MUST be rejected with ForbiddenFloat!
+    let float_simd_wasm = wat_to_wasm(
+        r#"
+        (module
+          (func (export "bad") (param v128 v128) (result v128)
+            (f32x4.add (local.get 0) (local.get 1))
+          )
+        )
+        "#,
+    );
+    assert_eq!(
+        parse_det_wasm(&float_simd_wasm).unwrap_err(),
+        ParseError::ForbiddenFloat
+    );
+    let f64x2_wasm = wat_to_wasm(
+        r#"
+        (module
+          (func (export "bad64") (param v128 v128) (result v128)
+            (f64x2.mul (local.get 0) (local.get 1))
+          )
+        )
+        "#,
+    );
+    assert_eq!(
+        parse_det_wasm(&f64x2_wasm).unwrap_err(),
+        ParseError::ForbiddenFloat
+    );
+
+    // Verify `Kernel::verify_ops` (`ProofOp::WasmEval`) + `.holb` encode/decode + canonical hashing
+    // work cleanly on `wasm.simd` modules returning both `i32` (using v128 internally) and `v128`.
+    let simd_i32_wasm = wat_to_wasm(
+        r#"
+        (module
+          (func (export "check") (param i32) (result i32)
+            (i32x4.extract_lane 3
+              (i32x4.add (i32x4.splat (local.get 0)) (v128.const i32x4 1 2 3 4))
+            )
+          )
+        )
+        "#,
+    );
+    let simd_v128_wasm = wat_to_wasm(
+        r#"
+        (module
+          (func (export "check") (param v128) (result v128)
+            (i32x4.mul (local.get 0) (v128.const i32x4 2 3 4 5))
+          )
+        )
+        "#,
+    );
+    let mut k = holw_core::hol::Kernel::new();
+    let h_i32 = k.register_wasm_module(simd_i32_wasm);
+    let h_v128 = k.register_wasm_module(simd_v128_wasm);
+
+    let op_i32 = holw_core::hol::ProofOp::WasmEval {
+        wasm_hash: h_i32,
+        input_bytes: 100u32.to_le_bytes().to_vec(),
+        fuel: 64,
+    };
+    let (h1, thm1) = k.verify_ops(&[op_i32.clone()]).expect("WasmEval on v128->i32 module");
+    let holb1 = holw_core::holb::encode_holb(k.arena(), &[op_i32]).expect("encode_holb i32");
+    let dec1 = holw_core::holb::decode_holb(k.arena_mut(), &holb1).expect("decode_holb i32");
+    let (h1_rt, thm1_rt) = k.verify_ops(&dec1).expect("re-verify i32");
+    assert_eq!((h1, thm1.concl), (h1_rt, thm1_rt.concl));
+
+    let op_v128 = holw_core::hol::ProofOp::WasmEval {
+        wasm_hash: h_v128,
+        input_bytes: in_v.to_vec(),
+        fuel: 64,
+    };
+    let (h2, thm2) = k.verify_ops(&[op_v128.clone()]).expect("WasmEval on v128->v128 module");
+    let refl_op = holw_core::hol::ProofOp::Refl(thm2.concl);
+    let holb2 = holw_core::holb::encode_holb(k.arena(), &[op_v128, refl_op]).expect("encode_holb v128");
+    let dec2 = holw_core::holb::decode_holb(k.arena_mut(), &holb2).expect("decode_holb v128");
+    let (h2_rt, _) = k.verify_ops(&dec2[..1]).expect("re-verify v128");
+    assert_eq!(h2, h2_rt);
+    let _ = k.verify_ops(&dec2[1..]).expect("verify Refl over V128 OutcomeLit");
 }
