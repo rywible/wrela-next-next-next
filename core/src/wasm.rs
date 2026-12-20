@@ -253,7 +253,7 @@ fn reset_dirty_pages_raw(mem: &mut [u8], dirty: &mut [u64; DIRTY_WORDS]) {
             let start = page * PAGE_SIZE;
             let end = start + PAGE_SIZE;
             if let Some(slice) = mem.get_mut(start..end) {
-                slice.fill(0);
+                crate::decisions::clear_page(slice);
             }
             bits &= bits - 1;
         }
@@ -1254,7 +1254,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>, floor: usize) -> Result<(), Trap>
 #[inline(always)]
 fn read_bytes<const N: usize>(mem: &[u8], base: u32, offset: u32) -> Result<[u8; N], Trap> {
     let ea = u64::from(base) + u64::from(offset);
-    ensure_trap(ea + (N as u64) <= mem.len() as u64, Trap::OutOfBounds)?;
+    let width = u32::try_from(N).map_err(|_| Trap::OutOfBounds)?;
+    ensure_trap(crate::decisions::access_ok(base, offset, width, mem.len() as u64), Trap::OutOfBounds)?;
     let mut out = [0u8; N];
     out.copy_from_slice(&mem[ea as usize..ea as usize + N]);
     Ok(out)
@@ -1269,7 +1270,8 @@ fn write_bytes<const N: usize>(
     bytes: [u8; N],
 ) -> Result<(), Trap> {
     let ea = u64::from(base) + u64::from(offset);
-    ensure_trap(ea + (N as u64) <= mem.len() as u64, Trap::OutOfBounds)?;
+    let width = u32::try_from(N).map_err(|_| Trap::OutOfBounds)?;
+    ensure_trap(crate::decisions::access_ok(base, offset, width, mem.len() as u64), Trap::OutOfBounds)?;
     let start = ea as usize;
     mem[start..start + N].copy_from_slice(&bytes);
     let p0 = start / PAGE_SIZE;
@@ -1348,11 +1350,11 @@ fn write_slot(slots: &mut [Val], idx: usize, v: Val, missing: Trap) -> Result<()
 #[inline]
 fn charge_bulk_fuel(used: &mut u64, fuel: u64, n: u32) -> Result<u64, Trap> {
     let n64 = u64::from(n);
-    if used.saturating_add(n64) > fuel {
+    let Some(next) = crate::decisions::charge(*used, n64, fuel) else {
         *used = fuel;
         return Err(Trap::OutOfFuel);
-    }
-    *used += n64;
+    };
+    *used = next;
     Ok(n64)
 }
 
@@ -1375,12 +1377,11 @@ fn run_vm(
                 return Err(Trap::OutOfBounds);
             }
             if module.mem_min > 0 && cfg.page_alloc_fuel > 0 {
-                let alloc_fuel = u64::from(module.mem_min).saturating_mul(cfg.page_alloc_fuel);
-                if alloc_fuel > fuel {
+                let Some(alloc_fuel) = u64::from(module.mem_min).checked_mul(cfg.page_alloc_fuel).filter(|&v| v <= fuel) else {
                     scratch.active_pages = 0;
                     used = fuel;
                     return Err(Trap::OutOfFuel);
-                }
+                };
                 used = alloc_fuel;
             }
             scratch.prepare_memory(module.mem_min);
@@ -1609,12 +1610,12 @@ fn run_vm(
                     match cur.checked_add(delta) {
                         Some(new_p) if new_p <= eff_max => {
                             if delta > 0 && cfg.page_alloc_fuel > 0 {
-                                let grow_fuel = u64::from(delta).saturating_mul(cfg.page_alloc_fuel);
-                                if used.saturating_add(grow_fuel) > fuel {
+                                let Some(next) = u64::from(delta).checked_mul(cfg.page_alloc_fuel)
+                                    .and_then(|cost| crate::decisions::charge(used, cost, fuel)) else {
                                     used = fuel;
                                     return Err(Trap::OutOfFuel);
-                                }
-                                used += grow_fuel;
+                                };
+                                used = next;
                             }
                             let needed = (new_p as usize) * PAGE_SIZE;
                             if needed > mem.len() {
@@ -1916,8 +1917,9 @@ pub fn lift_straight_line_i32(
         return Err("wasm bridge: expected single i32 result on stack");
     };
     let required_fuel = u64::from(module.mem_min)
-        .saturating_mul(cfg.page_alloc_fuel)
-        .saturating_add(ops.len() as u64);
+        .checked_mul(cfg.page_alloc_fuel)
+        .and_then(|n| n.checked_add(ops.len() as u64))
+        .ok_or("wasm bridge: required fuel exceeds u64")?;
     Ok(StraightLineLift { nodes, root, required_fuel })
 }
 
@@ -2343,7 +2345,8 @@ fn validate_module_for_refl(
         .mem_min
         .checked_mul(PAGE_SIZE as u32)
         .ok_or("wasm step refl: mem_len overflow")?;
-    let alloc_fuel = u64::from(module.mem_min).saturating_mul(cfg.page_alloc_fuel);
+    let alloc_fuel = u64::from(module.mem_min).checked_mul(cfg.page_alloc_fuel)
+        .ok_or("wasm step refl: allocation fuel exceeds u64")?;
     Ok((entry_func as u32, mem_len, alloc_fuel, global_inits))
 }
 

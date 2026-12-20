@@ -11,11 +11,13 @@
 #[path = "../../checkers/poly34_checker.rs"]
 pub mod poly34_checker;
 
-use archive_theories::godel_switch::SwitchProofError;
+use archive_theories::detvm_k1::admit_k1_unconditional_soundness;
+use archive_theories::detvm_k2::admit_k2_unconditional_soundness;
+use archive_theories::detvm_sem::{admit_detvm_sem, DetVmSemHashes};
+use poly34_checker::{emit_k2_schedule_checker_wasm, K2Schedule};
 use archive_theories::logic::{mk_lam, Step, TheoryArena, TheoryProof};
 use archive_theories::prov_holw::{
-    admit_checker_switch_dominance, build_k1_relative_soundness_holb,
-    build_k2_relative_soundness_via_k1_holb, mk_poly34_agrees_app, mk_poly34_agrees_body,
+    admit_checker_eval_rollout_switch_dominance, mk_poly34_agrees_app, mk_poly34_agrees_body,
     register_prov_holw_sigs, ProvHolwHashes, POLY34_PROBE_COUNT,
 };
 use holw_core::core::{Core, CoreError};
@@ -339,7 +341,7 @@ where
 /// Convenience prover-side wrapper for `C_POLY34_AGREES p q`: tries the fast
 /// `checker_id >= 1` `WCHK` path first and transparently falls back to `K_0`
 /// `.holb` if the checker returns `Fallback` (`2`) (e.g. an out-of-fragment
-/// polynomial op like `I32Or`, or non-Horner AST on `K_2.wasm`)!
+/// polynomial op like `I32Or`, or non-Horner AST on a Horner-only schedule).
 pub fn admit_poly34_with_fallback(
     core: &mut Core,
     h: &ProvHolwHashes,
@@ -370,6 +372,7 @@ pub fn admit_poly34_with_fallback(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredCompositeChecker {
+    semantics: DetVmSemHashes,
     pub checker_id: u32,
     pub checker_hash: Hash,
     pub soundness_thm_hash: Hash,
@@ -413,8 +416,53 @@ fn build_witness_vm_inputs() -> Result<WitnessVmInputs, String> {
     })
 }
 
-/// Puts `K_1.wasm` in CAS, proves its relative soundness against `Prov_HOLW`,
-/// proves strict continuation-utility dominance (`C_SWITCH_GATE_CLAIM`), and
+fn training_cost(wasm: &[u8]) -> Result<u64, String> {
+    let mut fuel = 0;
+    for (p, q) in generate_poly34_benchmark_corpus(4, 9) {
+        let (claim, hash) = poly34_claim_bytes_and_hash(&p, &q).map_err(|e| format!("claim: {e:?}"))?;
+        let input = build_checker_vm_input(&hash, &claim, &encode_poly34_cert(&p.eval_34_probes()));
+        let (out, used) = run_checker_wasm(wasm, &input, K2_POLY34_DEFAULT_FUEL).map_err(|e| format!("run: {e:?}"))?;
+        if out != holw_core::wasm::VmOutcome::Ok(Some(holw_core::wasm::Val::I32(1))) {
+            return Err(format!("training verdict: {out:?}"));
+        }
+        fuel += used;
+    }
+    Ok(fuel)
+}
+
+/// Benchmark every schedule, then choose the lowest-fuel candidate for which
+/// we have a proof constructor. A fast unverified candidate never authorizes
+/// itself, and a failed proof is fatal rather than a request for a bridge.
+pub fn search_k2_schedule() -> Result<(K2Schedule, Vec<u8>, u64), String> {
+    let mut best = None;
+    for schedule in K2Schedule::ALL {
+        let wasm = emit_k2_schedule_checker_wasm(schedule).map_err(|e| format!("emit: {e:?}"))?;
+        let cost = training_cost(&wasm)?;
+        if schedule.has_rpn_proof() && best.as_ref().is_none_or(|&(_, _, prev)| cost < prev) {
+            best = Some((schedule, wasm, cost));
+        }
+    }
+    best.ok_or_else(|| "no certifiable checker schedule".into())
+}
+
+fn rollout(core: &mut Core, candidate: Hash, parent: Hash, new: u64, old: u64) -> Result<Hash, String> {
+    // One sweep is four training jobs. Costs are in 1024-fuel units, rounded
+    // up. A fixed deployment horizon charges both checking and installation.
+    admit_checker_eval_rollout_switch_dominance(
+        core, candidate, parent, 10_000, 10, 25, 4, new.div_ceil(1024), 4, old.div_ceil(1024), 1,
+    ).map(|(h, _)| h).map_err(|e| format!("checker rollout: {e}"))
+}
+
+fn k0_training_cost(h: &ProvHolwHashes) -> Result<u64, String> {
+    // The deployment tariff for one native HOL inference is 64 VM fuel.
+    generate_poly34_benchmark_corpus(4, 9).iter().try_fold(0, |total, (p, q)| {
+        let (_, _, ops) = prove_poly34_agrees_k0_holb(h, p, q).map_err(|e| format!("K_0 training: {e:?}"))?;
+        Ok(total + 64 * ops as u64)
+    })
+}
+
+/// Puts `K_1.wasm` in CAS, proves its soundness against `Prov_HOLW`,
+/// proves strict continuation-utility dominance (`C_SWITCH_ROLLOUT_CLAIM`), and
 /// registers `K_1` at `checker_id = 1` (`parent_checker_id = 0`).
 pub fn register_k1_poly34_checker(
     core: &mut Core,
@@ -424,51 +472,33 @@ pub fn register_k1_poly34_checker(
     let k1_hash = core.put_wasm(&k1_wasm).map_err(|e| format!("put K_1: {e}"))?;
     let wits = build_witness_vm_inputs()?;
 
-    let sound_holb = build_k1_relative_soundness_holb(
-        h,
-        k1_hash,
-        &wits.valid,
-        K1_POLY34_DEFAULT_FUEL,
-        &wits.reject,
-        &wits.fallback,
-    )
-    .map_err(|e| format!("build K_1 soundness: {e:?}"))?;
-    let sound_entry = core
-        .admit(&sound_holb, Relationship::Theorem)
-        .map_err(|e| format!("admit K_1 soundness: {e}"))?;
-
-    let (switch_thm_hash, _params) = admit_checker_switch_dominance(
-        core,
-        k1_hash,
-        [0u8; 32],
-        10_000, // remaining_horizon
-        100,    // check_overhead_fuel > 0
-        400,    // install_apply_cost (100 + 400 <= 10_000)
-        200,    // continue_search_cost
-        8_500,  // proven_install_lower_bound > continue_upper (2_000)
-        2_000,  // proven_continue_upper_bound
-        9_000,  // install_now_value >= 8_500
-        1_800,  // continue_current_value <= 2_000
-    )
-    .map_err(|e: SwitchProofError| format!("admit K_1 switch: {e}"))?;
-
+    let semantics = admit_detvm_sem(core, h).map_err(|e| format!("DetVm semantics: {e}"))?;
+    let soundness_thm_hash = admit_k1_unconditional_soundness(
+        core, &semantics, k1_hash, &k1_wasm, &wits.valid, K1_POLY34_DEFAULT_FUEL, &wits.reject, &wits.fallback,
+    ).map_err(|e| format!("K_1 proof: {e}"))?;
+    let switch_thm_hash = rollout(core, k1_hash, [0; 32], training_cost(&k1_wasm)?, k0_training_cost(h)?)?;
     let (checker_id, register_entry) = core
-        .register_checker(k1_hash, sound_entry.thm_hash, switch_thm_hash, 0)
+        .register_checker(k1_hash, soundness_thm_hash, switch_thm_hash, 0)
         .map_err(|e| format!("register K_1: {e}"))?;
 
     Ok(RegisteredCompositeChecker {
         checker_id,
         checker_hash: k1_hash,
-        soundness_thm_hash: sound_entry.thm_hash,
+        semantics,
+        soundness_thm_hash,
         switch_thm_hash,
         register_entry,
     })
 }
 
-/// Puts `K_2.wasm` in CAS, proves its relative soundness/simulation over `K_1`
+// Preserve the original API for callers; registration now uses the selected
+// certified schedule, not necessarily the legacy fast Horner emitter.
+pub use register_k2_poly34_checker as register_k2_fast_horner_checker;
+
+/// Puts the selected RPN schedule in CAS and proves direct soundness,
 /// citing a `K_1`-certified polynomial theorem via `ProofOp::RefThm`, proves
 /// strict continuation-utility dominance, and registers `K_2` with `parent_checker_id = 1`.
-pub fn register_k2_fast_horner_checker(
+pub fn register_k2_poly34_checker(
     core: &mut Core,
     h: &ProvHolwHashes,
     k1: &RegisteredCompositeChecker,
@@ -476,49 +506,23 @@ pub fn register_k2_fast_horner_checker(
     k1_certified_p: &Poly34Expr,
     k1_certified_q: &Poly34Expr,
 ) -> Result<RegisteredCompositeChecker, String> {
-    let k2_wasm = emit_k2_fast_horner_checker_wasm().map_err(|e| format!("emit K_2: {e:?}"))?;
+    let (_, expected) = poly34_claim_bytes_and_hash(k1_certified_p, k1_certified_q).map_err(|e| format!("parent claim: {e:?}"))?;
+    if *h != k1.semantics.prov || expected != k1_certified_thm_hash || core.by_thm(&expected).is_none_or(|e| e.checker_id != k1.checker_id) {
+        return Err("missing K_1-certified training witness".into());
+    }
+    let (_, k2_wasm, cost) = search_k2_schedule()?;
     let k2_hash = core.put_wasm(&k2_wasm).map_err(|e| format!("put K_2: {e}"))?;
     let wits = build_witness_vm_inputs()?;
-
-    let sound_holb = build_k2_relative_soundness_via_k1_holb(
-        h,
-        k2_hash,
-        k1.checker_hash,
-        k1_certified_thm_hash,
-        |a| {
-            let pl = k1_certified_p.to_hol_lambda(a);
-            let ql = k1_certified_q.to_hol_lambda(a);
-            mk_poly34_agrees_app(a, pl, ql)
-        },
-        &wits.valid,
-        K2_POLY34_DEFAULT_FUEL,
-        &wits.reject,
-        &wits.fallback,
-    )
-    .map_err(|e| format!("build K_2 soundness: {e:?}"))?;
-    let sound_entry = core
-        .admit(&sound_holb, Relationship::Theorem)
-        .map_err(|e| format!("admit K_2 soundness: {e}"))?;
-
-    let (switch_thm_hash, _params) = admit_checker_switch_dominance(
-        core,
-        k2_hash,
-        k1.checker_hash,
-        10_000,
-        100,
-        300,
-        150,
-        9_200,
-        4_000,
-        9_500,
-        3_800,
-    )
-    .map_err(|e: SwitchProofError| format!("admit K_2 switch: {e}"))?;
+    let soundness_thm_hash = admit_k2_unconditional_soundness(
+        core, &k1.semantics, &k2_wasm, expected, [&wits.valid, &wits.reject, &wits.fallback], K2_POLY34_DEFAULT_FUEL,
+    ).map_err(|e| format!("K_2 proof: {e}"))?;
+    let k1_wasm = emit_k1_poly34_checker_wasm().map_err(|e| format!("emit K_1: {e:?}"))?;
+    let switch_thm_hash = rollout(core, k2_hash, k1.checker_hash, cost, training_cost(&k1_wasm)?)?;
 
     let (checker_id, register_entry) = core
         .register_checker(
             k2_hash,
-            sound_entry.thm_hash,
+            soundness_thm_hash,
             switch_thm_hash,
             k1.checker_id,
         )
@@ -527,7 +531,8 @@ pub fn register_k2_fast_horner_checker(
     Ok(RegisteredCompositeChecker {
         checker_id,
         checker_hash: k2_hash,
-        soundness_thm_hash: sound_entry.thm_hash,
+        semantics: k1.semantics,
+        soundness_thm_hash,
         switch_thm_hash,
         register_entry,
     })
@@ -618,8 +623,17 @@ mod tests {
     #[test]
     fn k1_and_k2_wasm_verdicts_bind_claim_bytes_strictly() {
         let k1 = emit_k1_poly34_checker_wasm().expect("emit k1");
-        let k2 = emit_k2_fast_horner_checker_wasm().expect("emit k2");
+        let horner = emit_k2_fast_horner_checker_wasm().expect("emit Horner candidate");
+        let (selected, k2, cost) = search_k2_schedule().expect("search K_2");
         assert_ne!(k1, k2);
+        assert!(selected.has_rpn_proof());
+        assert_eq!(training_cost(&k2).unwrap(), cost);
+        for candidate in K2Schedule::ALL {
+            let code = emit_k2_schedule_checker_wasm(candidate).unwrap();
+            let fuel = training_cost(&code).unwrap();
+            println!("{}: {fuel} fuel, proof available: {}", candidate.name(), candidate.has_rpn_proof());
+            if candidate.has_rpn_proof() { assert!(cost <= fuel); }
+        }
 
         let coeffs = [3u32, 5, 7, 11, 13, 17, 19, 23, 29];
         let p = Poly34Expr::horner(&coeffs);
@@ -632,7 +646,10 @@ mod tests {
         let (o2, f2) = run_checker_wasm(&k2, &valid_in, K2_POLY34_DEFAULT_FUEL).expect("run k2");
         assert_eq!(o1, VmOutcome::Ok(Some(Val::I32(1))));
         assert_eq!(o2, VmOutcome::Ok(Some(Val::I32(1))));
-        assert!(f2 < f1, "K_2 fast Horner fuel ({f2}) must beat K_1 RPN fuel ({f1})");
+        assert!(f2 < f1, "K_2 fuel ({f2}) must beat K_1 fuel ({f1})");
+        let (oh, fh) = run_checker_wasm(&horner, &valid_in, K2_POLY34_DEFAULT_FUEL).unwrap();
+        assert_eq!(oh, o1);
+        assert!(fh < f1);
 
         // Mutating a coefficient inside claim_bytes MUST cause Reject (0) on BOTH K_1 and K_2!
         let mut mut_coeffs = coeffs;
@@ -649,6 +666,8 @@ mod tests {
             VmOutcome::Ok(Some(Val::I32(0)))
         );
 
+        assert_eq!(run_checker_wasm(&horner, &mut_in, K2_POLY34_DEFAULT_FUEL).unwrap().0, VmOutcome::Ok(Some(Val::I32(0))));
+
         // Out-of-fragment claim (e.g. `TRUE`) MUST return Fallback (2) on BOTH K_1 and K_2!
         let mut fa = HolArena::new();
         let tr = fa.mk_true();
@@ -664,7 +683,9 @@ mod tests {
             VmOutcome::Ok(Some(Val::I32(2)))
         );
 
-        // Non-Horner `I32Xor` polynomial: K_1 accepts (1), K_2 returns Fallback (2)!
+        assert_eq!(run_checker_wasm(&horner, &fb_in, K2_POLY34_DEFAULT_FUEL).unwrap().0, VmOutcome::Ok(Some(Val::I32(2))));
+
+        // Both RPN generations support XOR. The Horner-only emitter falls back.
         let px = Poly34Expr::xor(Poly34Expr::Var, Poly34Expr::Const(0x1234));
         let qx = Poly34Expr::xor(Poly34Expr::Const(0x1234), Poly34Expr::Var);
         let (x_bytes, x_hash) = poly34_claim_bytes_and_hash(&px, &qx).unwrap();
@@ -676,6 +697,10 @@ mod tests {
         );
         assert_eq!(
             run_checker_wasm(&k2, &x_in, K2_POLY34_DEFAULT_FUEL).unwrap().0,
+            VmOutcome::Ok(Some(Val::I32(1)))
+        );
+        assert_eq!(
+            run_checker_wasm(&horner, &x_in, K2_POLY34_DEFAULT_FUEL).unwrap().0,
             VmOutcome::Ok(Some(Val::I32(2)))
         );
     }
@@ -690,19 +715,12 @@ mod tests {
                 &emit_k1_poly34_checker_wasm().expect("emit K_1"),
             );
             let k2_expected = holw_core::sha256::sha256(
-                &emit_k2_fast_horner_checker_wasm().expect("emit K_2"),
+                &search_k2_schedule().expect("synthesize K_2").1,
             );
-
-            // Conditional bridge registration MUST fail until operator explicitly approves K_1!
-            assert!(
-                register_k1_poly34_checker(&mut core, &h).is_err(),
-                "unapproved K_1 conditional bridge MUST fail registration"
-            );
-            core.allow_checker_bridge(k1_expected);
             let k1 = register_k1_poly34_checker(&mut core, &h).expect("register K_1");
             assert_eq!(k1.checker_id, 1);
             assert_eq!(k1.checker_hash, k1_expected);
-            assert_eq!(core.conditional_checker_bridges(), vec![(1, k1.checker_hash)]);
+            assert!(core.conditional_checker_bridges().is_empty());
 
             // Admit degree-12 polynomial equivalence theorem via K_1 (checker_id = 1)
             let corpus = generate_poly34_benchmark_corpus(3, 12);
@@ -729,20 +747,8 @@ mod tests {
             assert!(consumer_entry.used_thms.contains(&k1.soundness_thm_hash));
             assert!(consumer_entry.used_modules.contains(&k1.checker_hash));
 
-            // Register K_2 (checker_id = 2) via K_1 (must also require explicit bridge approval)!
-            assert!(
-                register_k2_fast_horner_checker(
-                    &mut core,
-                    &h,
-                    &k1,
-                    k1_out.entry.thm_hash,
-                    p0,
-                    q0,
-                )
-                .is_err(),
-                "unapproved K_2 conditional bridge MUST fail registration"
-            );
-            core.allow_checker_bridge(k2_expected);
+            // A mismatched parent witness must not authorize the second generation.
+            assert!(register_k2_fast_horner_checker(&mut core, &h, &k1, consumer_entry.thm_hash, p0, q0).is_err());
             let k2 = register_k2_fast_horner_checker(
                 &mut core,
                 &h,
@@ -799,29 +805,43 @@ mod tests {
             )
         };
 
-        // Strict default replay MUST reject conditional bridge checkers!
-        assert!(matches!(
-            Core::replay(&dir),
-            Err(CoreError::UnprovedCheckerBridge(h)) if h == k1_hash
-        ));
-        assert!(matches!(
-            Core::replay_with_checker_bridges(&dir, &[k1_hash]),
-            Err(CoreError::UnprovedCheckerBridge(h)) if h == k2_hash
-        ));
-
-        // Clean-slate chronological genesis replay from disk with explicit bridge approvals!
-        let replayed = Core::replay_with_checker_bridges(&dir, &[k1_hash, k2_hash])
-            .expect("genesis replay");
-        assert_eq!(replayed.checker_registry().len(), 3); // K_0, K_1, K_2
-        assert_eq!(
-            replayed.conditional_checker_bridges(),
-            vec![(1, k1_hash), (2, k2_hash)]
-        );
+        let replayed = Core::replay(&dir).expect("unconditional genesis replay");
+        assert_eq!(replayed.checker_registry().len(), 3);
+        assert_eq!(replayed.checker_registry()[1].checker_hash, k1_hash);
+        assert_eq!(replayed.checker_registry()[2].checker_hash, k2_hash);
+        assert_eq!(replayed.checker_registry()[2].parent_checker_id, 1);
+        assert!(replayed.conditional_checker_bridges().is_empty());
         assert_eq!(replayed.by_thm(&k1_poly_thm).unwrap().checker_id, 1);
         assert_eq!(replayed.by_thm(&k0_consumer_thm).unwrap().checker_id, 0);
         assert_eq!(replayed.by_thm(&k2_poly_thm).unwrap().checker_id, 2);
         assert_eq!(replayed.by_thm(&fb_thm).unwrap().checker_id, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn k2_one_byte_mutation_breaks_soundness_proof() {
+        let mut core = Core::in_memory();
+        let h = admit_prov_holw(&mut core).unwrap();
+        let k1 = register_k1_poly34_checker(&mut core, &h).unwrap();
+        let (p, q) = generate_poly34_benchmark_corpus(1, 8).remove(0);
+        let witness = admit_poly34_with_fallback(&mut core, &h, k1.checker_id, K1_POLY34_DEFAULT_FUEL, &p, &q).unwrap();
+        let (_, mut code, fuel) = search_k2_schedule().unwrap();
+        let original = code.clone();
+        let i = code.windows(3).position(|w| w == [0x41, 0x22, 0x4f]).unwrap();
+        code[i + 1] = 1;
+        let mutant = core.put_wasm(&code).unwrap();
+        let wits = build_witness_vm_inputs().unwrap();
+        let inputs = [&wits.valid[..], &wits.reject[..], &wits.fallback[..]];
+        let k2 = core.put_wasm(&original).unwrap();
+        let proof = admit_k2_unconditional_soundness(&mut core, &k1.semantics, &original, witness.entry.thm_hash, inputs, K2_POLY34_DEFAULT_FUEL).unwrap();
+        let old = training_cost(&emit_k1_poly34_checker_wasm().unwrap()).unwrap();
+        assert!(fuel < old);
+        let switch = rollout(&mut core, mutant, k1.checker_hash, fuel, old).unwrap();
+        assert!(matches!(core.register_checker(mutant, proof, switch, 1), Err(CoreError::InvalidCheckerRegistration("soundness theorem failed structural verification"))));
+        assert_eq!(core.checker_registry().len(), 2);
+        let switch = rollout(&mut core, k2, k1.checker_hash, fuel, old).unwrap();
+        core.register_checker(k2, proof, switch, 1).unwrap();
+        assert!(core.conditional_checker_bridges().is_empty());
     }
 
     #[test]
@@ -847,27 +867,16 @@ mod tests {
         let snap = ActivationSnapshot::new([0u8; 32], [0u8; 32], 0, 10_000, core.entries().len(), [0u8; 32]);
         let mut activator = Activator::new(snap, vec![1, 2, 3]);
 
-        // 1. Register K_1 via Activator::authorize_and_register_checker (explicit bridge approval)
+        let sem = admit_detvm_sem(&mut core, &h).expect("DetVm semantics");
         let k1_wasm = emit_k1_poly34_checker_wasm().expect("emit K_1");
         let k1_hash = core.put_wasm(&k1_wasm).expect("put K_1");
-        core.allow_checker_bridge(k1_hash);
         let wits = build_witness_vm_inputs().expect("witnesses");
-        let k1_sound_holb = build_k1_relative_soundness_holb(
-            &h,
-            k1_hash,
-            &wits.valid,
-            K1_POLY34_DEFAULT_FUEL,
-            &wits.reject,
-            &wits.fallback,
-        )
-        .expect("k1 soundness holb");
-        let k1_sound_e = core
-            .admit(&k1_sound_holb, Relationship::Theorem)
-            .expect("admit k1 soundness");
-        let (k1_switch_h, _) = admit_checker_switch_dominance(
-            &mut core, k1_hash, [0u8; 32], 10_000, 100, 400, 200, 8_500, 2_000, 9_000, 1_800,
-        )
-        .expect("admit k1 switch");
+        let k1_sound = admit_k1_unconditional_soundness(
+            &mut core, &sem, k1_hash, &k1_wasm, &wits.valid, K1_POLY34_DEFAULT_FUEL, &wits.reject, &wits.fallback,
+        ).expect("admit k1 soundness");
+        let k1_sound_e = core.by_thm(&k1_sound).unwrap().clone();
+        let k1_cost = training_cost(&k1_wasm).unwrap();
+        let k1_switch_h = rollout(&mut core, k1_hash, [0; 32], k1_cost, k0_training_cost(&h).unwrap()).expect("admit k1 switch");
         let k1_audit = activator
             .authorize_and_register_checker(
                 &mut core,
@@ -905,37 +914,19 @@ mod tests {
         assert_eq!(cons_e.thm_hash, cons_h);
         assert_eq!(cons_e.checker_id, 0);
 
-        // 4. Register K_2 via K_1 + Activator::authorize_and_register_checker (explicit bridge approval)
-        let k2_wasm = emit_k2_fast_horner_checker_wasm().expect("emit K_2");
+        let (schedule, k2_wasm, cost) = search_k2_schedule().expect("synthesize K_2");
         let k2_hash = core.put_wasm(&k2_wasm).expect("put K_2");
-        core.allow_checker_bridge(k2_hash);
-        let k2_sound_holb = build_k2_relative_soundness_via_k1_holb(
-            &h,
-            k2_hash,
-            k1_hash,
-            k1_poly.entry.thm_hash,
-            |a| {
-                let pl = p0.to_hol_lambda(a);
-                let ql = q0.to_hol_lambda(a);
-                mk_poly34_agrees_app(a, pl, ql)
-            },
-            &wits.valid,
-            K2_POLY34_DEFAULT_FUEL,
-            &wits.reject,
-            &wits.fallback,
-        )
-        .expect("k2 soundness holb");
-        let k2_sound_e = core
-            .admit(&k2_sound_holb, Relationship::Theorem)
-            .expect("admit k2 soundness");
-        let (k2_switch_h, _) = admit_checker_switch_dominance(
-            &mut core, k2_hash, k1_hash, 10_000, 100, 300, 150, 9_200, 4_000, 9_500, 3_800,
-        )
-        .expect("admit k2 switch");
+        let k2_sound = admit_k2_unconditional_soundness(
+            &mut core, &sem, &k2_wasm, k1_poly.entry.thm_hash, [&wits.valid, &wits.reject, &wits.fallback], K2_POLY34_DEFAULT_FUEL,
+        ).expect("admit k2 soundness");
+        println!("K2_SCHEDULE={} K1_TRAIN_FUEL={k1_cost} K2_TRAIN_FUEL={cost}", schedule.name());
+        let k2_sound_e = core.by_thm(&k2_sound).unwrap().clone();
+        assert!(k2_sound_e.used_thms.contains(&k1_poly.entry.thm_hash));
+        let k2_switch_h = rollout(&mut core, k2_hash, k1_hash, cost, k1_cost).expect("admit k2 switch");
         let k2_audit = activator
             .authorize_and_register_checker(
                 &mut core,
-                "k2_fast_horner",
+                schedule.name(),
                 k2_hash,
                 k2_sound_e.thm_hash,
                 k2_switch_h,
@@ -968,16 +959,8 @@ mod tests {
         let audit_ok = verify_checker_registration_audit_log(&core).expect("verify audit log");
         assert_eq!(audit_ok, vec![k1_audit.clone(), k2_audit.clone()]);
 
-        assert!(matches!(
-            Core::replay(&dir),
-            Err(CoreError::UnprovedCheckerBridge(h)) if h == k1_hash
-        ));
-        let replayed = Core::replay_with_checker_bridges(&dir, &[k1_hash, k2_hash])
-            .expect("replay e2e cas");
-        assert_eq!(
-            replayed.conditional_checker_bridges(),
-            vec![(1, k1_hash), (2, k2_hash)]
-        );
+        let replayed = Core::replay(&dir).expect("replay e2e cas");
+        assert!(replayed.conditional_checker_bridges().is_empty());
         let audit_replayed =
             verify_checker_registration_audit_log(&replayed).expect("verify replayed audit log");
         assert_eq!(audit_replayed, vec![k1_audit, k2_audit]);
@@ -1060,10 +1043,8 @@ mod tests {
         let mut core_init = Core::in_memory();
         let h_init = admit_prov_holw(&mut core_init).expect("prov_holw");
         let k1_wasm = emit_k1_poly34_checker_wasm().expect("k1 wasm");
-        let k2_wasm = emit_k2_fast_horner_checker_wasm().expect("k2 wasm");
-        let k1_hash = holw_core::sha256::sha256(&k1_wasm);
-        let k2_hash = holw_core::sha256::sha256(&k2_wasm);
-        let bridges = [k1_hash, k2_hash];
+        let (schedule, k2_wasm, training) = search_k2_schedule().expect("synthesize K_2");
+        println!("K2_SCHEDULE={} training_fuel={training}", schedule.name());
 
         let mut k0_blobs = Vec::with_capacity(CORPUS_N);
         let mut k1_blobs = Vec::with_capacity(CORPUS_N);
@@ -1110,8 +1091,6 @@ mod tests {
 
         // Populate identical-base CAS stores for K_0, K_1, and K_2 (Prov_HOLW + K_1 + K_2 registered)
         let setup_base_core = |c: &mut Core| {
-            c.allow_checker_bridge(k1_hash);
-            c.allow_checker_bridge(k2_hash);
             let h = admit_prov_holw(c).expect("prov_holw");
             let k1 = register_k1_poly34_checker(c, &h).expect("reg k1");
             // Small witness theorem admitted under K_1 for K_2 bootstrap
@@ -1157,9 +1136,9 @@ mod tests {
 
         // Warmup 1 pass
         let _ = Core::replay(&d_k0_pure).expect("warm k0 pure");
-        let _ = Core::replay_with_checker_bridges(&d_k0, &bridges).expect("warm k0");
-        let _ = Core::replay_with_checker_bridges(&d_k1, &bridges).expect("warm k1");
-        let _ = Core::replay_with_checker_bridges(&d_k2, &bridges).expect("warm k2");
+        let _ = Core::replay(&d_k0).expect("warm k0");
+        let _ = Core::replay(&d_k1).expect("warm k1");
+        let _ = Core::replay(&d_k2).expect("warm k2");
 
         for _ in 0..RUNS {
             let t = Instant::now();
@@ -1168,15 +1147,15 @@ mod tests {
             replay_k0_pure_ms.push(t.elapsed().as_secs_f64() * 1e3);
 
             let t = Instant::now();
-            let _ = Core::replay_with_checker_bridges(&d_k0, &bridges).expect("replay k0");
+            let _ = Core::replay(&d_k0).expect("replay k0");
             replay_k0_ms.push(t.elapsed().as_secs_f64() * 1e3);
 
             let t = Instant::now();
-            let _ = Core::replay_with_checker_bridges(&d_k1, &bridges).expect("replay k1");
+            let _ = Core::replay(&d_k1).expect("replay k1");
             replay_k1_ms.push(t.elapsed().as_secs_f64() * 1e3);
 
             let t = Instant::now();
-            let _ = Core::replay_with_checker_bridges(&d_k2, &bridges).expect("replay k2");
+            let _ = Core::replay(&d_k2).expect("replay k2");
             replay_k2_ms.push(t.elapsed().as_secs_f64() * 1e3);
 
             // Pure CPU checking of ONLY the 30 corpus proofs in memory (no disk fsync!)

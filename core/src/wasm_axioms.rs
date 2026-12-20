@@ -754,7 +754,7 @@ pub fn instantiate_wasm_axiom(arena: &mut HolArena, kind: WasmAxiomKind) -> Thm 
             arena.mk_eq_typed(tu32, lhs, rhs)
         }
         WasmAxiomKind::AluStepEval { op, a, b } => {
-            let res = op.eval(a, b);
+            let res = crate::decisions::symbolic_eval(op, a, b);
             let (ta, tb) = (arena.intern_term(TermKind::U32Lit(a)), arena.intern_term(TermKind::U32Lit(b)));
             let lhs = mk_wasm_step(arena, op.opcode_byte(), ta, tb);
             let rhs = arena.intern_term(TermKind::U32Lit(res));
@@ -824,7 +824,7 @@ pub fn instantiate_wasm_bridge_axiom(
             let len_inp = mk_app1(arena, CONST_BYTES_LEN, inp);
             let len_phi = mk_app1(arena, CONST_BYTES_LEN, vphi);
             let len_pi = mk_app1(arena, CONST_BYTES_LEN, vpi);
-            let max_b = mk_u32(arena, 16 * 1024 * 1024);
+            let max_b = mk_u32(arena, crate::holb::MAX_HOLB_BYTES as u32);
             let guard = mk_step_is1(arena, BlockAluOp::I32LeU, len_inp, max_b);
 
             let (u32_32, u32_36, u32_40) = (mk_u32(arena, 32), mk_u32(arena, 36), mk_u32(arena, 40));
@@ -870,7 +870,13 @@ pub fn instantiate_wasm_bridge_axiom(
             let eq_g = arena.mk_eq_typed(tu32, g1, g2);
             let imp_i = arena.mk_imp(lt_i, eq_g);
             let fa_i = arena.mk_forall(2, tu32, imp_i);
-            let hyp = arena.mk_and(eq_len, fa_i);
+            // BYTES_LEN saturates for oversized mathematical byte strings. Full
+            // U32 extensionality would force Bytes finite, contradicting total
+            // injective pair-packing. Only observable lengths are extensional.
+            let cap = mk_u32(arena, crate::holb::MAX_HOLB_BYTES as u32);
+            let observable = mk_step_is1(arena, BlockAluOp::I32LeU, l1, cap);
+            let same = arena.mk_and(eq_len, fa_i);
+            let hyp = arena.mk_and(observable, same);
             let eq_b = arena.mk_eq_typed(tb, vb1, vb2);
             let imp = arena.mk_imp(hyp, eq_b);
             let f1 = arena.mk_forall(1, tb, imp);
@@ -975,7 +981,7 @@ pub fn instantiate_wasm_bridge_axiom(
             let Some(op) = BlockAluOp::from_opcode_byte(op_byte) else {
                 return Err(HolError::InvalidHolb("wasm bridge: unsupported BlockAluOp opcode"));
             };
-            let res = op.eval(a, b);
+            let res = crate::decisions::block_eval(op, a, b);
             let (ta, tb) = (mk_u32(arena, a), mk_u32(arena, b));
             let lhs = mk_wasm_step(arena, op_byte, ta, tb);
             let rhs = mk_u32(arena, res);

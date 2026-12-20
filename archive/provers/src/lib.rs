@@ -28,7 +28,8 @@ pub use composite::{
     build_k0_consumer_extract_probe0_holb, build_poly34_wchk, emit_k1_poly34_checker_wasm,
     emit_k2_fast_horner_checker_wasm, encode_poly34_cert, generate_poly34_benchmark_corpus,
     poly34_claim_bytes_and_hash, prove_poly34_agrees_k0_holb, register_k1_poly34_checker,
-    register_k2_fast_horner_checker, run_checker_wasm, CompositeAdmitOutcome, Poly34Expr,
+    register_k2_fast_horner_checker, register_k2_poly34_checker, run_checker_wasm, search_k2_schedule,
+    CompositeAdmitOutcome, Poly34Expr,
     RegisteredCompositeChecker, K1_POLY34_DEFAULT_FUEL, K2_POLY34_DEFAULT_FUEL,
 };
 pub use constraint_relax::{

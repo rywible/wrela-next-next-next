@@ -223,7 +223,7 @@ if [(k, " ".join(v.split())) for k, v in ax_consts] != expected_ax_consts:
     print(f"FAIL: AxiomSet bit definitions mismatch: {ax_consts}", file=sys.stderr)
     sys.exit(1)
 
-# 3. Exact 16-variant ProofOp enum check
+# 3. Exact 18-variant ProofOp enum check (including byte and block reflection)
 m_op = re.search(r"pub\s+enum\s+ProofOp\s*\{(.*?)\n\}", hol_src, re.S)
 if not m_op:
     print("FAIL: pub enum ProofOp not found in core/src/hol.rs", file=sys.stderr)
@@ -254,7 +254,7 @@ if tok:
 expected_variants = [
     "Refl", "Trans", "MkComb", "Abs", "Beta", "Assume", "EqMp", "DeductAntisym",
     "InstType", "InstTerm", "DefConst", "DefType", "FoundationalAxiom", "RefThm", "WasmEval",
-    "WasmBridge",
+    "WasmBridge", "WasmBytes", "WasmStepRefl",
 ]
 if variants != expected_variants:
     print(f"FAIL: ProofOp variants mismatch ({len(variants)}): {variants} != {expected_variants}", file=sys.stderr)
@@ -306,5 +306,5 @@ for req in required_paths:
         print(f"FAIL: .github/CODEOWNERS missing required TCB ownership entry for {req}", file=sys.stderr)
         sys.exit(1)
 
-print(f"PASS: Layer 1 TCB gate verified ({len(expected_files)} locked files, 6 axioms, 16 ProofOps, 0 panic paths, 0 escape hatches).")
+print(f"PASS: Layer 1 TCB gate verified ({len(expected_files)} locked files, 6 axioms, 18 ProofOps, 0 panic paths, 0 escape hatches).")
 PY

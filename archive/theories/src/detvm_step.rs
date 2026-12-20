@@ -2292,7 +2292,7 @@ impl SymCtx {
             st.mem8_eq,
             st.mem32_eq,
         );
-        let pre = self.pl.p_and_many(tp, &[st.not_done, st.func_eq, st.pc_eq, st.mem_len_eq]);
+        let pre = self.pl.p_and_many_balanced(tp, &[st.not_done, st.func_eq, st.pc_eq, st.mem_len_eq]);
         let inst = self.pl.p_forall_elim(tp, blk_th, st.s_var);
         let both = self.pl.p_imp_elim(tp, inst, pre);
         let ok_imp = self.pl.p_and_l(tp, both);
@@ -2332,7 +2332,7 @@ impl SymCtx {
             let rw = tp.rewrite_ctx(ctx, cd_s);
             g_steps.push(tp.eq_mp(rw, cd_lt));
         }
-        let guards_ok = self.pl.p_and_many(tp, &g_steps);
+        let guards_ok = self.pl.p_and_many_balanced(tp, &g_steps);
         let post_ok = self.pl.p_imp_elim(tp, ok_imp, guards_ok);
         (post_ok, node_eqs, lift)
     }

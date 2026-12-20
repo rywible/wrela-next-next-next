@@ -5014,17 +5014,12 @@ pub fn admit_k1_unconditional_soundness(
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../checkers/poly34_checker.rs"]
-mod test_poly34_checker;
-
-#[cfg(test)]
 mod tests {
-    use super::test_poly34_checker as poly34_checker;
+    use crate::test_poly34_checker as poly34_checker;
     use super::*;
     use crate::detvm_sem::admit_detvm_sem;
     use crate::prov_holw::{
-        admit_checker_switch_dominance, admit_prov_holw, mk_poly34_agrees_app,
+        admit_checker_eval_rollout_switch_dominance, admit_prov_holw, mk_poly34_agrees_app,
         register_prov_holw_sigs,
     };
     use holw_core::holb::encode_term_canonical;
@@ -5101,18 +5096,8 @@ mod tests {
         .expect("admit K_1 unconditional soundness");
 
         // Register K_1 with DEFAULT EMPTY approved_checker_bridges!
-        let (sw_thm, _) = admit_checker_switch_dominance(
-            &mut core,
-            k1_hash,
-            [0u8; 32],
-            10_000,
-            50,
-            100,
-            0,
-            1_000,
-            200,
-            1_000,
-            200,
+        let (sw_thm, _) = admit_checker_eval_rollout_switch_dominance(
+            &mut core, k1_hash, [0; 32], 100, 1, 2, 1, 2, 1, 10, 1,
         )
         .expect("admit switch dominance");
 

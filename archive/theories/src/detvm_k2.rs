@@ -1,14 +1,33 @@
-//! PR-25 Option B: Unconditional HOL-W simulation proof `CheckerSimulates(K_2, K_1)`
-//! across all 5 parametric `K2Schedule` checker schedules (`conditional_bridges=0`).
+//! Generation 2: prove CheckerSound directly from the selected RPN bytecode.
+//! No appeal to an equivalence between the two instruction schedules is needed.
+use crate::detvm_k1::admit_k1_unconditional_soundness;
+use crate::detvm_sem::DetVmSemHashes;
+use holw_core::core::{build_register_checker_holb, Core, CoreError};
+use holw_core::relation::Relationship;
+use holw_core::sha256::{sha256, Hash};
 
-#[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../checkers/poly34_checker.rs"]
-mod test_poly34_checker;
+pub fn admit_k2_unconditional_soundness(
+    core: &mut Core,
+    sem: &DetVmSemHashes,
+    wasm: &[u8],
+    parent_witness: Hash,
+    inputs: [&[u8]; 3],
+    fuel: u64,
+) -> Result<Hash, CoreError> {
+    let [accept, reject, fallback] = inputs;
+    let hash = sha256(wasm);
+    // Re-run the structural induction for this program, not the parent's
+    // program. All cost, load, store and branch steps are kernel-reflected.
+    let sound = admit_k1_unconditional_soundness(core, sem, hash, wasm, accept, fuel, reject, fallback)?;
+    // The same primitive conjunction proof used by registration also ties the
+    // new certificate to an actual theorem previously checked by the parent.
+    let proof = build_register_checker_holb(sound, parent_witness)?;
+    Ok(core.admit(&proof, Relationship::Theorem)?.thm_hash)
+}
 
 #[cfg(test)]
 mod cfg_inspect {
-    use super::test_poly34_checker as poly34_checker;
+    use crate::test_poly34_checker as poly34_checker;
     use crate::detvm_sem::discover_func_blocks;
     use holw_core::wasm::{parse_det_wasm, VmMemoryConfig};
 

@@ -341,7 +341,7 @@ impl SwitchRolloutProofSpec {
         let rem = hor - tc;
         let q = (rem * u128::from(self.candidate_jobs_per_sweep))
             / u128::from(self.candidate_cost_per_sweep);
-        Some(q * u128::from(self.job_reward))
+        q.checked_mul(u128::from(self.job_reward))
     }
 
     pub fn eval_continue_current(&self) -> Option<u128> {
@@ -357,7 +357,7 @@ impl SwitchRolloutProofSpec {
         let rem = hor - tc;
         let q = (rem * u128::from(self.current_jobs_per_sweep))
             / u128::from(self.current_cost_per_sweep);
-        Some(q * u128::from(self.job_reward))
+        q.checked_mul(u128::from(self.job_reward))
     }
 }
 

@@ -5,6 +5,8 @@ pub mod core;
 pub mod hol;
 pub mod holb;
 pub mod isa;
+mod pins;
+mod decisions;
 pub mod relation;
 pub mod sha256;
 pub mod wasm;
