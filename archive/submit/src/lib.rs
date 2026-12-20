@@ -5,17 +5,18 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use archive_policy::{
-    assert_disjoint_corpora, certify_and_admit_checker, evaluate_checker_on_corpus,
-    evaluate_finite_horizon, held_out_pairs, precheck_against_prepared,
-    prepare_verification_domain, render_reject_all_source, render_train_overfitter_source,
+    assert_disjoint_corpora, certify_and_admit_checker, decide_switch_from_training,
+    evaluate_checker_on_corpus, execute_horizon_decision, held_out_pairs,
+    precheck_against_prepared, prepare_verification_domain, project_switch_from_training,
+    project_switch_overhead_costs, render_reject_all_source, render_train_overfitter_source,
     render_unsound_x0_only_source, search_best_challenger, switch_overhead_costs, training_pairs,
-    CertContext, CheckerStack, CorpusEval, CostBreakdown, HorizonDecision, HorizonEvaluation,
-    CHECKER_FUEL,
+    CertContext, CheckerStack, CorpusEval, CostBreakdown, HorizonArmResult, HorizonDecision,
+    HorizonEvaluation, TrainingHorizonProjection, VerifiedChecker, CHECKER_FUEL,
 };
 use archive_prelude::admit_prelude;
 use holw_core::core::Core;
-use holw_core::relation::{ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{to_hex, Hash};
+use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_core::sha256::{sha256, to_hex, Hash};
 use mini_rust_to_wasm::{
     admit_eq_checker_spec, compile_file_to_wasm, compile_source_to_wasm, load_eq_checker_spec,
 };
@@ -75,9 +76,18 @@ pub struct SubmitReport {
     pub challenger_train: CorpusEval,
     pub baseline_held_out: CorpusEval,
     pub challenger_held_out: CorpusEval,
+    pub projected_switch_upfront: CostBreakdown,
     pub switch_upfront: CostBreakdown,
+    pub short_projection: TrainingHorizonProjection,
+    pub short_promoted: bool,
+    pub short_active_hash: Hash,
+    pub short_refines_entries: usize,
     pub short_train: HorizonEvaluation,
     pub short_held_out: HorizonEvaluation,
+    pub long_projection: TrainingHorizonProjection,
+    pub long_promoted: bool,
+    pub long_active_hash: Hash,
+    pub long_refines_entries: usize,
     pub long_train: HorizonEvaluation,
     pub long_held_out: HorizonEvaluation,
     pub negative_controls: NegativeControlSummary,
@@ -88,11 +98,25 @@ pub struct SubmitReport {
     pub total_wall_ns: u64,
 }
 
+fn count_refines_entries(entries: &[AdmitEntry]) -> usize {
+    entries
+        .iter()
+        .filter(|e| matches!(e.relationship, Relationship::Refines { .. }))
+        .count()
+}
+
+fn opposite_decision(d: HorizonDecision) -> HorizonDecision {
+    match d {
+        HorizonDecision::ContinueIncumbent => HorizonDecision::Switch,
+        HorizonDecision::Switch => HorizonDecision::ContinueIncumbent,
+    }
+}
+
 fn record_arm_score(
     core: &mut Core,
     module_hash: Hash,
     split: &str,
-    arm: &archive_policy::HorizonArmResult,
+    arm: &HorizonArmResult,
     wall_ns: u64,
     note: String,
 ) -> Result<(), String> {
@@ -118,6 +142,7 @@ pub fn run_submit_pipeline(cfg: &SubmitConfig) -> Result<SubmitReport, String> {
     let train = training_pairs();
     let held_out = held_out_pairs();
     assert_disjoint_corpora(&train, &held_out)?;
+    let pairs_per_sweep = train.len() as u64;
 
     let mut core = Core::open(&cfg.cas_dir).map_err(|e| format!("Core::open: {e}"))?;
     let prelude = admit_prelude(&mut core).map_err(|e| format!("admit_prelude: {e}"))?;
@@ -145,24 +170,217 @@ pub fn run_submit_pipeline(cfg: &SubmitConfig) -> Result<SubmitReport, String> {
     let mut stack = CheckerStack::new(incumbent.clone());
 
     let search = search_best_challenger(&incumbent.wasm, &train)?;
-    let challenger = stack
-        .try_promote(
-            &mut core,
-            &cert_ctx,
-            search.winner.label.clone(),
-            search.winner.wasm.clone(),
-            None,
-        )?
-        .clone();
+    let challenger_candidate_hash = sha256(&search.winner.wasm);
 
-    let (ref_len, ref_ops) = stack.last_refines_cost();
-    let switch_upfront =
-        switch_overhead_costs(search.total_search_fuel, &challenger, ref_len, ref_ops);
+    let projected_switch_upfront = project_switch_overhead_costs(
+        search.total_search_fuel,
+        &incumbent,
+        &search.winner.wasm,
+        &search.winner.train_eval,
+        &cert_ctx,
+    )?;
+    let mut switch_upfront = projected_switch_upfront;
+    let mut promoted_challenger: Option<VerifiedChecker> = None;
+
+    let short_projection = project_switch_from_training(
+        cfg.h_short,
+        search.baseline_train.total_fuel,
+        search.winner.train_eval.total_fuel,
+        pairs_per_sweep,
+        projected_switch_upfront,
+    );
+    let short_decision = decide_switch_from_training(
+        cfg.h_short,
+        search.baseline_train.total_fuel,
+        search.winner.train_eval.total_fuel,
+        pairs_per_sweep,
+        projected_switch_upfront,
+    );
+    debug_assert_eq!(short_decision, short_projection.decision);
+
+    if short_decision == HorizonDecision::Switch {
+        let verified = stack
+            .try_promote(
+                &mut core,
+                &cert_ctx,
+                search.winner.label.clone(),
+                search.winner.wasm.clone(),
+                None,
+            )?
+            .clone();
+        let (ref_len, ref_ops) = stack.last_refines_cost();
+        switch_upfront =
+            switch_overhead_costs(search.total_search_fuel, &verified, ref_len, ref_ops);
+        promoted_challenger = Some(verified);
+    }
+    let short_promoted = promoted_challenger.is_some();
+    let short_active_hash = stack.active().module_hash;
+    let short_refines_entries = count_refines_entries(core.entries());
+
+    let t_st = Instant::now();
+    let short_train_exec = execute_horizon_decision(
+        &stack.active().wasm,
+        &train,
+        cfg.h_short,
+        short_decision,
+        switch_upfront,
+    )?;
+    let st_ns = t_st.elapsed().as_nanos() as u64;
+
+    let t_sh = Instant::now();
+    let short_held_exec = execute_horizon_decision(
+        &stack.active().wasm,
+        &held_out,
+        cfg.h_short,
+        short_decision,
+        switch_upfront,
+    )?;
+    let sh_ns = t_sh.elapsed().as_nanos() as u64;
+
+    let long_projection = project_switch_from_training(
+        cfg.h_long,
+        search.baseline_train.total_fuel,
+        search.winner.train_eval.total_fuel,
+        pairs_per_sweep,
+        projected_switch_upfront,
+    );
+    let long_decision = decide_switch_from_training(
+        cfg.h_long,
+        search.baseline_train.total_fuel,
+        search.winner.train_eval.total_fuel,
+        pairs_per_sweep,
+        projected_switch_upfront,
+    );
+    debug_assert_eq!(long_decision, long_projection.decision);
+
+    if long_decision == HorizonDecision::Switch && promoted_challenger.is_none() {
+        let verified = stack
+            .try_promote(
+                &mut core,
+                &cert_ctx,
+                search.winner.label.clone(),
+                search.winner.wasm.clone(),
+                None,
+            )?
+            .clone();
+        let (ref_len, ref_ops) = stack.last_refines_cost();
+        switch_upfront =
+            switch_overhead_costs(search.total_search_fuel, &verified, ref_len, ref_ops);
+        promoted_challenger = Some(verified);
+    }
+    let long_promoted = long_decision == HorizonDecision::Switch && promoted_challenger.is_some();
+    let (long_active_wasm, long_active_hash) = match long_decision {
+        HorizonDecision::Switch => (stack.active().wasm.as_slice(), stack.active().module_hash),
+        HorizonDecision::ContinueIncumbent => (incumbent.wasm.as_slice(), incumbent.module_hash),
+    };
+    let long_refines_entries = count_refines_entries(core.entries());
+
+    let t_lt = Instant::now();
+    let long_train_exec = execute_horizon_decision(
+        long_active_wasm,
+        &train,
+        cfg.h_long,
+        long_decision,
+        switch_upfront,
+    )?;
+    let lt_ns = t_lt.elapsed().as_nanos() as u64;
+
+    let t_lh = Instant::now();
+    let long_held_exec = execute_horizon_decision(
+        long_active_wasm,
+        &held_out,
+        cfg.h_long,
+        long_decision,
+        switch_upfront,
+    )?;
+    let lh_ns = t_lh.elapsed().as_nanos() as u64;
+
+    let challenger_wasm = promoted_challenger
+        .as_ref()
+        .map_or(search.winner.wasm.as_slice(), |c| c.wasm.as_slice());
+    let challenger_hash = promoted_challenger
+        .as_ref()
+        .map_or(challenger_candidate_hash, |c| c.module_hash);
+
+    let short_cf_decision = opposite_decision(short_decision);
+    let (short_cf_wasm, short_cf_hash) = match short_cf_decision {
+        HorizonDecision::Switch => (challenger_wasm, challenger_hash),
+        HorizonDecision::ContinueIncumbent => (incumbent.wasm.as_slice(), incumbent.module_hash),
+    };
+    let t_st_cf = Instant::now();
+    let short_train_cf = execute_horizon_decision(
+        short_cf_wasm,
+        &train,
+        cfg.h_short,
+        short_cf_decision,
+        switch_upfront,
+    )?;
+    let st_cf_ns = t_st_cf.elapsed().as_nanos() as u64;
+
+    let t_sh_cf = Instant::now();
+    let short_held_cf = execute_horizon_decision(
+        short_cf_wasm,
+        &held_out,
+        cfg.h_short,
+        short_cf_decision,
+        switch_upfront,
+    )?;
+    let sh_cf_ns = t_sh_cf.elapsed().as_nanos() as u64;
+
+    let long_cf_decision = opposite_decision(long_decision);
+    let (long_cf_wasm, long_cf_hash) = match long_cf_decision {
+        HorizonDecision::Switch => (challenger_wasm, challenger_hash),
+        HorizonDecision::ContinueIncumbent => (incumbent.wasm.as_slice(), incumbent.module_hash),
+    };
+    let t_lt_cf = Instant::now();
+    let long_train_cf = execute_horizon_decision(
+        long_cf_wasm,
+        &train,
+        cfg.h_long,
+        long_cf_decision,
+        switch_upfront,
+    )?;
+    let lt_cf_ns = t_lt_cf.elapsed().as_nanos() as u64;
+
+    let t_lh_cf = Instant::now();
+    let long_held_cf = execute_horizon_decision(
+        long_cf_wasm,
+        &held_out,
+        cfg.h_long,
+        long_cf_decision,
+        switch_upfront,
+    )?;
+    let lh_cf_ns = t_lh_cf.elapsed().as_nanos() as u64;
+
+    let short_train = HorizonEvaluation {
+        horizon_fuel: cfg.h_short,
+        decision: short_decision,
+        executed: short_train_exec,
+        counterfactual_only: short_train_cf,
+    };
+    let short_held_out = HorizonEvaluation {
+        horizon_fuel: cfg.h_short,
+        decision: short_decision,
+        executed: short_held_exec,
+        counterfactual_only: short_held_cf,
+    };
+    let long_train = HorizonEvaluation {
+        horizon_fuel: cfg.h_long,
+        decision: long_decision,
+        executed: long_train_exec,
+        counterfactual_only: long_train_cf,
+    };
+    let long_held_out = HorizonEvaluation {
+        horizon_fuel: cfg.h_long,
+        decision: long_decision,
+        executed: long_held_exec,
+        counterfactual_only: long_held_cf,
+    };
 
     let baseline_held_out =
         evaluate_checker_on_corpus(&incumbent.wasm, &held_out, CHECKER_FUEL)?;
     let challenger_held_out =
-        evaluate_checker_on_corpus(&challenger.wasm, &held_out, CHECKER_FUEL)?;
+        evaluate_checker_on_corpus(challenger_wasm, &held_out, CHECKER_FUEL)?;
 
     let reject_wasm = compile_source_to_wasm(&render_reject_all_source())
         .map_err(|e| format!("compile reject_all: {e}"))?;
@@ -179,120 +397,92 @@ pub fn run_submit_pipeline(cfg: &SubmitConfig) -> Result<SubmitReport, String> {
     let overfit_train = evaluate_checker_on_corpus(&overfit_wasm, &train, CHECKER_FUEL)?;
     let overfit_held = evaluate_checker_on_corpus(&overfit_wasm, &held_out, CHECKER_FUEL)?;
 
-    let t_st = Instant::now();
-    let short_train = evaluate_finite_horizon(
-        &incumbent.wasm,
-        &challenger.wasm,
-        &train,
-        cfg.h_short,
-        switch_upfront,
-    )?;
-    let st_ns = t_st.elapsed().as_nanos() as u64;
-
-    let t_sh = Instant::now();
-    let short_held_out = evaluate_finite_horizon(
-        &incumbent.wasm,
-        &challenger.wasm,
-        &held_out,
-        cfg.h_short,
-        switch_upfront,
-    )?;
-    let sh_ns = t_sh.elapsed().as_nanos() as u64;
-
-    let t_lt = Instant::now();
-    let long_train = evaluate_finite_horizon(
-        &incumbent.wasm,
-        &challenger.wasm,
-        &train,
-        cfg.h_long,
-        switch_upfront,
-    )?;
-    let lt_ns = t_lt.elapsed().as_nanos() as u64;
-
-    let t_lh = Instant::now();
-    let long_held_out = evaluate_finite_horizon(
-        &incumbent.wasm,
-        &challenger.wasm,
-        &held_out,
-        cfg.h_long,
-        switch_upfront,
-    )?;
-    let lh_ns = t_lh.elapsed().as_nanos() as u64;
-
     record_arm_score(
         &mut core,
-        incumbent.module_hash,
-        "h_short_train_incumbent",
-        &short_train.continue_incumbent,
-        st_ns,
-        format!("H={} decision={:?}", cfg.h_short, short_train.decision),
-    )?;
-    record_arm_score(
-        &mut core,
-        challenger.module_hash,
-        "h_short_train_switch",
-        &short_train.switch_now,
+        short_active_hash,
+        "h_short_train_executed",
+        &short_train.executed,
         st_ns,
         format!(
-            "H={} decision={:?} challenger={}",
-            cfg.h_short, short_train.decision, challenger.label
+            "H={} train_decision={:?} promoted={} refines_entries={}",
+            cfg.h_short, short_decision, short_promoted, short_refines_entries
         ),
     )?;
     record_arm_score(
         &mut core,
-        incumbent.module_hash,
-        "h_short_held_out_incumbent",
-        &short_held_out.continue_incumbent,
+        short_cf_hash,
+        "h_short_train_counterfactual_only",
+        &short_train.counterfactual_only,
+        st_cf_ns,
+        format!(
+            "H={} counterfactual_only arm={:?} not_used_for_selection",
+            cfg.h_short, short_cf_decision
+        ),
+    )?;
+    record_arm_score(
+        &mut core,
+        short_active_hash,
+        "h_short_held_out_executed",
+        &short_held_out.executed,
         sh_ns,
-        format!("H={} decision={:?}", cfg.h_short, short_held_out.decision),
-    )?;
-    record_arm_score(
-        &mut core,
-        challenger.module_hash,
-        "h_short_held_out_switch",
-        &short_held_out.switch_now,
-        sh_ns,
         format!(
-            "H={} decision={:?} challenger={}",
-            cfg.h_short, short_held_out.decision, challenger.label
+            "H={} applied_train_decision={:?} promoted={} refines_entries={}",
+            cfg.h_short, short_decision, short_promoted, short_refines_entries
         ),
     )?;
     record_arm_score(
         &mut core,
-        incumbent.module_hash,
-        "h_long_train_incumbent",
-        &long_train.continue_incumbent,
-        lt_ns,
-        format!("H={} decision={:?}", cfg.h_long, long_train.decision),
-    )?;
-    record_arm_score(
-        &mut core,
-        challenger.module_hash,
-        "h_long_train_switch",
-        &long_train.switch_now,
-        lt_ns,
+        short_cf_hash,
+        "h_short_held_out_counterfactual_only",
+        &short_held_out.counterfactual_only,
+        sh_cf_ns,
         format!(
-            "H={} decision={:?} challenger={}",
-            cfg.h_long, long_train.decision, challenger.label
+            "H={} counterfactual_only arm={:?} not_used_for_selection",
+            cfg.h_short, short_cf_decision
         ),
     )?;
     record_arm_score(
         &mut core,
-        incumbent.module_hash,
-        "h_long_held_out_incumbent",
-        &long_held_out.continue_incumbent,
-        lh_ns,
-        format!("H={} decision={:?}", cfg.h_long, long_held_out.decision),
+        long_active_hash,
+        "h_long_train_executed",
+        &long_train.executed,
+        lt_ns,
+        format!(
+            "H={} train_decision={:?} promoted={} refines_entries={} challenger={}",
+            cfg.h_long, long_decision, long_promoted, long_refines_entries, search.winner.label
+        ),
     )?;
     record_arm_score(
         &mut core,
-        challenger.module_hash,
-        "h_long_held_out_switch",
-        &long_held_out.switch_now,
+        long_cf_hash,
+        "h_long_train_counterfactual_only",
+        &long_train.counterfactual_only,
+        lt_cf_ns,
+        format!(
+            "H={} counterfactual_only arm={:?} not_used_for_selection",
+            cfg.h_long, long_cf_decision
+        ),
+    )?;
+    record_arm_score(
+        &mut core,
+        long_active_hash,
+        "h_long_held_out_executed",
+        &long_held_out.executed,
         lh_ns,
         format!(
-            "H={} decision={:?} challenger={}",
-            cfg.h_long, long_held_out.decision, challenger.label
+            "H={} applied_train_decision={:?} promoted={} refines_entries={} challenger={}",
+            cfg.h_long, long_decision, long_promoted, long_refines_entries, search.winner.label
+        ),
+    )?;
+    record_arm_score(
+        &mut core,
+        long_cf_hash,
+        "h_long_held_out_counterfactual_only",
+        &long_held_out.counterfactual_only,
+        lh_cf_ns,
+        format!(
+            "H={} counterfactual_only arm={:?} not_used_for_selection",
+            cfg.h_long, long_cf_decision
         ),
     )?;
 
@@ -304,16 +494,25 @@ pub fn run_submit_pipeline(cfg: &SubmitConfig) -> Result<SubmitReport, String> {
     Ok(SubmitReport {
         spec_thm_hash,
         incumbent_hash: incumbent.module_hash,
-        challenger_label: challenger.label,
-        challenger_hash: challenger.module_hash,
+        challenger_label: search.winner.label,
+        challenger_hash,
         candidates_evaluated: search.candidates_evaluated,
         baseline_train: search.baseline_train,
         challenger_train: search.winner.train_eval,
         baseline_held_out,
         challenger_held_out,
+        projected_switch_upfront,
         switch_upfront,
+        short_projection,
+        short_promoted,
+        short_active_hash,
+        short_refines_entries,
         short_train,
         short_held_out,
+        long_projection,
+        long_promoted,
+        long_active_hash,
+        long_refines_entries,
         long_train,
         long_held_out,
         negative_controls: NegativeControlSummary {
@@ -339,26 +538,36 @@ fn fmt_decision(d: HorizonDecision) -> &'static str {
     }
 }
 
-fn push_horizon_table(out: &mut String, title: &str, eval: &HorizonEvaluation) {
+fn push_horizon_table(out: &mut String, title: &str, eval: &HorizonEvaluation, is_held_out: bool) {
+    let decision_label = if is_held_out {
+        "Applied training decision (not recomputed on held-out)"
+    } else {
+        "Training-only decision"
+    };
     let _ = writeln!(
         out,
-        "{title} (H={} fuel) -> Decision: {}",
+        "{title} (H={} fuel) -> {decision_label}: {}",
         eval.horizon_fuel,
         fmt_decision(eval.decision)
     );
     let _ = writeln!(
         out,
-        "  {:<18} {:>8} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
+        "  {:<40} {:>8} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
         "arm", "useful", "search", "cert_prod", "check", "archive", "install", "total"
     );
+    let exec_name = format!("Executed ({})", fmt_decision(eval.decision));
+    let cf_name = format!(
+        "counterfactual_only ({})",
+        fmt_decision(opposite_decision(eval.decision))
+    );
     for (name, arm) in [
-        ("ContinueIncumbent", &eval.continue_incumbent),
-        ("SwitchNow", &eval.switch_now),
+        (exec_name.as_str(), &eval.executed),
+        (cf_name.as_str(), &eval.counterfactual_only),
     ] {
         let c = &arm.costs;
         let _ = writeln!(
             out,
-            "  {:<18} {:>8} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
+            "  {:<40} {:>8} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
             name,
             arm.useful_checked_results,
             c.search_fuel,
@@ -372,10 +581,27 @@ fn push_horizon_table(out: &mut String, title: &str, eval: &HorizonEvaluation) {
 }
 
 pub fn format_report(r: &SubmitReport) -> String {
-    let mut out = String::with_capacity(2048);
+    let mut out = String::with_capacity(3072);
     let _ = writeln!(
         out,
         "=== Bounded finite-horizon switch-policy experiment (not a Gödel machine) ==="
+    );
+    let _ = writeln!(
+        out,
+        "Proof scope (v1)     : SoundChecker proves bounded finite-domain agreement on 24 training pairs (204 concrete packed words), not universal soundness over all 2^20 pairs (eq_checker_sound_all remains unproved in v1)."
+    );
+    let _ = writeln!(
+        out,
+        "Held-out & Refines   : Held-out correctness is checked empirically via DetVm against reference semantics; Refines proves both incumbent and challenger satisfy the bounded-domain spec rather than behavioral equivalence on unproved inputs."
+    );
+    let _ = writeln!(
+        out,
+        "Axiom discipline     : zero fixture axioms (foundational WASM_EVAL_REFL only; non_foundational_axioms=0x{:x})",
+        r.max_non_foundational_axioms
+    );
+    let _ = writeln!(
+        out,
+        "Decision policy      : no-foresight training-only projection (decide_switch_from_training); gates CheckerStack::try_promote and Refines admission; applied unchanged to disjoint held-out."
     );
     let _ = writeln!(
         out,
@@ -384,7 +610,7 @@ pub fn format_report(r: &SubmitReport) -> String {
     );
     let _ = writeln!(
         out,
-        "Incumbent v0         : {} | train={}/{} ({} fuel) | held_out={}/{} ({} fuel)",
+        "Incumbent v0         : {} | train={}/{} ({} fuel) | held_out={}/{} ({} fuel, empirical post-hoc)",
         &to_hex(&r.incumbent_hash)[..16],
         r.baseline_train.correct,
         r.baseline_train.total,
@@ -402,7 +628,7 @@ pub fn format_report(r: &SubmitReport) -> String {
     );
     let _ = writeln!(
         out,
-        "  train={}/{} ({} fuel) | held_out={}/{} ({} fuel)",
+        "  train={}/{} ({} fuel) | held_out={}/{} ({} fuel, empirical post-hoc)",
         r.challenger_train.correct,
         r.challenger_train.total,
         r.challenger_train.total_fuel,
@@ -413,20 +639,47 @@ pub fn format_report(r: &SubmitReport) -> String {
     let u = &r.switch_upfront;
     let _ = writeln!(
         out,
-        "Upfront switch cost  : total={} (search={} cert_prod={} check={} archive={} install={})",
+        "Upfront switch cost  : total={} (search={} cert_prod={} check={} archive={} install={}) [pre-promotion projected={}]",
         u.total(),
         u.search_fuel,
         u.cert_prod_fuel,
         u.check_fuel,
         u.archive_fuel,
-        u.install_fuel
+        u.install_fuel,
+        r.projected_switch_upfront.total()
     );
     let _ = writeln!(out);
-    push_horizon_table(&mut out, "Short Horizon [train]", &r.short_train);
-    push_horizon_table(&mut out, "Short Horizon [held_out]", &r.short_held_out);
+    let _ = writeln!(
+        out,
+        "Short Horizon gating : H={} | train projection: continue={} vs switch={} -> {} | promoted={} | active={} | Refines entries={}",
+        r.short_projection.horizon_fuel,
+        r.short_projection.projected_continue,
+        r.short_projection.projected_switch,
+        fmt_decision(r.short_projection.decision),
+        r.short_promoted,
+        &to_hex(&r.short_active_hash)[..16],
+        r.short_refines_entries
+    );
+    push_horizon_table(&mut out, "Short Horizon [train]", &r.short_train, false);
+    push_horizon_table(&mut out, "Short Horizon [held_out]", &r.short_held_out, true);
     let _ = writeln!(out);
-    push_horizon_table(&mut out, "Long Horizon [train]", &r.long_train);
-    push_horizon_table(&mut out, "Long Horizon [held_out]", &r.long_held_out);
+    let _ = writeln!(
+        out,
+        "Long Horizon gating  : H={} | train projection: continue={} vs switch={} -> {} | promoted={} | active={} | Refines entries={}",
+        r.long_projection.horizon_fuel,
+        r.long_projection.projected_continue,
+        r.long_projection.projected_switch,
+        fmt_decision(r.long_projection.decision),
+        r.long_promoted,
+        &to_hex(&r.long_active_hash)[..16],
+        r.long_refines_entries
+    );
+    push_horizon_table(&mut out, "Long Horizon [train]", &r.long_train, false);
+    push_horizon_table(&mut out, "Long Horizon [held_out]", &r.long_held_out, true);
+    let _ = writeln!(
+        out,
+        "Note: counterfactual_only rows are post-hoc comparisons only and are never used for decision selection or promotion."
+    );
     let _ = writeln!(out);
     let nc = &r.negative_controls;
     let _ = writeln!(
@@ -441,7 +694,7 @@ pub fn format_report(r: &SubmitReport) -> String {
     );
     let _ = writeln!(
         out,
-        "CAS summary          : entries={} | wasm_modules={} | fallbacks={} | non_foundational_axioms=0x{:x} | wall={:.2}ms",
+        "CAS summary          : entries={} | wasm_modules={} | fallbacks={} | zero fixture axioms (non_foundational=0x{:x}) | wall={:.2}ms",
         r.ledger_entries,
         r.wasm_modules,
         r.fallback_count,
@@ -462,9 +715,9 @@ mod tests {
 
     use archive_policy::HorizonDecision;
     use holw_core::core::Core;
-    use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 
-    use crate::{format_report, run_for_cas};
+    use crate::{format_report, run_for_cas, run_submit_pipeline, SubmitConfig};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -479,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_pipeline_is_deterministic_zero_axiom_and_replays_cleanly() {
+    fn end_to_end_pipeline_is_deterministic_gated_and_replays_cleanly() {
         let dir_a = temp_cas("det_a");
         let dir_b = temp_cas("det_b");
 
@@ -488,13 +741,26 @@ mod tests {
 
         assert_eq!(rep_a.max_non_foundational_axioms, 0);
         assert_eq!(rep_b.max_non_foundational_axioms, 0);
+        assert_eq!(rep_a.projected_switch_upfront, rep_a.switch_upfront);
+
         assert_eq!(rep_a.short_train.decision, HorizonDecision::ContinueIncumbent);
         assert_eq!(rep_a.short_held_out.decision, HorizonDecision::ContinueIncumbent);
+        assert!(!rep_a.short_promoted);
+        assert_eq!(rep_a.short_active_hash, rep_a.incumbent_hash);
+        assert_eq!(rep_a.short_refines_entries, 0);
+
         assert_eq!(rep_a.long_train.decision, HorizonDecision::Switch);
         assert_eq!(rep_a.long_held_out.decision, HorizonDecision::Switch);
+        assert!(rep_a.long_promoted);
+        assert_eq!(rep_a.long_active_hash, rep_a.challenger_hash);
+        assert_eq!(rep_a.long_refines_entries, 1);
         assert!(
-            rep_a.long_held_out.switch_now.useful_checked_results
-                > rep_a.long_held_out.continue_incumbent.useful_checked_results
+            rep_a.long_held_out.executed.useful_checked_results
+                > rep_a.long_held_out.counterfactual_only.useful_checked_results
+        );
+        assert!(
+            rep_a.short_held_out.executed.useful_checked_results
+                > rep_a.short_held_out.counterfactual_only.useful_checked_results
         );
         assert_eq!(rep_a.fallback_count, 1);
 
@@ -512,12 +778,56 @@ mod tests {
         }
         let scores = replayed.scores().expect("read scores");
         assert_eq!(scores.len(), 8);
+        assert_eq!(
+            scores
+                .iter()
+                .filter(|s| s.split.ends_with("_counterfactual_only"))
+                .count(),
+            4
+        );
 
         let report_txt = format_report(&rep_a);
-        assert!(report_txt.contains("Bounded finite-horizon switch-policy experiment (not a Gödel machine)"));
+        assert!(report_txt
+            .contains("Bounded finite-horizon switch-policy experiment (not a Gödel machine)"));
+        assert!(report_txt.contains("zero fixture axioms"));
+        assert!(report_txt.contains("204 concrete packed words"));
+        assert!(report_txt.contains("eq_checker_sound_all"));
+        assert!(report_txt.contains("counterfactual_only"));
         println!("{report_txt}");
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn short_only_horizons_never_promote_or_admit_refines() {
+        let dir = temp_cas("short_only");
+        let mut cfg = SubmitConfig::with_defaults(dir.clone());
+        cfg.h_short = 1_450_000;
+        cfg.h_long = 1_450_000;
+
+        let rep = run_submit_pipeline(&cfg).expect("short-only run");
+        assert_eq!(rep.short_train.decision, HorizonDecision::ContinueIncumbent);
+        assert_eq!(rep.long_train.decision, HorizonDecision::ContinueIncumbent);
+        assert!(!rep.short_promoted);
+        assert!(!rep.long_promoted);
+        assert_eq!(rep.short_active_hash, rep.incumbent_hash);
+        assert_eq!(rep.long_active_hash, rep.incumbent_hash);
+        assert_eq!(rep.short_refines_entries, 0);
+        assert_eq!(rep.long_refines_entries, 0);
+        assert_eq!(rep.fallback_count, 0);
+
+        let replayed = Core::replay(&dir).expect("replay short-only CAS");
+        assert_eq!(
+            replayed
+                .entries()
+                .iter()
+                .filter(|e| matches!(e.relationship, Relationship::Refines { .. }))
+                .count(),
+            0,
+            "when decision is ContinueIncumbent, zero Refines entries may be admitted"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

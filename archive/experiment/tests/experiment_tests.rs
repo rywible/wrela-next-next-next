@@ -7,8 +7,8 @@ use archive_experiment::corpus::{
     assert_disjoint_corpora, held_out_tasks, training_tasks,
 };
 use archive_experiment::experiment::{
-    admit_baseline_policy, admit_equational_checker, run_demo, run_experiment_in_core,
-    PolicyStack, EVAL_BUDGET, MAX_PROPOSALS,
+    admit_baseline_policy, admit_equational_checker, format_report, run_demo,
+    run_experiment_in_core, PolicyStack, EVAL_BUDGET, MAX_PROPOSALS,
 };
 use archive_experiment::isa::{
     check_program_in_vm, compile_checker_wasm, compile_reject_all_wasm, eval_policy_in_vm,
@@ -153,7 +153,23 @@ fn full_experiment_multi_gen_promotions_warm_reuse_determinism_and_replay() {
         assert!(g.held_out_cold.fuel.total() <= EVAL_BUDGET);
         assert!(g.held_out_warm.fuel.total() <= EVAL_BUDGET);
         assert!(g.train.fuel.install_fuel > 0);
+        assert_eq!(g.meta_total_fuel(), g.meta_search_fuel + g.meta_eval_fuel);
+        if g.meta_candidates_tried > 0 {
+            assert!(
+                g.meta_eval_fuel > 0,
+                "gen {} tried {} meta candidates but recorded zero meta_eval_fuel",
+                g.generation,
+                g.meta_candidates_tried
+            );
+        }
     }
+    assert!(
+        rep_a
+            .generations
+            .iter()
+            .any(|g| g.meta_candidates_tried > 0 && g.meta_eval_fuel > 0),
+        "expected at least one generation with nonzero meta_eval_fuel"
+    );
 
     let ledger_a = fs::read(dir_a.join("ledger.jsonl")).expect("read ledger A");
     let ledger_b = fs::read(dir_b.join("ledger.jsonl")).expect("read ledger B");
@@ -175,6 +191,26 @@ fn full_experiment_multi_gen_promotions_warm_reuse_determinism_and_replay() {
     assert!(scores.iter().any(|s| s.split == "train"));
     assert!(scores.iter().any(|s| s.split == "held_out_cold"));
     assert!(scores.iter().any(|s| s.split == "held_out_warm"));
+    let meta_scores: Vec<_> = scores.iter().filter(|s| s.split == "meta_search").collect();
+    assert_eq!(meta_scores.len(), rep_a.generations.len());
+    for (ms, g) in meta_scores.iter().zip(&rep_a.generations) {
+        assert_eq!(ms.search_fuel, g.meta_total_fuel());
+        assert!(
+            ms.note
+                .contains(&format!("meta_eval_fuel={}", g.meta_eval_fuel)),
+            "meta_search score note missing meta_eval_fuel: {}",
+            ms.note
+        );
+        if g.meta_candidates_tried > 0 {
+            assert!(ms.search_fuel > g.meta_search_fuel);
+        }
+    }
+
+    let report_txt = format_report(&rep_a);
+    assert!(report_txt.contains("zero fixture axioms"));
+    assert!(report_txt.contains("meta_search_fuel="));
+    assert!(report_txt.contains("meta_eval_fuel="));
+    assert!(report_txt.contains("meta_total_fuel="));
 
     let _ = fs::remove_dir_all(&dir_a);
     let _ = fs::remove_dir_all(&dir_b);

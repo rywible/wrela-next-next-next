@@ -5,7 +5,7 @@ use holw_core::core::{Core, CoreError};
 use holw_core::hol::HolArena;
 use holw_core::holb::decode_holb;
 use holw_core::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
+use holw_core::sha256::{sha256, Hash};
 use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use mini_rust_to_wasm::{
     precheck_checker_soundness, prove_checker_refines, prove_checker_resource_bound,
@@ -14,6 +14,7 @@ use mini_rust_to_wasm::{
 };
 
 use crate::domain::{PairTask, Prog2, CHECKER_FUEL};
+use crate::search::CorpusEval;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CostBreakdown {
@@ -59,12 +60,36 @@ pub struct HorizonArmResult {
     pub remaining_fuel: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrainingHorizonProjection {
+    pub horizon_fuel: u64,
+    pub projected_continue: u64,
+    pub projected_switch: u64,
+    pub decision: HorizonDecision,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HorizonEvaluation {
     pub horizon_fuel: u64,
-    pub continue_incumbent: HorizonArmResult,
-    pub switch_now: HorizonArmResult,
     pub decision: HorizonDecision,
+    pub executed: HorizonArmResult,
+    pub counterfactual_only: HorizonArmResult,
+}
+
+impl HorizonEvaluation {
+    pub fn continue_incumbent(&self) -> &HorizonArmResult {
+        match self.decision {
+            HorizonDecision::ContinueIncumbent => &self.executed,
+            HorizonDecision::Switch => &self.counterfactual_only,
+        }
+    }
+
+    pub fn switch_now(&self) -> &HorizonArmResult {
+        match self.decision {
+            HorizonDecision::Switch => &self.executed,
+            HorizonDecision::ContinueIncumbent => &self.counterfactual_only,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +192,9 @@ pub struct PreparedDomain {
     pub domain: CheckerDomain,
     pub sample_accept: [u8; 4],
     pub sample_reject: [u8; 4],
+    pub sample_accept_pair_idx: usize,
+    pub sample_reject_pair_idx: usize,
+    pub lhs_rhs_eval_fuel: u64,
     pub check_specs: Vec<(usize, Prog2, Prog2, [u8; 4], bool)>,
 }
 
@@ -174,8 +202,11 @@ pub fn prepare_verification_domain(
     core: &mut Core,
     train: &[PairTask],
 ) -> Result<PreparedDomain, String> {
-    let mut prog_wasms = BTreeMap::new();
-    let mut register_prog = |core: &mut Core, prog: Prog2| -> Result<Hash, String> {
+    fn register_prog(
+        core: &mut Core,
+        prog_wasms: &mut BTreeMap<Prog2, (Vec<u8>, Hash)>,
+        prog: Prog2,
+    ) -> Result<Hash, String> {
         if let Some((_, h)) = prog_wasms.get(&prog) {
             return Ok(*h);
         }
@@ -185,23 +216,37 @@ pub fn prepare_verification_domain(
             .map_err(|e| format!("put prog wasm: {e}"))?;
         prog_wasms.insert(prog, (wasm, h));
         Ok(h)
-    };
+    }
 
+    let mut prog_wasms = BTreeMap::new();
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     let mut check_specs = Vec::new();
     let mut sample_accept = None;
     let mut sample_reject = None;
+    let mut sample_accept_pair_idx = None;
+    let mut sample_reject_pair_idx = None;
+    let mut lhs_rhs_eval_fuel = 0u64;
 
     for (idx, pair) in train.iter().enumerate() {
-        let lh = register_prog(core, pair.lhs)?;
-        let rh = register_prog(core, pair.rhs)?;
+        let lh = register_prog(core, &mut prog_wasms, pair.lhs)?;
+        let rh = register_prog(core, &mut prog_wasms, pair.rhs)?;
         if pair.expected_equiv {
             if sample_accept.is_none() {
                 sample_accept = Some(pair.input_word(0).to_le_bytes());
+                sample_accept_pair_idx = Some(idx);
             }
+            let l_mod = parse_det_wasm(&prog_wasms[&pair.lhs].0)
+                .map_err(|e| format!("parse lhs: {e:?}"))?;
+            let r_mod = parse_det_wasm(&prog_wasms[&pair.rhs].0)
+                .map_err(|e| format!("parse rhs: {e:?}"))?;
             for x in 0..16u32 {
                 let inp = pair.input_word(x).to_le_bytes();
+                let l_run = eval_module_bytes(&l_mod, &inp, CHECKER_FUEL);
+                let r_run = eval_module_bytes(&r_mod, &inp, CHECKER_FUEL);
+                lhs_rhs_eval_fuel = lhs_rhs_eval_fuel
+                    .saturating_add(l_run.fuel_used)
+                    .saturating_add(r_run.fuel_used);
                 accepted.push(mini_rust_to_wasm::EquivObligation {
                     lhs_hash: lh,
                     rhs_hash: rh,
@@ -217,6 +262,7 @@ pub fn prepare_verification_domain(
             let inp = pair.input_word(x_diff).to_le_bytes();
             if sample_reject.is_none() {
                 sample_reject = Some(inp);
+                sample_reject_pair_idx = Some(idx);
             }
             rejected.push(mini_rust_to_wasm::RejectObligation { input_bytes: inp });
             check_specs.push((idx, pair.lhs, pair.rhs, inp, false));
@@ -228,6 +274,9 @@ pub fn prepare_verification_domain(
         domain: CheckerDomain { accepted, rejected },
         sample_accept: sample_accept.ok_or("no equivalent pair in domain")?,
         sample_reject: sample_reject.ok_or("no inequivalent pair in domain")?,
+        sample_accept_pair_idx: sample_accept_pair_idx.ok_or("no equivalent pair in domain")?,
+        sample_reject_pair_idx: sample_reject_pair_idx.ok_or("no inequivalent pair in domain")?,
+        lhs_rhs_eval_fuel,
         check_specs,
     })
 }
@@ -393,6 +442,131 @@ pub fn switch_overhead_costs(
     }
 }
 
+pub fn project_switch_overhead_costs(
+    search_fuel: u64,
+    incumbent: &VerifiedChecker,
+    challenger_wasm: &[u8],
+    challenger_train_eval: &CorpusEval,
+    ctx: &CertContext<'_>,
+) -> Result<CostBreakdown, String> {
+    let mut checker_domain_fuel = 0u64;
+    for &(pair_idx, _, _, _, _) in &ctx.prepared.check_specs {
+        let pair_fuel = *challenger_train_eval
+            .per_pair_fuel
+            .get(pair_idx)
+            .ok_or_else(|| format!("missing per-pair training fuel for pair {pair_idx}"))?;
+        checker_domain_fuel = checker_domain_fuel.saturating_add(pair_fuel);
+    }
+    let sound_eval_fuel = checker_domain_fuel.saturating_add(ctx.prepared.lhs_rhs_eval_fuel);
+
+    let rb_acc = *challenger_train_eval
+        .per_pair_fuel
+        .get(ctx.prepared.sample_accept_pair_idx)
+        .ok_or("missing sample_accept_pair_idx training fuel")?;
+    let rb_rej = *challenger_train_eval
+        .per_pair_fuel
+        .get(ctx.prepared.sample_reject_pair_idx)
+        .ok_or("missing sample_reject_pair_idx training fuel")?;
+    let rb_eval_fuel = rb_acc.saturating_add(rb_rej);
+
+    let new_checker_hash = sha256(challenger_wasm);
+    let mut placeholder_sound_thm = incumbent.sound_thm_hash;
+    placeholder_sound_thm[0] ^= 0xff;
+    while placeholder_sound_thm == incumbent.sound_thm_hash
+        || placeholder_sound_thm == ctx.prelude.refs.truth
+        || placeholder_sound_thm == ctx.prelude.refs.and_def
+    {
+        placeholder_sound_thm[1] = placeholder_sound_thm[1].wrapping_add(1);
+    }
+    let ref_holb = prove_checker_refines(
+        &ctx.prelude.refs,
+        ctx.spec,
+        RefinesPair {
+            old_sound_thm_hash: incumbent.sound_thm_hash,
+            old_checker_hash: incumbent.module_hash,
+            new_sound_thm_hash: placeholder_sound_thm,
+            new_checker_hash,
+        },
+        &ctx.prepared.domain,
+        CHECKER_FUEL,
+    )
+    .map_err(|e| format!("project refines cost: {e:?}"))?;
+    let refines_holb_len = ref_holb.len();
+    let refines_ops = holb_op_count(&ref_holb);
+
+    Ok(CostBreakdown {
+        search_fuel,
+        cert_prod_fuel: incumbent
+            .sound_holb_ops
+            .saturating_add(incumbent.rb_holb_ops),
+        check_fuel: sound_eval_fuel,
+        archive_fuel: (challenger_wasm.len() as u64)
+            .saturating_add(incumbent.sound_holb_len as u64)
+            .saturating_add(incumbent.rb_holb_len as u64)
+            .saturating_add(refines_holb_len as u64),
+        install_fuel: rb_eval_fuel.saturating_add(refines_ops),
+    })
+}
+
+pub fn project_switch_from_training(
+    horizon_fuel: u64,
+    incumbent_train_fuel_per_sweep: u64,
+    challenger_train_fuel_per_sweep: u64,
+    pairs_per_sweep: u64,
+    upfront_switch_cost: CostBreakdown,
+) -> TrainingHorizonProjection {
+    if incumbent_train_fuel_per_sweep == 0
+        || challenger_train_fuel_per_sweep == 0
+        || pairs_per_sweep == 0
+    {
+        return TrainingHorizonProjection {
+            horizon_fuel,
+            projected_continue: 0,
+            projected_switch: 0,
+            decision: HorizonDecision::ContinueIncumbent,
+        };
+    }
+
+    let projected_continue = ((u128::from(horizon_fuel) * u128::from(pairs_per_sweep))
+        / u128::from(incumbent_train_fuel_per_sweep)) as u64;
+    let upfront_total = upfront_switch_cost.total();
+    let projected_switch = if horizon_fuel > upfront_total {
+        ((u128::from(horizon_fuel - upfront_total) * u128::from(pairs_per_sweep))
+            / u128::from(challenger_train_fuel_per_sweep)) as u64
+    } else {
+        0
+    };
+    let decision = if projected_switch > projected_continue {
+        HorizonDecision::Switch
+    } else {
+        HorizonDecision::ContinueIncumbent
+    };
+
+    TrainingHorizonProjection {
+        horizon_fuel,
+        projected_continue,
+        projected_switch,
+        decision,
+    }
+}
+
+pub fn decide_switch_from_training(
+    horizon_fuel: u64,
+    incumbent_train_fuel_per_sweep: u64,
+    challenger_train_fuel_per_sweep: u64,
+    pairs_per_sweep: u64,
+    upfront_switch_cost: CostBreakdown,
+) -> HorizonDecision {
+    project_switch_from_training(
+        horizon_fuel,
+        incumbent_train_fuel_per_sweep,
+        challenger_train_fuel_per_sweep,
+        pairs_per_sweep,
+        upfront_switch_cost,
+    )
+    .decision
+}
+
 pub fn run_workload_stream_budgeted(
     checker_wasm: &[u8],
     workload: &[PairTask],
@@ -453,31 +627,62 @@ pub fn run_workload_stream_budgeted(
     })
 }
 
-pub fn evaluate_finite_horizon(
+pub fn execute_horizon_decision(
+    active_checker_wasm: &[u8],
+    workload: &[PairTask],
+    horizon_fuel: u64,
+    decision: HorizonDecision,
+    switch_upfront: CostBreakdown,
+) -> Result<HorizonArmResult, String> {
+    let upfront = match decision {
+        HorizonDecision::ContinueIncumbent => CostBreakdown::default(),
+        HorizonDecision::Switch => switch_upfront,
+    };
+    run_workload_stream_budgeted(active_checker_wasm, workload, horizon_fuel, upfront)
+}
+
+pub fn evaluate_horizon_with_decision(
     incumbent_wasm: &[u8],
     challenger_wasm: &[u8],
     workload: &[PairTask],
     horizon_fuel: u64,
+    decision: HorizonDecision,
     switch_upfront: CostBreakdown,
 ) -> Result<HorizonEvaluation, String> {
-    let continue_incumbent = run_workload_stream_budgeted(
-        incumbent_wasm,
-        workload,
-        horizon_fuel,
-        CostBreakdown::default(),
-    )?;
-    let switch_now =
-        run_workload_stream_budgeted(challenger_wasm, workload, horizon_fuel, switch_upfront)?;
-    let decision = if switch_now.useful_checked_results > continue_incumbent.useful_checked_results
-    {
-        HorizonDecision::Switch
-    } else {
-        HorizonDecision::ContinueIncumbent
+    let (executed, counterfactual_only) = match decision {
+        HorizonDecision::ContinueIncumbent => (
+            run_workload_stream_budgeted(
+                incumbent_wasm,
+                workload,
+                horizon_fuel,
+                CostBreakdown::default(),
+            )?,
+            run_workload_stream_budgeted(
+                challenger_wasm,
+                workload,
+                horizon_fuel,
+                switch_upfront,
+            )?,
+        ),
+        HorizonDecision::Switch => (
+            run_workload_stream_budgeted(
+                challenger_wasm,
+                workload,
+                horizon_fuel,
+                switch_upfront,
+            )?,
+            run_workload_stream_budgeted(
+                incumbent_wasm,
+                workload,
+                horizon_fuel,
+                CostBreakdown::default(),
+            )?,
+        ),
     };
     Ok(HorizonEvaluation {
         horizon_fuel,
-        continue_incumbent,
-        switch_now,
         decision,
+        executed,
+        counterfactual_only,
     })
 }

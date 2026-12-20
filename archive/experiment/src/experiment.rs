@@ -141,10 +141,17 @@ pub struct GenerationReport {
     pub held_out_warm: EvalOutcome,
     pub meta_candidates_tried: usize,
     pub meta_search_fuel: u64,
+    pub meta_eval_fuel: u64,
     pub promoted_next: Option<String>,
     pub train_wall_ns: u64,
     pub cold_wall_ns: u64,
     pub warm_wall_ns: u64,
+}
+
+impl GenerationReport {
+    pub const fn meta_total_fuel(&self) -> u64 {
+        self.meta_search_fuel.saturating_add(self.meta_eval_fuel)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -449,9 +456,11 @@ pub fn run_experiment_in_core(core: &mut Core) -> Result<ExperimentReport, Strin
         )
         .map_err(|e| format!("record held_out_warm score: {e}"))?;
 
+        let t_meta = Instant::now();
         let (candidates, meta_search_fuel) =
             enumerate_candidate_policies(&active.wasm, META_MAX_CANDIDATES, META_SEARCH_BUDGET)?;
         let mut tried = 0usize;
+        let mut meta_eval_fuel = 0u64;
         let mut promoted_next: Option<String> = None;
 
         for cand in candidates {
@@ -478,6 +487,7 @@ pub fn run_experiment_in_core(core: &mut Core) -> Result<ExperimentReport, Strin
                 cand_install,
                 None,
             )?;
+            meta_eval_fuel = meta_eval_fuel.saturating_add(cand_eval.fuel.total());
 
             if cand_eval.is_strictly_better_than(&train_eval) {
                 let next_name = cand.program.display();
@@ -488,6 +498,27 @@ pub fn run_experiment_in_core(core: &mut Core) -> Result<ExperimentReport, Strin
                 break;
             }
         }
+        let meta_wall_ns = t_meta.elapsed().as_nanos() as u64;
+        let meta_total_fuel = meta_search_fuel.saturating_add(meta_eval_fuel);
+
+        core.record_score(ScoreRecord {
+            module_hash: active.module_hash,
+            split: "meta_search".to_owned(),
+            solved: u64::from(promoted_next.is_some()),
+            total: tried as u64,
+            search_fuel: meta_total_fuel,
+            cert_prod_fuel: 0,
+            check_fuel: 0,
+            archive_fuel: 0,
+            install_fuel: 0,
+            wall_ns: meta_wall_ns,
+            note: format!(
+                "gen={gen_idx} policy={} meta_candidates_tried={tried} meta_search_fuel={meta_search_fuel} meta_eval_fuel={meta_eval_fuel} meta_total_fuel={meta_total_fuel} promoted_next={}",
+                active.program.display(),
+                promoted_next.as_deref().unwrap_or("none")
+            ),
+        })
+        .map_err(|e| format!("record meta_search score: {e}"))?;
 
         let should_stop = promoted_next.is_none();
         generations.push(GenerationReport {
@@ -499,6 +530,7 @@ pub fn run_experiment_in_core(core: &mut Core) -> Result<ExperimentReport, Strin
             held_out_warm: warm_eval,
             meta_candidates_tried: tried,
             meta_search_fuel,
+            meta_eval_fuel,
             promoted_next,
             train_wall_ns,
             cold_wall_ns,
@@ -550,6 +582,9 @@ pub fn format_fuel(f: &FuelBuckets) -> String {
 pub fn format_report(report: &ExperimentReport) -> String {
     let mut out = String::new();
     out.push_str("=== Bounded recursive self-improvement experiment (not a Gödel machine) ===\n");
+    out.push_str(
+        "Axiom discipline: zero fixture axioms (foundational WASM_EVAL_REFL and WASM_SMALL_STEP only)\n",
+    );
     out.push_str(&format!(
         "Budget per eval: {EVAL_BUDGET} fuel (max_proposals={MAX_PROPOSALS}, meta_cap={META_MAX_CANDIDATES}, meta_budget={META_SEARCH_BUDGET})\n"
     ));
@@ -567,12 +602,14 @@ pub fn format_report(report: &ExperimentReport) -> String {
     for g in &report.generations {
         let next_str = g.promoted_next.as_deref().unwrap_or("none (converged)");
         out.push_str(&format!(
-            "Gen {} | policy=\"{}\" ({}) | meta_tried={} meta_fuel={} -> next={}\n",
+            "Gen {} | policy=\"{}\" ({}) | meta_tried={} meta_search_fuel={} meta_eval_fuel={} meta_total_fuel={} -> next={}\n",
             g.generation,
             g.policy_code,
             &to_hex(&g.policy_hash)[..16],
             g.meta_candidates_tried,
             g.meta_search_fuel,
+            g.meta_eval_fuel,
+            g.meta_total_fuel(),
             next_str
         ));
         out.push_str(&format!(
@@ -610,6 +647,13 @@ pub fn format_report(report: &ExperimentReport) -> String {
         ));
     }
 
+    let total_meta_search: u64 = report.generations.iter().map(|g| g.meta_search_fuel).sum();
+    let total_meta_eval: u64 = report.generations.iter().map(|g| g.meta_eval_fuel).sum();
+    let total_meta: u64 = report.generations.iter().map(|g| g.meta_total_fuel()).sum();
+    out.push_str(&format!(
+        "Cumulative meta cost: total={} (meta_search_fuel={} meta_eval_fuel={})\n",
+        total_meta, total_meta_search, total_meta_eval
+    ));
     out.push_str(&format!(
         "Fallbacks preserved: {} | Verified training archive: {} | CAS ledger entries: {} | Wasm modules: {} | Total wall: {:.2}ms\n",
         report.fallback_count,
