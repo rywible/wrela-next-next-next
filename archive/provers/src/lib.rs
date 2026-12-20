@@ -7,6 +7,7 @@
 
 pub mod deciders;
 pub mod def_compress;
+pub mod proof_compress;
 pub mod proof_search;
 pub mod seats;
 pub mod theory_reuse;
@@ -43,6 +44,13 @@ pub use def_compress::{
     prove_expr_with_def_consts, scan_admitted_wasm_step_corpus,
     simplify_wrapping_i32_foundational, AdmittedWasmStepTheorem, CompressedProofArtifact,
     DefConstAbstraction, DefConstRegistry,
+};
+pub use proof_compress::{
+    admit_io_table_certified, benchmark_corpus_replay, compress_cas_corpus, compress_holb_ops,
+    compress_proof_corpus_in_memory, verify_compressed_proof, verify_compressed_proof_isolated,
+    CompressedEntryRecord, CompressionContext, CompressionError, CompressionStrategy,
+    CorpusCompressionReport, IoTableAdmission, OriginalProofSpec, ReplayBenchmarkReport,
+    VerifiedCompressedProof, COMPRESSED_BLOBS_DIR, PROOF_COMPRESS_SPLIT,
 };
 pub use proof_search::{
     admit_proved_batch, admit_proved_theorem, detect_ref_thm_cycle, estimate_inline_proof_ops,
