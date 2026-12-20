@@ -1,0 +1,483 @@
+use std::collections::BTreeMap;
+
+use archive_prelude::PreludeHashes;
+use holw_core::core::{Core, CoreError};
+use holw_core::hol::HolArena;
+use holw_core::holb::decode_holb;
+use holw_core::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_core::sha256::Hash;
+use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use mini_rust_to_wasm::{
+    precheck_checker_soundness, prove_checker_refines, prove_checker_resource_bound,
+    prove_sound_checker_domain, CertError, CheckerDomain, DomainCheckInput, EqCheckerSpec,
+    RefinesPair,
+};
+
+use crate::domain::{PairTask, Prog2, CHECKER_FUEL};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CostBreakdown {
+    pub search_fuel: u64,
+    pub cert_prod_fuel: u64,
+    pub check_fuel: u64,
+    pub archive_fuel: u64,
+    pub install_fuel: u64,
+}
+
+impl CostBreakdown {
+    pub const fn total(&self) -> u64 {
+        self.search_fuel
+            .saturating_add(self.cert_prod_fuel)
+            .saturating_add(self.check_fuel)
+            .saturating_add(self.archive_fuel)
+            .saturating_add(self.install_fuel)
+    }
+
+    pub const fn add(&self, other: &Self) -> Self {
+        Self {
+            search_fuel: self.search_fuel.saturating_add(other.search_fuel),
+            cert_prod_fuel: self.cert_prod_fuel.saturating_add(other.cert_prod_fuel),
+            check_fuel: self.check_fuel.saturating_add(other.check_fuel),
+            archive_fuel: self.archive_fuel.saturating_add(other.archive_fuel),
+            install_fuel: self.install_fuel.saturating_add(other.install_fuel),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HorizonDecision {
+    ContinueIncumbent,
+    Switch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HorizonArmResult {
+    pub useful_checked_results: u64,
+    pub accepted_equivs: u64,
+    pub rejected_inequivs: u64,
+    pub costs: CostBreakdown,
+    pub remaining_fuel: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HorizonEvaluation {
+    pub horizon_fuel: u64,
+    pub continue_incumbent: HorizonArmResult,
+    pub switch_now: HorizonArmResult,
+    pub decision: HorizonDecision,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedChecker {
+    pub label: String,
+    pub wasm: Vec<u8>,
+    pub module_hash: Hash,
+    pub sound_thm_hash: Hash,
+    pub resource_bound_thm_hash: Hash,
+    pub sound_holb_len: usize,
+    pub sound_holb_ops: u64,
+    pub rb_holb_len: usize,
+    pub rb_holb_ops: u64,
+    pub sound_eval_fuel: u64,
+    pub rb_eval_fuel: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckerStack {
+    active: VerifiedChecker,
+    fallbacks: Vec<VerifiedChecker>,
+    last_refines_holb_len: usize,
+    last_refines_ops: u64,
+}
+
+pub struct CertContext<'a> {
+    pub prelude: &'a PreludeHashes,
+    pub spec: &'a EqCheckerSpec,
+    pub prepared: &'a PreparedDomain,
+}
+
+impl CheckerStack {
+    pub fn new(incumbent: VerifiedChecker) -> Self {
+        Self {
+            active: incumbent,
+            fallbacks: Vec::new(),
+            last_refines_holb_len: 0,
+            last_refines_ops: 0,
+        }
+    }
+
+    pub fn active(&self) -> &VerifiedChecker {
+        &self.active
+    }
+
+    pub fn fallbacks(&self) -> &[VerifiedChecker] {
+        &self.fallbacks
+    }
+
+    pub fn last_refines_cost(&self) -> (usize, u64) {
+        (self.last_refines_holb_len, self.last_refines_ops)
+    }
+
+    pub fn try_promote(
+        &mut self,
+        core: &mut Core,
+        ctx: &CertContext<'_>,
+        label: String,
+        challenger_wasm: Vec<u8>,
+        override_sound_holb: Option<Vec<u8>>,
+    ) -> Result<&VerifiedChecker, String> {
+        let verified =
+            certify_and_admit_checker(core, ctx, label, challenger_wasm, override_sound_holb)?;
+        let ref_holb = prove_checker_refines(
+            &ctx.prelude.refs,
+            ctx.spec,
+            RefinesPair {
+                old_sound_thm_hash: self.active.sound_thm_hash,
+                old_checker_hash: self.active.module_hash,
+                new_sound_thm_hash: verified.sound_thm_hash,
+                new_checker_hash: verified.module_hash,
+            },
+            &ctx.prepared.domain,
+            CHECKER_FUEL,
+        )
+        .map_err(|e| format!("prove_checker_refines: {e:?}"))?;
+        let ref_ops = holb_op_count(&ref_holb);
+        let entry = core
+            .admit(
+                &ref_holb,
+                Relationship::Refines {
+                    old_module_hash: self.active.module_hash,
+                    new_module_hash: verified.module_hash,
+                    spec_hash: ctx.spec.spec_thm_hash,
+                },
+            )
+            .map_err(|e| format!("admit Refines: {e}"))?;
+        assert_foundational_only(&entry)?;
+
+        self.last_refines_holb_len = ref_holb.len();
+        self.last_refines_ops = ref_ops;
+        let prev = std::mem::replace(&mut self.active, verified);
+        self.fallbacks.push(prev);
+        Ok(&self.active)
+    }
+}
+
+pub struct PreparedDomain {
+    pub prog_wasms: BTreeMap<Prog2, (Vec<u8>, Hash)>,
+    pub domain: CheckerDomain,
+    pub sample_accept: [u8; 4],
+    pub sample_reject: [u8; 4],
+    pub check_specs: Vec<(usize, Prog2, Prog2, [u8; 4], bool)>,
+}
+
+pub fn prepare_verification_domain(
+    core: &mut Core,
+    train: &[PairTask],
+) -> Result<PreparedDomain, String> {
+    let mut prog_wasms = BTreeMap::new();
+    let mut register_prog = |core: &mut Core, prog: Prog2| -> Result<Hash, String> {
+        if let Some((_, h)) = prog_wasms.get(&prog) {
+            return Ok(*h);
+        }
+        let wasm = prog.compile_wasm();
+        let h = core
+            .put_wasm(&wasm)
+            .map_err(|e| format!("put prog wasm: {e}"))?;
+        prog_wasms.insert(prog, (wasm, h));
+        Ok(h)
+    };
+
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    let mut check_specs = Vec::new();
+    let mut sample_accept = None;
+    let mut sample_reject = None;
+
+    for (idx, pair) in train.iter().enumerate() {
+        let lh = register_prog(core, pair.lhs)?;
+        let rh = register_prog(core, pair.rhs)?;
+        if pair.expected_equiv {
+            if sample_accept.is_none() {
+                sample_accept = Some(pair.input_word(0).to_le_bytes());
+            }
+            for x in 0..16u32 {
+                let inp = pair.input_word(x).to_le_bytes();
+                accepted.push(mini_rust_to_wasm::EquivObligation {
+                    lhs_hash: lh,
+                    rhs_hash: rh,
+                    input_bytes: inp,
+                });
+                check_specs.push((idx, pair.lhs, pair.rhs, inp, true));
+            }
+        } else {
+            let x_diff = pair
+                .lhs
+                .first_diff_input(pair.rhs)
+                .ok_or_else(|| format!("inequiv pair {} has no diff input", pair.name))?;
+            let inp = pair.input_word(x_diff).to_le_bytes();
+            if sample_reject.is_none() {
+                sample_reject = Some(inp);
+            }
+            rejected.push(mini_rust_to_wasm::RejectObligation { input_bytes: inp });
+            check_specs.push((idx, pair.lhs, pair.rhs, inp, false));
+        }
+    }
+
+    Ok(PreparedDomain {
+        prog_wasms,
+        domain: CheckerDomain { accepted, rejected },
+        sample_accept: sample_accept.ok_or("no equivalent pair in domain")?,
+        sample_reject: sample_reject.ok_or("no inequivalent pair in domain")?,
+        check_specs,
+    })
+}
+
+pub fn holb_op_count(holb: &[u8]) -> u64 {
+    let mut arena = HolArena::new();
+    decode_holb(&mut arena, holb)
+        .map(|ops| ops.len() as u64)
+        .unwrap_or(0)
+}
+
+fn assert_foundational_only(entry: &AdmitEntry) -> Result<(), String> {
+    let bad = entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS;
+    if bad != 0 {
+        return Err(format!("forbidden axiom bits admitted: 0x{bad:x}"));
+    }
+    Ok(())
+}
+
+fn measure_domain_eval_fuel(checker_wasm: &[u8], prepared: &PreparedDomain) -> Result<(u64, u64), String> {
+    let c_mod = parse_det_wasm(checker_wasm).map_err(|e| format!("parse checker: {e:?}"))?;
+    let mut sound_eval_fuel = 0u64;
+
+    for &(_, lhs, rhs, inp, expect_equiv) in &prepared.check_specs {
+        let c_run = eval_module_bytes(&c_mod, &inp, CHECKER_FUEL);
+        sound_eval_fuel = sound_eval_fuel.saturating_add(c_run.fuel_used);
+        if expect_equiv {
+            let l_mod = parse_det_wasm(&prepared.prog_wasms[&lhs].0)
+                .map_err(|e| format!("parse lhs: {e:?}"))?;
+            let r_mod = parse_det_wasm(&prepared.prog_wasms[&rhs].0)
+                .map_err(|e| format!("parse rhs: {e:?}"))?;
+            let l_run = eval_module_bytes(&l_mod, &inp, CHECKER_FUEL);
+            let r_run = eval_module_bytes(&r_mod, &inp, CHECKER_FUEL);
+            sound_eval_fuel = sound_eval_fuel
+                .saturating_add(l_run.fuel_used)
+                .saturating_add(r_run.fuel_used);
+        }
+    }
+
+    let rb_acc = eval_module_bytes(&c_mod, &prepared.sample_accept, CHECKER_FUEL).fuel_used;
+    let rb_rej = eval_module_bytes(&c_mod, &prepared.sample_reject, CHECKER_FUEL).fuel_used;
+    let rb_oof = eval_module_bytes(&c_mod, &prepared.sample_accept, 0).fuel_used;
+    let rb_eval_fuel = rb_acc.saturating_add(rb_rej).saturating_add(rb_oof);
+    Ok((sound_eval_fuel, rb_eval_fuel))
+}
+
+pub fn precheck_against_prepared(
+    checker_wasm: &[u8],
+    prepared: &PreparedDomain,
+) -> Result<CheckerDomain, CertError> {
+    let inputs: Vec<DomainCheckInput<'_>> = prepared
+        .check_specs
+        .iter()
+        .map(|&(idx, lhs, rhs, inp, expect_equiv)| {
+            let (lw, lh) = &prepared.prog_wasms[&lhs];
+            let (rw, rh) = &prepared.prog_wasms[&rhs];
+            DomainCheckInput {
+                pair_index: idx,
+                lhs_wasm: lw.as_slice(),
+                rhs_wasm: rw.as_slice(),
+                lhs_hash: *lh,
+                rhs_hash: *rh,
+                input_bytes: inp,
+                expect_equiv,
+            }
+        })
+        .collect();
+    precheck_checker_soundness(checker_wasm, &inputs, CHECKER_FUEL)
+}
+
+pub fn certify_and_admit_checker(
+    core: &mut Core,
+    ctx: &CertContext<'_>,
+    label: String,
+    checker_wasm: Vec<u8>,
+    override_sound_holb: Option<Vec<u8>>,
+) -> Result<VerifiedChecker, String> {
+    let module_hash = core
+        .put_wasm(&checker_wasm)
+        .map_err(|e| format!("put checker wasm: {e}"))?;
+
+    let sound_holb = match override_sound_holb {
+        Some(bytes) => bytes,
+        None => {
+            let verified_domain = precheck_against_prepared(&checker_wasm, ctx.prepared)
+                .map_err(|e| format!("precheck failed: {e}"))?;
+            prove_sound_checker_domain(
+                &ctx.prelude.refs,
+                ctx.spec,
+                module_hash,
+                &verified_domain,
+                CHECKER_FUEL,
+            )
+            .map_err(|e| format!("prove_sound_checker_domain: {e:?}"))?
+        }
+    };
+    let sound_holb_ops = holb_op_count(&sound_holb);
+    let sound_entry = core
+        .admit(
+            &sound_holb,
+            Relationship::SoundChecker {
+                checker_hash: module_hash,
+                spec_hash: ctx.spec.spec_thm_hash,
+            },
+        )
+        .map_err(|e: CoreError| format!("admit SoundChecker: {e}"))?;
+    assert_foundational_only(&sound_entry)?;
+
+    let rb_holb = prove_checker_resource_bound(
+        &ctx.prelude.refs,
+        module_hash,
+        ctx.prepared.sample_accept,
+        ctx.prepared.sample_reject,
+        CHECKER_FUEL,
+    )
+    .map_err(|e| format!("prove_checker_resource_bound: {e:?}"))?;
+    let rb_holb_ops = holb_op_count(&rb_holb);
+    let rb_entry = core
+        .admit(
+            &rb_holb,
+            Relationship::ResourceBound {
+                module_hash,
+                max_fuel: CHECKER_FUEL,
+            },
+        )
+        .map_err(|e| format!("admit ResourceBound: {e}"))?;
+    assert_foundational_only(&rb_entry)?;
+
+    let (sound_eval_fuel, rb_eval_fuel) = measure_domain_eval_fuel(&checker_wasm, ctx.prepared)?;
+
+    Ok(VerifiedChecker {
+        label,
+        wasm: checker_wasm,
+        module_hash,
+        sound_thm_hash: sound_entry.thm_hash,
+        resource_bound_thm_hash: rb_entry.thm_hash,
+        sound_holb_len: sound_holb.len(),
+        sound_holb_ops,
+        rb_holb_len: rb_holb.len(),
+        rb_holb_ops,
+        sound_eval_fuel,
+        rb_eval_fuel,
+    })
+}
+
+pub fn switch_overhead_costs(
+    search_fuel: u64,
+    challenger: &VerifiedChecker,
+    refines_holb_len: usize,
+    refines_ops: u64,
+) -> CostBreakdown {
+    CostBreakdown {
+        search_fuel,
+        cert_prod_fuel: challenger
+            .sound_holb_ops
+            .saturating_add(challenger.rb_holb_ops),
+        check_fuel: challenger.sound_eval_fuel,
+        archive_fuel: (challenger.wasm.len() as u64)
+            .saturating_add(challenger.sound_holb_len as u64)
+            .saturating_add(challenger.rb_holb_len as u64)
+            .saturating_add(refines_holb_len as u64),
+        install_fuel: challenger.rb_eval_fuel.saturating_add(refines_ops),
+    }
+}
+
+pub fn run_workload_stream_budgeted(
+    checker_wasm: &[u8],
+    workload: &[PairTask],
+    horizon_fuel: u64,
+    upfront_costs: CostBreakdown,
+) -> Result<HorizonArmResult, String> {
+    if workload.is_empty() {
+        return Err("empty workload".into());
+    }
+    if upfront_costs.total() >= horizon_fuel {
+        return Ok(HorizonArmResult {
+            useful_checked_results: 0,
+            accepted_equivs: 0,
+            rejected_inequivs: 0,
+            costs: upfront_costs,
+            remaining_fuel: horizon_fuel.saturating_sub(upfront_costs.total()),
+        });
+    }
+
+    let module = parse_det_wasm(checker_wasm).map_err(|e| format!("wasm parse: {e:?}"))?;
+    let mut costs = upfront_costs;
+    let mut remaining = horizon_fuel - upfront_costs.total();
+    let mut useful = 0u64;
+    let mut accepted = 0u64;
+    let mut rejected = 0u64;
+    let mut idx = 0usize;
+
+    loop {
+        let pair = &workload[idx];
+        let run = eval_module_bytes(&module, &pair.packed16().to_le_bytes(), CHECKER_FUEL);
+        if run.fuel_used > remaining {
+            break;
+        }
+        let expected = if pair.expected_equiv { 1 } else { 0 };
+        if run.outcome != VmOutcome::Ok(Some(Val::I32(expected))) {
+            return Err(format!(
+                "checker returned {:?} on {} (expected Ok(I32({expected})))",
+                run.outcome, pair.name
+            ));
+        }
+        remaining -= run.fuel_used;
+        costs.check_fuel = costs.check_fuel.saturating_add(run.fuel_used);
+        useful += 1;
+        if pair.expected_equiv {
+            accepted += 1;
+        } else {
+            rejected += 1;
+        }
+        idx = (idx + 1) % workload.len();
+    }
+
+    Ok(HorizonArmResult {
+        useful_checked_results: useful,
+        accepted_equivs: accepted,
+        rejected_inequivs: rejected,
+        costs,
+        remaining_fuel: remaining,
+    })
+}
+
+pub fn evaluate_finite_horizon(
+    incumbent_wasm: &[u8],
+    challenger_wasm: &[u8],
+    workload: &[PairTask],
+    horizon_fuel: u64,
+    switch_upfront: CostBreakdown,
+) -> Result<HorizonEvaluation, String> {
+    let continue_incumbent = run_workload_stream_budgeted(
+        incumbent_wasm,
+        workload,
+        horizon_fuel,
+        CostBreakdown::default(),
+    )?;
+    let switch_now =
+        run_workload_stream_budgeted(challenger_wasm, workload, horizon_fuel, switch_upfront)?;
+    let decision = if switch_now.useful_checked_results > continue_incumbent.useful_checked_results
+    {
+        HorizonDecision::Switch
+    } else {
+        HorizonDecision::ContinueIncumbent
+    };
+    Ok(HorizonEvaluation {
+        horizon_fuel,
+        continue_incumbent,
+        switch_now,
+        decision,
+    })
+}

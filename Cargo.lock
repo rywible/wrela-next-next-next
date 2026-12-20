@@ -12,11 +12,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "archive-policy"
+version = "0.1.0"
+dependencies = [
+ "archive-prelude",
+ "holw-core",
+ "holw_sdk",
+ "mini_rust_to_wasm",
+]
+
+[[package]]
 name = "archive-prelude"
 version = "0.1.0"
 dependencies = [
  "holw-core",
  "holw_sdk",
+]
+
+[[package]]
+name = "archive-submit"
+version = "0.1.0"
+dependencies = [
+ "archive-policy",
+ "archive-prelude",
+ "holw-core",
+ "mini_rust_to_wasm",
 ]
 
 [[package]]
@@ -28,6 +48,17 @@ name = "holw_sdk"
 version = "0.1.0"
 dependencies = [
  "holw-core",
+]
+
+[[package]]
+name = "mini_rust_to_wasm"
+version = "0.1.0"
+dependencies = [
+ "archive-prelude",
+ "holw-core",
+ "holw_sdk",
+ "spec-compiler",
+ "syn",
 ]
 
 [[package]]

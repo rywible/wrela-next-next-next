@@ -1,0 +1,11 @@
+[package]
+name = "mini_rust_to_wasm"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+holw-core = { path = "../../../core" }
+holw_sdk = { path = "../../sdk/holw_sdk" }
+archive-prelude = { path = "../../prelude" }
+spec-compiler = { path = "../../../tools/spec_compiler" }
+syn = { version = "2", features = ["full", "parsing"] }

@@ -6,6 +6,9 @@ members = [
     "archive/sdk/holw_sdk",
     "archive/prelude",
     "archive/experiment",
+    "archive/compilers/mini_rust_to_wasm",
+    "archive/policy",
+    "archive/submit",
 ]
 
 [profile.release]
