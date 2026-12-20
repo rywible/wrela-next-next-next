@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod compose;
 pub mod eval;
 pub mod explain;
 pub mod ir;
@@ -12,6 +13,11 @@ use std::fmt;
 use std::path::Path;
 
 pub use ast::{CmpOp, OptDirection, ProgramAst};
+pub use compose::{
+    check_acyclic_views, compose_machine, compose_program, eval_composite_init,
+    eval_composite_step, eval_composite_trace, eval_composite_view, validate_state_ownership,
+    ComposeError, CompositeMachine, CompositeStepOutcome, CompositeTraceOutcome,
+};
 pub use eval::{
     eval_invariants, eval_machine_step, eval_machine_step_allowed, eval_machine_trace, eval_view,
     initial_state, EvalError, EventCall, MachineState, StepOutcome, TraceOutcome, Value,
@@ -19,9 +25,9 @@ pub use eval::{
 pub use explain::{explain, explain_deploy, explain_program, format_expr};
 pub use ir::{
     AccuracyContract, ChoiceDomain, DeployObjective, DeploySpec, DeployTarget, EventDecl, Guard,
-    Invariant, IrBinaryOp, IrExpr, IrExprKind, IrType, IrUnaryOp, MachineIr, PartDecl, ProgramIr,
-    ProofObligation, ResourceLimit, StateField, Transition, TransitionUpdate, UnderspecChoice,
-    ViewDecl,
+    Invariant, IrBinaryOp, IrExpr, IrExprKind, IrType, IrUnaryOp, MachineIr, PartDecl,
+    PartEventCall, ProgramIr, ProofObligation, ResourceLimit, StateField, Transition,
+    TransitionUpdate, UnderspecChoice, ViewDecl,
 };
 pub use lexer::{lex, LexError, Span, Token, TokenKind};
 pub use parser::{parse_program, ParseError};
@@ -241,5 +247,145 @@ mod tests {
             }
         "#;
         assert!(compile_wrela_source(bad_guard).is_err());
+    }
+
+    #[test]
+    fn compiles_explains_and_composes_pr12_archive_machines() {
+        use std::collections::BTreeMap;
+
+        use crate::{
+            compose_machine, eval_composite_init, eval_composite_step, eval_composite_view,
+        };
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/machines");
+        let store_prog = compile_wrela_file(&dir.join("store.wrela")).expect("compile store.wrela");
+        let universe_prog =
+            compile_wrela_file(&dir.join("universe.wrela")).expect("compile universe.wrela");
+        let history_prog =
+            compile_wrela_file(&dir.join("history.wrela")).expect("compile history.wrela");
+        let obs_prog =
+            compile_wrela_file(&dir.join("observatory.wrela")).expect("compile observatory.wrela");
+
+        assert_eq!(store_prog.deploys[0].target, DeployTarget::WasmMem);
+        assert_eq!(universe_prog.deploys[0].target, DeployTarget::WasmMem);
+        assert_eq!(obs_prog.deploys[0].target, DeployTarget::WasmMem);
+
+        let store = &store_prog.machines["Store"];
+        assert!(explain(store).contains("view open(owner: 0..7)"));
+
+        // Execute Store IR interpreter: put, assign (owner change), complete, remove, view open.
+        let mut task0 = BTreeMap::new();
+        task0.insert("owner".to_owned(), Value::U32(1));
+        task0.insert("done".to_owned(), Value::Bool(false));
+        let store_trace = vec![
+            EventCall {
+                name: "put".to_owned(),
+                args: vec![Value::U32(5), Value::Record(task0)],
+            },
+            EventCall {
+                name: "assign".to_owned(),
+                args: vec![Value::U32(5), Value::U32(2)],
+            },
+            EventCall {
+                name: "complete".to_owned(),
+                args: vec![Value::U32(5)],
+            },
+            EventCall {
+                name: "remove".to_owned(),
+                args: vec![Value::U32(5)],
+            },
+        ];
+        let store_out = eval_machine_trace(store, &store_trace).expect("eval store trace");
+        assert_eq!(
+            store_out.replies,
+            vec![
+                Value::Reply("Stored".to_owned()),
+                Value::Reply("Assigned".to_owned()),
+                Value::Reply("Completed".to_owned()),
+                Value::Reply("Removed".to_owned()),
+            ]
+        );
+        assert_eq!(
+            eval_view(store, &store_out.final_state, "open", &[Value::U32(2)]).expect("view open"),
+            Value::Set(BTreeSet::new())
+        );
+
+        // Execute Universe IR interpreter: verify x uses OLD velocity!
+        let universe = &universe_prog.machines["Universe"];
+        assert!(explain(universe).contains("accuracy_contract(euler_accuracy)"));
+        let u_trace = vec![
+            EventCall {
+                name: "tick".to_owned(),
+                args: vec![Value::Q16(65536), Value::Q16(65536)], // a=1.0, dt=1.0: x=0+0*1=0, v=0+1*1=1
+            },
+            EventCall {
+                name: "tick".to_owned(),
+                args: vec![Value::Q16(65536), Value::Q16(65536)], // x=0+1*1=1, v=1+1*1=2
+            },
+        ];
+        let u_out = eval_machine_trace(universe, &u_trace).expect("eval universe");
+        assert_eq!(u_out.final_state["x"], Value::Q16(65536));
+        assert_eq!(u_out.final_state["v"], Value::Q16(131072));
+
+        // Compose Observatory from Universe + History and verify flattening, cross-part views, and rollback!
+        let mut all_machines = BTreeMap::new();
+        all_machines.insert("Universe".to_owned(), universe.clone());
+        all_machines.insert(
+            "History".to_owned(),
+            history_prog.machines["History"].clone(),
+        );
+        all_machines.insert(
+            "Observatory".to_owned(),
+            obs_prog.machines["Observatory"].clone(),
+        );
+
+        let obs = compose_machine(&all_machines, "Observatory").expect("compose Observatory");
+        let obs_explain = explain(&obs.flattened);
+        assert!(obs_explain.contains("state universe::x: Q16 = 0"));
+        assert!(obs_explain.contains("state history::count: U32 = 0"));
+        assert!(obs_explain.contains("view drift: Q16 = (view.current_position - view.last_recorded)"));
+
+        let mut st = eval_composite_init(&obs).expect("init Observatory");
+        // Fill all 16 history slots via step_and_record(a=1.0, dt=0.5).
+        for i in 0..16u32 {
+            let res = eval_composite_step(
+                &obs,
+                &st,
+                &EventCall {
+                    name: "step_and_record".to_owned(),
+                    args: vec![Value::Q16(65536), Value::Q16(32768)],
+                },
+            )
+            .expect("step_and_record");
+            assert!(!res.rolled_back, "step {i} must commit");
+            assert_eq!(res.reply, Value::Reply("Observed".to_owned()));
+            st = res.next_state;
+        }
+        assert_eq!(
+            eval_composite_view(&obs, &st, "recorded_count", &[]).expect("recorded_count"),
+            Value::U32(16)
+        );
+        let pos_before_full =
+            eval_composite_view(&obs, &st, "current_position", &[]).expect("current_position");
+
+        // 17th step_and_record: universe.tick succeeds, THEN history.record hits Full -> ATOMIC ROLLBACK!
+        let rolled = eval_composite_step(
+            &obs,
+            &st,
+            &EventCall {
+                name: "step_and_record".to_owned(),
+                args: vec![Value::Q16(65536), Value::Q16(32768)],
+            },
+        )
+        .expect("17th step triggers rollback");
+        assert!(rolled.rolled_back);
+        assert!(rolled.guard_failed);
+        assert_eq!(rolled.failed_part.as_deref(), Some("history"));
+        assert_eq!(rolled.reply, Value::Reply("Full".to_owned()));
+        assert_eq!(rolled.next_state, st, "universe::x and universe::v must not leak");
+        assert_eq!(
+            eval_composite_view(&obs, &rolled.next_state, "current_position", &[]).expect("pos"),
+            pos_before_full
+        );
     }
 }

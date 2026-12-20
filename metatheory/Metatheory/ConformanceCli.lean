@@ -55,19 +55,30 @@ private def splitTokens (s : String) : List String :=
     |>.flatMap (fun p => p.splitOn "\n")
     |>.filter (!·.isEmpty)
 
+private def formatRunResult (res : RunResult) : String :=
+  match res.outcome with
+  | .ok none => s!"OK_NONE {res.fuelUsed}"
+  | .ok (some v) => s!"OK_I32 {v.toNat} {res.fuelUsed}"
+  | .trap t => s!"TRAP {trapName t} {res.fuelUsed}"
+
 private def evalCaseLine (parts : List String) : String :=
   match parts with
+  | ["MEM", wasmHex, inputHex, fuelStr] =>
+    match parseHex wasmHex, parseHex inputHex, fuelStr.toNat? with
+    | some wasmBytes, some inputBytes, some fuel =>
+      match decodeMemWasm wasmBytes with
+      | .error err => s!"ERR {decodeErrorTag err}"
+      | .ok mod => formatRunResult (evalMemBytes mod inputBytes fuel)
+    | _, _, _ => "ERR InvalidInputLine"
   | [wasmHex, inputHex, fuelStr] =>
     match parseHex wasmHex, parseHex inputHex, fuelStr.toNat? with
     | some wasmBytes, some inputBytes, some fuel =>
       match decodeNarrowWasm wasmBytes with
-      | .error err => s!"ERR {decodeErrorTag err}"
-      | .ok mod =>
-        let res := evalNarrowBytes mod inputBytes fuel
-        match res.outcome with
-        | .ok none => s!"OK_NONE {res.fuelUsed}"
-        | .ok (some v) => s!"OK_I32 {v.toNat} {res.fuelUsed}"
-        | .trap t => s!"TRAP {trapName t} {res.fuelUsed}"
+      | .ok mod => formatRunResult (evalNarrowBytes mod inputBytes fuel)
+      | .error _ =>
+        match decodeMemWasm wasmBytes with
+        | .ok mod => formatRunResult (evalMemBytes mod inputBytes fuel)
+        | .error err => s!"ERR {decodeErrorTag err}"
     | _, _, _ => "ERR InvalidInputLine"
   | _ => "ERR InvalidFormat"
 

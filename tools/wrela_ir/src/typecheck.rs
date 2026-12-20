@@ -7,9 +7,9 @@ use crate::ast::{
 };
 use crate::ir::{
     AccuracyContract, ChoiceDomain, DeployObjective, DeploySpec, DeployTarget, EventDecl, Guard,
-    Invariant, IrBinaryOp, IrExpr, IrExprKind, IrType, IrUnaryOp, MachineIr, PartDecl, ProgramIr,
-    ProofObligation, ResourceLimit, StateField, Transition, TransitionUpdate, UnderspecChoice,
-    ViewDecl,
+    Invariant, IrBinaryOp, IrExpr, IrExprKind, IrType, IrUnaryOp, MachineIr, PartDecl,
+    PartEventCall, ProgramIr, ProofObligation, ResourceLimit, StateField, Transition,
+    TransitionUpdate, UnderspecChoice, ViewDecl,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +39,7 @@ pub fn elaborate_program(ast: &ProgramAst) -> Result<ProgramIr, TypeError> {
         if machines.contains_key(&m.name) {
             return Err(TypeError::new(format!("duplicate machine `{}`", m.name)));
         }
-        let ir = elaborate_machine(m)?;
+        let ir = elaborate_machine(m, &machines)?;
         machines.insert(ir.name.clone(), ir);
     }
 
@@ -135,15 +135,17 @@ fn elaborate_deploy(ast: &DeployAst) -> Result<DeploySpec, TypeError> {
     })
 }
 
-struct MachineEnv {
+struct MachineEnv<'a> {
     name: String,
     types: BTreeMap<String, IrType>,
     state_types: BTreeMap<String, IrType>,
+    part_machines: BTreeMap<String, String>,
+    known_machines: &'a BTreeMap<String, MachineIr>,
     view_sigs: BTreeMap<String, (Vec<(String, IrType)>, IrType)>,
     reply_variants: BTreeSet<String>,
 }
 
-impl MachineEnv {
+impl<'a> MachineEnv<'a> {
     fn resolve_type(&self, ty: &TypeExprAst) -> Result<IrType, TypeError> {
         match ty {
             TypeExprAst::Range { start, end } => {
@@ -322,6 +324,57 @@ impl MachineEnv {
                     IrType::Set(Box::new(elem_ty)),
                 ))
             }
+            ExprAst::RecordLit(fields) => {
+                let expected_record = match expected {
+                    Some(IrType::Record { name, fields: exp_fields }) => {
+                        Some((name.clone(), exp_fields.clone()))
+                    }
+                    _ => None,
+                };
+                let mut typed_fields = BTreeMap::new();
+                let mut field_types = BTreeMap::new();
+                for (fname, fexpr) in fields {
+                    if typed_fields.contains_key(fname) {
+                        return Err(TypeError::new(format!(
+                            "duplicate field `{fname}` in record literal"
+                        )));
+                    }
+                    let fhint = expected_record
+                        .as_ref()
+                        .and_then(|(_, ef)| ef.get(fname));
+                    let tf = self.typecheck_expr(fexpr, fhint, params, locals, false)?;
+                    if let Some(exp_ty) = fhint {
+                        if !Self::types_compatible(&tf.ty, exp_ty) {
+                            return Err(TypeError::new(format!(
+                                "record field `{fname}` mismatch: expected `{exp_ty}`, got `{}`",
+                                tf.ty
+                            )));
+                        }
+                    }
+                    field_types.insert(fname.clone(), fhint.cloned().unwrap_or_else(|| tf.ty.clone()));
+                    typed_fields.insert(fname.clone(), tf);
+                }
+                let rec_ty = match expected_record {
+                    Some((rname, exp_fields)) => {
+                        if exp_fields.len() != typed_fields.len()
+                            || !exp_fields.keys().all(|k| typed_fields.contains_key(k))
+                        {
+                            return Err(TypeError::new(format!(
+                                "record literal fields do not match record `{rname}`"
+                            )));
+                        }
+                        IrType::Record {
+                            name: rname,
+                            fields: exp_fields,
+                        }
+                    }
+                    None => IrType::Record {
+                        name: "Record".to_owned(),
+                        fields: field_types,
+                    },
+                };
+                Ok(IrExpr::new(IrExprKind::RecordLit(typed_fields), rec_ty))
+            }
             ExprAst::SetComp {
                 elem,
                 binders,
@@ -376,12 +429,12 @@ impl MachineEnv {
                 ))
             }
             ExprAst::Field { base, field } => {
-                if let ExprAst::Ident(type_name) = base.as_ref() {
+                if let ExprAst::Ident(ident_name) = base.as_ref() {
                     if field == "all" {
-                        if let Some(domain_ty) = self.types.get(type_name) {
+                        if let Some(domain_ty) = self.types.get(ident_name) {
                             if domain_ty.finite_cardinality().is_none() {
                                 return Err(TypeError::new(format!(
-                                    "`{type_name}.all` requires a finite domain type"
+                                    "`{ident_name}.all` requires a finite domain type"
                                 )));
                             }
                             return Ok(IrExpr::new(
@@ -389,6 +442,49 @@ impl MachineEnv {
                                 IrType::Set(Box::new(domain_ty.clone())),
                             ));
                         }
+                    }
+                    if let Some(child_machine_name) = self.part_machines.get(ident_name) {
+                        if let Some(child_ir) = self.known_machines.get(child_machine_name) {
+                            if let Some(v) = child_ir.views.iter().find(|v| v.name == *field) {
+                                if !v.params.is_empty() {
+                                    return Err(TypeError::new(format!(
+                                        "part view `{ident_name}.{field}` requires {} arguments",
+                                        v.params.len()
+                                    )));
+                                }
+                                return Ok(IrExpr::new(
+                                    IrExprKind::PartViewCall {
+                                        part: ident_name.clone(),
+                                        view: field.clone(),
+                                        args: Vec::new(),
+                                    },
+                                    v.ret_ty.clone(),
+                                ));
+                            }
+                            if let Some(sf) = child_ir.state_fields.iter().find(|s| s.name == *field) {
+                                return Ok(IrExpr::new(
+                                    IrExprKind::PartStateRef {
+                                        part: ident_name.clone(),
+                                        field: field.clone(),
+                                    },
+                                    sf.ty.clone(),
+                                ));
+                            }
+                            return Err(TypeError::new(format!(
+                                "part `{ident_name}` (`{child_machine_name}`) has no view `{field}`"
+                            )));
+                        }
+                        let ty = expected
+                            .cloned()
+                            .unwrap_or_else(|| IrType::Opaque(format!("{ident_name}.{field}")));
+                        return Ok(IrExpr::new(
+                            IrExprKind::PartViewCall {
+                                part: ident_name.clone(),
+                                view: field.clone(),
+                                args: Vec::new(),
+                            },
+                            ty,
+                        ));
                     }
                 }
                 let tb = self.typecheck_expr(base, None, params, locals, false)?;
@@ -439,6 +535,64 @@ impl MachineEnv {
                 }
             }
             ExprAst::Call { callee, args } => match callee.as_ref() {
+                ExprAst::Field { base, field } if matches!(base.as_ref(), ExprAst::Ident(p) if self.part_machines.contains_key(p)) => {
+                    let ExprAst::Ident(part_name) = base.as_ref() else {
+                        unreachable!()
+                    };
+                    let child_machine_name = &self.part_machines[part_name];
+                    if let Some(child_ir) = self.known_machines.get(child_machine_name) {
+                        let v = child_ir
+                            .views
+                            .iter()
+                            .find(|v| v.name == *field)
+                            .ok_or_else(|| {
+                                TypeError::new(format!(
+                                    "part `{part_name}` (`{child_machine_name}`) has no view `{field}`"
+                                ))
+                            })?;
+                        if args.len() != v.params.len() {
+                            return Err(TypeError::new(format!(
+                                "part view `{part_name}.{field}` expects {} arguments, got {}",
+                                v.params.len(),
+                                args.len()
+                            )));
+                        }
+                        let mut typed_args = Vec::with_capacity(args.len());
+                        for (arg, (_, pty)) in args.iter().zip(v.params.iter()) {
+                            let ta = self.typecheck_expr(arg, Some(pty), params, locals, false)?;
+                            if !Self::types_compatible(&ta.ty, pty) {
+                                return Err(TypeError::new(format!(
+                                    "part view `{part_name}.{field}` argument mismatch: expected `{pty}`, got `{}`",
+                                    ta.ty
+                                )));
+                            }
+                            typed_args.push(ta);
+                        }
+                        return Ok(IrExpr::new(
+                            IrExprKind::PartViewCall {
+                                part: part_name.clone(),
+                                view: field.clone(),
+                                args: typed_args,
+                            },
+                            v.ret_ty.clone(),
+                        ));
+                    }
+                    let mut typed_args = Vec::with_capacity(args.len());
+                    for arg in args {
+                        typed_args.push(self.typecheck_expr(arg, None, params, locals, false)?);
+                    }
+                    let ty = expected
+                        .cloned()
+                        .unwrap_or_else(|| IrType::Opaque(format!("{part_name}.{field}")));
+                    Ok(IrExpr::new(
+                        IrExprKind::PartViewCall {
+                            part: part_name.clone(),
+                            view: field.clone(),
+                            args: typed_args,
+                        },
+                        ty,
+                    ))
+                }
                 ExprAst::Field { base, field } if field == "without" => {
                     if args.len() != 1 {
                         return Err(TypeError::new("`without` takes exactly 1 argument"));
@@ -639,11 +793,12 @@ impl MachineEnv {
             }
             BinaryOp::In | BinaryOp::NotIn => {
                 let tr = self.typecheck_expr(rhs, None, params, locals, false)?;
-                let elem_ty = match &tr.ty {
-                    IrType::Set(inner) => inner.as_ref().clone(),
+                let (elem_ty, is_map) = match &tr.ty {
+                    IrType::Set(inner) => (inner.as_ref().clone(), false),
+                    IrType::Map { key, .. } => (key.as_ref().clone(), true),
                     other => {
                         return Err(TypeError::new(format!(
-                            "membership `in` requires `Set<T>` on right-hand side, got `{other}`"
+                            "membership `in` requires `Set<T>` or `Map<K, V>` on right-hand side, got `{other}`"
                         )));
                     }
                 };
@@ -654,10 +809,12 @@ impl MachineEnv {
                         tl.ty
                     )));
                 }
-                let ir_op = if op == BinaryOp::In {
-                    IrBinaryOp::SetIn
-                } else {
-                    IrBinaryOp::SetNotIn
+                let ir_op = match (op, is_map) {
+                    (BinaryOp::In, false) => IrBinaryOp::SetIn,
+                    (BinaryOp::NotIn, false) => IrBinaryOp::SetNotIn,
+                    (BinaryOp::In, true) => IrBinaryOp::MapIn,
+                    (BinaryOp::NotIn, true) => IrBinaryOp::MapNotIn,
+                    _ => unreachable!(),
                 };
                 Ok(IrExpr::new(
                     IrExprKind::Binary {
@@ -834,11 +991,16 @@ fn collect_reply_variants_from_expr(expr: &ExprAst, out: &mut BTreeSet<String>) 
     }
 }
 
-fn elaborate_machine(ast: &MachineAst) -> Result<MachineIr, TypeError> {
+fn elaborate_machine(
+    ast: &MachineAst,
+    known_machines: &BTreeMap<String, MachineIr>,
+) -> Result<MachineIr, TypeError> {
     let mut env = MachineEnv {
         name: ast.name.clone(),
         types: BTreeMap::new(),
         state_types: BTreeMap::new(),
+        part_machines: BTreeMap::new(),
+        known_machines,
         view_sigs: BTreeMap::new(),
         reply_variants: BTreeSet::new(),
     };
@@ -887,7 +1049,7 @@ fn elaborate_machine(ast: &MachineAst) -> Result<MachineIr, TypeError> {
         }
     }
 
-    // Pass 2: collect state field signatures and reply variants.
+    // Pass 2: collect state field signatures, part declarations, and reply variants.
     for item in &ast.items {
         match item {
             MachineItemAst::StateDecl { name, ty, .. } => {
@@ -896,6 +1058,12 @@ fn elaborate_machine(ast: &MachineAst) -> Result<MachineIr, TypeError> {
                 }
                 let rty = env.resolve_type(ty)?;
                 env.state_types.insert(name.clone(), rty);
+            }
+            MachineItemAst::PartDecl { name, machine, .. } => {
+                if env.part_machines.contains_key(name) {
+                    return Err(TypeError::new(format!("duplicate part `{name}`")));
+                }
+                env.part_machines.insert(name.clone(), machine.clone());
             }
             MachineItemAst::EventDecl { stmts, .. } => {
                 for st in stmts {
@@ -1102,6 +1270,7 @@ fn elaborate_machine(ast: &MachineAst) -> Result<MachineIr, TypeError> {
                 let mut locals = BTreeMap::new();
                 let mut choices = Vec::new();
                 let mut guards = Vec::new();
+                let mut part_calls = Vec::new();
                 let mut transitions = Vec::new();
                 let mut assigned_fields = BTreeSet::new();
                 let mut reply_expr: Option<IrExpr> = None;
@@ -1270,7 +1439,93 @@ fn elaborate_machine(ast: &MachineAst) -> Result<MachineIr, TypeError> {
                                     update: TransitionUpdate::MapPut { key: tk, value: tv },
                                 });
                             }
+                            NextTargetAst::PartField { part, field } => {
+                                if !env.part_machines.contains_key(part) {
+                                    return Err(TypeError::new(format!(
+                                        "`next {part}.{field}` references unknown part `{part}`"
+                                    )));
+                                }
+                                let field_hint = env
+                                    .known_machines
+                                    .get(&env.part_machines[part])
+                                    .and_then(|cm| cm.state_fields.iter().find(|s| s.name == *field))
+                                    .map(|s| s.ty.clone());
+                                let tv = env.typecheck_expr(
+                                    value,
+                                    field_hint.as_ref(),
+                                    &param_map,
+                                    &locals,
+                                    false,
+                                )?;
+                                transitions.push(Transition {
+                                    field: format!("{part}.{field}"),
+                                    update: TransitionUpdate::PartFieldAssign {
+                                        part: part.clone(),
+                                        field: field.clone(),
+                                        value: tv,
+                                    },
+                                });
+                            }
                         },
+                        EventStmtAst::PartCall {
+                            part, event, args, ..
+                        } => {
+                            let child_machine_name = env.part_machines.get(part).ok_or_else(|| {
+                                TypeError::new(format!(
+                                    "event call `{part}.{event}(...)` references unknown part `{part}`"
+                                ))
+                            })?;
+                            let mut typed_args = Vec::with_capacity(args.len());
+                            if let Some(child_ir) = env.known_machines.get(child_machine_name) {
+                                let cev = child_ir
+                                    .events
+                                    .iter()
+                                    .find(|e| e.name == *event)
+                                    .ok_or_else(|| {
+                                        TypeError::new(format!(
+                                            "part `{part}` (`{child_machine_name}`) has no event `{event}`"
+                                        ))
+                                    })?;
+                                if args.len() != cev.params.len() {
+                                    return Err(TypeError::new(format!(
+                                        "part event `{part}.{event}` expects {} arguments, got {}",
+                                        cev.params.len(),
+                                        args.len()
+                                    )));
+                                }
+                                for (arg, (_, pty)) in args.iter().zip(cev.params.iter()) {
+                                    let ta = env.typecheck_expr(
+                                        arg,
+                                        Some(pty),
+                                        &param_map,
+                                        &locals,
+                                        false,
+                                    )?;
+                                    if !MachineEnv::types_compatible(&ta.ty, pty) {
+                                        return Err(TypeError::new(format!(
+                                            "part event `{part}.{event}` argument mismatch: expected `{pty}`, got `{}`",
+                                            ta.ty
+                                        )));
+                                    }
+                                    typed_args.push(ta);
+                                }
+                            } else {
+                                for arg in args {
+                                    typed_args.push(env.typecheck_expr(
+                                        arg,
+                                        None,
+                                        &param_map,
+                                        &locals,
+                                        false,
+                                    )?);
+                                }
+                            }
+                            part_calls.push(PartEventCall {
+                                part: part.clone(),
+                                event: event.clone(),
+                                args: typed_args,
+                            });
+                        }
                         EventStmtAst::Reply { value, .. } => {
                             if reply_expr.is_some() {
                                 return Err(TypeError::new(format!(
@@ -1296,6 +1551,7 @@ fn elaborate_machine(ast: &MachineAst) -> Result<MachineIr, TypeError> {
                     params: param_list,
                     choices,
                     guards,
+                    part_calls,
                     transitions,
                     reply,
                 });

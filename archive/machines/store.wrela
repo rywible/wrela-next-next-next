@@ -1,0 +1,39 @@
+machine Store {
+  type Id = 0..63
+  type User = 0..7
+  type Task = { owner: User, done: Bool }
+
+  state tasks: Map<Id, Task> = {}
+
+  view open(owner: User) = { id for (id, t) in tasks if t.owner == owner and not t.done }
+  view all_ids = { id for (id, t) in tasks }
+
+  invariant all_ids <= Id.all
+
+  on put(id: Id, task: Task) {
+    next tasks[id] = task
+    reply Stored
+  }
+
+  on remove(id: Id) {
+    next tasks = tasks.without(id)
+    reply Removed
+  }
+
+  on assign(id: Id, owner: User) {
+    require id in tasks else Missing
+    next tasks[id] = { owner: owner, done: tasks[id].done }
+    reply Assigned
+  }
+
+  on complete(id: Id) {
+    require id in tasks else Missing
+    next tasks[id] = { owner: tasks[id].owner, done: true }
+    reply Completed
+  }
+}
+
+deploy Store on wasm.mem {
+  require code_size <= 8 KiB
+  maximize completed_requests over read_heavy_store_trace within 10_000_000 fuel
+}

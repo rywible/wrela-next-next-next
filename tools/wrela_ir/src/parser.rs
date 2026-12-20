@@ -449,7 +449,13 @@ impl Parser {
             TokenKind::Next => {
                 let span = self.bump().span;
                 let (field, _) = self.expect_ident("state field name")?;
-                let target = if self.eat(&TokenKind::LBracket) {
+                let target = if self.eat(&TokenKind::Dot) {
+                    let (sub_field, _) = self.expect_ident("part state field name")?;
+                    NextTargetAst::PartField {
+                        part: field,
+                        field: sub_field,
+                    }
+                } else if self.eat(&TokenKind::LBracket) {
                     let key = self.parse_expr()?;
                     self.expect(&TokenKind::RBracket, "`]`")?;
                     NextTargetAst::Index { field, key }
@@ -468,6 +474,26 @@ impl Parser {
                 let span = self.bump().span;
                 let value = self.parse_expr()?;
                 Ok(EventStmtAst::Reply { value, span })
+            }
+            TokenKind::Ident(_) if self.peek_at(1).kind == TokenKind::Dot => {
+                let (part, span) = self.expect_ident("part name")?;
+                self.expect(&TokenKind::Dot, "`.`")?;
+                let (event, _) = self.expect_ident("part event name")?;
+                self.expect(&TokenKind::LParen, "`(`")?;
+                let mut args = Vec::new();
+                while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
+                    args.push(self.parse_expr()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "`)`")?;
+                Ok(EventStmtAst::PartCall {
+                    part,
+                    event,
+                    args,
+                    span,
+                })
             }
             _ => Err(self.err_here(format!(
                 "expected `require`, `choose`, `next`, or `reply`, found {:?}",
@@ -795,6 +821,24 @@ impl Parser {
                 self.bump();
                 if self.eat(&TokenKind::RBrace) {
                     return Ok(ExprAst::EmptyBraces);
+                }
+                if matches!(self.peek().kind, TokenKind::Ident(_))
+                    && self.peek_at(1).kind == TokenKind::Colon
+                {
+                    let mut fields = Vec::new();
+                    while self.peek().kind != TokenKind::RBrace
+                        && self.peek().kind != TokenKind::Eof
+                    {
+                        let (fname, _) = self.expect_ident("record field name")?;
+                        self.expect(&TokenKind::Colon, "`:`")?;
+                        let fval = self.parse_expr()?;
+                        fields.push((fname, fval));
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RBrace, "`}`")?;
+                    return Ok(ExprAst::RecordLit(fields));
                 }
                 let first = self.parse_expr()?;
                 if self.eat(&TokenKind::For) {

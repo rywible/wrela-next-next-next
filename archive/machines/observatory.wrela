@@ -1,0 +1,29 @@
+machine Observatory {
+  part universe: Universe
+  part history: History
+
+  view current_position: Q16 = universe.position
+  view current_velocity: Q16 = universe.velocity
+  view recorded_count: U32 = history.recorded
+  view last_recorded: Q16 = history.last_value
+  view drift: Q16 = current_position - last_recorded
+
+  invariant recorded_count <= 16
+
+  on step_and_record(a: Q16, dt: Q16) {
+    require dt > 0 else InvalidDt
+    universe.tick(a, dt)
+    history.record(current_position)
+    reply Observed
+  }
+
+  on reset_history() {
+    history.clear()
+    reply Reset
+  }
+}
+
+deploy Observatory on wasm.mem {
+  require code_size <= 16 KiB
+  minimize fuel_used over observatory_trace within 10_000_000 fuel
+}

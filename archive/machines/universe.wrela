@@ -1,0 +1,23 @@
+machine Universe {
+  state x: Q16 = 0
+  state v: Q16 = 0
+
+  view position: Q16 = x
+  view velocity: Q16 = v
+
+  contract euler_accuracy {
+    require abs(x - position) <= 256
+  }
+
+  on tick(a: Q16, dt: Q16) {
+    require dt >= 0 else InvalidDt
+    next x = x + v * dt
+    next v = v + a * dt
+    reply Stepped
+  }
+}
+
+deploy Universe on wasm.mem {
+  require code_size <= 8 KiB
+  minimize fuel_used over particle_batch_trace within 10_000_000 fuel
+}

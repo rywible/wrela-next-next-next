@@ -194,9 +194,15 @@ fn expr_mentions_any_local(expr: &IrExpr, names: &BTreeSet<String>) -> bool {
     }
     match &expr.kind {
         IrExprKind::LocalVar(n) => names.contains(n),
-        IrExprKind::SetLit(es) | IrExprKind::ViewCall { args: es, .. } | IrExprKind::BuiltinCall { args: es, .. } => {
+        IrExprKind::SetLit(es)
+        | IrExprKind::ViewCall { args: es, .. }
+        | IrExprKind::PartViewCall { args: es, .. }
+        | IrExprKind::BuiltinCall { args: es, .. } => {
             es.iter().any(|e| expr_mentions_any_local(e, names))
         }
+        IrExprKind::RecordLit(fields) => fields
+            .values()
+            .any(|e| expr_mentions_any_local(e, names)),
         IrExprKind::SetComp { elem, source, filter, .. } => {
             expr_mentions_any_local(elem, names)
                 || expr_mentions_any_local(source, names)
@@ -340,6 +346,11 @@ pub fn eval_machine_step_allowed(
                         }
                     }
                 }
+                TransitionUpdate::PartFieldAssign { part, field, .. } => {
+                    return Err(EvalError::new(format!(
+                        "illegal direct write to part state `{part}.{field}` outside `{part}` events"
+                    )));
+                }
             }
         }
         let reply = eval_expr(ir, state, &params, &locals, &ev.reply)?;
@@ -392,7 +403,7 @@ pub fn eval_machine_trace(
     })
 }
 
-fn eval_expr(
+pub(crate) fn eval_expr(
     ir: &MachineIr,
     state: &MachineState,
     params: &BTreeMap<String, Value>,
@@ -418,6 +429,13 @@ fn eval_expr(
                 set.insert(eval_expr(ir, state, params, locals, e)?);
             }
             Ok(Value::Set(set))
+        }
+        IrExprKind::RecordLit(fields) => {
+            let mut rec = BTreeMap::new();
+            for (fname, fexpr) in fields {
+                rec.insert(fname.clone(), eval_expr(ir, state, params, locals, fexpr)?);
+            }
+            Ok(Value::Record(rec))
         }
         IrExprKind::SetComp {
             elem,
@@ -496,6 +514,12 @@ fn eval_expr(
             }
             eval_view(ir, state, name, &eval_args)
         }
+        IrExprKind::PartViewCall { part, view, .. } => Err(EvalError::new(format!(
+            "unresolved part view `{part}.{view}` requires composition"
+        ))),
+        IrExprKind::PartStateRef { part, field } => Err(EvalError::new(format!(
+            "illegal direct access to private part state `{part}.{field}`"
+        ))),
         IrExprKind::ReplyVariant(v) => Ok(Value::Reply(v.clone())),
         IrExprKind::FieldAccess { base, field } => {
             match eval_expr(ir, state, params, locals, base)? {
@@ -616,6 +640,8 @@ fn eval_binary(op: IrBinaryOp, lv: Value, rv: Value) -> Result<Value, EvalError>
         }
         (IrBinaryOp::SetIn, elem, Value::Set(set)) => Ok(Value::Bool(set.contains(&elem))),
         (IrBinaryOp::SetNotIn, elem, Value::Set(set)) => Ok(Value::Bool(!set.contains(&elem))),
+        (IrBinaryOp::MapIn, key, Value::Map(map)) => Ok(Value::Bool(map.contains_key(&key))),
+        (IrBinaryOp::MapNotIn, key, Value::Map(map)) => Ok(Value::Bool(!map.contains_key(&key))),
         (op, a, b) => Err(EvalError::new(format!(
             "invalid binary `{op:?}` on `{a:?}` and `{b:?}`"
         ))),

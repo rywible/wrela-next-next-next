@@ -159,6 +159,10 @@ pub fn explain(machine: &MachineIr) -> String {
                 format_expr(&g.fail_reply)
             );
         }
+        for pc in &ev.part_calls {
+            let args: Vec<String> = pc.args.iter().map(format_expr).collect();
+            let _ = writeln!(out, "      {}.{}({})", pc.part, pc.event, args.join(", "));
+        }
         for tr in &ev.transitions {
             match &tr.update {
                 TransitionUpdate::Assign(e) => {
@@ -170,6 +174,13 @@ pub fn explain(machine: &MachineIr) -> String {
                         "      next {}[{}] = {}",
                         tr.field,
                         format_expr(key),
+                        format_expr(value)
+                    );
+                }
+                TransitionUpdate::PartFieldAssign { part, field, value } => {
+                    let _ = writeln!(
+                        out,
+                        "      next {part}.{field} = {}",
                         format_expr(value)
                     );
                 }
@@ -332,6 +343,13 @@ pub fn format_expr(expr: &IrExpr) -> String {
             let parts: Vec<String> = elems.iter().map(format_expr).collect();
             format!("{{{}}}", parts.join(", "))
         }
+        IrExprKind::RecordLit(fields) => {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", format_expr(v)))
+                .collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
         IrExprKind::SetComp {
             elem,
             binders,
@@ -367,6 +385,15 @@ pub fn format_expr(expr: &IrExpr) -> String {
                 format!("view.{name}({})", a.join(", "))
             }
         }
+        IrExprKind::PartViewCall { part, view, args } => {
+            if args.is_empty() {
+                format!("{part}.view.{view}")
+            } else {
+                let a: Vec<String> = args.iter().map(format_expr).collect();
+                format!("{part}.view.{view}({})", a.join(", "))
+            }
+        }
+        IrExprKind::PartStateRef { part, field } => format!("{part}.{field}"),
         IrExprKind::ReplyVariant(v) => v.clone(),
         IrExprKind::FieldAccess { base, field } => format!("{}.{field}", format_expr(base)),
         IrExprKind::MapGet { map, key } => format!("{}[{}]", format_expr(map), format_expr(key)),
@@ -399,8 +426,8 @@ pub fn format_expr(expr: &IrExpr) -> String {
                 IrBinaryOp::SetUnion => "union",
                 IrBinaryOp::SetDiff => "diff",
                 IrBinaryOp::SetSubsetEq => "subseteq",
-                IrBinaryOp::SetIn => "in",
-                IrBinaryOp::SetNotIn => "not in",
+                IrBinaryOp::SetIn | IrBinaryOp::MapIn => "in",
+                IrBinaryOp::SetNotIn | IrBinaryOp::MapNotIn => "not in",
             };
             format!("({} {sym} {})", format_expr(lhs), format_expr(rhs))
         }
