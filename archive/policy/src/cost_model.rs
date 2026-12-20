@@ -4100,6 +4100,12 @@ impl CalibrationBandManifest {
                 }
             }
 
+            if cell_pairs_discarded_iqr > cell_pairs_evaluated {
+                return Err(format!(
+                    "calibration cell ({}/{}/{}) discarded >50% of pairs as noisy (pairs_discarded_iqr={cell_pairs_discarded_iqr} > pairs_evaluated={cell_pairs_evaluated})",
+                    rep.cpu, rep.backend, rep.cache_mode
+                ));
+            }
             cell_pair_alphas.sort_unstable();
             let cell_p99_alpha_bps = nearest_rank_p99(&cell_pair_alphas);
             cells.push(CalibrationCellSummary {
@@ -4124,7 +4130,12 @@ impl CalibrationBandManifest {
         }
 
         all_pair_alphas.sort_unstable();
-        let alpha_bps = nearest_rank_p99(&all_pair_alphas);
+        let max_cell_p99_alpha_bps = cells
+            .iter()
+            .map(|c| c.cell_p99_alpha_bps)
+            .max()
+            .unwrap_or(0);
+        let alpha_bps = nearest_rank_p99(&all_pair_alphas).max(max_cell_p99_alpha_bps);
 
         let mut manifest = Self {
             schema_version: CALIBRATION_MANIFEST_SCHEMA_VERSION,
@@ -4553,8 +4564,12 @@ pub fn default_calibration_band_manifest() -> Result<CalibrationBandManifest, St
 /// Returns the pinned `CalibratedErrorBand` for `cost_model` backed by `archive/policy/calibration/default_band.json`.
 pub fn default_calibrated_band_for(cost_model: &CostModel) -> CalibratedErrorBand {
     match default_calibration_band_manifest() {
-        Ok(manifest) => manifest.band(),
-        Err(_) => CalibratedErrorBand::pinned_synthetic(cost_model.name.clone(), 2_500),
+        Ok(manifest) if manifest.cost_model_name == cost_model.name => manifest.band(),
+        Ok(manifest) => CalibratedErrorBand::pinned_synthetic(
+            cost_model.name.clone(),
+            manifest.alpha_bps.max(3_035),
+        ),
+        Err(_) => CalibratedErrorBand::pinned_synthetic(cost_model.name.clone(), 3_035),
     }
 }
 
@@ -6967,13 +6982,15 @@ mod tests {
             rounds: 7,
             entries: vec![
                 mk_entry("seats_ref", "seats", 1_000, vec![10.0; 7]),
-                mk_entry("seats_opt", "seats", 500, vec![7.2; 7]), // rate_opt/rate_ref = (7.2/500)/(10/1000) = 1.44 -> alpha=0.20
+                mk_entry("seats_opt", "seats", 500, vec![7.2; 7]),
                 mk_entry(
                     "seats_noisy",
                     "seats",
                     500,
-                    vec![1.0, 2.0, 5.0, 10.0, 15.0, 18.0, 25.0], // IQR = 13 / 10 = 130% > 5% -> discarded!
+                    vec![1.0, 2.0, 5.0, 10.0, 15.0, 18.0, 25.0],
                 ),
+                mk_entry("alu_ref", "alu", 1_000, vec![10.0; 7]),
+                mk_entry("alu_opt", "alu", 500, vec![5.0; 7]),
             ],
             total_parity_errors: 0,
             pearson_r: 1.0,
@@ -7010,8 +7027,8 @@ mod tests {
         .expect("aggregate [2, 1]");
         assert_eq!(m_ab, m_ba, "aggregation must be deterministic and order-independent");
         assert_eq!(m_ab.alpha_bps, 2_500);
-        assert_eq!(m_ab.total_pairs_evaluated, 2);
-        assert_eq!(m_ab.discarded_noisy_pairs, 2); // (ref, noisy) and (opt, noisy)
+        assert_eq!(m_ab.total_pairs_evaluated, 3);
+        assert_eq!(m_ab.discarded_noisy_pairs, 2);
         assert!(!m_ab.has_goodhart_violation());
 
         // JSON round-trip & snapshot_hash tamper rejection
@@ -7355,11 +7372,145 @@ mod tests {
             None,
         )
         .expect("run __wrela_mem_batch");
-        // Each rep returns 0 + 0x1234_5678 + 1 = 0x1234_5679 because [4096..4100) is reset to 0 before each rep
         let mut exp_mb = 0u32;
         for _ in 0..3 {
             exp_mb = exp_mb.rotate_left(1) ^ 0x1234_5679u32;
         }
         assert_eq!(mb_out, Some(Val::I32(exp_mb)));
+    }
+
+    #[test]
+    fn default_calibrated_band_respects_cost_model_name_and_manifest_floor() {
+        use super::{default_calibrated_band_for, default_calibration_band_manifest};
+
+        let manifest = default_calibration_band_manifest().expect("default manifest valid");
+        let max_cell = manifest
+            .cells
+            .iter()
+            .map(|c| c.cell_p99_alpha_bps)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(manifest.alpha_bps, 3_035);
+        assert!(manifest.alpha_bps >= max_cell);
+
+        let x86_band = default_calibrated_band_for(&CostModel::throughput_x86());
+        assert_eq!(x86_band, manifest.band());
+        assert_eq!(x86_band.cost_model_name, "throughput_x86");
+
+        let unit_band = default_calibrated_band_for(&CostModel::unit_fuel());
+        assert_eq!(unit_band.cost_model_name, "unit_fuel");
+        assert!(unit_band.alpha_bps >= 3_035);
+
+        let simd_band = default_calibrated_band_for(&CostModel::simd_weighted());
+        assert_eq!(simd_band.cost_model_name, "simd_weighted");
+        assert!(simd_band.alpha_bps >= 3_035);
+    }
+
+    #[test]
+    fn calibration_aggregate_enforces_max_cell_p99_and_rejects_over_50pct_discarded_cell() {
+        use super::{
+            compute_round_stats, CacheMode, CalibrationBandManifest, CalibrationEntry,
+            CalibrationReport, CostScoreBreakdown, DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+            DEFAULT_IQR_CUTOFF_BPS,
+        };
+
+        let mk_entry = |name: &str, family: &str, cost: u64, rounds: Vec<f64>| {
+            let (med, min_v, max_v, iqr, iqr_bps) = compute_round_stats(&rounds);
+            CalibrationEntry {
+                name: name.to_owned(),
+                family: family.to_owned(),
+                code_size_bytes: 128,
+                unit_fuel: cost,
+                cost_model_score: cost,
+                breakdown: CostScoreBreakdown {
+                    total_cost: cost,
+                    unit_fuel: cost,
+                    ..CostScoreBreakdown::default()
+                },
+                native_median_ms: med,
+                native_min_ms: min_v,
+                native_max_ms: max_v,
+                native_iqr_ms: iqr,
+                iqr_ratio_bps: iqr_bps,
+                native_ns_per_workload: med * 1e6,
+                native_iters_per_round: 1,
+                round_ms: rounds,
+                parity_errors: 0,
+            }
+        };
+
+        // 15 clean entries in one family yield C(15,2) = 105 zero-distortion pairs so global
+        // nearest-rank p99 across 106 pairs would ignore a single 3500 bps outlier cell unless
+        // global alpha_bps is clamped to max(cell_p99_alpha_bps).
+        let low_entries: Vec<CalibrationEntry> = (0..15)
+            .map(|i| mk_entry(&format!("low_{i:02}"), "low", 1_000, vec![10.0; 7]))
+            .collect();
+        let low_cell = CalibrationReport {
+            cpu: "c3-standard-4".to_owned(),
+            backend: "wasmtime-cranelift".to_owned(),
+            cache_mode: CacheMode::Warm,
+            cost_model_name: "throughput_x86".to_owned(),
+            rounds: 7,
+            entries: low_entries,
+            total_parity_errors: 0,
+            pearson_r: 1.0,
+            spearman_rho: 1.0,
+        };
+        let high_cell = CalibrationReport {
+            cpu: "c3d-standard-4".to_owned(),
+            backend: "node-v8-wasm-jit".to_owned(),
+            cache_mode: CacheMode::Warm,
+            cost_model_name: "throughput_x86".to_owned(),
+            rounds: 7,
+            entries: vec![
+                mk_entry("high_ref", "high", 1_000, vec![10.0; 7]),
+                mk_entry("high_opt", "high", 500, vec![5.0 * 1.375 * 1.375; 7]),
+            ],
+            total_parity_errors: 0,
+            pearson_r: 1.0,
+            spearman_rho: 1.0,
+        };
+        let manifest = CalibrationBandManifest::aggregate(
+            &[low_cell, high_cell],
+            DEFAULT_IQR_CUTOFF_BPS,
+            DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+        )
+        .expect("aggregate clean cells");
+        let max_cell_p99 = manifest
+            .cells
+            .iter()
+            .map(|c| c.cell_p99_alpha_bps)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(max_cell_p99, 3_750);
+        assert!(manifest.alpha_bps >= max_cell_p99);
+        assert_eq!(manifest.alpha_bps, 3_750);
+
+        // 2 clean + 1 noisy entry in a single family => 1 evaluated pair vs 2 discarded (>50%).
+        let noisy_cell = CalibrationReport {
+            cpu: "c4a-standard-4".to_owned(),
+            backend: "node-v8-wasm-jit".to_owned(),
+            cache_mode: CacheMode::ColdFlush,
+            cost_model_name: "throughput_x86".to_owned(),
+            rounds: 7,
+            entries: vec![
+                mk_entry("s_ref", "seats", 1_000, vec![10.0; 7]),
+                mk_entry("s_opt", "seats", 500, vec![5.5; 7]),
+                mk_entry("s_noisy", "seats", 500, vec![1.0, 2.0, 4.0, 10.0, 18.0, 22.0, 30.0]),
+            ],
+            total_parity_errors: 0,
+            pearson_r: 1.0,
+            spearman_rho: 1.0,
+        };
+        let err = CalibrationBandManifest::aggregate(
+            &[noisy_cell],
+            DEFAULT_IQR_CUTOFF_BPS,
+            DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+        )
+        .expect_err("cell with >50% discarded noisy pairs must be rejected");
+        assert!(
+            err.contains(">50%") || err.contains("pairs_discarded_iqr"),
+            "unexpected rejection error: {err}"
+        );
     }
 }

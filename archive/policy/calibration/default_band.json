@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "cost_model_name": "throughput_x86",
-  "alpha": 0.2737,
-  "alpha_bps": 2737,
+  "alpha": 0.3035,
+  "alpha_bps": 3035,
   "iqr_cutoff_bps": 500,
   "goodhart_min_predicted_gain_bps": 5000,
   "total_cells": 16,
@@ -204,5 +204,5 @@
   ],
   "goodhart_violations": [
   ],
-  "snapshot_hash": "bc94373636d06848686ddf5b4add9eaf0ba7171537105345a14800d04d904791"
+  "snapshot_hash": "633e32ac3b71362a20b60a0b39f72a06c33c26bbf23ac7fcd181069b9ff18c93"
 }

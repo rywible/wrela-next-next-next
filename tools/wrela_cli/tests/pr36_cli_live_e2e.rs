@@ -52,6 +52,18 @@ fn dummy_policy_wasm(val: i32) -> Vec<u8> {
     wb.finish_narrow_verified().expect("valid narrow wasm")
 }
 
+fn admit_candidate_module_binding(core: &mut Core, cand_hash: Hash, fuel: u64) -> Hash {
+    let bind_holb = {
+        let mut arena = HolArena::new();
+        let mut pb = ProofBuilder::new(&mut arena);
+        let _ = pb.wasm_eval(cand_hash, vec![0u8; 4], fuel);
+        pb.encode_holb().expect("encode candidate binding holb")
+    };
+    core.admit(&bind_holb, Relationship::Theorem)
+        .expect("admit candidate binding theorem")
+        .thm_hash
+}
+
 fn admit_io_table_spec(core: &mut Core, spec_const_id: u32, cases: &[(u32, u32)]) -> Hash {
     let _ = admit_prelude(core).expect("admit prelude");
     let holb = {
@@ -283,6 +295,7 @@ fn pr36_cli_live_e2e_promotion_fallback_escalation_and_replay() {
         64,
     );
     let cand_hash = core.put_wasm(&cand_wasm).expect("put cand wasm");
+    admit_candidate_module_binding(&mut core, cand_hash, 64);
     let pol_hash = core.put_wasm(&dummy_policy_wasm(7)).expect("put pol wasm");
 
     let budget = DyadicRisk::from_neg_log2(128);

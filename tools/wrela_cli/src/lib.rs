@@ -5785,13 +5785,15 @@ mod tests {
             rounds: 7,
             entries: vec![
                 mk_entry("seats_reference", "seats", 1_000, vec![10.0; 7]),
-                mk_entry("seats_bitset", "seats", 500, vec![7.2; 7]), // distortion=1.44 -> alpha=0.2000
+                mk_entry("seats_bitset", "seats", 500, vec![7.2; 7]),
                 mk_entry(
                     "seats_noisy_outlier",
                     "seats",
                     500,
-                    vec![1.0, 3.0, 5.0, 10.0, 15.0, 18.0, 22.0], // IQR=12/10=120% > 5% -> discarded
+                    vec![1.0, 3.0, 5.0, 10.0, 15.0, 18.0, 22.0],
                 ),
+                mk_entry("alu_ref", "alu", 1_000, vec![10.0; 7]),
+                mk_entry("alu_opt", "alu", 500, vec![5.0; 7]),
             ],
             total_parity_errors: 0,
             pearson_r: 1.0,
@@ -6011,6 +6013,8 @@ mod tests {
                         let mut entries = vec![
                             mk_entry("seats_reference", "seats", 1_000, vec![10.0; 7]),
                             mk_entry("seats_bitset", "seats", 500, vec![5.0 * mult; 7]),
+                            mk_entry("store_full_scan", "store", 2_000, vec![20.0; 7]),
+                            mk_entry("store_ivm_indexed", "store", 1_000, vec![10.0 * mult; 7]),
                         ];
                         if add_noisy && ci == 1 && ji == 0 && mi == 1 {
                             entries.push(mk_entry(
@@ -6461,7 +6465,9 @@ deploy DurableStore on wasm.mem {
         };
         use archive_provers::{build_fresh_sz_target_5var_deg4, prove_schwartz_zippel_certified};
         use holw_core::core::Core;
-        use holw_sdk::WasmBuilder;
+        use holw_core::hol::HolArena;
+        use holw_core::relation::Relationship;
+        use holw_sdk::{ProofBuilder, WasmBuilder};
 
         let work_dir = temp_dir("pr36_cli");
         let cas_dir = work_dir.join("cas");
@@ -6496,6 +6502,14 @@ deploy DurableStore on wasm.mem {
             wb.finish_narrow_verified().expect("cand wasm")
         };
         let cand_hash = core.put_wasm(&cand_wasm).expect("put cand wasm");
+        let bind_holb = {
+            let mut arena = HolArena::new();
+            let mut pb = ProofBuilder::new(&mut arena);
+            let _ = pb.wasm_eval(cand_hash, vec![0u8; 4], 64);
+            pb.encode_holb().expect("encode cand binding holb")
+        };
+        core.admit(&bind_holb, Relationship::Theorem)
+            .expect("admit cand binding theorem");
         let budget = DyadicRisk::from_neg_log2(128);
         let policy = RiskPolicySpec::new(1_000_000, budget.clone(), 5_000, 128).unwrap();
         let snap0 = ActivationSnapshot::from_core(&core, inc_hash, pol_hash, 0, 20_000_000);
