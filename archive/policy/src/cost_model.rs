@@ -2526,10 +2526,12 @@ fn spearman_rank_correlation(xs: &[f64], ys: &[f64]) -> f64 {
     pearson_correlation(&rx, &ry)
 }
 
+type NativeCalibrationOutput = (String, Vec<(Vec<f64>, Vec<u32>)>);
+
 fn run_wasmtime_calibration(
     cases: &[CalibrationCase],
     rounds: usize,
-) -> Result<Option<(String, Vec<(Vec<f64>, Vec<u32>)>)>, CostEvalError> {
+) -> Result<Option<NativeCalibrationOutput>, CostEvalError> {
     if !detect_command_exists("wasmtime") {
         return Ok(None);
     }
@@ -2613,7 +2615,7 @@ fn run_wasmtime_calibration(
 fn run_node_v8_calibration(
     cases: &[CalibrationCase],
     rounds: usize,
-) -> Result<(String, Vec<(Vec<f64>, Vec<u32>)>), CostEvalError> {
+) -> Result<NativeCalibrationOutput, CostEvalError> {
     if !detect_command_exists("node") {
         return Err(CostEvalError::Calibration(
             "neither `wasmtime` nor `node` found in PATH for native Wasm calibration".to_owned(),

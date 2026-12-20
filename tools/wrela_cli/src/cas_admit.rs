@@ -137,6 +137,7 @@ fn prove_trace_resource_bound(
     pb.encode_holb()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prove_trace_refines(
     prelude: &PreludeRefs,
     spec_const_id: u32,

@@ -265,7 +265,8 @@ pub fn search_machine_plans(
     let mut rejected_before_archive = Vec::new();
     let mut candidates = Vec::new();
 
-    let (fuel_cap, raw_plans): (u64, Vec<(String, CandidateFamily, Vec<u8>, Vec<Vec<u8>>)>) =
+    type RawPlanSpec = (String, CandidateFamily, Vec<u8>, Vec<Vec<u8>>);
+    let (fuel_cap, raw_plans): (u64, Vec<RawPlanSpec>) =
         match machine.name.as_str() {
             "Seats" => {
                 let ref_plan = lower_seats_reference(machine).map_err(|e| e.to_string())?;
@@ -758,9 +759,9 @@ mod tests {
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
         for i in 0..N {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let r1 = (x >> 16) as u64;
+            let r1 = x >> 16;
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let r2 = (x >> 16) as u64;
+            let r2 = x >> 16;
             let code_size = 256 + ((r1 % 3800) as usize);
             // Anti-correlated fuel vs size + noise so ~15-35 Pareto frontier plans emerge.
             let base_fuel = 1_200_000u64 / (code_size as u64 + 128);
@@ -834,8 +835,8 @@ mod tests {
 
             // Incremental 100-plan updates at 1,200+ archive size
             let t1 = Instant::now();
-            for extra in 0..100usize {
-                let mut e = plans[extra].clone();
+            for (extra, plan) in plans.iter().enumerate().take(100usize) {
+                let mut e = plan.clone();
                 e.id = format!("extra_{extra:04}");
                 e.metrics.train_fuel = e.metrics.train_fuel.saturating_sub(1);
                 qd.insert(e);

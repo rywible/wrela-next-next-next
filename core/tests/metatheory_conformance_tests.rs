@@ -1229,6 +1229,7 @@ fn push_mem_fill(out: &mut Vec<u8>) {
     out.extend_from_slice(&[0xfc, 0x0b, 0x00]);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mem_module(
     param_count: u32,
     has_result: bool,
@@ -1972,11 +1973,11 @@ fn generate_wasm_simd_cases() -> Vec<ConformanceCase> {
     }
 
     // 4. All 5 v128 bitwise ops (not, and, or, xor, bitselect): 5 * 8 = 40 cases.
-    for i in 0..8usize {
+    for (i, &sample) in vec_samples.iter().enumerate() {
         let mut ops = vec![OP_LOCAL_GET, 0];
         push_simd_op(&mut ops, SIMD_V128_NOT);
         let wasm = build_simd_module(&[WASM_V128], Some(WASM_V128), &[], None, &ops, &[]);
-        builder.push(format!("simd_v128_not_{i}"), wasm, lanes_to_bytes(vec_samples[i]), 64);
+        builder.push(format!("simd_v128_not_{i}"), wasm, lanes_to_bytes(sample), 64);
     }
     let bit_bin_ops: [(&str, u32); 3] = [
         ("v128_and", SIMD_V128_AND),
@@ -2244,7 +2245,8 @@ fn generate_wasm_simd_cases() -> Vec<ConformanceCase> {
     }
 
     // 9. Runtime traps (TypeMismatch & StackUnderflow across v128/i32 ops): 16 cases.
-    let trap_programs: [(&str, Vec<u8>, Option<u8>, Vec<(u32, u8)>, Vec<u8>, Vec<u8>); 16] = [
+    type SimdTrapSpec<'a> = (&'a str, Vec<u8>, Option<u8>, Vec<(u32, u8)>, Vec<u8>, Vec<u8>);
+    let trap_programs: [SimdTrapSpec<'_>; 16] = [
         // 0: v128 passed to i32.add -> TypeMismatch
         ("trap_i32add_on_v128", vec![], Some(WASM_I32), vec![], {
             let mut o = Vec::new();

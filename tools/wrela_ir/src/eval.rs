@@ -609,20 +609,14 @@ fn eval_binary(op: IrBinaryOp, lv: Value, rv: Value) -> Result<Value, EvalError>
         (IrBinaryOp::Add, Value::U32(a), Value::U32(b)) => Ok(Value::U32(a.wrapping_add(b))),
         (IrBinaryOp::Sub, Value::U32(a), Value::U32(b)) => Ok(Value::U32(a.wrapping_sub(b))),
         (IrBinaryOp::Mul, Value::U32(a), Value::U32(b)) => Ok(Value::U32(a.wrapping_mul(b))),
-        (IrBinaryOp::Div, Value::U32(a), Value::U32(b)) => {
-            if b == 0 {
-                Err(EvalError::new("division by zero"))
-            } else {
-                Ok(Value::U32(a / b))
-            }
-        }
-        (IrBinaryOp::Rem, Value::U32(a), Value::U32(b)) => {
-            if b == 0 {
-                Err(EvalError::new("remainder by zero"))
-            } else {
-                Ok(Value::U32(a % b))
-            }
-        }
+        (IrBinaryOp::Div, Value::U32(a), Value::U32(b)) => a
+            .checked_div(b)
+            .map(Value::U32)
+            .ok_or_else(|| EvalError::new("division by zero")),
+        (IrBinaryOp::Rem, Value::U32(a), Value::U32(b)) => a
+            .checked_rem(b)
+            .map(Value::U32)
+            .ok_or_else(|| EvalError::new("remainder by zero")),
         (IrBinaryOp::Add, Value::Q16(a), Value::Q16(b)) => Ok(Value::Q16(a.wrapping_add(b))),
         (IrBinaryOp::Sub, Value::Q16(a), Value::Q16(b)) => Ok(Value::Q16(a.wrapping_sub(b))),
         (IrBinaryOp::Mul, Value::Q16(a), Value::Q16(b)) => {

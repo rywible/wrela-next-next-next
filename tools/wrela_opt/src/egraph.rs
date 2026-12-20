@@ -551,7 +551,7 @@ impl EGraph {
 
     pub fn rebuild(&mut self) {
         while !self.pending.is_empty() {
-            let work: Vec<Id> = self.pending.drain(..).collect();
+            let work: Vec<Id> = std::mem::take(&mut self.pending);
             let mut canonical_work = BTreeSet::new();
             for id in work {
                 canonical_work.insert(self.find_mut(id));

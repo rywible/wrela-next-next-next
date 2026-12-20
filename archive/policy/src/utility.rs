@@ -405,9 +405,7 @@ mod tests {
         body.extend_from_slice(&[0x20, 0x02, 0x41]);
         write_i32_leb(&mut body, count);
         body.extend_from_slice(&[0x4f, 0x0d, 0x01]);
-        for _ in 0..extra_nops {
-            body.push(0x01);
-        }
+        body.extend(std::iter::repeat_n(0x01, extra_nops));
         body.extend_from_slice(&[0x20, 0x03, 0x20, 0x04, 0x28, 0x02, 0x00, 0x6a, 0x21, 0x03]);
         body.extend_from_slice(&[0x20, 0x04, 0x41]);
         write_i32_leb(&mut body, stride_bytes);

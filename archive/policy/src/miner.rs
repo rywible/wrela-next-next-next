@@ -31,12 +31,12 @@ pub fn analyze_prog2_classes() -> Prog2ClassAnalysis {
     let mut class_id_by_code = [0u8; 256];
     let mut class_counts = [0usize; 256];
 
-    for code in 0..256usize {
+    for (code, slot) in class_id_by_code.iter_mut().enumerate() {
         let p = prog2_from_code(code as u32);
         let tt = p.truth_table();
         let next_id = table_to_class.len() as u8;
         let cid = *table_to_class.entry(tt).or_insert(next_id);
-        class_id_by_code[code] = cid;
+        *slot = cid;
         class_counts[cid as usize] += 1;
     }
 
@@ -60,17 +60,17 @@ pub fn analyze_prog2_classes() -> Prog2ClassAnalysis {
     }
 
     let mut lut6_words = [0u32; 52];
-    for code in 0..256usize {
+    for (code, &ns_class) in nonsingleton_class_6bit.iter().enumerate() {
         let word_idx = code / 5;
         let shift = (code % 5) * 6;
-        lut6_words[word_idx] |= u32::from(nonsingleton_class_6bit[code]) << shift;
+        lut6_words[word_idx] |= u32::from(ns_class) << shift;
     }
 
     let mut lut8_words = [0u32; 64];
-    for code in 0..256usize {
+    for (code, &cid) in class_id_by_code.iter().enumerate() {
         let word_idx = code >> 2;
         let shift = (code & 3) << 3;
-        lut8_words[word_idx] |= u32::from(class_id_by_code[code]) << shift;
+        lut8_words[word_idx] |= u32::from(cid) << shift;
     }
 
     Prog2ClassAnalysis {

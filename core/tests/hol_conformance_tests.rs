@@ -362,9 +362,11 @@ fn build_narrow_wasm(
     m
 }
 
+type CaseSignature = (Vec<(Hash, Vec<u8>)>, Vec<Vec<u8>>);
+
 struct CaseBuilder {
     cases: Vec<HolCase>,
-    seen: HashSet<(Vec<(Hash, Vec<u8>)>, Vec<Vec<u8>>)>,
+    seen: HashSet<CaseSignature>,
 }
 
 impl CaseBuilder {

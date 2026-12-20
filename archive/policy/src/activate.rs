@@ -237,7 +237,7 @@ impl RolloutPatchSpec {
                     && new_worker.jobs_per_sweep > 0
                     && next_policy
                         .as_ref()
-                        .map_or(true, RolloutSearchPolicy::is_well_formed)
+                        .is_none_or(RolloutSearchPolicy::is_well_formed)
             }
             Self::PolicySelfUpgrade { new_policy, .. } => {
                 current_worker.safe && new_policy.is_well_formed()

@@ -1207,9 +1207,9 @@ fn wat2wasm_live_v128_simd_integer_subset_and_float_rejection() {
     c[2] = 777;
     let expected_sum = c[0].wrapping_add(c[1]).wrapping_add(c[2]).wrapping_add(c[3]);
     assert_eq!(run.outcome, VmOutcome::Ok(Some(Val::I32(expected_sum))));
-    for i in 0..4 {
+    for (i, &expected) in c.iter().enumerate() {
         let stored = u32::from_le_bytes(run.memory[64 + i * 4..68 + i * 4].try_into().unwrap());
-        assert_eq!(stored, c[i]);
+        assert_eq!(stored, expected);
     }
 
     assert_eq!(
@@ -1295,7 +1295,9 @@ fn wat2wasm_live_v128_simd_integer_subset_and_float_rejection() {
         input_bytes: 100u32.to_le_bytes().to_vec(),
         fuel: 64,
     };
-    let (h1, thm1) = k.verify_ops(&[op_i32.clone()]).expect("WasmEval on v128->i32 module");
+    let (h1, thm1) = k
+        .verify_ops(std::slice::from_ref(&op_i32))
+        .expect("WasmEval on v128->i32 module");
     let holb1 = holw_core::holb::encode_holb(k.arena(), &[op_i32]).expect("encode_holb i32");
     let dec1 = holw_core::holb::decode_holb(k.arena_mut(), &holb1).expect("decode_holb i32");
     let (h1_rt, thm1_rt) = k.verify_ops(&dec1).expect("re-verify i32");
@@ -1306,7 +1308,9 @@ fn wat2wasm_live_v128_simd_integer_subset_and_float_rejection() {
         input_bytes: in_v.to_vec(),
         fuel: 64,
     };
-    let (h2, thm2) = k.verify_ops(&[op_v128.clone()]).expect("WasmEval on v128->v128 module");
+    let (h2, thm2) = k
+        .verify_ops(std::slice::from_ref(&op_v128))
+        .expect("WasmEval on v128->v128 module");
     let refl_op = holw_core::hol::ProofOp::Refl(thm2.concl);
     let holb2 = holw_core::holb::encode_holb(k.arena(), &[op_v128, refl_op]).expect("encode_holb v128");
     let dec2 = holw_core::holb::decode_holb(k.arena_mut(), &holb2).expect("decode_holb v128");
