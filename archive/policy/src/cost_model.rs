@@ -27,7 +27,7 @@ pub const DEFAULT_IQR_CUTOFF_BPS: u32 = 500;
 pub const DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS: u32 = 5_000;
 pub const DEFAULT_DRIFT_THRESHOLD_BPS: u32 = 250;
 pub const COLD_SCRATCH_FLUSH_BYTES: usize = 32 * 1024 * 1024;
-pub const DEFAULT_COLD_BATCHES_PER_ROUND: usize = 64;
+pub const DEFAULT_COLD_BATCHES_PER_ROUND: usize = 128;
 pub const DEFAULT_BAND_MANIFEST_JSON: &str = include_str!("../calibration/default_band.json");
 
 static CALIB_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -112,7 +112,7 @@ impl CostModel {
             alu_cheap_weight: 1,
             alu_mul_weight: 3,
             alu_div_rem_weight: 18,
-            alu_const_div_rem_weight: 4,
+            alu_const_div_rem_weight: 14,
             control_flow_weight: 2,
             struct_ctrl_weight: 1,
             mem_load_weight: 4,
@@ -130,16 +130,16 @@ impl CostModel {
             simd_v128_op_weight: 1,
             simd_scalar_lane_factor: 1,
             lane_divergence_penalty: 6,
-            branch_mispredict_penalty: 10,
+            branch_mispredict_penalty: 5,
             loop_branch_mispredict_penalty: 0,
-            branch_flip_penalty: 2,
+            branch_flip_penalty: 1,
             code_size_weight_per_byte: 0,
-            call_entry_cost: 6,
+            call_entry_cost: 30,
             charge_page_alloc_fuel: false,
             model_jit_licm: true,
             cache_mode: CacheMode::Warm,
-            cold_flush_entry_penalty: 32_000,
-            cold_flush_line_fill_weight: 120,
+            cold_flush_entry_penalty: 20_000,
+            cold_flush_line_fill_weight: 140,
         }
     }
 
@@ -5864,6 +5864,18 @@ function flushL2L3(salt) {
   return (a0 ^ a1 ^ a2 ^ a3) | 0;
 }
 
+function coldTrimmedMean(buf, count) {
+  const n = count;
+  if (n === 0) return 0;
+  const view = n === buf.length ? buf : buf.subarray(0, n);
+  view.sort();
+  const lo = Math.floor((n * 15) / 100);
+  const hi = Math.max(lo + 1, Math.floor((n * 50) / 100));
+  let sum = 0;
+  for (let i = lo; i < hi; i++) sum += view[i];
+  return sum / Math.max(1, hi - lo);
+}
+
 function iqm(buf, count) {
   const n = count;
   if (n === 0) return 0;
@@ -6061,7 +6073,7 @@ function measureColdScalar(p, r, idx, count) {
   const fn = p.batchFn;
   const n = p.batchCount;
   const scratchPtr = n * 4;
-  const floor = noopFloor4;
+  const floor = timerFloorNs;
   for (let b = 0; b < count; b++) {
     sink ^= flushL2L3((r * 31 + idx * 7 + b + 1) & 0xff);
     sink ^= noop4(0, 1, 1, b);
@@ -6073,14 +6085,14 @@ function measureColdScalar(p, r, idx, count) {
     const v = Number(t1 - t0) - floor;
     batchNsBuf[b] = v > 1 ? v : 1;
   }
-  return iqm(batchNsBuf, count);
+  return coldTrimmedMean(batchNsBuf, count);
 }
 
 function measureColdSingleMem(p, r, idx, count) {
   const fn = p.fn;
   const arity = p.c.arity;
   const inLen = p.inputs[0].length;
-  const floor = arity === 0 ? noopFloor0 : (arity === 2 ? noopFloor2 : noopFloor1);
+  const floor = timerFloorNs;
   prepSingleMemFull(p);
   for (let b = 0; b < count; b++) {
     restoreSingleMemDirty(p);
@@ -6098,11 +6110,11 @@ function measureColdSingleMem(p, r, idx, count) {
     const v = Number(t1 - t0) - floor;
     batchNsBuf[b] = v > 1 ? v : 1;
   }
-  return iqm(batchNsBuf, count);
+  return coldTrimmedMean(batchNsBuf, count);
 }
 
 function measureColdGeneric(p, r, idx, count) {
-  const floor = measureCaseFloor(p);
+  const floor = timerFloorNs;
   for (let b = 0; b < count; b++) {
     sink ^= flushL2L3((r * 31 + idx * 7 + b + 1) & 0xff);
     prewarmNoopForCase(p, b);
@@ -6114,7 +6126,7 @@ function measureColdGeneric(p, r, idx, count) {
     const v = Number(t1 - t0) - floor;
     batchNsBuf[b] = v > 1 ? v : 1;
   }
-  return iqm(batchNsBuf, count);
+  return coldTrimmedMean(batchNsBuf, count);
 }
 
 // Parity verification on original unmodified module + thorough TurboFan JIT warmup

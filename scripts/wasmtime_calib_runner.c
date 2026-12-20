@@ -554,6 +554,22 @@ static int cmp_dbl_asc(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+static double cold_trimmed_mean(double *vals, size_t n) {
+    if (n == 0) return 0.0;
+    qsort(vals, n, sizeof(double), cmp_dbl_asc);
+    size_t lo = (n * 15u) / 100u;
+    size_t hi = (n * 50u) / 100u;
+    if (hi <= lo) {
+        lo = 0;
+        hi = n;
+    }
+    double sum = 0.0;
+    for (size_t i = lo; i < hi; i++) {
+        sum += vals[i];
+    }
+    return sum / (double)(hi - lo);
+}
+
 static double interquartile_mean(double *vals, size_t n) {
     if (n == 0) return 0.0;
     qsort(vals, n, sizeof(double), cmp_dbl_asc);
@@ -934,13 +950,6 @@ static uint32_t noop_arity_for_case(const CaseSpec *cs) {
     return 1u;
 }
 
-static double noop_floor_for_arity(const NoopHarness *nh, uint32_t arity) {
-    if (arity == 0u) return nh->floor0_ns;
-    if (arity == 2u) return nh->floor2_ns;
-    if (arity == 4u) return nh->floor4_ns;
-    return nh->floor1_ns;
-}
-
 static void prewarm_noop_for_case(NoopHarness *nh, uint32_t arity, int32_t salt, uint32_t *sink) {
     *sink ^= call_noop_arity(nh, arity, salt);
 }
@@ -1050,7 +1059,7 @@ int main(int argc, char **argv) {
                     prep_single_mem_full(cs);
                 }
                 uint32_t na = noop_arity_for_case(cs);
-                double floor_ns = noop_floor_for_arity(&nh, na);
+                double floor_ns = nh.timer_floor_ns;
                 for (size_t b = 0; b < m.cold_batches; b++) {
                     if (single_mem) {
                         restore_single_mem_dirty(cs);
@@ -1073,7 +1082,7 @@ int main(int argc, char **argv) {
                     double v = (double)raw_dt - floor_ns;
                     batch_ns[b] = v > 1.0 ? v : 1.0;
                 }
-                double iqm_ns = interquartile_mean(batch_ns, m.cold_batches);
+                double iqm_ns = cold_trimmed_mean(batch_ns, m.cold_batches);
                 cs->round_ms[r] = (iqm_ns * (double)m.cold_batches) / 1e6;
             } else if (cs->has_batch_func && cs->batch_kind == BATCH_SCALAR) {
                 uint64_t t0 = monotonic_ns();
