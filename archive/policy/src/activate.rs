@@ -3770,6 +3770,188 @@ pub fn verify_activation_audit_log_with_tip(
     Ok(verified)
 }
 
+/// Dedicated score split for audited PR-39 composite checker registrations
+/// (kept cleanly isolated from `ACTIVATION_AUDIT_SPLIT` v1-v5 records).
+pub const CHECKER_REGISTRATION_AUDIT_SPLIT: &str = "composite_checker_registration";
+
+/// Audited record linking a `Core`-registered composite checker (`checker_id >= 1`)
+/// to its `checker_hash`, `soundness_thm_hash`, `switch_thm_hash`, and parent checker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckerRegistrationAuditRecord {
+    pub checker_id: u32,
+    pub parent_checker_id: u32,
+    pub registered_entry_id: u64,
+    pub checker_hash: Hash,
+    pub soundness_thm_hash: Hash,
+    pub switch_thm_hash: Hash,
+    pub note_label: String,
+}
+
+impl CheckerRegistrationAuditRecord {
+    pub fn to_score_record(&self) -> ScoreRecord {
+        ScoreRecord {
+            module_hash: self.checker_hash,
+            split: CHECKER_REGISTRATION_AUDIT_SPLIT.to_owned(),
+            solved: u64::from(self.checker_id),
+            total: u64::from(self.parent_checker_id),
+            search_fuel: self.registered_entry_id,
+            cert_prod_fuel: 0,
+            check_fuel: 0,
+            archive_fuel: 0,
+            install_fuel: 0,
+            wall_ns: 0,
+            note: format!(
+                "v=1;label={};checker_id={};parent_id={};soundness_thm={};switch_thm={}",
+                self.note_label,
+                self.checker_id,
+                self.parent_checker_id,
+                to_hex(&self.soundness_thm_hash),
+                to_hex(&self.switch_thm_hash),
+            ),
+        }
+    }
+
+    pub fn from_score_record(score: &ScoreRecord) -> Result<Self, String> {
+        if score.split != CHECKER_REGISTRATION_AUDIT_SPLIT {
+            return Err(format!("unexpected split: {}", score.split));
+        }
+        let mut fields = BTreeMap::new();
+        for part in score.note.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                return Err(format!("malformed checker registration note segment: {part}"));
+            };
+            if fields.insert(k, v).is_some() {
+                return Err(format!("duplicate checker registration note field: {k}"));
+            }
+        }
+        if fields.get("v").copied() != Some("1") {
+            return Err("unsupported checker registration audit version".to_owned());
+        }
+        let checker_id = fields
+            .get("checker_id")
+            .ok_or_else(|| "missing checker_id".to_owned())?
+            .parse::<u32>()
+            .map_err(|_| "invalid checker_id".to_owned())?;
+        let parent_checker_id = fields
+            .get("parent_id")
+            .ok_or_else(|| "missing parent_id".to_owned())?
+            .parse::<u32>()
+            .map_err(|_| "invalid parent_id".to_owned())?;
+        if u64::from(checker_id) != score.solved || u64::from(parent_checker_id) != score.total {
+            return Err("checker registration score counter mismatch".to_owned());
+        }
+        let soundness_thm_hash = from_hex(
+            fields
+                .get("soundness_thm")
+                .ok_or_else(|| "missing soundness_thm".to_owned())?,
+        )
+        .ok_or_else(|| "invalid soundness_thm hash".to_owned())?;
+        let switch_thm_hash = from_hex(
+            fields
+                .get("switch_thm")
+                .ok_or_else(|| "missing switch_thm".to_owned())?,
+        )
+        .ok_or_else(|| "invalid switch_thm hash".to_owned())?;
+        let note_label = (*fields
+            .get("label")
+            .ok_or_else(|| "missing label".to_owned())?)
+        .to_owned();
+        Ok(Self {
+            checker_id,
+            parent_checker_id,
+            registered_entry_id: score.search_fuel,
+            checker_hash: score.module_hash,
+            soundness_thm_hash,
+            switch_thm_hash,
+            note_label,
+        })
+    }
+}
+
+impl Activator {
+    /// Authorizes, registers, and audit-logs a composite archive checker (`K_i.wasm`)
+    /// into `core`'s O(1) checker registry without disturbing v1-v5 activation chains.
+    pub fn authorize_and_register_checker(
+        &mut self,
+        core: &mut Core,
+        label: &str,
+        checker_hash: Hash,
+        soundness_thm_hash: Hash,
+        switch_thm_hash: Hash,
+        parent_checker_id: u32,
+    ) -> Result<CheckerRegistrationAuditRecord, ActivationError> {
+        if label.is_empty() || label.contains([';', '=', '\n', '\r']) {
+            return Err(ActivationError::CoreAdmitFailed(
+                "invalid checker registration label".to_owned(),
+            ));
+        }
+        let (checker_id, entry) = core
+            .register_checker(
+                checker_hash,
+                soundness_thm_hash,
+                switch_thm_hash,
+                parent_checker_id,
+            )
+            .map_err(|e| ActivationError::CoreAdmitFailed(format!("register checker: {e}")))?;
+        let rec = CheckerRegistrationAuditRecord {
+            checker_id,
+            parent_checker_id,
+            registered_entry_id: entry.entry_id,
+            checker_hash,
+            soundness_thm_hash,
+            switch_thm_hash,
+            note_label: label.to_owned(),
+        };
+        core.record_score(rec.to_score_record()).map_err(|e| {
+            ActivationError::CoreAdmitFailed(format!("record checker registration audit: {e}"))
+        })?;
+        Ok(rec)
+    }
+}
+
+/// Independently verifies every `CHECKER_REGISTRATION_AUDIT_SPLIT` record in `core`
+/// against `core.checker_registry()` and `core.entries()`.
+pub fn verify_checker_registration_audit_log(
+    core: &Core,
+) -> Result<Vec<CheckerRegistrationAuditRecord>, String> {
+    let scores = core
+        .scores()
+        .map_err(|e| format!("read scores for checker audit: {e}"))?;
+    let mut verified = Vec::new();
+    for score in scores
+        .into_iter()
+        .filter(|s| s.split == CHECKER_REGISTRATION_AUDIT_SPLIT)
+    {
+        let rec = CheckerRegistrationAuditRecord::from_score_record(&score)?;
+        let Some(reg) = core.get_checker(rec.checker_id) else {
+            return Err(format!(
+                "audit record cites unregistered checker_id {}",
+                rec.checker_id
+            ));
+        };
+        if reg.checker_id == 0
+            || reg.checker_hash != rec.checker_hash
+            || reg.soundness_thm_hash != rec.soundness_thm_hash
+            || reg.switch_thm_hash != rec.switch_thm_hash
+            || reg.parent_checker_id != rec.parent_checker_id
+            || reg.registered_entry_id != rec.registered_entry_id
+        {
+            return Err(format!(
+                "checker {} audit record mismatches Core registry",
+                rec.checker_id
+            ));
+        }
+        if reg.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS != 0 {
+            return Err(format!(
+                "checker {} uses forbidden axioms 0x{:x}",
+                rec.checker_id, reg.used_axioms
+            ));
+        }
+        verified.push(rec);
+    }
+    Ok(verified)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

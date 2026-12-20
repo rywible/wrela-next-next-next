@@ -4,10 +4,33 @@ use crate::{hol::AxiomSet, sha256::{from_hex, to_hex, Hash}};
 pub const ALLOWED_FOUNDATIONAL_AXIOMS: u32 = AxiomSet::HOL_ETA.0 | AxiomSet::HOL_CHOICE.0 | AxiomSet::HOL_INFINITY.0 | AxiomSet::WASM_EVAL_REFL.0 | AxiomSet::WASM_SMALL_STEP.0 | AxiomSet::WASM_BYTECODE_BRIDGE.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Relationship { Theorem, Implements { spec_hash: Hash, module_hash: Hash }, Refines { old_module_hash: Hash, new_module_hash: Hash, spec_hash: Hash }, Equivalent { lhs_hash: Hash, rhs_hash: Hash }, SoundChecker { checker_hash: Hash, spec_hash: Hash }, ResourceBound { module_hash: Hash, max_fuel: u64 } }
+pub enum Relationship {
+    Theorem,
+    Implements { spec_hash: Hash, module_hash: Hash },
+    Refines { old_module_hash: Hash, new_module_hash: Hash, spec_hash: Hash },
+    Equivalent { lhs_hash: Hash, rhs_hash: Hash },
+    SoundChecker { checker_hash: Hash, spec_hash: Hash },
+    ResourceBound { module_hash: Hash, max_fuel: u64 },
+    RegisterChecker {
+        checker_id: u32,
+        checker_hash: Hash,
+        soundness_thm_hash: Hash,
+        switch_thm_hash: Hash,
+        parent_checker_id: u32,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AdmitEntry { pub entry_id: u64, pub proof_hash: Hash, pub thm_hash: Hash, pub relationship: Relationship, pub used_axioms: u32, pub used_modules: Vec<Hash>, pub used_thms: Vec<Hash> }
+pub struct AdmitEntry {
+    pub entry_id: u64,
+    pub proof_hash: Hash,
+    pub thm_hash: Hash,
+    pub relationship: Relationship,
+    pub used_axioms: u32,
+    pub used_modules: Vec<Hash>,
+    pub used_thms: Vec<Hash>,
+    pub checker_id: u32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScoreRecord { pub module_hash: Hash, pub split: String, pub solved: u64, pub total: u64, pub search_fuel: u64, pub cert_prod_fuel: u64, pub check_fuel: u64, pub archive_fuel: u64, pub install_fuel: u64, pub wall_ns: u64, pub note: String }
@@ -18,7 +41,7 @@ impl Relationship {
     pub(crate) fn module_arr(&self) -> ([Hash; 2], usize) {
         match *self {
             Self::Theorem => ([[0; 32]; 2], 0),
-            Self::Implements { module_hash: m, .. } | Self::ResourceBound { module_hash: m, .. } | Self::SoundChecker { checker_hash: m, .. } => ([m, [0; 32]], 1),
+            Self::Implements { module_hash: m, .. } | Self::ResourceBound { module_hash: m, .. } | Self::SoundChecker { checker_hash: m, .. } | Self::RegisterChecker { checker_hash: m, .. } => ([m, [0; 32]], 1),
             Self::Refines { old_module_hash: a, new_module_hash: b, .. } | Self::Equivalent { lhs_hash: a, rhs_hash: b } => if a == b { ([a, [0; 32]], 1) } else { ([a, b], 2) },
         }
     }
@@ -31,6 +54,9 @@ impl Relationship {
             Self::Equivalent { lhs_hash: a, rhs_hash: b } => format!("equivalent:{}:{}", to_hex(a), to_hex(b)),
             Self::SoundChecker { checker_hash: c, spec_hash: s } => format!("sound-checker:{}:{}", to_hex(c), to_hex(s)),
             Self::ResourceBound { module_hash: m, max_fuel: f } => format!("resource-bound:{}:{f}", to_hex(m)),
+            Self::RegisterChecker { checker_id: cid, checker_hash: ch, soundness_thm_hash: st, switch_thm_hash: sw, parent_checker_id: pcid } => {
+                format!("register-checker:{cid}:{}:{}:{}:{pcid}", to_hex(ch), to_hex(st), to_hex(sw))
+            }
         }
     }
     pub fn parse_cli(s: &str) -> Result<Self, String> {
@@ -40,6 +66,13 @@ impl Relationship {
             ["equivalent", a, b] => Ok(Self::Equivalent { lhs_hash: ph(a, "lhs")?, rhs_hash: ph(b, "rhs")? }),
             ["sound-checker", c, sp] => Ok(Self::SoundChecker { checker_hash: ph(c, "checker")?, spec_hash: ph(sp, "spec")? }),
             ["resource-bound", m, f] => Ok(Self::ResourceBound { module_hash: ph(m, "module")?, max_fuel: f.parse().map_err(|_| "invalid max_fuel")? }),
+            ["register-checker", cid, ch, st, sw, pcid] => Ok(Self::RegisterChecker {
+                checker_id: cid.parse().map_err(|_| "invalid checker_id")?,
+                checker_hash: ph(ch, "checker")?,
+                soundness_thm_hash: ph(st, "soundness_thm")?,
+                switch_thm_hash: ph(sw, "switch_thm")?,
+                parent_checker_id: pcid.parse().map_err(|_| "invalid parent_checker_id")?,
+            }),
             _ => Err(format!("invalid relationship spec: {s}")),
         }
     }
@@ -51,6 +84,11 @@ impl Relationship {
             Self::Equivalent { lhs_hash: a, rhs_hash: b } => write!(out, r#"{{"kind":"equivalent","lhs_hash":"{}","rhs_hash":"{}"}}"#, to_hex(a), to_hex(b)),
             Self::SoundChecker { checker_hash: c, spec_hash: s } => write!(out, r#"{{"kind":"sound_checker","checker_hash":"{}","spec_hash":"{}"}}"#, to_hex(c), to_hex(s)),
             Self::ResourceBound { module_hash: m, max_fuel: f } => write!(out, r#"{{"kind":"resource_bound","module_hash":"{}","max_fuel":{f}}}"#, to_hex(m)),
+            Self::RegisterChecker { checker_id: cid, checker_hash: ch, soundness_thm_hash: st, switch_thm_hash: sw, parent_checker_id: pcid } => write!(
+                out,
+                r#"{{"kind":"register_checker","checker_id":{cid},"checker_hash":"{}","soundness_thm_hash":"{}","switch_thm_hash":"{}","parent_checker_id":{pcid}}}"#,
+                to_hex(ch), to_hex(st), to_hex(sw)
+            ),
         };
     }
 }
@@ -69,16 +107,19 @@ impl AdmitEntry {
         let mut out = String::with_capacity(256);
         let _ = write!(out, r#"{{"entry_id":{},"proof_hash":"{}","thm_hash":"{}","relationship":"#, self.entry_id, to_hex(&self.proof_hash), to_hex(&self.thm_hash));
         self.relationship.write_json(&mut out); let _ = write!(out, r#","used_axioms":{},"used_modules":"#, self.used_axioms);
-        push_hashes(&mut out, &self.used_modules); out.push_str(r#","used_thms":"#); push_hashes(&mut out, &self.used_thms); out.push('}'); out
+        push_hashes(&mut out, &self.used_modules); out.push_str(r#","used_thms":"#); push_hashes(&mut out, &self.used_thms);
+        if self.checker_id != 0 { let _ = write!(out, r#","checker_id":{}"#, self.checker_id); }
+        out.push('}'); out
     }
     pub fn from_json_line(line: &str) -> Result<Self, String> {
-        let (mut c, mut e) = (JsonCursor::new(line), Self { entry_id: 0, proof_hash: [0; 32], thm_hash: [0; 32], relationship: Relationship::Theorem, used_axioms: 0, used_modules: Vec::new(), used_thms: Vec::new() });
+        let (mut c, mut e) = (JsonCursor::new(line), Self { entry_id: 0, proof_hash: [0; 32], thm_hash: [0; 32], relationship: Relationship::Theorem, used_axioms: 0, used_modules: Vec::new(), used_thms: Vec::new(), checker_id: 0 });
         let m = c.obj(|k, c| match k {
             "entry_id" => { e.entry_id = c.u64()?; Ok(0) } "proof_hash" => { e.proof_hash = c.hash()?; Ok(1) } "thm_hash" => { e.thm_hash = c.hash()?; Ok(2) } "relationship" => { e.relationship = parse_rel(c)?; Ok(3) }
             "used_axioms" => { e.used_axioms = u32::try_from(c.u64()?).map_err(|_| "used_axioms overflow")?; Ok(4) } "used_modules" => { e.used_modules = c.hash_array()?; Ok(5) } "used_thms" => { e.used_thms = c.hash_array()?; Ok(6) }
+            "checker_id" => { e.checker_id = u32::try_from(c.u64()?).map_err(|_| "checker_id overflow")?; Ok(7) }
             _ => Err(format!("unknown field: {k}")),
         })?;
-        c.finish()?; if m != 0x7f { Err("missing admit entry field".into()) } else { Ok(e) }
+        c.finish()?; if (m & 0x7f) != 0x7f { Err("missing admit entry field".into()) } else { Ok(e) }
     }
 }
 
@@ -103,15 +144,21 @@ impl ScoreRecord {
 }
 
 fn parse_rel(c: &mut JsonCursor<'_>) -> Result<Relationship, String> {
-    let (mut kind, mut fuel, mut h) = (String::new(), 0u64, [[0u8; 32]; 7]);
+    let (mut kind, mut fuel, mut cid, mut pcid, mut h) = (String::new(), 0u64, 0u32, 0u32, [[0u8; 32]; 9]);
     let m = c.obj(|k, c| match k {
-        "kind" => { kind = c.str()?; Ok(0) } "max_fuel" => { fuel = c.u64()?; Ok(8) }
+        "kind" => { kind = c.str()?; Ok(0) }
+        "max_fuel" => { fuel = c.u64()?; Ok(8) }
+        "checker_id" => { cid = u32::try_from(c.u64()?).map_err(|_| "checker_id overflow")?; Ok(9) }
+        "soundness_thm_hash" => { h[7] = c.hash()?; Ok(10) }
+        "switch_thm_hash" => { h[8] = c.hash()?; Ok(11) }
+        "parent_checker_id" => { pcid = u32::try_from(c.u64()?).map_err(|_| "parent_checker_id overflow")?; Ok(12) }
         _ => { let i = match k { "spec_hash" => 0, "module_hash" => 1, "old_module_hash" => 2, "new_module_hash" => 3, "lhs_hash" => 4, "rhs_hash" => 5, "checker_hash" => 6, _ => return Err(format!("unknown relationship field: {k}")) }; h[i] = c.hash()?; Ok(i as u8 + 1) }
     })?;
     match (kind.as_str(), m) {
-        ("theorem", 0x001) => Ok(Relationship::Theorem), ("implements", 0x007) => Ok(Relationship::Implements { spec_hash: h[0], module_hash: h[1] }),
-        ("refines", 0x01b) => Ok(Relationship::Refines { old_module_hash: h[2], new_module_hash: h[3], spec_hash: h[0] }), ("equivalent", 0x061) => Ok(Relationship::Equivalent { lhs_hash: h[4], rhs_hash: h[5] }),
-        ("sound_checker", 0x083) => Ok(Relationship::SoundChecker { checker_hash: h[6], spec_hash: h[0] }), ("resource_bound", 0x105) => Ok(Relationship::ResourceBound { module_hash: h[1], max_fuel: fuel }),
+        ("theorem", 0x0001) => Ok(Relationship::Theorem), ("implements", 0x0007) => Ok(Relationship::Implements { spec_hash: h[0], module_hash: h[1] }),
+        ("refines", 0x001b) => Ok(Relationship::Refines { old_module_hash: h[2], new_module_hash: h[3], spec_hash: h[0] }), ("equivalent", 0x0061) => Ok(Relationship::Equivalent { lhs_hash: h[4], rhs_hash: h[5] }),
+        ("sound_checker", 0x0083) => Ok(Relationship::SoundChecker { checker_hash: h[6], spec_hash: h[0] }), ("resource_bound", 0x0105) => Ok(Relationship::ResourceBound { module_hash: h[1], max_fuel: fuel }),
+        ("register_checker", 0x1e81) => Ok(Relationship::RegisterChecker { checker_id: cid, checker_hash: h[6], soundness_thm_hash: h[7], switch_thm_hash: h[8], parent_checker_id: pcid }),
         _ => Err(format!("invalid relationship kind or fields: {kind}")),
     }
 }

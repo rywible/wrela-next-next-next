@@ -8,14 +8,28 @@ use crate::wasm_axioms::{SymbolicAluOp, WasmAxiomKind, WasmBridgeAxiomKind};
 
 pub const HOLB_MAGIC: &[u8; 4] = b"HOLW";
 pub const HOLB_VERSION: u8 = 1;
+pub const WCHK_MAGIC: &[u8; 4] = b"WCHK";
+pub const WCHK_VERSION: u8 = 1;
 pub const MAX_HOLB_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CANON_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_WCHK_REFS: usize = 4096;
+pub const MAX_WCHK_CERT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HOLB_TYPES: usize = 65_536;
 const MAX_HOLB_TERMS: usize = 262_144;
 const MAX_HOLB_OPS: usize = 262_144;
 const MAX_TY_ARGS: usize = 256;
 const MAX_SUBST_LEN: usize = 4096;
 const MAX_BYTES_LIT: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedWchk<'a> {
+    pub checker_id: u32,
+    pub fuel: u64,
+    pub claim: TermId,
+    pub used_thms: Vec<Hash>,
+    pub used_modules: Vec<Hash>,
+    pub cert_bytes: &'a [u8],
+}
 
 struct Reader<'a> { bytes: &'a [u8], pos: usize }
 
@@ -196,6 +210,13 @@ pub fn hash_thm_concl(arena: &HolArena, concl: TermId) -> Result<Hash, HolError>
     Ok(sink.finish())
 }
 
+pub(crate) fn hash_canonical_term_bytes(claim_bytes: &[u8]) -> Hash {
+    let mut hasher = Sha256::new();
+    hasher.update(b"HOLW-THM-V1\0");
+    hasher.update(claim_bytes);
+    hasher.finalize()
+}
+
 #[derive(Default)]
 struct Pool {
     type_map: FxMap<TypeId, u32>,
@@ -235,139 +256,54 @@ impl Pool {
     }
 }
 
-pub fn encode_holb(arena: &HolArena, ops: &[ProofOp]) -> Result<Vec<u8>, HolError> {
-    let mut pool = Pool::default();
-    for op in ops {
-        match op {
-            ProofOp::Refl(t) | ProofOp::Assume(t) | ProofOp::DefConst { rhs: t, .. } => { pool.collect_tm(arena, *t, 0)?; }
-            ProofOp::Abs { ty, .. } => { pool.collect_ty(arena, *ty, 0)?; }
-            ProofOp::Beta { abs, arg } => { pool.collect_tm(arena, *abs, 0)?; pool.collect_tm(arena, *arg, 0)?; }
-            ProofOp::InstType { subst, .. } => { for &(_, ty) in subst { pool.collect_ty(arena, ty, 0)?; } }
-            ProofOp::InstTerm { subst, .. } => { for &(_, ty, r) in subst { pool.collect_ty(arena, ty, 0)?; pool.collect_tm(arena, r, 0)?; } }
-            _ => {}
-        }
-    }
-
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(HOLB_MAGIC);
-    out.push(HOLB_VERSION);
-
-    write_var32(&mut out, pool.types.len() as u32);
+fn write_pool(arena: &HolArena, pool: &Pool, out: &mut Vec<u8>) -> Result<(), HolError> {
+    write_var32(out, pool.types.len() as u32);
     for &ty in &pool.types {
         match arena.types.get(ty)? {
-            TypeKind::Var(v) => { out.push(0); write_var32(&mut out, u32::from(*v)); }
+            TypeKind::Var(v) => { out.push(0); write_var32(out, u32::from(*v)); }
             TypeKind::App(ctor, args) => {
                 out.push(1);
-                write_var32(&mut out, *ctor);
-                write_var32(&mut out, args.len() as u32);
-                for &a in args { write_var32(&mut out, pool.type_map[&a]); }
+                write_var32(out, *ctor);
+                write_var32(out, args.len() as u32);
+                for &a in args { write_var32(out, pool.type_map[&a]); }
             }
         }
     }
 
-    write_var32(&mut out, pool.terms.len() as u32);
+    write_var32(out, pool.terms.len() as u32);
     for &t in &pool.terms {
         match arena.terms.get(t)? {
-            TermKind::BVar(i, ty) => { out.push(0); write_var32(&mut out, *i); write_var32(&mut out, pool.type_map[ty]); }
-            TermKind::FVar(id, ty) => { out.push(1); write_var32(&mut out, *id); write_var32(&mut out, pool.type_map[ty]); }
+            TermKind::BVar(i, ty) => { out.push(0); write_var32(out, *i); write_var32(out, pool.type_map[ty]); }
+            TermKind::FVar(id, ty) => { out.push(1); write_var32(out, *id); write_var32(out, pool.type_map[ty]); }
             TermKind::Const(id, args) => {
                 out.push(2);
-                write_var32(&mut out, *id);
-                write_var32(&mut out, args.len() as u32);
-                for &a in args { write_var32(&mut out, pool.type_map[&a]); }
+                write_var32(out, *id);
+                write_var32(out, args.len() as u32);
+                for &a in args { write_var32(out, pool.type_map[&a]); }
             }
-            TermKind::App(f, a) => { out.push(3); write_var32(&mut out, pool.term_map[f]); write_var32(&mut out, pool.term_map[a]); }
-            TermKind::Abs(ty, b) => { out.push(4); write_var32(&mut out, pool.type_map[ty]); write_var32(&mut out, pool.term_map[b]); }
+            TermKind::App(f, a) => { out.push(3); write_var32(out, pool.term_map[f]); write_var32(out, pool.term_map[a]); }
+            TermKind::Abs(ty, b) => { out.push(4); write_var32(out, pool.type_map[ty]); write_var32(out, pool.term_map[b]); }
             TermKind::HashLit(h) => { out.push(5); out.extend_from_slice(h); }
-            TermKind::BytesLit(b) => { out.push(6); write_var32(&mut out, b.len() as u32); out.extend_from_slice(b); }
-            TermKind::U32Lit(v) => { out.push(7); write_var32(&mut out, *v); }
-            TermKind::U64Lit(v) => { out.push(8); write_var64(&mut out, *v); }
+            TermKind::BytesLit(b) => { out.push(6); write_var32(out, b.len() as u32); out.extend_from_slice(b); }
+            TermKind::U32Lit(v) => { out.push(7); write_var32(out, *v); }
+            TermKind::U64Lit(v) => { out.push(8); write_var64(out, *v); }
             TermKind::OutcomeLit(o) => {
                 out.push(9);
                 match o {
                     VmOutcome::Ok(None) => out.push(0),
-                    VmOutcome::Ok(Some(Val::I32(v))) => { out.push(1); write_var32(&mut out, *v); }
-                    VmOutcome::Ok(Some(Val::I64(v))) => { out.push(2); write_var64(&mut out, *v); }
+                    VmOutcome::Ok(Some(Val::I32(v))) => { out.push(1); write_var32(out, *v); }
+                    VmOutcome::Ok(Some(Val::I64(v))) => { out.push(2); write_var64(out, *v); }
                     VmOutcome::Ok(Some(Val::V128(v))) => { out.push(4); out.extend_from_slice(v); }
                     VmOutcome::Trap(tr) => { out.push(3); out.push(trap_to_u8(*tr)); }
                 }
             }
         }
     }
-
-    write_var32(&mut out, ops.len() as u32);
-    for op in ops {
-        match op {
-            ProofOp::Refl(t) => { out.push(0); write_var32(&mut out, pool.term_map[t]); }
-            ProofOp::Trans(a, b) => { out.push(1); write_var32(&mut out, *a); write_var32(&mut out, *b); }
-            ProofOp::MkComb(f, a) => { out.push(2); write_var32(&mut out, *f); write_var32(&mut out, *a); }
-            ProofOp::Abs { fvar_id, ty, thm } => {
-                out.push(3); write_var32(&mut out, *fvar_id); write_var32(&mut out, pool.type_map[ty]); write_var32(&mut out, *thm);
-            }
-            ProofOp::Beta { abs, arg } => { out.push(4); write_var32(&mut out, pool.term_map[abs]); write_var32(&mut out, pool.term_map[arg]); }
-            ProofOp::Assume(t) => { out.push(5); write_var32(&mut out, pool.term_map[t]); }
-            ProofOp::EqMp { eq_thm, p_thm } => { out.push(6); write_var32(&mut out, *eq_thm); write_var32(&mut out, *p_thm); }
-            ProofOp::DeductAntisym(a, b) => { out.push(7); write_var32(&mut out, *a); write_var32(&mut out, *b); }
-            ProofOp::InstType { subst, thm } => {
-                out.push(8);
-                write_var32(&mut out, subst.len() as u32);
-                for &(k, ty) in subst { write_var32(&mut out, u32::from(k)); write_var32(&mut out, pool.type_map[&ty]); }
-                write_var32(&mut out, *thm);
-            }
-            ProofOp::InstTerm { subst, thm } => {
-                out.push(9);
-                write_var32(&mut out, subst.len() as u32);
-                for &(id, ty, r) in subst { write_var32(&mut out, id); write_var32(&mut out, pool.type_map[&ty]); write_var32(&mut out, pool.term_map[&r]); }
-                write_var32(&mut out, *thm);
-            }
-            ProofOp::DefConst { id, ty_arity, rhs } => {
-                out.push(10); write_var32(&mut out, *id); write_var32(&mut out, u32::from(*ty_arity)); write_var32(&mut out, pool.term_map[rhs]);
-            }
-            ProofOp::DefType { ty_id, ty_arity, abs_id, rep_id, witness_thm } => {
-                out.push(11);
-                for v in [*ty_id, u32::from(*ty_arity), *abs_id, *rep_id, *witness_thm] { write_var32(&mut out, v); }
-            }
-            ProofOp::FoundationalAxiom(kind) => {
-                out.push(12);
-                match kind {
-                    FoundationalAxiomKind::HolEta => out.push(0),
-                    FoundationalAxiomKind::HolChoice => out.push(1),
-                    FoundationalAxiomKind::HolInfinity => out.push(2),
-                    FoundationalAxiomKind::Wasm(WasmAxiomKind::DecodeDeterminism) => out.push(3),
-                    FoundationalAxiomKind::Wasm(WasmAxiomKind::FuelMonotonicity) => out.push(4),
-                    FoundationalAxiomKind::Wasm(WasmAxiomKind::OutOfFuelZero) => out.push(5),
-                    FoundationalAxiomKind::Wasm(WasmAxiomKind::AluIdentity(op)) => { out.push(6); out.push(op.to_tag()); }
-                    FoundationalAxiomKind::Wasm(WasmAxiomKind::AluStepEval { op, a, b }) => {
-                        out.push(7); out.push(op.to_tag()); write_var32(&mut out, *a); write_var32(&mut out, *b);
-                    }
-                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkIsOk) => out.push(8),
-                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkNeqOof) => out.push(9),
-                }
-            }
-            ProofOp::RefThm(h) => { out.push(13); out.extend_from_slice(h); }
-            ProofOp::WasmEval { wasm_hash, input_bytes, fuel } => {
-                out.push(14);
-                out.extend_from_slice(wasm_hash);
-                write_var32(&mut out, input_bytes.len() as u32);
-                out.extend_from_slice(input_bytes);
-                write_var64(&mut out, *fuel);
-            }
-            ProofOp::WasmBridge { module_hash, fuel } => {
-                out.push(15);
-                out.extend_from_slice(module_hash);
-                write_var64(&mut out, *fuel);
-            }
-        }
-    }
-    Ok(out)
+    Ok(())
 }
 
-pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, HolError> {
-    if bytes.len() > MAX_HOLB_BYTES { return Err(HolError::InvalidHolb("holb too large")); }
-    let mut r = Reader::new(bytes);
-    if r.read_slice(4)? != HOLB_MAGIC { return Err(HolError::InvalidHolb("bad magic")); }
-    if r.read_u8()? != HOLB_VERSION { return Err(HolError::InvalidHolb("unsupported version")); }
-
+#[inline]
+fn read_pool(arena: &mut HolArena, r: &mut Reader<'_>) -> Result<(Vec<TypeId>, Vec<TermId>), HolError> {
     let ty_n = r.read_count(MAX_HOLB_TYPES)?;
     let mut tys = Vec::with_capacity(ty_n.min(4096));
     for _ in 0..ty_n {
@@ -441,7 +377,162 @@ pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, H
         if arena.terms.depth(tid) > MAX_AST_DEPTH { return Err(HolError::InvalidHolb("term depth limit exceeded")); }
         tms.push(tid);
     }
+    Ok((tys, tms))
+}
 
+pub fn encode_wchk(
+    arena: &HolArena,
+    checker_id: u32,
+    fuel: u64,
+    claim: TermId,
+    used_thms: &[Hash],
+    used_modules: &[Hash],
+    cert_bytes: &[u8],
+) -> Result<Vec<u8>, HolError> {
+    if checker_id == 0 { return Err(HolError::InvalidHolb("wchk checker_id must be >= 1")); }
+    if fuel == 0 { return Err(HolError::InvalidHolb("wchk fuel must be > 0")); }
+    if used_thms.len() > MAX_WCHK_REFS || used_modules.len() > MAX_WCHK_REFS {
+        return Err(HolError::InvalidHolb("wchk ref list too large"));
+    }
+    if cert_bytes.len() > MAX_WCHK_CERT_BYTES {
+        return Err(HolError::InvalidHolb("wchk cert too large"));
+    }
+    let mut pool = Pool::default();
+    let claim_idx = pool.collect_tm(arena, claim, 0)?;
+    let mut out = Vec::with_capacity(128 + cert_bytes.len());
+    out.extend_from_slice(WCHK_MAGIC);
+    out.push(WCHK_VERSION);
+    write_var32(&mut out, checker_id);
+    write_var64(&mut out, fuel);
+    write_pool(arena, &pool, &mut out)?;
+    write_var32(&mut out, claim_idx);
+    write_var32(&mut out, len_u32(used_thms.len())?);
+    for h in used_thms { out.extend_from_slice(h); }
+    write_var32(&mut out, len_u32(used_modules.len())?);
+    for h in used_modules { out.extend_from_slice(h); }
+    write_var32(&mut out, len_u32(cert_bytes.len())?);
+    out.extend_from_slice(cert_bytes);
+    if out.len() > MAX_HOLB_BYTES { return Err(HolError::InvalidHolb("wchk too large")); }
+    Ok(out)
+}
+
+pub fn decode_wchk<'a>(arena: &mut HolArena, bytes: &'a [u8]) -> Result<DecodedWchk<'a>, HolError> {
+    if bytes.len() > MAX_HOLB_BYTES { return Err(HolError::InvalidHolb("wchk too large")); }
+    let mut r = Reader::new(bytes);
+    if r.read_slice(4)? != WCHK_MAGIC { return Err(HolError::InvalidHolb("bad wchk magic")); }
+    if r.read_u8()? != WCHK_VERSION { return Err(HolError::InvalidHolb("unsupported wchk version")); }
+    let checker_id = r.read_u32()?;
+    if checker_id == 0 { return Err(HolError::InvalidHolb("wchk checker_id must be >= 1")); }
+    let fuel = r.read_u64()?;
+    if fuel == 0 { return Err(HolError::InvalidHolb("wchk fuel must be > 0")); }
+    let (_, tms) = read_pool(arena, &mut r)?;
+    let claim = *tms.get(r.read_u32()? as usize).ok_or(HolError::PoolIndexOutOfRange)?;
+    let thm_n = r.read_count(MAX_WCHK_REFS)?;
+    if thm_n.saturating_mul(32) > r.remaining() { return Err(HolError::UnexpectedEof); }
+    let mut used_thms = Vec::with_capacity(thm_n.min(256));
+    for _ in 0..thm_n { used_thms.push(r.read_hash()?); }
+    let mod_n = r.read_count(MAX_WCHK_REFS)?;
+    if mod_n.saturating_mul(32) > r.remaining() { return Err(HolError::UnexpectedEof); }
+    let mut used_modules = Vec::with_capacity(mod_n.min(256));
+    for _ in 0..mod_n { used_modules.push(r.read_hash()?); }
+    let cert_n = r.read_count(MAX_WCHK_CERT_BYTES)?;
+    let cert_bytes = r.read_slice(cert_n)?;
+    if r.remaining() != 0 { return Err(HolError::TrailingBytes); }
+    Ok(DecodedWchk { checker_id, fuel, claim, used_thms, used_modules, cert_bytes })
+}
+
+pub fn encode_holb(arena: &HolArena, ops: &[ProofOp]) -> Result<Vec<u8>, HolError> {
+    let mut pool = Pool::default();
+    for op in ops {
+        match op {
+            ProofOp::Refl(t) | ProofOp::Assume(t) | ProofOp::DefConst { rhs: t, .. } => { pool.collect_tm(arena, *t, 0)?; }
+            ProofOp::Abs { ty, .. } => { pool.collect_ty(arena, *ty, 0)?; }
+            ProofOp::Beta { abs, arg } => { pool.collect_tm(arena, *abs, 0)?; pool.collect_tm(arena, *arg, 0)?; }
+            ProofOp::InstType { subst, .. } => { for &(_, ty) in subst { pool.collect_ty(arena, ty, 0)?; } }
+            ProofOp::InstTerm { subst, .. } => { for &(_, ty, r) in subst { pool.collect_ty(arena, ty, 0)?; pool.collect_tm(arena, r, 0)?; } }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(HOLB_MAGIC);
+    out.push(HOLB_VERSION);
+    write_pool(arena, &pool, &mut out)?;
+
+    write_var32(&mut out, ops.len() as u32);
+    for op in ops {
+        match op {
+            ProofOp::Refl(t) => { out.push(0); write_var32(&mut out, pool.term_map[t]); }
+            ProofOp::Trans(a, b) => { out.push(1); write_var32(&mut out, *a); write_var32(&mut out, *b); }
+            ProofOp::MkComb(f, a) => { out.push(2); write_var32(&mut out, *f); write_var32(&mut out, *a); }
+            ProofOp::Abs { fvar_id, ty, thm } => {
+                out.push(3); write_var32(&mut out, *fvar_id); write_var32(&mut out, pool.type_map[ty]); write_var32(&mut out, *thm);
+            }
+            ProofOp::Beta { abs, arg } => { out.push(4); write_var32(&mut out, pool.term_map[abs]); write_var32(&mut out, pool.term_map[arg]); }
+            ProofOp::Assume(t) => { out.push(5); write_var32(&mut out, pool.term_map[t]); }
+            ProofOp::EqMp { eq_thm, p_thm } => { out.push(6); write_var32(&mut out, *eq_thm); write_var32(&mut out, *p_thm); }
+            ProofOp::DeductAntisym(a, b) => { out.push(7); write_var32(&mut out, *a); write_var32(&mut out, *b); }
+            ProofOp::InstType { subst, thm } => {
+                out.push(8);
+                write_var32(&mut out, subst.len() as u32);
+                for &(k, ty) in subst { write_var32(&mut out, u32::from(k)); write_var32(&mut out, pool.type_map[&ty]); }
+                write_var32(&mut out, *thm);
+            }
+            ProofOp::InstTerm { subst, thm } => {
+                out.push(9);
+                write_var32(&mut out, subst.len() as u32);
+                for &(id, ty, r) in subst { write_var32(&mut out, id); write_var32(&mut out, pool.type_map[&ty]); write_var32(&mut out, pool.term_map[&r]); }
+                write_var32(&mut out, *thm);
+            }
+            ProofOp::DefConst { id, ty_arity, rhs } => {
+                out.push(10); write_var32(&mut out, *id); write_var32(&mut out, u32::from(*ty_arity)); write_var32(&mut out, pool.term_map[rhs]);
+            }
+            ProofOp::DefType { ty_id, ty_arity, abs_id, rep_id, witness_thm } => {
+                out.push(11);
+                for v in [*ty_id, u32::from(*ty_arity), *abs_id, *rep_id, *witness_thm] { write_var32(&mut out, v); }
+            }
+            ProofOp::FoundationalAxiom(kind) => {
+                out.push(12);
+                match kind {
+                    FoundationalAxiomKind::HolEta => out.push(0),
+                    FoundationalAxiomKind::HolChoice => out.push(1),
+                    FoundationalAxiomKind::HolInfinity => out.push(2),
+                    FoundationalAxiomKind::Wasm(WasmAxiomKind::DecodeDeterminism) => out.push(3),
+                    FoundationalAxiomKind::Wasm(WasmAxiomKind::FuelMonotonicity) => out.push(4),
+                    FoundationalAxiomKind::Wasm(WasmAxiomKind::OutOfFuelZero) => out.push(5),
+                    FoundationalAxiomKind::Wasm(WasmAxiomKind::AluIdentity(op)) => { out.push(6); out.push(op.to_tag()); }
+                    FoundationalAxiomKind::Wasm(WasmAxiomKind::AluStepEval { op, a, b }) => {
+                        out.push(7); out.push(op.to_tag()); write_var32(&mut out, *a); write_var32(&mut out, *b);
+                    }
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkIsOk) => out.push(8),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkNeqOof) => out.push(9),
+                }
+            }
+            ProofOp::RefThm(h) => { out.push(13); out.extend_from_slice(h); }
+            ProofOp::WasmEval { wasm_hash, input_bytes, fuel } => {
+                out.push(14);
+                out.extend_from_slice(wasm_hash);
+                write_var32(&mut out, input_bytes.len() as u32);
+                out.extend_from_slice(input_bytes);
+                write_var64(&mut out, *fuel);
+            }
+            ProofOp::WasmBridge { module_hash, fuel } => {
+                out.push(15);
+                out.extend_from_slice(module_hash);
+                write_var64(&mut out, *fuel);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, HolError> {
+    if bytes.len() > MAX_HOLB_BYTES { return Err(HolError::InvalidHolb("holb too large")); }
+    let mut r = Reader::new(bytes);
+    if r.read_slice(4)? != HOLB_MAGIC { return Err(HolError::InvalidHolb("bad magic")); }
+    if r.read_u8()? != HOLB_VERSION { return Err(HolError::InvalidHolb("unsupported version")); }
+    let (tys, tms) = read_pool(arena, &mut r)?;
+    let get_ty = |idx: u32| tys.get(idx as usize).copied().ok_or(HolError::PoolIndexOutOfRange);
     let get_tm = |idx: u32| tms.get(idx as usize).copied().ok_or(HolError::PoolIndexOutOfRange);
     let op_n = r.read_count(MAX_HOLB_OPS)?;
     let mut ops = Vec::with_capacity(op_n.min(4096));

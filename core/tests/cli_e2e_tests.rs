@@ -574,6 +574,7 @@ fn relation_cli_and_jsonl_roundtrip_and_strict_rejections() {
             used_axioms: ALLOWED_FOUNDATIONAL_AXIOMS,
             used_modules: vec![h2],
             used_thms: vec![h1, h3],
+            checker_id: 0,
         };
         let line = entry.to_json_line();
         assert!(!line.contains('\n'));
@@ -606,6 +607,7 @@ fn relation_cli_and_jsonl_roundtrip_and_strict_rejections() {
         used_axioms: 0,
         used_modules: vec![],
         used_thms: vec![],
+        checker_id: 0,
     }
     .to_json_line();
 

@@ -11,8 +11,17 @@ use crate::wasm::parse_det_wasm;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BlobKind { Wasm, Holb, Wchk }
+
+impl BlobKind {
+    const fn ext(self) -> &'static str {
+        match self { Self::Wasm => "wasm", Self::Holb => "holb", Self::Wchk => "wchk" }
+    }
+}
+
 enum Backend {
-    Memory { blobs: FxMap<(bool, Hash), Vec<u8>>, ledger: Vec<AdmitEntry>, scores: Vec<ScoreRecord> },
+    Memory { blobs: FxMap<(BlobKind, Hash), Vec<u8>>, ledger: Vec<AdmitEntry>, scores: Vec<ScoreRecord> },
     Disk { root: PathBuf },
 }
 
@@ -21,7 +30,7 @@ pub struct CasStore { backend: Backend }
 impl CasStore {
     pub fn in_memory() -> Self { Self { backend: Backend::Memory { blobs: FxMap::default(), ledger: Vec::new(), scores: Vec::new() } } }
     pub fn open(dir: &Path) -> Result<Self, CoreError> { fs::create_dir_all(dir.join("blobs"))?; Ok(Self { backend: Backend::Disk { root: dir.to_path_buf() } }) }
-    fn blob_path(root: &Path, hash: &Hash, is_wasm: bool) -> PathBuf { root.join("blobs").join(format!("{}.{}", to_hex(hash), if is_wasm { "wasm" } else { "holb" })) }
+    fn blob_path(root: &Path, hash: &Hash, kind: BlobKind) -> PathBuf { root.join("blobs").join(format!("{}.{}", to_hex(hash), kind.ext())) }
 
     fn verify(expected: &Hash, bytes: &[u8]) -> Result<(), CoreError> {
         let actual = sha256(bytes); if actual == *expected { Ok(()) } else { Err(CoreError::HashMismatch { expected: *expected, actual }) }
@@ -49,38 +58,42 @@ impl CasStore {
         Ok(res?)
     }
 
-    fn put_blob_hashed(&mut self, is_wasm: bool, hash: Hash, bytes: &[u8]) -> Result<bool, CoreError> {
+    fn put_blob_hashed(&mut self, kind: BlobKind, hash: Hash, bytes: &[u8]) -> Result<bool, CoreError> {
         match &mut self.backend {
-            Backend::Memory { blobs, .. } => Ok(match blobs.entry((is_wasm, hash)) { std::collections::hash_map::Entry::Vacant(e) => { e.insert(bytes.to_vec()); true } _ => false }),
+            Backend::Memory { blobs, .. } => Ok(match blobs.entry((kind, hash)) { std::collections::hash_map::Entry::Vacant(e) => { e.insert(bytes.to_vec()); true } _ => false }),
             Backend::Disk { root } => {
-                let path = Self::blob_path(root, &hash, is_wasm);
+                let path = Self::blob_path(root, &hash, kind);
                 match fs::read(&path) { Ok(ex) => { Self::verify(&hash, &ex)?; Ok(false) } Err(e) if e.kind() == ErrorKind::NotFound => { Self::write_atomic(root, &path, bytes)?; Ok(true) } Err(e) => Err(CoreError::Io(e)) }
             }
         }
     }
 
-    fn get_blob(&self, is_wasm: bool, hash: &Hash, missing: CoreError) -> Result<Vec<u8>, CoreError> {
+    fn get_blob(&self, kind: BlobKind, hash: &Hash, missing: CoreError) -> Result<Vec<u8>, CoreError> {
         let bytes = match &self.backend {
-            Backend::Memory { blobs, .. } => blobs.get(&(is_wasm, *hash)).cloned().ok_or(missing)?,
-            Backend::Disk { root } => match fs::read(Self::blob_path(root, hash, is_wasm)) { Ok(b) => b, Err(e) if e.kind() == ErrorKind::NotFound => return Err(missing), Err(e) => return Err(CoreError::Io(e)) },
+            Backend::Memory { blobs, .. } => blobs.get(&(kind, *hash)).cloned().ok_or(missing)?,
+            Backend::Disk { root } => match fs::read(Self::blob_path(root, hash, kind)) { Ok(b) => b, Err(e) if e.kind() == ErrorKind::NotFound => return Err(missing), Err(e) => return Err(CoreError::Io(e)) },
         };
         Self::verify(hash, &bytes)?; Ok(bytes)
     }
 
-    pub fn put_wasm(&mut self, bytes: &[u8]) -> Result<Hash, CoreError> { parse_det_wasm(bytes)?; let h = sha256(bytes); self.put_blob_hashed(true, h, bytes)?; Ok(h) }
-    pub fn get_wasm(&self, hash: &Hash) -> Result<Vec<u8>, CoreError> { self.get_blob(true, hash, CoreError::UnknownModule(*hash)) }
-    #[allow(dead_code)] pub(crate) fn put_holb(&mut self, bytes: &[u8]) -> Result<Hash, CoreError> { let h = sha256(bytes); self.put_blob_hashed(false, h, bytes)?; Ok(h) }
-    pub(crate) fn put_holb_hashed(&mut self, hash: Hash, bytes: &[u8]) -> Result<bool, CoreError> { self.put_blob_hashed(false, hash, bytes) }
-    pub fn get_holb(&self, hash: &Hash) -> Result<Vec<u8>, CoreError> { self.get_blob(false, hash, CoreError::UnknownProof(*hash)) }
-    #[allow(dead_code)] pub(crate) fn has_holb(&self, hash: &Hash) -> bool { self.get_holb(hash).is_ok() }
-
-    pub(crate) fn remove_holb_if_new(&mut self, hash: &Hash, was_new: bool) -> Result<(), CoreError> {
+    fn remove_blob_if_new(&mut self, kind: BlobKind, hash: &Hash, was_new: bool) -> Result<(), CoreError> {
         if !was_new { return Ok(()); }
         match &mut self.backend {
-            Backend::Memory { blobs, .. } => { blobs.remove(&(false, *hash)); Ok(()) }
-            Backend::Disk { root } => match fs::remove_file(Self::blob_path(root, hash, false)) { Ok(()) => Ok(()), Err(e) if e.kind() == ErrorKind::NotFound => Ok(()), Err(e) => Err(CoreError::Io(e)) },
+            Backend::Memory { blobs, .. } => { blobs.remove(&(kind, *hash)); Ok(()) }
+            Backend::Disk { root } => match fs::remove_file(Self::blob_path(root, hash, kind)) { Ok(()) => Ok(()), Err(e) if e.kind() == ErrorKind::NotFound => Ok(()), Err(e) => Err(CoreError::Io(e)) },
         }
     }
+
+    pub fn put_wasm(&mut self, bytes: &[u8]) -> Result<Hash, CoreError> { parse_det_wasm(bytes)?; let h = sha256(bytes); self.put_blob_hashed(BlobKind::Wasm, h, bytes)?; Ok(h) }
+    pub fn get_wasm(&self, hash: &Hash) -> Result<Vec<u8>, CoreError> { self.get_blob(BlobKind::Wasm, hash, CoreError::UnknownModule(*hash)) }
+    #[allow(dead_code)] pub(crate) fn put_holb(&mut self, bytes: &[u8]) -> Result<Hash, CoreError> { let h = sha256(bytes); self.put_blob_hashed(BlobKind::Holb, h, bytes)?; Ok(h) }
+    pub(crate) fn put_holb_hashed(&mut self, hash: Hash, bytes: &[u8]) -> Result<bool, CoreError> { self.put_blob_hashed(BlobKind::Holb, hash, bytes) }
+    pub fn get_holb(&self, hash: &Hash) -> Result<Vec<u8>, CoreError> { self.get_blob(BlobKind::Holb, hash, CoreError::UnknownProof(*hash)) }
+    #[allow(dead_code)] pub(crate) fn has_holb(&self, hash: &Hash) -> bool { self.get_holb(hash).is_ok() }
+    pub(crate) fn remove_holb_if_new(&mut self, hash: &Hash, was_new: bool) -> Result<(), CoreError> { self.remove_blob_if_new(BlobKind::Holb, hash, was_new) }
+    pub(crate) fn put_wchk_hashed(&mut self, hash: Hash, bytes: &[u8]) -> Result<bool, CoreError> { self.put_blob_hashed(BlobKind::Wchk, hash, bytes) }
+    pub fn get_wchk(&self, hash: &Hash) -> Result<Vec<u8>, CoreError> { self.get_blob(BlobKind::Wchk, hash, CoreError::UnknownProof(*hash)) }
+    pub(crate) fn remove_wchk_if_new(&mut self, hash: &Hash, was_new: bool) -> Result<(), CoreError> { self.remove_blob_if_new(BlobKind::Wchk, hash, was_new) }
 
     fn append_line(path: &Path, line: &str) -> Result<(), CoreError> {
         if line.contains(['\n', '\r']) { return Err(CoreError::Json("line contains newline".into())); }
@@ -106,7 +119,7 @@ impl CasStore {
 
     pub fn list_wasm_hashes(&self) -> Result<Vec<Hash>, CoreError> {
         let mut hashes = match &self.backend {
-            Backend::Memory { blobs, .. } => blobs.keys().filter(|(w, _)| *w).map(|(_, h)| *h).collect(),
+            Backend::Memory { blobs, .. } => blobs.keys().filter(|(k, _)| *k == BlobKind::Wasm).map(|(_, h)| *h).collect(),
             Backend::Disk { root } => {
                 let mut out = Vec::new();
                 for ent in fs::read_dir(root.join("blobs"))? {

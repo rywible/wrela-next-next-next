@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash as StdHash, Hasher};
 
-use crate::holb::{decode_holb, hash_thm_concl};
+use crate::holb::{
+    decode_holb, decode_wchk, encode_term_canonical, hash_canonical_term_bytes, hash_thm_concl,
+    MAX_HOLB_BYTES,
+};
 use crate::sha256::{sha256, Hash};
 use crate::wasm::{
     eval_into_scratch, lift_straight_line_i32, parse_det_wasm, BridgeNode, DetModule, ParseError,
@@ -881,6 +884,23 @@ pub(crate) struct KernelTx {
     added_thms: Vec<Hash>,
 }
 
+pub(crate) struct CheckedCheckerSpec<'a> {
+    pub checker_id: u32,
+    pub checker_hash: Hash,
+    pub soundness_thm_hash: Hash,
+    pub used_axioms: u32,
+    pub transitive_modules: &'a [Hash],
+}
+
+pub(crate) enum WchkVerifyErr {
+    Hol(HolError),
+    UnregisteredChecker(u32),
+    CheckerRejected { checker_id: u32, code: i32 },
+    CheckerFallback { checker_id: u32 },
+    CheckerTrap { checker_id: u32, trap: Trap },
+    CheckerInvalidOutcome { checker_id: u32 },
+}
+
 pub struct Kernel {
     arena: HolArena,
     modules: FxMap<Hash, Result<DetModule, ParseError>>,
@@ -890,6 +910,7 @@ pub struct Kernel {
     scratch: ProofScratch,
     vm_scratch: VmScratch,
     vm_mem_cfg: VmMemoryConfig,
+    wchk_input_buf: Vec<u8>,
 }
 
 impl Default for Kernel { fn default() -> Self { Self::new() } }
@@ -900,7 +921,7 @@ impl Kernel {
         Self {
             arena: HolArena::new(), modules: FxMap::default(), thms: FxMap::default(),
             type_rep_abs: HashMap::new(), const_defs: FxMap::default(), scratch: ProofScratch::default(),
-            vm_scratch: VmScratch::new(), vm_mem_cfg,
+            vm_scratch: VmScratch::new(), vm_mem_cfg, wchk_input_buf: Vec::new(),
         }
     }
     #[inline] pub fn arena(&self) -> &HolArena { &self.arena }
@@ -919,6 +940,10 @@ impl Kernel {
 
     pub(crate) fn register_parsed_wasm(&mut self, hash: Hash, module: DetModule) {
         self.modules.insert(hash, Ok(module));
+    }
+
+    pub(crate) fn has_valid_wasm(&self, hash: &Hash) -> bool {
+        matches!(self.modules.get(hash), Some(Ok(_)))
     }
 
     pub(crate) fn eval_registered_bytes_term(&mut self, wasm_hash: &Hash, input_term: TermId, fuel: u64) -> Option<VmOutcome> {
@@ -1005,6 +1030,146 @@ impl Kernel {
 
     pub fn verify_holb(&mut self, bytes: &[u8]) -> Result<(Hash, Thm), HolError> {
         self.verify_holb_tx(bytes).map(|(h, t, _)| (h, t))
+    }
+
+    pub(crate) fn verify_wchk_tx<'a>(
+        &mut self,
+        bytes: &[u8],
+        lookup: impl FnOnce(u32) -> Option<CheckedCheckerSpec<'a>>,
+    ) -> Result<(u32, Hash, Thm, KernelTx), WchkVerifyErr> {
+        let (saved_types, saved_terms) = (self.arena.types.len(), self.arena.terms.len());
+        let rb = |k: &mut Self, err: WchkVerifyErr| -> WchkVerifyErr {
+            k.rollback_parts(saved_types, saved_terms, &[], &[], &[]);
+            err
+        };
+        let decoded = match decode_wchk(&mut self.arena, bytes) {
+            Ok(d) => d,
+            Err(e) => return Err(rb(self, WchkVerifyErr::Hol(e))),
+        };
+        let checker_id = decoded.checker_id;
+        let Some(spec) = lookup(checker_id) else {
+            return Err(rb(self, WchkVerifyErr::UnregisteredChecker(checker_id)));
+        };
+        if spec.checker_id != checker_id || checker_id == 0 {
+            return Err(rb(self, WchkVerifyErr::UnregisteredChecker(checker_id)));
+        }
+        if self.arena.terms.bvar_depth(decoded.claim) != 0 {
+            return Err(rb(self, WchkVerifyErr::Hol(HolError::DanglingBVar(0))));
+        }
+        if self.arena.terms.has_fvar(decoded.claim) {
+            return Err(rb(self, WchkVerifyErr::Hol(HolError::UnclosedHypotheses)));
+        }
+        match self.arena.type_of_mut(decoded.claim) {
+            Ok(ty) if ty == self.arena.ty_bool() => {}
+            Ok(_) => return Err(rb(self, WchkVerifyErr::Hol(HolError::NotBool))),
+            Err(e) => return Err(rb(self, WchkVerifyErr::Hol(e))),
+        }
+
+        let mut used_axioms = spec.used_axioms;
+        let mut used_modules = Vec::with_capacity(spec.transitive_modules.len() + decoded.used_modules.len());
+        used_modules.extend_from_slice(spec.transitive_modules);
+        let mut used_thms = Vec::with_capacity(1 + decoded.used_thms.len());
+        used_thms.push(spec.soundness_thm_hash);
+
+        for &th_hash in &decoded.used_thms {
+            let Some(stored) = self.thms.get(&th_hash) else {
+                return Err(rb(self, WchkVerifyErr::Hol(HolError::UnknownThm(th_hash))));
+            };
+            if !stored.hyps.is_empty() {
+                return Err(rb(self, WchkVerifyErr::Hol(HolError::UnclosedHypotheses)));
+            }
+            used_axioms |= stored.used_axioms.0;
+            used_modules.extend_from_slice(&stored.used_modules);
+            used_thms.push(th_hash);
+            used_thms.extend_from_slice(&stored.used_thms);
+        }
+        for &m_hash in &decoded.used_modules {
+            match self.modules.get(&m_hash) {
+                Some(Ok(_)) => used_modules.push(m_hash),
+                Some(Err(e)) => { let e = *e; return Err(rb(self, WchkVerifyErr::Hol(HolError::WasmParse(e)))); }
+                None => return Err(rb(self, WchkVerifyErr::Hol(HolError::UnknownWasmModule(m_hash)))),
+            }
+        }
+        used_modules.sort_unstable();
+        used_modules.dedup();
+        used_thms.sort_unstable();
+        used_thms.dedup();
+
+        let claim_bytes = match encode_term_canonical(&self.arena, decoded.claim) {
+            Ok(b) => b,
+            Err(e) => return Err(rb(self, WchkVerifyErr::Hol(e))),
+        };
+        let claim_hash = hash_canonical_term_bytes(&claim_bytes);
+        let total_len = match 40usize
+            .checked_add(claim_bytes.len())
+            .and_then(|n| n.checked_add(decoded.cert_bytes.len()))
+        {
+            Some(n) if n <= MAX_HOLB_BYTES && u32::try_from(n).is_ok() => n,
+            _ => return Err(rb(self, WchkVerifyErr::Hol(HolError::InvalidHolb("wchk vm input too large")))),
+        };
+        let (Ok(cl_u32), Ok(ce_u32)) = (u32::try_from(claim_bytes.len()), u32::try_from(decoded.cert_bytes.len())) else {
+            return Err(rb(self, WchkVerifyErr::Hol(HolError::InvalidHolb("wchk vm input overflow"))));
+        };
+
+        self.wchk_input_buf.clear();
+        if self.wchk_input_buf.capacity() < total_len {
+            self.wchk_input_buf.reserve(total_len - self.wchk_input_buf.len());
+        }
+        self.wchk_input_buf.extend_from_slice(&claim_hash);
+        self.wchk_input_buf.extend_from_slice(&cl_u32.to_le_bytes());
+        self.wchk_input_buf.extend_from_slice(&ce_u32.to_le_bytes());
+        self.wchk_input_buf.extend_from_slice(&claim_bytes);
+        self.wchk_input_buf.extend_from_slice(decoded.cert_bytes);
+
+        let module = match self.modules.get(&spec.checker_hash) {
+            Some(Ok(m)) => m,
+            Some(Err(e)) => { let e = *e; return Err(rb(self, WchkVerifyErr::Hol(HolError::WasmParse(e)))); }
+            None => return Err(rb(self, WchkVerifyErr::Hol(HolError::UnknownWasmModule(spec.checker_hash)))),
+        };
+
+        let run = eval_into_scratch(
+            &mut self.vm_scratch,
+            module,
+            &self.wchk_input_buf,
+            decoded.fuel,
+            self.vm_mem_cfg,
+        );
+        match run.outcome {
+            VmOutcome::Ok(Some(Val::I32(1))) => {}
+            VmOutcome::Ok(Some(Val::I32(2))) => {
+                return Err(rb(self, WchkVerifyErr::CheckerFallback { checker_id }));
+            }
+            VmOutcome::Ok(Some(Val::I32(code))) => {
+                return Err(rb(self, WchkVerifyErr::CheckerRejected { checker_id, code: code as i32 }));
+            }
+            VmOutcome::Trap(trap) => {
+                return Err(rb(self, WchkVerifyErr::CheckerTrap { checker_id, trap }));
+            }
+            _ => {
+                return Err(rb(self, WchkVerifyErr::CheckerInvalidOutcome { checker_id }));
+            }
+        }
+
+        let thm = Thm {
+            hyps: Vec::new(),
+            concl: decoded.claim,
+            used_axioms: AxiomSet(used_axioms),
+            used_modules,
+            used_thms,
+        };
+        let mut added_thms = Vec::new();
+        if let std::collections::hash_map::Entry::Vacant(e) = self.thms.entry(claim_hash) {
+            e.insert(thm.clone());
+            added_thms.push(claim_hash);
+        }
+        let tx = KernelTx {
+            saved_types,
+            saved_terms,
+            consts: Vec::new(),
+            types: Vec::new(),
+            added_thms,
+        };
+        Ok((checker_id, claim_hash, thm, tx))
     }
 
     fn step_op(&mut self, op: &ProofOp, sc: &mut ProofScratch) -> Result<StepThm, HolError> {

@@ -5,6 +5,7 @@
 //! Producers in this crate emit `.holb` proof artifacts from read-only inputs and
 //! never mutate `Core`'s CAS store or admission ledger.
 
+pub mod composite;
 pub mod constraint_relax;
 pub mod deciders;
 pub mod def_compress;
@@ -21,6 +22,14 @@ use holw_core::holb::hash_thm_concl;
 use holw_core::sha256::Hash;
 use holw_sdk::ProofBuilder;
 
+pub use composite::{
+    admit_poly34_with_fallback, admit_with_prover_fallback, build_checker_vm_input,
+    build_k0_consumer_extract_probe0_holb, build_poly34_wchk, emit_k1_poly34_checker_wasm,
+    emit_k2_fast_horner_checker_wasm, encode_poly34_cert, generate_poly34_benchmark_corpus,
+    poly34_claim_bytes_and_hash, prove_poly34_agrees_k0_holb, register_k1_poly34_checker,
+    register_k2_fast_horner_checker, run_checker_wasm, CompositeAdmitOutcome, Poly34Expr,
+    RegisteredCompositeChecker, K1_POLY34_DEFAULT_FUEL, K2_POLY34_DEFAULT_FUEL,
+};
 pub use constraint_relax::{
     invalid_forged_proof_claim, prove_conjunct_guard_relaxation, prove_dirty_rect_relaxation,
     prove_durable_before_reply_relaxation, prove_numeric_bound_relaxation,
