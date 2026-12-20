@@ -211,10 +211,30 @@ fn path_with_elan() -> String {
     }
 }
 
+fn is_lean_bin_fresh(meta: &Path, bin: &Path) -> bool {
+    let Ok(bin_mtime) = std::fs::metadata(bin).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let mut watch = vec![meta.join("lakefile.toml"), meta.join("Metatheory.lean")];
+    if let Ok(entries) = std::fs::read_dir(meta.join("Metatheory")) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "lean") {
+                watch.push(p);
+            }
+        }
+    }
+    watch.into_iter().all(|p| {
+        std::fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .is_ok_and(|src_mtime| src_mtime <= bin_mtime)
+    })
+}
+
 fn ensure_conformance_cli() -> PathBuf {
     let meta = metatheory_dir();
     let bin = meta.join(".lake/build/bin/conformance_cli");
-    if bin.is_file() {
+    if is_lean_bin_fresh(&meta, &bin) {
         return bin;
     }
     let out = Command::new("lake")
