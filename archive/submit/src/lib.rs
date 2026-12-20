@@ -588,11 +588,11 @@ pub fn format_report(r: &SubmitReport) -> String {
     );
     let _ = writeln!(
         out,
-        "Proof scope (v1)     : SoundChecker proves bounded finite-domain agreement on 24 training pairs (204 concrete packed words), not universal soundness over all 2^20 pairs (eq_checker_sound_all remains unproved in v1)."
+        "Proof scope (v1)     : Archive SoundChecker proves bounded finite-domain agreement on 24 training pairs (204 concrete packed words; inspect thm.concl for coverage, as Core checks structural witness binding to multi-arg eq_checker_spec). Universal soundness over all 2^20 pairs (eq_checker_sound_all) remains unproved in v1."
     );
     let _ = writeln!(
         out,
-        "Held-out & Refines   : Held-out correctness is checked empirically via DetVm against reference semantics; Refines proves both incumbent and challenger satisfy the bounded-domain spec rather than behavioral equivalence on unproved inputs."
+        "Held-out & Refines   : Held-out correctness is checked empirically via DetVm against reference semantics; Refines proves both incumbent and challenger satisfy the spec rather than behavioral equivalence on unproved inputs."
     );
     let _ = writeln!(
         out,
@@ -601,7 +601,7 @@ pub fn format_report(r: &SubmitReport) -> String {
     );
     let _ = writeln!(
         out,
-        "Decision policy      : no-foresight training-only projection (decide_switch_from_training); gates CheckerStack::try_promote and Refines admission; applied unchanged to disjoint held-out."
+        "Decision policy      : no-foresight training-only projection (decide_switch_from_training); conservatively charges discovery search_fuel to the Switch arm only; gates CheckerStack::try_promote and Refines admission; applied unchanged to disjoint held-out."
     );
     let _ = writeln!(
         out,

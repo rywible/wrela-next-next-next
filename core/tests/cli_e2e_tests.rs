@@ -1077,6 +1077,30 @@ fn rejects_refl_and_fake_and_relationship_forgeries() {
         Err(CoreError::UnboundRelationship(_))
     ));
 
+    // Attack 7: Two distinct non-equivalent modules (mod_a returns 1, mod_zero returns 0) both trap OutOfFuel at fuel=0 -> Equivalent at fuel=0 must be rejected!
+    let eq_fuel0_holb = {
+        let mut arena = HolArena::new();
+        let to = arena.ty_outcome();
+        let ev = arena.mk_const(CONST_EVAL_WASM, Vec::new());
+        let hz = arena.intern_term(TermKind::HashLit(mod_zero));
+        let bi = arena.intern_term(TermKind::BytesLit(inp.to_vec()));
+        let f0 = arena.intern_term(TermKind::U64Lit(0));
+        let a1 = arena.mk_app(ev, hz);
+        let a2 = arena.mk_app(a1, bi);
+        let eval_z = arena.mk_app(a2, f0);
+        let mut pb = ProofBuilder::new(&mut arena);
+        let t_a = pb.emit(ProofOp::WasmEval { wasm_hash: mod_a, input_bytes: inp.to_vec(), fuel: 0 });
+        let t_z = pb.emit(ProofOp::WasmEval { wasm_hash: mod_zero, input_bytes: inp.to_vec(), fuel: 0 });
+        let t_z_sym = pb.sym(t_z, eval_z, to);
+        let _ = pb.trans(t_a, t_z_sym);
+        let ops = pb.ops;
+        encode_holb(&arena, &ops).unwrap()
+    };
+    assert!(matches!(
+        core.admit(&eq_fuel0_holb, Relationship::Equivalent { lhs_hash: mod_a, rhs_hash: mod_zero }),
+        Err(CoreError::UnboundRelationship(_))
+    ));
+
     // Attack 6: Valid Implements for mod_a admitted as Implements for mod_b -> rejected!
     let out_a = VmOutcome::Ok(Some(Val::I32(1)));
     let valid_impl_a = build_reflected_10op_holb(tmpl_spec, mod_a, &inp, fuel, out_a);

@@ -166,7 +166,7 @@ impl Core {
             Relationship::Equivalent { lhs_hash: lh, rhs_hash: rh } => visit_conjuncts(a, defs, thm.concl, |c| {
                 let Ok((_, l, r)) = a.dest_eq(c) else { return false };
                 l != r && match (dest_eval_wasm(a, l), dest_eval_wasm(a, r)) {
-                    (Some((hl, il, fl)), Some((hr, ir, fr))) if hl == *lh && hr == *rh && il == ir && fl == fr => true,
+                    (Some((hl, il, fl)), Some((hr, ir, fr))) if hl == *lh && hr == *rh && il == ir && fl == fr && fl > 0 => true,
                     _ => self.kernel.get_thm(lh).zip(self.kernel.get_thm(rh)).is_some_and(|(t1, t2)| l == t1.concl && r == t2.concl),
                 }
             }),
