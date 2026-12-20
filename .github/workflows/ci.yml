@@ -15,8 +15,23 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
+      - name: Provision WABT (wat2wasm / wasm-validate)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wabt
+          wat2wasm --version
+          wasm-validate --version
+
+      - name: Provision Node.js for optional native calibration
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify Node.js runtime
+        run: node --version
+
       - name: Run zero-dependency core gate
         run: ./scripts/check-core-gate.sh
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace

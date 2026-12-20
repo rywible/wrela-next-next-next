@@ -71,6 +71,11 @@ pub use search::{
 
 #[cfg(test)]
 mod tests {
+    #[allow(dead_code)]
+    mod fixture_reader {
+        include!("../../../tests/fixtures/reader.rs");
+    }
+
     use std::path::PathBuf;
 
     use archive_prelude::admit_prelude;
@@ -618,41 +623,10 @@ mod tests {
 
     #[test]
     fn all_32_compiled_checkers_conform_to_lean_narrow_det_wasm() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let metatheory_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../metatheory");
-        let cli = metatheory_dir.join(".lake/build/bin/conformance_cli");
-        if !cli.is_file() {
-            let mut path_env = std::env::var("PATH").unwrap_or_default();
-            if let Ok(home) = std::env::var("HOME") {
-                let elan = format!("{home}/.elan/bin");
-                if !path_env.split(':').any(|p| p == elan) {
-                    path_env = format!("{elan}:{path_env}");
-                }
-            }
-            let out = Command::new("lake")
-                .arg("build")
-                .arg("conformance_cli")
-                .current_dir(&metatheory_dir)
-                .env("PATH", path_env)
-                .output()
-                .expect("build Lean conformance_cli");
-            assert!(
-                out.status.success(),
-                "lake build conformance_cli failed:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        let hex = |bytes: &[u8]| -> String {
-            let mut s = String::with_capacity(bytes.len() * 2);
-            for &b in bytes {
-                use std::fmt::Write as _;
-                let _ = write!(s, "{b:02x}");
-            }
-            s
-        };
+        let store = fixture_reader::FixtureStore::workspace();
+        let fixture_cases = store
+            .load_detwasm_suite("policy_compiled_32")
+            .expect("load policy_compiled_32 fixture suite");
 
         let mut pairs = training_pairs();
         pairs.extend(held_out_pairs());
@@ -670,13 +644,20 @@ mod tests {
             checkers.push((rules.label(), wasm));
         }
 
-        let mut payload = String::new();
-        let mut expected_lines = Vec::with_capacity(checkers.len() * pairs.len());
+        assert_eq!(fixture_cases.len(), checkers.len() * pairs.len());
+        let mut idx = 0usize;
         for (label, wasm) in &checkers {
-            let wasm_hex = hex(wasm);
             let module = parse_det_wasm(wasm).expect("parse checker");
             for pair in &pairs {
+                let fx = &fixture_cases[idx];
+                idx += 1;
+                let expected_label = format!("{label}::{}", pair.name);
                 let inp = pair.packed16().to_le_bytes();
+                assert_eq!(fx.label, expected_label, "fixture label mismatch at #{idx}");
+                assert_eq!(fx.wasm, *wasm, "compiled checker wasm drifted for {expected_label}");
+                assert_eq!(fx.input, inp, "fixture input mismatch for {expected_label}");
+                assert_eq!(fx.fuel, CHECKER_FUEL, "fixture fuel mismatch for {expected_label}");
+
                 let run = eval_module_bytes(&module, &inp, CHECKER_FUEL);
                 let expected_val = u32::from(pair.expected_equiv);
                 assert_eq!(
@@ -685,42 +666,13 @@ mod tests {
                     "checker {label} disagreed on {}",
                     pair.name
                 );
-                expected_lines.push((
-                    label.clone(),
-                    pair.name.clone(),
-                    format!("OK_I32 {expected_val} {}", run.fuel_used),
-                ));
-                use std::fmt::Write as _;
-                let _ = writeln!(payload, "{wasm_hex} {} {CHECKER_FUEL}", hex(&inp));
+                let rust_line = format!("OK_I32 {expected_val} {}", run.fuel_used);
+                assert_eq!(
+                    rust_line, fx.expected_output,
+                    "fixture vs Rust mismatch for checker {label} on {}",
+                    pair.name
+                );
             }
-        }
-
-        let mut child = Command::new(&cli)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn conformance_cli");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(payload.as_bytes())
-            .expect("write payload");
-        let output = child.wait_with_output().expect("wait conformance_cli");
-        assert!(
-            output.status.success(),
-            "conformance_cli failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8(output.stdout).expect("utf8");
-        let lean_lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(lean_lines.len(), expected_lines.len());
-        for ((label, pair_name, rust_line), lean_line) in expected_lines.iter().zip(lean_lines) {
-            assert_eq!(
-                rust_line, lean_line,
-                "Lean vs Rust mismatch for checker {label} on {pair_name}"
-            );
         }
     }
 
@@ -834,37 +786,10 @@ mod tests {
 
     #[test]
     fn all_mined_candidates_conform_to_lean_narrow_det_wasm() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let metatheory_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../metatheory");
-        let cli = metatheory_dir.join(".lake/build/bin/conformance_cli");
-        if !cli.is_file() {
-            let mut path_env = std::env::var("PATH").unwrap_or_default();
-            if let Ok(home) = std::env::var("HOME") {
-                let elan = format!("{home}/.elan/bin");
-                if !path_env.split(':').any(|p| p == elan) {
-                    path_env = format!("{elan}:{path_env}");
-                }
-            }
-            let out = Command::new("lake")
-                .arg("build")
-                .arg("conformance_cli")
-                .current_dir(&metatheory_dir)
-                .env("PATH", path_env)
-                .output()
-                .expect("build Lean conformance_cli");
-            assert!(out.status.success());
-        }
-
-        let hex = |bytes: &[u8]| -> String {
-            let mut s = String::with_capacity(bytes.len() * 2);
-            for &b in bytes {
-                use std::fmt::Write as _;
-                let _ = write!(s, "{b:02x}");
-            }
-            s
-        };
+        let store = fixture_reader::FixtureStore::workspace();
+        let fixture_cases = store
+            .load_detwasm_suite("policy_mined")
+            .expect("load policy_mined fixture suite");
 
         let train = training_pairs();
         let held_out = held_out_pairs();
@@ -872,52 +797,30 @@ mod tests {
         let mut pairs = train;
         pairs.extend(held_out);
 
-        let mut payload = String::new();
-        let mut expected_lines = Vec::with_capacity(catalog.candidates.len() * pairs.len());
+        assert_eq!(fixture_cases.len(), catalog.candidates.len() * pairs.len());
+        let mut idx = 0usize;
         for cand in &catalog.candidates {
-            let wasm_hex = hex(&cand.wasm);
             let module = parse_det_wasm(&cand.wasm).expect("parse mined checker");
             for pair in &pairs {
+                let fx = &fixture_cases[idx];
+                idx += 1;
+                let expected_label = format!("{}::{}", cand.id, pair.name);
                 let inp = pair.packed16().to_le_bytes();
+                assert_eq!(fx.label, expected_label, "fixture label mismatch at #{idx}");
+                assert_eq!(fx.wasm, cand.wasm, "mined checker wasm drifted for {expected_label}");
+                assert_eq!(fx.input, inp, "fixture input mismatch for {expected_label}");
+                assert_eq!(fx.fuel, CHECKER_FUEL, "fixture fuel mismatch for {expected_label}");
+
                 let run = eval_module_bytes(&module, &inp, CHECKER_FUEL);
                 let expected_val = u32::from(pair.expected_equiv);
                 assert_eq!(run.outcome, VmOutcome::Ok(Some(Val::I32(expected_val))));
-                expected_lines.push((
-                    cand.id.clone(),
-                    pair.name.clone(),
-                    format!("OK_I32 {expected_val} {}", run.fuel_used),
-                ));
-                use std::fmt::Write as _;
-                let _ = writeln!(payload, "{wasm_hex} {} {CHECKER_FUEL}", hex(&inp));
+                let rust_line = format!("OK_I32 {expected_val} {}", run.fuel_used);
+                assert_eq!(
+                    rust_line, fx.expected_output,
+                    "fixture vs Rust mismatch for mined checker {} on {}",
+                    cand.id, pair.name
+                );
             }
-        }
-
-        let mut child = Command::new(&cli)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn conformance_cli");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(payload.as_bytes())
-            .expect("write payload");
-        let output = child.wait_with_output().expect("wait conformance_cli");
-        assert!(
-            output.status.success(),
-            "conformance_cli failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8(output.stdout).expect("utf8");
-        let lean_lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(lean_lines.len(), expected_lines.len());
-        for ((label, pair_name, rust_line), lean_line) in expected_lines.iter().zip(lean_lines) {
-            assert_eq!(
-                rust_line, lean_line,
-                "Lean vs Rust mismatch for mined checker {label} on {pair_name}"
-            );
         }
     }
 }
