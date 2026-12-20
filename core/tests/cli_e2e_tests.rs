@@ -1249,7 +1249,7 @@ fn live_cli_e2e_and_four_tampering_negative_controls() {
     assert_eq!(score_lines.len(), 1);
     assert_eq!(ScoreRecord::from_json_line(&score_lines[0]).unwrap().solved, 48);
 
-    // 6. Clean replay exits 0
+    // 6. Clean replay exits 0 (and invalid --allow-checker-bridge hash fails cleanly)
     let out = Command::new(bin_path())
         .args(["replay", "--cas", cas.to_str().unwrap()])
         .output()
@@ -1257,6 +1257,13 @@ fn live_cli_e2e_and_four_tampering_negative_controls() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let replay_msg = String::from_utf8(out.stdout).unwrap();
     assert!(replay_msg.contains("OK: replayed 9 entries (1 wasm modules)"), "got: {replay_msg}");
+    assert!(!replay_msg.contains("conditional_bridges="), "unconditional CAS must not report conditional_bridges: {replay_msg}");
+
+    let out_bad_bridge = Command::new(bin_path())
+        .args(["replay", "--cas", cas.to_str().unwrap(), "--allow-checker-bridge", "not_a_valid_hash"])
+        .output()
+        .expect("replay bad bridge flag");
+    assert!(!out_bad_bridge.status.success(), "malformed --allow-checker-bridge hash MUST fail");
 
     // Negative control (a): Flip 1 byte in .wasm blob -> replay exits nonzero
     let cas_a = work.join("tamper_wasm");

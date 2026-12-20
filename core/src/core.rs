@@ -7,6 +7,7 @@ pub enum CoreError {
     UnboundRelationship(&'static str), UnknownSpec(Hash), UnknownModule(Hash), UnknownProof(Hash),
     ForbiddenAxiomMask(u32), ReplayMismatch(&'static str), DuplicateEntry(Hash),
     UnregisteredChecker(u32), InvalidCheckerRegistration(&'static str),
+    UnprovedCheckerBridge(Hash),
     CheckerRejected { checker_id: u32, code: i32 },
     CheckerFallback { checker_id: u32 },
     CheckerTrap { checker_id: u32, trap: Trap },
@@ -20,6 +21,7 @@ impl fmt::Display for CoreError {
             Self::UnboundRelationship(m) | Self::ReplayMismatch(m) | Self::InvalidCheckerRegistration(m) => write!(f, "{m}"),
             Self::ForbiddenAxiomMask(m) => write!(f, "forbidden axiom bits: 0x{m:x}"),
             Self::UnregisteredChecker(id) => write!(f, "unregistered checker_id: {id}"),
+            Self::UnprovedCheckerBridge(h) => write!(f, "unproved conditional checker bridge requires explicit approval: {}", to_hex(h)),
             Self::CheckerRejected { checker_id, code } => write!(f, "checker {checker_id} rejected claim (code {code})"),
             Self::CheckerFallback { checker_id } => write!(f, "checker {checker_id} requested fallback"),
             Self::CheckerTrap { checker_id, trap } => write!(f, "checker {checker_id} trapped: {trap:?}"),
@@ -55,6 +57,7 @@ pub struct RegisteredChecker {
     pub registered_entry_id: u64,
     pub used_axioms: u32,
     pub transitive_modules: Vec<Hash>,
+    pub conditional_bridge: bool,
 }
 
 pub fn build_register_checker_holb(soundness_thm_hash: Hash, switch_thm_hash: Hash) -> Result<Vec<u8>, HolError> {
@@ -288,11 +291,15 @@ fn is_exists_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32) -> bool {
     if !is_bvar(a, q1, 1, b) { return false; }
     matches!(a.terms.get(px), Ok(&TermKind::App(pf, x0)) if is_bvar(a, pf, 2, pty) && is_bvar(a, x0, 0, dom))
 }
-fn dest_exists_ty(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, expected_ty: TypeId) -> Option<TermId> {
+fn dest_exists_any(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> Option<(TypeId, TermId)> {
     let &TermKind::App(f, pred) = a.terms.get(t).ok()? else { return None };
     let TermKind::Const(c, args) = a.terms.get(f).ok()? else { return None };
-    if args.as_slice() != [expected_ty] || !is_exists_const(a, defs, *c) { return None; }
-    match a.terms.get(pred).ok()? { &TermKind::Abs(at, body) if at == expected_ty => Some(body), _ => None }
+    let [dom_ty] = args.as_slice() else { return None };
+    if !is_exists_const(a, defs, *c) { return None; }
+    match a.terms.get(pred).ok()? { &TermKind::Abs(at, body) if at == *dom_ty => Some((*dom_ty, body)), _ => None }
+}
+fn dest_exists_ty(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, expected_ty: TypeId) -> Option<TermId> {
+    dest_exists_any(a, defs, t).and_then(|(ty, body)| (ty == expected_ty).then_some(body))
 }
 fn term_mentions_bvar(a: &HolArena, t: TermId, target_idx: u32, depth: u16) -> bool {
     if depth > MAX_AST_DEPTH || a.terms.bvar_depth(t) <= target_idx { return false; }
@@ -308,6 +315,13 @@ fn dest_eval_wasm_terms(a: &HolArena, t: TermId) -> Option<(TermId, TermId, Term
     let (CONST_EVAL_WASM, ht, inp) = dest_app2_const(a, a2)? else { return None };
     Some((ht, inp, ft))
 }
+fn is_valid_pack_input(a: &HolArena, defs: &FxMap<u32, TermId>, inp: TermId) -> bool {
+    let Some((c_pack, _, _)) = dest_app2_const(a, inp) else { return true };
+    let Some(&rhs) = defs.get(&c_pack) else { return true };
+    let Some((tys, body)) = strip_abs_n(a, rhs, 2) else { return true };
+    if tys.as_slice() != [a.ty_bytes(), a.ty_bytes()] { return true; }
+    term_mentions_bvar(a, body, 1, 0) && term_mentions_bvar(a, body, 0, 0)
+}
 fn is_accept_eq_expr(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, k_tm: TermId, pi_idx: u32, phi_idx: u32, f_tm: TermId) -> bool {
     let (eq_tm, ok_opt) = match dest_conj_under_binder(a, defs, t) {
         Some((p, q, 0)) => (p, Some(q)),
@@ -317,7 +331,7 @@ fn is_accept_eq_expr(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, k_tm: T
     if ty != a.ty_outcome() || !matches!(a.terms.get(r), Ok(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))))) { return false; }
     let Some((ht, inp, ft)) = dest_eval_wasm_terms(a, l) else { return false };
     if ht != k_tm || ft != f_tm { return false; }
-    if !term_mentions_bvar(a, inp, pi_idx, 0) || !term_mentions_bvar(a, inp, phi_idx, 0) { return false; }
+    if !term_mentions_bvar(a, inp, pi_idx, 0) || !term_mentions_bvar(a, inp, phi_idx, 0) || !is_valid_pack_input(a, defs, inp) { return false; }
     ok_opt.is_none_or(|q| dest_app1_const0(a, q, CONST_WASM_IS_OK) == Some(l))
 }
 fn is_detvm_accepts_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32) -> bool {
@@ -336,6 +350,7 @@ fn is_detvm_accepts_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32) -> bo
         && is_bvar(a, ft, 0, a.ty_u64())
         && term_mentions_bvar(a, inp, 2, 0)
         && term_mentions_bvar(a, inp, 1, 0)
+        && is_valid_pack_input(a, defs, inp)
         && ok_opt.is_none_or(|q| dest_app1_const0(a, q, CONST_WASM_IS_OK) == Some(l))
 }
 fn is_detvm_accepts_app(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, k_tm: TermId, pi_tm: TermId, phi_tm: TermId, f_tm: TermId) -> bool {
@@ -353,7 +368,7 @@ fn is_detvm_accepts_app(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, k_tm
     }
     false
 }
-fn count_non_trivial_conjuncts_under(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> Option<usize> {
+fn count_non_trivial_conjuncts_under(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, dom_ty: TypeId, pred_ty: TypeId) -> Option<usize> {
     let mut st = vec![t];
     let mut count = 0usize;
     while let Some(cur) = st.pop() {
@@ -363,21 +378,24 @@ fn count_non_trivial_conjuncts_under(a: &HolArena, defs: &FxMap<u32, TermId>, t:
             st.push(p);
         } else {
             if is_true_term(a, defs, cur) { return None; }
+            if dest_forall_ty(a, defs, cur, dom_ty).is_some_and(|body| matches!(a.terms.get(body), Ok(&TermKind::App(pf, x)) if is_bvar(a, pf, 1, pred_ty) && is_bvar(a, x, 0, dom_ty))) {
+                return None;
+            }
             count += 1;
         }
     }
     Some(count)
 }
-fn is_inductive_prov_const(a: &HolArena, defs: &FxMap<u32, TermId>, c_prov: u32) -> bool {
-    if a.const_arity(c_prov) != Some(0) { return false; }
-    let Some(&rhs) = defs.get(&c_prov) else { return false };
-    let (tb, b) = (a.ty_bytes(), a.ty_bool());
+fn is_inductive_pred_over_ty(a: &HolArena, defs: &FxMap<u32, TermId>, c_pred: u32, dom_ty: TypeId) -> bool {
+    if a.const_arity(c_pred) != Some(0) { return false; }
+    let Some(&rhs) = defs.get(&c_pred) else { return false };
+    let b = a.ty_bool();
     let Ok(&TermKind::Abs(at, all_p)) = a.terms.get(rhs) else { return false };
-    if at != tb { return false; }
-    let Some(pred_ty) = a.types.lookup(&TypeKind::App(crate::hol::TY_FUN, vec![tb, b])) else { return false };
+    if at != dom_ty { return false; }
+    let Some(pred_ty) = a.types.lookup(&TypeKind::App(crate::hol::TY_FUN, vec![dom_ty, b])) else { return false };
     let Some(imp_tm) = dest_forall_ty(a, defs, all_p, pred_ty) else { return false };
-    let Some((closed_tm, p_phi)) = dest_imp_const_only(a, defs, imp_tm) else { return false };
-    if !matches!(a.terms.get(p_phi), Ok(&TermKind::App(pf, ph)) if is_bvar(a, pf, 0, pred_ty) && is_bvar(a, ph, 1, tb)) { return false; }
+    let Some((closed_tm, p_x)) = dest_imp_const_only(a, defs, imp_tm) else { return false };
+    if !matches!(a.terms.get(p_x), Ok(&TermKind::App(pf, x)) if is_bvar(a, pf, 0, pred_ty) && is_bvar(a, x, 1, dom_ty)) { return false; }
     let rules_body = match a.terms.get(closed_tm) {
         Ok(&TermKind::App(cf, arg)) if is_bvar(a, arg, 0, pred_ty) => match a.terms.get(cf) {
             Ok(TermKind::Const(cc, args)) if args.is_empty() && a.const_arity(*cc) == Some(0) => {
@@ -391,7 +409,23 @@ fn is_inductive_prov_const(a: &HolArena, defs: &FxMap<u32, TermId>, c_prov: u32)
         },
         _ => closed_tm,
     };
-    count_non_trivial_conjuncts_under(a, defs, rules_body).is_some_and(|n| n >= 10)
+    count_non_trivial_conjuncts_under(a, defs, rules_body, dom_ty, pred_ty).is_some_and(|n| n >= 10)
+}
+fn is_inductive_prov_const(a: &HolArena, defs: &FxMap<u32, TermId>, c_prov: u32) -> bool {
+    let tb = a.ty_bytes();
+    if is_inductive_pred_over_ty(a, defs, c_prov, tb) { return true; }
+    if a.const_arity(c_prov) != Some(0) { return false; }
+    let Some(&rhs) = defs.get(&c_prov) else { return false };
+    let Ok(&TermKind::Abs(at, ex_tm)) = a.terms.get(rhs) else { return false };
+    if at != tb { return false; }
+    let Some((deriv_ty, body)) = dest_exists_any(a, defs, ex_tm) else { return false };
+    let Some((p_d, eq_phi, 0)) = dest_conj_under_binder(a, defs, body) else { return false };
+    let Ok(&TermKind::App(pf, d_arg)) = a.terms.get(p_d) else { return false };
+    if !is_bvar(a, d_arg, 0, deriv_ty) { return false; }
+    let Ok(TermKind::Const(c_deriv, dargs)) = a.terms.get(pf) else { return false };
+    if !dargs.is_empty() || !is_inductive_pred_over_ty(a, defs, *c_deriv, deriv_ty) { return false; }
+    let Ok((eq_ty, l, r)) = a.dest_eq(eq_phi) else { return false };
+    eq_ty == tb && ((is_bvar(a, r, 1, tb) && term_mentions_bvar(a, l, 0, 0)) || (is_bvar(a, l, 1, tb) && term_mentions_bvar(a, r, 0, 0)))
 }
 fn is_checker_sound_clause(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, checker_hash: Hash) -> bool {
     let (tb, tu64) = (a.ty_bytes(), a.ty_u64());
@@ -525,16 +559,23 @@ fn dest_byte_refines_spec(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, ch
         }
     }
 }
-fn verify_soundness_thm(a: &HolArena, defs: &FxMap<u32, TermId>, thm: &Thm, checker_hash: Hash, parent_hash: Option<Hash>) -> bool {
-    if !thm.hyps.is_empty() || !thm.used_modules.contains(&checker_hash) { return false; }
-    if let Some(ph) = parent_hash { if !thm.used_modules.contains(&ph) { return false; } }
-    let (mut saw_sound, mut saw_accept, mut saw_oof) = (false, false, false);
-    let mut required_spec: Option<TermId> = None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SoundnessVerdict {
+    Invalid,
+    Unconditional,
+    ConditionalBridge { has_reject: bool },
+}
+fn verify_soundness_thm(a: &HolArena, defs: &FxMap<u32, TermId>, thm: &Thm, checker_hash: Hash, parent_hash: Option<Hash>) -> SoundnessVerdict {
+    if !thm.hyps.is_empty() || !thm.used_modules.contains(&checker_hash) { return SoundnessVerdict::Invalid; }
+    if let Some(ph) = parent_hash { if !thm.used_modules.contains(&ph) { return SoundnessVerdict::Invalid; } }
+    let (mut saw_direct, mut saw_accept, mut saw_reject, mut saw_oof) = (false, false, false, false);
+    let mut conditional_spec: Option<TermId> = None;
     let mut witnesses: Vec<TermId> = Vec::new();
     visit_conjuncts(a, defs, thm.concl, |c| {
         if let Some((h, _, f, out)) = dest_eval_eq(a, c) {
             if h == checker_hash {
                 if f > 0 && out == VmOutcome::Ok(Some(Val::I32(1))) { saw_accept = true; }
+                if f > 0 && out == VmOutcome::Ok(Some(Val::I32(0))) { saw_reject = true; }
                 if out == VmOutcome::Trap(Trap::OutOfFuel) { saw_oof = true; }
             }
         }
@@ -543,7 +584,7 @@ fn verify_soundness_thm(a: &HolArena, defs: &FxMap<u32, TermId>, thm: &Thm, chec
             Some(ph) => is_checker_simulates_clause(a, defs, c, checker_hash, ph),
         };
         if direct {
-            saw_sound = true;
+            saw_direct = true;
         } else if let Some((prem, tgt)) = dest_imp_const_only(a, defs, c) {
             let tgt_ok = match parent_hash {
                 None => is_checker_sound_clause(a, defs, tgt, checker_hash),
@@ -551,23 +592,23 @@ fn verify_soundness_thm(a: &HolArena, defs: &FxMap<u32, TermId>, thm: &Thm, chec
             };
             if tgt_ok {
                 if let Some(spec_tm) = dest_byte_refines_spec(a, defs, prem, checker_hash, parent_hash) {
-                    saw_sound = true;
-                    required_spec = Some(spec_tm);
+                    conditional_spec = Some(spec_tm);
                 }
             }
         }
         witnesses.push(c);
         true
     });
-    if !saw_sound || !saw_accept || !saw_oof { return false; }
-    if let Some(spec_tm) = required_spec {
+    if !saw_accept || !saw_oof { return SoundnessVerdict::Invalid; }
+    if saw_direct { return SoundnessVerdict::Unconditional; }
+    if let Some(spec_tm) = conditional_spec {
         let has_wit = witnesses.iter().any(|&w| {
             matches!(a.terms.get(w), Ok(&TermKind::App(s1, phi_w)) if matches!(a.terms.get(phi_w), Ok(TermKind::BytesLit(_)))
                 && matches!(a.terms.get(s1), Ok(&TermKind::App(sf, pi_w)) if sf == spec_tm && matches!(a.terms.get(pi_w), Ok(TermKind::BytesLit(_)))))
         });
-        if !has_wit { return false; }
+        if has_wit { return SoundnessVerdict::ConditionalBridge { has_reject: saw_reject }; }
     }
-    true
+    SoundnessVerdict::Invalid
 }
 fn is_bit0_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32, nat_ty: TypeId, add_c: u32) -> bool {
     if a.const_arity(c) != Some(0) { return false; }
@@ -673,33 +714,45 @@ fn verify_switch_thm(a: &HolArena, defs: &FxMap<u32, TermId>, thm: &Thm, checker
 pub struct Core {
     cas: CasStore, kernel: Kernel, known_modules: FxSet<Hash>, entries: Vec<AdmitEntry>,
     checker_registry: Vec<RegisteredChecker>,
+    approved_checker_bridges: FxSet<Hash>,
     by_thm: FxMap<Hash, Vec<usize>>, by_module: FxMap<Hash, Vec<usize>>, by_spec: FxMap<Hash, Vec<usize>>, by_dep_thm: FxMap<Hash, Vec<usize>>,
 }
 
 impl Core {
-    fn from_empty(cas: CasStore, vm_mem_cfg: VmMemoryConfig) -> Self {
+    fn from_empty(cas: CasStore, vm_mem_cfg: VmMemoryConfig, approved_checker_bridges: FxSet<Hash>) -> Self {
         let k0 = RegisteredChecker {
             checker_id: 0, checker_hash: [0u8; 32], soundness_thm_hash: [0u8; 32],
             switch_thm_hash: [0u8; 32], parent_checker_id: 0, registered_entry_id: 0,
-            used_axioms: 0, transitive_modules: Vec::new(),
+            used_axioms: 0, transitive_modules: Vec::new(), conditional_bridge: false,
         };
         Self {
             cas, kernel: Kernel::with_mem_config(vm_mem_cfg), known_modules: FxSet::default(),
-            entries: Vec::new(), checker_registry: vec![k0],
+            entries: Vec::new(), checker_registry: vec![k0], approved_checker_bridges,
             by_thm: FxMap::default(), by_module: FxMap::default(), by_spec: FxMap::default(), by_dep_thm: FxMap::default(),
         }
     }
-    pub fn in_memory() -> Self { Self::from_empty(CasStore::in_memory(), VmMemoryConfig::default_4mib()) }
-    pub fn with_max_mem_pages(max_mem_pages: u32) -> Self { Self::from_empty(CasStore::in_memory(), VmMemoryConfig::with_max_pages(max_mem_pages)) }
-    pub fn open(dir: &Path) -> Result<Self, CoreError> { Self::open_with_max_mem_pages(dir, DEFAULT_MAX_MEM_PAGES) }
-    pub fn open_with_max_mem_pages(dir: &Path, max_mem_pages: u32) -> Result<Self, CoreError> { Self::replay_cas(CasStore::open(dir)?, VmMemoryConfig::with_max_pages(max_mem_pages)) }
-    pub fn replay(dir: &Path) -> Result<Self, CoreError> { Self::replay_with_max_mem_pages(dir, DEFAULT_MAX_MEM_PAGES) }
-    pub fn replay_with_max_mem_pages(dir: &Path, max_mem_pages: u32) -> Result<Self, CoreError> { if !dir.is_dir() { return Err(CoreError::Io(IoError::new(ErrorKind::NotFound, "cas directory not found"))); } Self::replay_cas(CasStore::open(dir)?, VmMemoryConfig::with_max_pages(max_mem_pages)) }
+    fn bridge_set(hashes: &[Hash]) -> FxSet<Hash> {
+        let mut s = FxSet::default();
+        for &h in hashes { s.insert(h); }
+        s
+    }
+    pub fn in_memory() -> Self { Self::from_empty(CasStore::in_memory(), VmMemoryConfig::default_4mib(), FxSet::default()) }
+    pub fn with_max_mem_pages(max_mem_pages: u32) -> Self { Self::from_empty(CasStore::in_memory(), VmMemoryConfig::with_max_pages(max_mem_pages), FxSet::default()) }
+    pub fn open(dir: &Path) -> Result<Self, CoreError> { Self::open_with_options(dir, DEFAULT_MAX_MEM_PAGES, &[]) }
+    pub fn open_with_max_mem_pages(dir: &Path, max_mem_pages: u32) -> Result<Self, CoreError> { Self::open_with_options(dir, max_mem_pages, &[]) }
+    pub fn open_with_checker_bridges(dir: &Path, approved_checker_bridges: &[Hash]) -> Result<Self, CoreError> { Self::open_with_options(dir, DEFAULT_MAX_MEM_PAGES, approved_checker_bridges) }
+    pub fn open_with_options(dir: &Path, max_mem_pages: u32, approved_checker_bridges: &[Hash]) -> Result<Self, CoreError> { Self::replay_cas(CasStore::open(dir)?, VmMemoryConfig::with_max_pages(max_mem_pages), Self::bridge_set(approved_checker_bridges)) }
+    pub fn replay(dir: &Path) -> Result<Self, CoreError> { Self::replay_with_options(dir, DEFAULT_MAX_MEM_PAGES, &[]) }
+    pub fn replay_with_max_mem_pages(dir: &Path, max_mem_pages: u32) -> Result<Self, CoreError> { Self::replay_with_options(dir, max_mem_pages, &[]) }
+    pub fn replay_with_checker_bridges(dir: &Path, approved_checker_bridges: &[Hash]) -> Result<Self, CoreError> { Self::replay_with_options(dir, DEFAULT_MAX_MEM_PAGES, approved_checker_bridges) }
+    pub fn replay_with_options(dir: &Path, max_mem_pages: u32, approved_checker_bridges: &[Hash]) -> Result<Self, CoreError> { if !dir.is_dir() { return Err(CoreError::Io(IoError::new(ErrorKind::NotFound, "cas directory not found"))); } Self::replay_cas(CasStore::open(dir)?, VmMemoryConfig::with_max_pages(max_mem_pages), Self::bridge_set(approved_checker_bridges)) }
+    pub fn allow_checker_bridge(&mut self, checker_hash: Hash) { self.approved_checker_bridges.insert(checker_hash); }
     pub fn max_mem_pages(&self) -> u32 { self.kernel.vm_mem_config().max_mem_pages }
     pub fn checker_registry(&self) -> &[RegisteredChecker] { &self.checker_registry }
+    pub fn conditional_checker_bridges(&self) -> Vec<(u32, Hash)> { self.checker_registry.iter().filter(|r| r.conditional_bridge).map(|r| (r.checker_id, r.checker_hash)).collect() }
     pub fn get_checker(&self, checker_id: u32) -> Option<&RegisteredChecker> { self.checker_registry.get(checker_id as usize) }
-    fn replay_cas(cas: CasStore, vm_mem_cfg: VmMemoryConfig) -> Result<Self, CoreError> {
-        let mut core = Self::from_empty(cas, vm_mem_cfg);
+    fn replay_cas(cas: CasStore, vm_mem_cfg: VmMemoryConfig, approved_checker_bridges: FxSet<Hash>) -> Result<Self, CoreError> {
+        let mut core = Self::from_empty(cas, vm_mem_cfg, approved_checker_bridges);
         for h in core.cas.list_wasm_hashes()? { let b = core.cas.get_wasm(&h)?; let m = parse_det_wasm(&b)?; core.kernel.register_parsed_wasm(h, m); core.known_modules.insert(h); }
         for (idx, entry) in core.cas.read_ledger()?.into_iter().enumerate() {
             if entry.entry_id != idx as u64 { return Err(CoreError::ReplayMismatch("entry_id sequence")); }
@@ -717,10 +770,11 @@ impl Core {
                 if cid != entry.checker_id { return Err(CoreError::ReplayMismatch("checker_id mismatch")); }
                 (th, t)
             };
-            check_axioms(thm.used_axioms.0)?; core.check_rel_binding(&thm, &entry.relationship)?;
+            check_axioms(thm.used_axioms.0)?;
+            let conditional_bridge = core.check_rel_binding(&thm, &entry.relationship)?;
             if (thm_hash, thm.used_axioms.0, &thm.used_modules, &thm.used_thms) != (entry.thm_hash, entry.used_axioms, &entry.used_modules, &entry.used_thms) { return Err(CoreError::ReplayMismatch("derived theorem metadata mismatch")); }
             if let Relationship::RegisterChecker { .. } = &entry.relationship {
-                core.commit_registered_checker(&entry)?;
+                core.commit_registered_checker(&entry, conditional_bridge)?;
             }
             core.index_entry(entry);
         }
@@ -741,7 +795,7 @@ impl Core {
         });
         Ok(res?)
     }
-    fn build_registered_checker(&self, entry_id: u64, rel: &Relationship) -> Result<RegisteredChecker, CoreError> {
+    fn build_registered_checker(&self, entry_id: u64, rel: &Relationship, conditional_bridge: bool) -> Result<RegisteredChecker, CoreError> {
         let &Relationship::RegisterChecker { checker_id, checker_hash, soundness_thm_hash, switch_thm_hash, parent_checker_id } = rel else {
             return Err(CoreError::InvalidCheckerRegistration("expected RegisterChecker relationship"));
         };
@@ -765,11 +819,11 @@ impl Core {
         transitive_modules.dedup();
         Ok(RegisteredChecker {
             checker_id, checker_hash, soundness_thm_hash, switch_thm_hash, parent_checker_id,
-            registered_entry_id: entry_id, used_axioms, transitive_modules,
+            registered_entry_id: entry_id, used_axioms, transitive_modules, conditional_bridge,
         })
     }
-    fn commit_registered_checker(&mut self, entry: &AdmitEntry) -> Result<(), CoreError> {
-        let reg = self.build_registered_checker(entry.entry_id, &entry.relationship)?;
+    fn commit_registered_checker(&mut self, entry: &AdmitEntry, conditional_bridge: bool) -> Result<(), CoreError> {
+        let reg = self.build_registered_checker(entry.entry_id, &entry.relationship, conditional_bridge)?;
         self.checker_registry.push(reg);
         Ok(())
     }
@@ -805,9 +859,10 @@ impl Core {
         }
         Ok(())
     }
-    fn check_rel_binding(&mut self, thm: &Thm, rel: &Relationship) -> Result<(), CoreError> {
+    fn check_rel_binding(&mut self, thm: &Thm, rel: &Relationship) -> Result<bool, CoreError> {
         let mut eval_checks = Vec::new();
         let mut u32_ok_checks = Vec::new();
+        let mut conditional_bridge = false;
         let ok = {
             let (a, defs) = (self.kernel.arena(), self.kernel.const_defs());
             match rel {
@@ -881,8 +936,20 @@ impl Core {
                     if dest_conj(a, defs, thm.concl) != Some((s_thm.concl, w_thm.concl)) {
                         return Err(CoreError::InvalidCheckerRegistration("registration conclusion must conjoin soundness and switch theorems"));
                     }
-                    if !verify_soundness_thm(a, defs, s_thm, *checker_hash, parent_hash) {
-                        return Err(CoreError::InvalidCheckerRegistration("soundness theorem failed structural verification"));
+                    match verify_soundness_thm(a, defs, s_thm, *checker_hash, parent_hash) {
+                        SoundnessVerdict::Invalid => {
+                            return Err(CoreError::InvalidCheckerRegistration("soundness theorem failed structural verification"));
+                        }
+                        SoundnessVerdict::Unconditional => {}
+                        SoundnessVerdict::ConditionalBridge { has_reject } => {
+                            if !self.approved_checker_bridges.contains(checker_hash) {
+                                return Err(CoreError::UnprovedCheckerBridge(*checker_hash));
+                            }
+                            if !has_reject {
+                                return Err(CoreError::InvalidCheckerRegistration("conditional checker bridge requires concrete Reject(0) witness"));
+                            }
+                            conditional_bridge = true;
+                        }
                     }
                     if !verify_switch_thm(a, defs, w_thm, *checker_hash) {
                         return Err(CoreError::InvalidCheckerRegistration("switch theorem failed strict dominance verification"));
@@ -892,7 +959,7 @@ impl Core {
             }
         } && eval_checks.into_iter().all(|(hl, il, fl)| self.kernel.eval_registered_bytes_term(&hl, il, fl).is_some_and(|out| out != VmOutcome::Trap(Trap::OutOfFuel)))
           && u32_ok_checks.into_iter().all(|(h, f)| self.kernel.eval_registered_probe_u32(&h, 0, f).is_some_and(|out| matches!(out, VmOutcome::Ok(_))));
-        if ok { Ok(()) } else { Err(CoreError::UnboundRelationship("theorem conclusion does not structurally satisfy relationship")) }
+        if ok { Ok(conditional_bridge) } else { Err(CoreError::UnboundRelationship("theorem conclusion does not structurally satisfy relationship")) }
     }
     fn index_entry(&mut self, entry: AdmitEntry) {
         let (idx, (arr, n)) = (self.entries.len(), entry.relationship.module_arr());
@@ -960,11 +1027,12 @@ impl Core {
         }
     }
     fn finish_admit(&mut self, proof_bytes: &[u8], rel: Relationship, thm_hash: Hash, thm: Thm, checker_id: u32) -> Result<(AdmitEntry, bool), CoreError> {
-        check_axioms(thm.used_axioms.0)?; self.check_rel_binding(&thm, &rel)?;
+        check_axioms(thm.used_axioms.0)?;
+        let conditional_bridge = self.check_rel_binding(&thm, &rel)?;
         let proof_hash = sha256(proof_bytes);
         if let Some(e) = self.find_entry(&thm_hash, &rel) { return if e.proof_hash == proof_hash && e.checker_id == checker_id { Ok((e.clone(), true)) } else { Err(CoreError::DuplicateEntry(thm_hash)) }; }
         let reg_preview = if matches!(rel, Relationship::RegisterChecker { .. }) {
-            Some(self.build_registered_checker(self.entries.len() as u64, &rel)?)
+            Some(self.build_registered_checker(self.entries.len() as u64, &rel, conditional_bridge)?)
         } else {
             None
         };
