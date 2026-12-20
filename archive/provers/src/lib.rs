@@ -5,6 +5,7 @@
 //! Producers in this crate emit `.holb` proof artifacts from read-only inputs and
 //! never mutate `Core`'s CAS store or admission ledger.
 
+pub mod catalog_loader;
 pub mod composite;
 pub mod constraint_relax;
 pub mod deciders;
@@ -23,6 +24,10 @@ use holw_core::holb::hash_thm_concl;
 use holw_core::sha256::Hash;
 use holw_sdk::ProofBuilder;
 
+pub use catalog_loader::{
+    CatalogPreloadFilter, CatalogPreloadProofScope, CatalogPreloadReport,
+    CatalogPreloadStatusFilter,
+};
 pub use composite::{
     admit_poly34_with_fallback, admit_with_prover_fallback, build_checker_vm_input,
     build_k0_consumer_extract_probe0_holb, build_poly34_wchk, emit_k1_poly34_checker_wasm,

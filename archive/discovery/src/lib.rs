@@ -29,12 +29,14 @@ pub use catalog::{
     build_curation_queue, build_mechanical_catalog, build_seeded_catalog_cas,
     compute_statement_digest, const_display_name, count_term_nodes, format_canonical_term,
     format_canonical_type, format_curated_card_json, is_valid_canonical_name, is_valid_digest_hex,
-    load_curated_cards, parse_curated_card_json, parse_mechanical_jsonl,
-    serialize_mechanical_jsonl, sync_mechanical_catalog, type_display_name, validate_catalog,
-    BlindCurationDossier, CatalogProofScope, CatalogSyncReport, CatalogValidationDiagnostic,
-    CatalogValidationReport, CuratedCard, CuratedCardStatus, CurationQueueReport,
-    DirectDepStatement, MechanicalCatalogRow, UnfoldedConstDef, CATALOG_SCHEMA_VERSION,
-    DEFAULT_CURATION_QUEUE_LIMIT, DEFAULT_DIGEST_ALG, STATEMENT_DIGEST_DOMAIN,
+    load_curated_cards, parse_curated_card_json, parse_mechanical_jsonl, query_catalog,
+    serialize_mechanical_jsonl, show_catalog_entry, sync_mechanical_catalog, type_display_name,
+    validate_catalog, BlindCurationDossier, CatalogProofScope, CatalogQuery, CatalogQueryHit,
+    CatalogQueryReport, CatalogRelationshipFilter, CatalogStatusFilter, CatalogSyncReport,
+    CatalogValidationDiagnostic, CatalogValidationReport, CuratedCard, CuratedCardStatus,
+    CurationQueueReport, DirectDepStatement, MechanicalCatalogRow, UnfoldedConstDef,
+    CATALOG_SCHEMA_VERSION, DEFAULT_CURATION_QUEUE_LIMIT, DEFAULT_DIGEST_ALG,
+    STATEMENT_DIGEST_DOMAIN,
 };
 pub use constraint_profiler::{
     apply_unified_diff, build_unified_diff, evaluate_relaxation_proposal,
@@ -75,10 +77,10 @@ pub use machine_check::{
     SourceSpan, CHECK_SCHEMA_VERSION,
 };
 pub use mining::{
-    benchmark_mining_before_vs_after, classify_lemma_niche, conjecture_to_proof_goal,
-    downstream_benchmark_wrapping_i32_expr, run_autonomous_lemma_mining,
-    seed_fresh_store_with_theories, DownstreamReuseComparison, MinedLemmaRecord, MiningConfig,
-    MiningPerfReport, MiningReport,
+    benchmark_catalog_preloaded_reuse, benchmark_mining_before_vs_after, classify_lemma_niche,
+    conjecture_to_proof_goal, downstream_benchmark_wrapping_i32_expr, run_autonomous_lemma_mining,
+    seed_fresh_store_with_theories, CatalogPreloadedReuseReport, DownstreamReuseComparison,
+    MinedLemmaRecord, MiningConfig, MiningPerfReport, MiningReport,
 };
 pub use policy::{
     adversarial_tamper_policy_wasm, assert_disjoint_suites, benchmark_recursive_policy_perf,
