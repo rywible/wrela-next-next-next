@@ -1,0 +1,37 @@
+#![forbid(unsafe_code)]
+
+//! Archive-hosted, replaceable optimizers and metered Wasm search strategies.
+//!
+//! `holw-core` and `Core::replay` have zero dependency on this crate. Every
+//! optimizer implements `OptimizerProducer` and competes alongside the
+//! reference lowerer; live e-graph structures are ephemeral and never stored
+//! in CAS.
+
+pub mod egraph;
+pub mod producer;
+pub mod search;
+pub mod strategy;
+
+pub use egraph::{
+    extract_best, EClass, EGraph, ExprCostModel, ExprOp, Id, OptExpr, RewriteConfig,
+    SaturationReport,
+};
+pub use producer::{
+    EGraphProducer, NoOpProducer, OptimizerProducer, ProducedPlan, ProducerContext, ProducerOutput,
+    ReferenceLowererProducer, ReferenceOnlyProducer,
+};
+pub use search::{
+    build_seats_trace_inputs, run_stepping_stone_comparison, run_stepping_stone_search,
+    search_machine_plans, search_machine_plans_for_recipe, search_machine_plans_with_cas_strategy,
+    search_machine_plans_with_optimizer, search_machine_plans_with_producers,
+    search_machine_plans_with_strategy, EGraphRewriteSummary, FastQdArchive, MachineArchive,
+    MachineCandidateRecord, MachineSearchReport, RetentionMode, SteppingStoneComparison,
+    SteppingStoneRun,
+};
+pub use strategy::{
+    emit_baseline_only_strategy_wasm, emit_constant_recipe_strategy_wasm,
+    emit_default_egraph_strategy_wasm, evaluate_cas_strategy, evaluate_strategy_wasm,
+    read_candidate_recipe_records, CandidateRecipeRecord, RecipeId, RecipeVersion,
+    StrategyFallbackReason, StrategyInput, StrategySelection, CANDIDATE_RECIPE_SPLIT,
+    DEFAULT_STRATEGY_FUEL, RECIPE_SEMVER,
+};
