@@ -1,0 +1,43 @@
+#![forbid(unsafe_code)]
+
+//! Autonomous typed conjecture generation over admitted `archive/theories/`
+//! and `WASM_STEP` (`WrappingI32Expr` / `SymbolicAluOp`) (PR-26).
+//!
+//! Strictly read-only toward `core/` and `archive/theories/`:
+//! - The exploration runner takes `&Core` (immutable reference) so ledger
+//!   immutability is enforced statically by the Rust type system.
+//! - Outputs are typed, canonically hashed **unproved** conjecture records
+//!   (`proved: false`) persisted strictly outside `core/`'s CAS ledger.
+//! - Empirical agreement generates conjectures only — NEVER admissions or
+//!   `RefThm` authority.
+
+pub mod expr;
+pub mod filter;
+pub mod generator;
+pub mod probes;
+pub mod separating;
+pub mod store;
+
+pub use expr::{
+    alpha_normalize_pair, expr_arity_mask, expr_cost, expr_depth, expr_description_length,
+    expr_op_mask, parse_wrapping_expr, CanonicalEquation, BINARY_ALU_OPS,
+};
+pub use filter::{CandidateFilter, FilterDecision, FilterStats};
+pub use generator::{
+    inspect_theory_context, run_discovery, DiscoveryReport, DiscoveryStats, ExplorationBudget,
+    TheoryContext,
+};
+pub use probes::{
+    check_equivalence_probes, compare_output_vectors, eval_expr_outputs, eval_expr_probe,
+    falling_product_expr, fingerprint_outputs, Counterexample, ProbeCheck, ProbeSuite, SplitMix64,
+    BOUNDARY_WORDS,
+};
+pub use separating::{
+    discover_minimal_separating_set, discover_small_domain_separating_sets,
+    find_separating_collision, is_separating_set, separating_set_canonical_thm_hash,
+    SeparatingFragmentEvaluation, SeparatingSetSpec,
+};
+pub use store::{
+    compute_conjecture_id, ensure_outside_cas_ledger, read_conjectures_jsonl,
+    write_conjectures_jsonl, ConjectureKind, ConjectureRecord,
+};
