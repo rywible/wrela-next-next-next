@@ -11,18 +11,20 @@ use archive_discovery::{
     benchmark_recursive_policy_perf, run_recursive_policy_evolution, RecursiveEvolutionConfig,
 };
 use archive_policy::{
-    calibrate_cost_model_native, calibrate_cost_model_native_with_mode, certify_and_admit_checker,
-    default_calibrated_band_for, default_prog2_calibration_cases, held_out_pairs,
-    mine_all_families, prepare_verification_domain, run_levin_search, score_module_trace,
+    calibrate_cost_model_native, calibrate_cost_model_native_with_mode,
+    calibrate_cost_model_with_options, certify_and_admit_checker, default_calibrated_band_for,
+    default_prog2_calibration_cases, held_out_pairs, mine_all_families,
+    prepare_verification_domain, run_levin_search, score_module_trace,
     select_for_deployment_checked, training_pairs, verify_activation_audit_log, ActivationError,
     ActivationMode, ActivationPatch, ActivationRecord, ActivationSnapshot, Activator,
     ArchivePlanEntry, ArchivePrimitiveIndex, CacheMode, CalibrationBandManifest, CalibrationCase,
-    CalibrationReport, CandidateFamily, CertContext, ContinuationRollout, CoreAdmitObligation,
-    CostModel, DeploymentSelection, DeploymentUtility, EmitterKind, ExecutionFuelCost,
-    GoodhartSanityCheck, LevinSearchConfig, MigrationObligation, MigrationProofStatus, Obligation,
-    ParetoArchive, PatchKind, PlanMetrics, ProofCostWeights, ProofScope, RolloutDeployment,
-    SeatsObligationSpec, SwitchCertificate, VerifiedObligation, WasmAbi,
-    DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS, DEFAULT_IQR_CUTOFF_BPS,
+    CalibrationJit, CalibrationReport, CandidateFamily, CertContext, ContinuationRollout,
+    CoreAdmitObligation, CostModel, DeploymentSelection, DeploymentUtility, EmitterKind,
+    ExecutionFuelCost, GoodhartSanityCheck, LevinSearchConfig, MigrationObligation,
+    MigrationProofStatus, Obligation, ParetoArchive, PatchKind, PlanMetrics, ProofCostWeights,
+    ProofScope, RolloutDeployment, SeatsObligationSpec, SwitchCertificate, VerifiedObligation,
+    WasmAbi, DEFAULT_DRIFT_THRESHOLD_BPS, DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+    DEFAULT_IQR_CUTOFF_BPS,
 };
 use archive_optimizers::{
     build_seats_trace_inputs, decoupled_compile, default_bv8_fragment_workload,
@@ -200,6 +202,9 @@ pub enum CliCommand {
         cost_model: CostModel,
         rounds: usize,
         cache_mode: CacheMode,
+        jit: CalibrationJit,
+        retries: usize,
+        iqr_cutoff_bps: u32,
         cpu: Option<String>,
         core_only: bool,
         json_out: Option<PathBuf>,
@@ -209,6 +214,11 @@ pub enum CliCommand {
         out_path: Option<PathBuf>,
         iqr_cutoff_bps: u32,
         goodhart_min_predicted_gain_bps: u32,
+        expected_cells: Option<usize>,
+        strict_cells: bool,
+        drift_baseline: Option<PathBuf>,
+        drift_threshold_bps: u32,
+        write_only_on_drift: bool,
     },
     Theory(TheoryAction),
     Evolve {
@@ -491,6 +501,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let mut cost_model = CostModel::throughput_x86();
             let mut rounds = 7usize;
             let mut cache_mode = CacheMode::Warm;
+            let mut jit = CalibrationJit::Auto;
+            let mut retries = 0usize;
+            let mut iqr_cutoff_bps = DEFAULT_IQR_CUTOFF_BPS;
             let mut cpu = None;
             let mut core_only = false;
             let mut json_out = None;
@@ -510,6 +523,25 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     "--cache-mode" => {
                         let v = args.get(i + 1).ok_or("missing value for --cache-mode")?;
                         cache_mode = CacheMode::parse(v)?;
+                        i += 2;
+                    }
+                    "--jit" => {
+                        let v = args.get(i + 1).ok_or("missing value for --jit")?;
+                        jit = CalibrationJit::parse(v)?;
+                        i += 2;
+                    }
+                    "--retries" => {
+                        let v = args.get(i + 1).ok_or("missing value for --retries")?;
+                        retries = v.parse().map_err(|_| format!("invalid --retries `{v}`"))?;
+                        i += 2;
+                    }
+                    "--iqr-cutoff-bps" => {
+                        let v = args
+                            .get(i + 1)
+                            .ok_or("missing value for --iqr-cutoff-bps")?;
+                        iqr_cutoff_bps = v
+                            .parse()
+                            .map_err(|_| format!("invalid --iqr-cutoff-bps `{v}`"))?;
                         i += 2;
                     }
                     "--cpu" => {
@@ -542,6 +574,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 cost_model,
                 rounds,
                 cache_mode,
+                jit,
+                retries,
+                iqr_cutoff_bps,
                 cpu,
                 core_only,
                 json_out,
@@ -552,6 +587,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let mut out_path = None;
             let mut iqr_cutoff_bps = DEFAULT_IQR_CUTOFF_BPS;
             let mut goodhart_min_predicted_gain_bps = DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS;
+            let mut expected_cells: Option<usize> = None;
+            let mut strict_cells = false;
+            let mut drift_baseline = None;
+            let mut drift_threshold_bps = DEFAULT_DRIFT_THRESHOLD_BPS;
+            let mut write_only_on_drift = false;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -583,6 +623,41 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                             .map_err(|_| format!("invalid --goodhart-gain-bps `{v}`"))?;
                         i += 2;
                     }
+                    "--expected-cells" | "--min-cells" => {
+                        let flag = args[i].as_str();
+                        let v = args
+                            .get(i + 1)
+                            .ok_or_else(|| format!("missing value for {flag}"))?;
+                        let n: usize = v
+                            .parse()
+                            .map_err(|_| format!("invalid {flag} `{v}`"))?;
+                        expected_cells = Some(expected_cells.map_or(n, |prev| prev.max(n)));
+                        i += 2;
+                    }
+                    "--strict-cells" => {
+                        strict_cells = true;
+                        i += 1;
+                    }
+                    "--drift-baseline" => {
+                        let v = args
+                            .get(i + 1)
+                            .ok_or("missing value for --drift-baseline")?;
+                        drift_baseline = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--drift-threshold-bps" => {
+                        let v = args
+                            .get(i + 1)
+                            .ok_or("missing value for --drift-threshold-bps")?;
+                        drift_threshold_bps = v
+                            .parse()
+                            .map_err(|_| format!("invalid --drift-threshold-bps `{v}`"))?;
+                        i += 2;
+                    }
+                    "--write-only-on-drift" => {
+                        write_only_on_drift = true;
+                        i += 1;
+                    }
                     other => {
                         return Err(format!(
                             "unexpected argument `{other}` for calibrate-band"
@@ -592,7 +667,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             }
             if inputs.is_empty() {
                 return Err(
-                    "usage: wrela calibrate-band --in <json_or_dir>... [--out <manifest.json>] [--iqr-cutoff-bps <u32>] [--goodhart-gain-bps <u32>]"
+                    "usage: wrela calibrate-band --in <json_or_dir>... [--out <manifest.json>] [--iqr-cutoff-bps <u32>] [--goodhart-gain-bps <u32>] [--expected-cells <N>|--min-cells <N>] [--strict-cells] [--drift-baseline <manifest.json>] [--drift-threshold-bps <u32>] [--write-only-on-drift]"
                         .to_owned(),
                 );
             }
@@ -601,6 +676,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 out_path,
                 iqr_cutoff_bps,
                 goodhart_min_predicted_gain_bps,
+                expected_cells,
+                strict_cells,
+                drift_baseline,
+                drift_threshold_bps,
+                write_only_on_drift,
             })
         }
         "theory" => {
@@ -880,14 +960,20 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             cost_model,
             rounds,
             cache_mode,
+            jit,
+            retries,
+            iqr_cutoff_bps,
             cpu,
             core_only,
             json_out,
         } => {
-            let report = run_calibration_with_mode(
+            let report = run_calibration_with_options_cli(
                 cost_model,
                 *rounds,
                 *cache_mode,
+                *jit,
+                *retries,
+                *iqr_cutoff_bps,
                 cpu.as_deref(),
                 *core_only,
             )?;
@@ -910,11 +996,21 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             out_path,
             iqr_cutoff_bps,
             goodhart_min_predicted_gain_bps,
+            expected_cells,
+            strict_cells,
+            drift_baseline,
+            drift_threshold_bps,
+            write_only_on_drift,
         } => cmd_calibrate_band(
             inputs,
             out_path.as_deref(),
             *iqr_cutoff_bps,
             *goodhart_min_predicted_gain_bps,
+            *expected_cells,
+            *strict_cells,
+            drift_baseline.as_deref(),
+            *drift_threshold_bps,
+            *write_only_on_drift,
         ),
         CliCommand::Theory(action) => cmd_theory(action),
         CliCommand::Evolve {
@@ -3607,6 +3703,49 @@ pub fn build_full_calibration_suite() -> Result<Vec<CalibrationCase>, String> {
     Ok(cases)
 }
 
+pub const EXIT_CODE_ERROR: i32 = 1;
+pub const EXIT_CODE_GOODHART_VIOLATION: i32 = 2;
+pub const EXIT_CODE_PARTIAL_CELL_FAILURE: i32 = 3;
+
+pub fn error_exit_code(err: &str) -> i32 {
+    if err.contains("GOODHART_VIOLATION_DETECTED") {
+        EXIT_CODE_GOODHART_VIOLATION
+    } else if err.contains("PARTIAL_CELL_FAILURE") {
+        EXIT_CODE_PARTIAL_CELL_FAILURE
+    } else {
+        EXIT_CODE_ERROR
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_calibration_with_options_cli(
+    cost_model: &CostModel,
+    rounds: usize,
+    cache_mode: CacheMode,
+    jit: CalibrationJit,
+    retries: usize,
+    iqr_cutoff_bps: u32,
+    cpu_label: Option<&str>,
+    core_only: bool,
+) -> Result<CalibrationReport, String> {
+    let cases = if core_only {
+        build_core_calibration_suite()?
+    } else {
+        build_full_calibration_suite()?
+    };
+    calibrate_cost_model_with_options(
+        &cases,
+        cost_model,
+        rounds,
+        cache_mode,
+        jit,
+        cpu_label,
+        retries,
+        iqr_cutoff_bps,
+    )
+    .map_err(|e| e.to_string())
+}
+
 pub fn run_calibration_with_mode(
     cost_model: &CostModel,
     rounds: usize,
@@ -3658,11 +3797,17 @@ fn collect_json_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String>
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_calibrate_band(
     inputs: &[PathBuf],
     out_path: Option<&Path>,
     iqr_cutoff_bps: u32,
     goodhart_min_predicted_gain_bps: u32,
+    expected_cells: Option<usize>,
+    strict_cells: bool,
+    drift_baseline: Option<&Path>,
+    drift_threshold_bps: u32,
+    write_only_on_drift: bool,
 ) -> Result<String, String> {
     let mut files = Vec::new();
     for inp in inputs {
@@ -3671,6 +3816,11 @@ fn cmd_calibrate_band(
     files.sort();
     files.dedup();
     if files.is_empty() {
+        if let Some(min_cells) = expected_cells.filter(|&n| n > 0) {
+            return Err(format!(
+                "PARTIAL_CELL_FAILURE expected_cells={min_cells} valid_distinct_cells=0 total_files=0 (no JSON calibration cell reports found in --in paths)"
+            ));
+        }
         return Err("no JSON calibration cell reports found in --in paths".to_owned());
     }
 
@@ -3683,11 +3833,17 @@ fn cmd_calibrate_band(
         reports.push(rep);
     }
 
-    let manifest = CalibrationBandManifest::aggregate(
+    let manifest = match CalibrationBandManifest::aggregate(
         &reports,
         iqr_cutoff_bps,
         goodhart_min_predicted_gain_bps,
-    )?;
+    ) {
+        Ok(m) => m,
+        Err(e) if expected_cells.is_some() || strict_cells => {
+            return Err(format!("PARTIAL_CELL_FAILURE {e}"));
+        }
+        Err(e) => return Err(e),
+    };
 
     if manifest.has_goodhart_violation() {
         return Err(format!(
@@ -3697,17 +3853,64 @@ fn cmd_calibrate_band(
         ));
     }
 
-    let mut out = manifest.format_summary();
-    if let Some(dest) = out_path {
-        if let Some(parent) = dest.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-            }
+    let distinct_total = manifest.distinct_cell_count();
+    let distinct_valid = manifest.distinct_valid_cell_count();
+    if strict_cells && distinct_total != manifest.cells.len() {
+        return Err(format!(
+            "PARTIAL_CELL_FAILURE duplicate (cpu, jit, cache_mode) cells detected: total_cells={} distinct_cells={}\n{}",
+            manifest.cells.len(),
+            distinct_total,
+            manifest.format_summary()
+        ));
+    }
+    if strict_cells && distinct_valid != manifest.cells.len() {
+        return Err(format!(
+            "PARTIAL_CELL_FAILURE strict_cells enabled but {} of {} cells produced zero clean pairs after IQR filtering\n{}",
+            manifest.cells.len().saturating_sub(distinct_valid),
+            manifest.cells.len(),
+            manifest.format_summary()
+        ));
+    }
+    if let Some(min_cells) = expected_cells {
+        if distinct_valid < min_cells {
+            return Err(format!(
+                "PARTIAL_CELL_FAILURE expected_cells={min_cells} valid_distinct_cells={distinct_valid} total_cells={}\n{}",
+                manifest.cells.len(),
+                manifest.format_summary()
+            ));
         }
-        fs::write(dest, manifest.to_json())
-            .map_err(|e| format!("write manifest {}: {e}", dest.display()))?;
-        let _ = writeln!(out, "wrote_manifest={}", dest.display());
+    }
+
+    let mut out = manifest.format_summary();
+    let drift = match drift_baseline {
+        Some(path) => {
+            let baseline = CalibrationBandManifest::load_from_file(path)
+                .map_err(|e| format!("load --drift-baseline {}: {e}", path.display()))?;
+            let report = manifest.compare_drift(&baseline, drift_threshold_bps);
+            let _ = writeln!(out, "{}", report.format_line());
+            Some(report)
+        }
+        None => None,
+    };
+
+    if let Some(dest) = out_path {
+        let should_write = match (&drift, write_only_on_drift) {
+            (Some(d), true) => d.drifted,
+            _ => true,
+        };
+        if should_write {
+            if let Some(parent) = dest.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+                }
+            }
+            fs::write(dest, manifest.to_json())
+                .map_err(|e| format!("write manifest {}: {e}", dest.display()))?;
+            let _ = writeln!(out, "wrote_manifest={}", dest.display());
+        } else {
+            let _ = writeln!(out, "skipped_write_within_drift_threshold=true");
+        }
     }
     Ok(out)
 }
@@ -5345,5 +5548,291 @@ mod tests {
 
         let _ = fs::remove_dir_all(&work_dir);
         let _ = fs::remove_dir_all(&cas_dir);
+    }
+
+    #[test]
+    fn pr33_cli_calibrate_band_16_cell_partial_noisy_goodhart_drift_and_exit_codes() {
+        use std::path::Path;
+
+        use archive_policy::{
+            compute_round_stats, CacheMode, CalibrationBandManifest, CalibrationEntry,
+            CalibrationReport, CostScoreBreakdown,
+        };
+
+        use crate::{
+            error_exit_code, EXIT_CODE_GOODHART_VIOLATION, EXIT_CODE_PARTIAL_CELL_FAILURE,
+        };
+
+        let work_dir = temp_dir("pr33_cli_16cell");
+        let dir_green = work_dir.join("cells_green");
+        let dir_partial = work_dir.join("cells_partial");
+        let dir_noisy = work_dir.join("cells_noisy");
+        let dir_goodhart = work_dir.join("cells_goodhart");
+        let dir_small_drift = work_dir.join("cells_small_drift");
+        let dir_large_drift = work_dir.join("cells_large_drift");
+        for d in [
+            &dir_green,
+            &dir_partial,
+            &dir_noisy,
+            &dir_goodhart,
+            &dir_small_drift,
+            &dir_large_drift,
+        ] {
+            fs::create_dir_all(d).expect("create cell dir");
+        }
+
+        let mk_entry = |name: &str, family: &str, cost: u64, rounds: Vec<f64>| {
+            let (med, min_v, max_v, iqr, iqr_bps) = compute_round_stats(&rounds);
+            CalibrationEntry {
+                name: name.to_owned(),
+                family: family.to_owned(),
+                code_size_bytes: 256,
+                unit_fuel: cost,
+                cost_model_score: cost,
+                breakdown: CostScoreBreakdown {
+                    total_cost: cost,
+                    unit_fuel: cost,
+                    ..CostScoreBreakdown::default()
+                },
+                native_median_ms: med,
+                native_min_ms: min_v,
+                native_max_ms: max_v,
+                native_iqr_ms: iqr,
+                iqr_ratio_bps: iqr_bps,
+                native_ns_per_workload: med * 1e6,
+                native_iters_per_round: 1,
+                round_ms: rounds,
+                parity_errors: 0,
+            }
+        };
+
+        let cpus = [
+            "c3-standard-4",
+            "c3d-standard-4",
+            "c4a-standard-4",
+            "n1-standard-4",
+        ];
+        let jits = ["wasmtime-cranelift", "node-v8-wasm-jit"];
+        let modes = [CacheMode::Warm, CacheMode::ColdFlush];
+
+        let write_suite = |dest: &Path, alpha_scale: f64, skip_c4a: bool, add_noisy: bool, add_gh: bool| {
+            for (ci, cpu) in cpus.iter().enumerate() {
+                if skip_c4a && *cpu == "c4a-standard-4" {
+                    continue;
+                }
+                for (ji, jit) in jits.iter().enumerate() {
+                    for (mi, &mode) in modes.iter().enumerate() {
+                        let is_max = ci == 3 && ji == 1 && mi == 1;
+                        let mult = if is_max {
+                            alpha_scale * alpha_scale
+                        } else {
+                            1.1025
+                        };
+                        let mut entries = vec![
+                            mk_entry("seats_reference", "seats", 1_000, vec![10.0; 7]),
+                            mk_entry("seats_bitset", "seats", 500, vec![5.0 * mult; 7]),
+                        ];
+                        if add_noisy && ci == 1 && ji == 0 && mi == 1 {
+                            entries.push(mk_entry(
+                                "seats_noisy_outlier",
+                                "seats",
+                                500,
+                                vec![1.0, 2.0, 4.0, 10.0, 18.0, 22.0, 30.0],
+                            ));
+                        }
+                        if add_gh && is_max {
+                            entries.push(mk_entry("gh_base", "gh_fam", 1_000, vec![10.0; 7]));
+                            entries.push(mk_entry("gh_bad_cand", "gh_fam", 400, vec![14.0; 7]));
+                        }
+                        let rep = CalibrationReport {
+                            cpu: (*cpu).to_owned(),
+                            backend: (*jit).to_owned(),
+                            cache_mode: mode,
+                            cost_model_name: "throughput_x86".to_owned(),
+                            rounds: 7,
+                            entries,
+                            total_parity_errors: 0,
+                            pearson_r: 0.99,
+                            spearman_rho: 1.0,
+                        };
+                        let fname = format!("{cpu}__{jit}__{}.json", mode.as_str());
+                        fs::write(dest.join(fname), rep.to_json()).expect("write cell json");
+                    }
+                }
+            }
+        };
+
+        write_suite(&dir_green, 1.25, false, false, false);
+        write_suite(&dir_partial, 1.25, true, false, false);
+        write_suite(&dir_noisy, 1.25, false, true, false);
+        write_suite(&dir_goodhart, 1.25, false, false, true);
+        write_suite(&dir_small_drift, 1.26, false, false, false);
+        write_suite(&dir_large_drift, 1.375, false, false, false);
+
+        // 1. Full 16-cell green sweep -> deterministic alpha and snapshot_hash
+        let base_manifest_path = work_dir.join("baseline_16.json");
+        let repeat_manifest_path = work_dir.join("repeat_16.json");
+        let green_s = dir_green.to_string_lossy().into_owned();
+        let base_s = base_manifest_path.to_string_lossy().into_owned();
+        let repeat_s = repeat_manifest_path.to_string_lossy().into_owned();
+
+        let out_green_1 = run_args(&[
+            "wrela",
+            "calibrate-band",
+            "--in",
+            &green_s,
+            "--out",
+            &base_s,
+            "--expected-cells",
+            "16",
+            "--strict-cells",
+        ]);
+        let out_green_2 = run_args(&[
+            "wrela",
+            "calibrate-band",
+            "--in",
+            &green_s,
+            "--out",
+            &repeat_s,
+            "--min-cells",
+            "16",
+            "--strict-cells",
+        ]);
+        assert!(out_green_1.contains("CALIBRATE_BAND_OK"));
+        assert!(out_green_1.contains("alpha=0.2500 (2500bps)"));
+        assert!(out_green_1.contains("cells=16"));
+        assert_eq!(
+            fs::read_to_string(&base_manifest_path).expect("read base"),
+            fs::read_to_string(&repeat_manifest_path).expect("read repeat")
+        );
+        assert!(out_green_2.contains("CALIBRATE_BAND_OK"));
+
+        // 2. Partial cell failure (missing c4a-standard-4 -> 12/16) -> PARTIAL_CELL_FAILURE (exit code 3)
+        let partial_out = work_dir.join("partial_should_not_exist.json");
+        let partial_cmd = parse_cli_args(&[
+            "wrela".to_owned(),
+            "calibrate-band".to_owned(),
+            "--in".to_owned(),
+            dir_partial.to_string_lossy().into_owned(),
+            "--out".to_owned(),
+            partial_out.to_string_lossy().into_owned(),
+            "--expected-cells".to_owned(),
+            "16".to_owned(),
+        ])
+        .expect("parse partial cmd");
+        let partial_err = execute_command(&partial_cmd).expect_err("partial sweep must fail");
+        assert!(partial_err.contains("PARTIAL_CELL_FAILURE"));
+        assert_eq!(error_exit_code(&partial_err), EXIT_CODE_PARTIAL_CELL_FAILURE);
+        assert!(!partial_out.exists(), "partial failure must not write manifest");
+
+        // 3. Noisy cell rejection (IQR > 5%) -> discards noisy pairs, keeps exact alpha=2500bps
+        let noisy_out = work_dir.join("noisy_band.json");
+        let noisy_res = run_args(&[
+            "wrela",
+            "calibrate-band",
+            "--in",
+            &dir_noisy.to_string_lossy(),
+            "--out",
+            &noisy_out.to_string_lossy(),
+            "--expected-cells",
+            "16",
+        ]);
+        assert!(noisy_res.contains("alpha=0.2500 (2500bps)"));
+        assert!(noisy_res.contains("discarded_noisy_pairs=2"));
+        let m_noisy = CalibrationBandManifest::load_from_file(&noisy_out).expect("load noisy manifest");
+        assert_eq!(m_noisy.alpha_bps, 2_500);
+
+        // 4. Goodhart regression violation on n1-standard-4 cold_flush -> exit code 2, no overwrite
+        let gh_manifest = work_dir.join("gh_protected.json");
+        fs::write(&gh_manifest, "ORIGINAL_PROTECTED_MANIFEST").expect("seed protected file");
+        let gh_cmd = parse_cli_args(&[
+            "wrela".to_owned(),
+            "calibrate-band".to_owned(),
+            "--in".to_owned(),
+            dir_goodhart.to_string_lossy().into_owned(),
+            "--out".to_owned(),
+            gh_manifest.to_string_lossy().into_owned(),
+            "--expected-cells".to_owned(),
+            "16".to_owned(),
+        ])
+        .expect("parse goodhart cmd");
+        let gh_err = execute_command(&gh_cmd).expect_err("goodhart violation must fail");
+        assert!(gh_err.contains("GOODHART_VIOLATION_DETECTED"));
+        assert!(gh_err.contains("n1-standard-4"));
+        assert!(gh_err.contains("gh_bad_cand"));
+        assert_eq!(error_exit_code(&gh_err), EXIT_CODE_GOODHART_VIOLATION);
+        assert_eq!(
+            fs::read_to_string(&gh_manifest).expect("read protected"),
+            "ORIGINAL_PROTECTED_MANIFEST",
+            "Goodhart failure must never overwrite existing manifest"
+        );
+
+        // 5. Drift gating: within threshold skips write under --write-only-on-drift; exceeding threshold writes
+        let drift_out_skip = work_dir.join("drift_skipped.json");
+        let small_out = run_args(&[
+            "wrela",
+            "calibrate-band",
+            "--in",
+            &dir_small_drift.to_string_lossy(),
+            "--out",
+            &drift_out_skip.to_string_lossy(),
+            "--expected-cells",
+            "16",
+            "--drift-baseline",
+            &base_s,
+            "--drift-threshold-bps",
+            "250",
+            "--write-only-on-drift",
+        ]);
+        assert!(small_out.contains("DRIFT_STATUS drifted=false"));
+        assert!(small_out.contains("alpha_delta_bps=100"));
+        assert!(small_out.contains("skipped_write_within_drift_threshold=true"));
+        assert!(!drift_out_skip.exists());
+
+        let drift_out_write = work_dir.join("drift_written.json");
+        let large_out = run_args(&[
+            "wrela",
+            "calibrate-band",
+            "--in",
+            &dir_large_drift.to_string_lossy(),
+            "--out",
+            &drift_out_write.to_string_lossy(),
+            "--expected-cells",
+            "16",
+            "--drift-baseline",
+            &base_s,
+            "--drift-threshold-bps",
+            "250",
+            "--write-only-on-drift",
+        ]);
+        assert!(large_out.contains("DRIFT_STATUS drifted=true"));
+        assert!(large_out.contains("alpha_delta_bps=1250"));
+        assert!(drift_out_write.exists());
+
+        // 6. Verify `wrela calibrate` parses --jit, --retries, --iqr-cutoff-bps cleanly
+        let cal_cmd = parse_cli_args(&[
+            "wrela".to_owned(),
+            "calibrate".to_owned(),
+            "--cost-model".to_owned(),
+            "throughput".to_owned(),
+            "--jit".to_owned(),
+            "v8".to_owned(),
+            "--cache-mode".to_owned(),
+            "warm".to_owned(),
+            "--machines".to_owned(),
+            "core".to_owned(),
+            "--rounds".to_owned(),
+            "3".to_owned(),
+            "--retries".to_owned(),
+            "1".to_owned(),
+            "--iqr-cutoff-bps".to_owned(),
+            "500".to_owned(),
+        ])
+        .expect("parse calibrate with --jit and --retries");
+        let cal_out = execute_command(&cal_cmd).expect("execute v8 warm calibrate");
+        assert!(cal_out.contains("node-v8-wasm-jit"));
+        assert!(cal_out.contains("parity_errors=0"));
+
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }

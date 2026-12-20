@@ -2,7 +2,7 @@
 
 use std::{env, process};
 
-use wrela_cli::{execute_command, parse_cli_args};
+use wrela_cli::{error_exit_code, execute_command, parse_cli_args};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -10,14 +10,14 @@ fn main() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERR: {e}");
-            process::exit(1);
+            process::exit(error_exit_code(&e));
         }
     };
     match execute_command(&cmd) {
         Ok(output) => print!("{output}"),
         Err(e) => {
             eprintln!("ERR: {e}");
-            process::exit(1);
+            process::exit(error_exit_code(&e));
         }
     }
 }

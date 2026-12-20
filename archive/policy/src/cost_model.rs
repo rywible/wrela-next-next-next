@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,7 +25,9 @@ pub const ALPHA_BPS_SCALE: u64 = 10_000;
 pub const CALIBRATION_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_IQR_CUTOFF_BPS: u32 = 500;
 pub const DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS: u32 = 5_000;
+pub const DEFAULT_DRIFT_THRESHOLD_BPS: u32 = 250;
 pub const COLD_SCRATCH_FLUSH_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_COLD_BATCHES_PER_ROUND: usize = 64;
 pub const DEFAULT_BAND_MANIFEST_JSON: &str = include_str!("../calibration/default_band.json");
 
 static CALIB_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -433,6 +435,40 @@ impl CacheMode {
 }
 
 impl fmt::Display for CacheMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CalibrationJit {
+    Auto,
+    Wasmtime,
+    NodeV8,
+}
+
+impl CalibrationJit {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Wasmtime => "wasmtime",
+            Self::NodeV8 => "v8",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "wasmtime" | "wasmtime-cranelift" => Ok(Self::Wasmtime),
+            "v8" | "node" | "node-v8" | "node-v8-wasm-jit" => Ok(Self::NodeV8),
+            other => Err(format!(
+                "unknown calibration JIT `{other}` (expected auto|wasmtime|v8)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for CalibrationJit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -4264,6 +4300,74 @@ impl CalibrationBandManifest {
         }
         out
     }
+
+    pub fn distinct_cell_count(&self) -> usize {
+        let mut seen = BTreeSet::new();
+        for c in &self.cells {
+            seen.insert((c.cpu.as_str(), c.jit.as_str(), c.cache_mode));
+        }
+        seen.len()
+    }
+
+    pub fn distinct_valid_cell_count(&self) -> usize {
+        let mut seen = BTreeSet::new();
+        for c in &self.cells {
+            if c.pairs_evaluated > 0 {
+                seen.insert((c.cpu.as_str(), c.jit.as_str(), c.cache_mode));
+            }
+        }
+        seen.len()
+    }
+
+    pub fn compare_drift(&self, baseline: &Self, threshold_bps: u32) -> CalibrationDriftReport {
+        let alpha_delta_bps = self.alpha_bps.abs_diff(baseline.alpha_bps);
+        let signed_alpha_delta_bps = i64::from(self.alpha_bps) - i64::from(baseline.alpha_bps);
+        let cost_model_changed = self.cost_model_name != baseline.cost_model_name;
+        let snapshot_hash_changed = self.snapshot_hash != baseline.snapshot_hash;
+        let drifted = cost_model_changed || alpha_delta_bps > threshold_bps;
+        CalibrationDriftReport {
+            baseline_cost_model_name: baseline.cost_model_name.clone(),
+            current_cost_model_name: self.cost_model_name.clone(),
+            baseline_alpha_bps: baseline.alpha_bps,
+            current_alpha_bps: self.alpha_bps,
+            alpha_delta_bps,
+            signed_alpha_delta_bps,
+            threshold_bps,
+            cost_model_changed,
+            snapshot_hash_changed,
+            drifted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalibrationDriftReport {
+    pub baseline_cost_model_name: String,
+    pub current_cost_model_name: String,
+    pub baseline_alpha_bps: u32,
+    pub current_alpha_bps: u32,
+    pub alpha_delta_bps: u32,
+    pub signed_alpha_delta_bps: i64,
+    pub threshold_bps: u32,
+    pub cost_model_changed: bool,
+    pub snapshot_hash_changed: bool,
+    pub drifted: bool,
+}
+
+impl CalibrationDriftReport {
+    pub fn format_line(&self) -> String {
+        format!(
+            "DRIFT_STATUS drifted={} baseline_alpha_bps={} current_alpha_bps={} alpha_delta_bps={} signed_alpha_delta_bps={} threshold_bps={} cost_model_changed={} snapshot_hash_changed={}",
+            self.drifted,
+            self.baseline_alpha_bps,
+            self.current_alpha_bps,
+            self.alpha_delta_bps,
+            self.signed_alpha_delta_bps,
+            self.threshold_bps,
+            self.cost_model_changed,
+            self.snapshot_hash_changed,
+        )
+    }
 }
 
 /// Loads and verifies the bundled versioned calibration manifest from `archive/policy/calibration/default_band.json`.
@@ -4284,6 +4388,70 @@ fn detect_command_exists(cmd: &str) -> bool {
         .arg(cmd)
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+fn resolve_wasmtime_runner() -> Result<Option<PathBuf>, CostEvalError> {
+    if let Some(raw) = std::env::var_os("WRELA_WASMTIME_RUNNER") {
+        if !raw.is_empty() {
+            let p = PathBuf::from(raw);
+            if !p.is_file() {
+                return Err(CostEvalError::Calibration(format!(
+                    "WRELA_WASMTIME_RUNNER points to missing file: {}",
+                    p.display()
+                )));
+            }
+            return Ok(Some(p));
+        }
+    }
+    if detect_command_exists("wrela-wasmtime-runner") {
+        return Ok(Some(PathBuf::from("wrela-wasmtime-runner")));
+    }
+    Ok(None)
+}
+
+fn configured_cold_batches_per_round() -> usize {
+    std::env::var("WRELA_COLD_BATCHES_PER_ROUND")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_COLD_BATCHES_PER_ROUND, |n| n.clamp(1, 1024))
+}
+
+fn seed_for_attempt(attempt: usize, rounds: usize) -> u32 {
+    let raw = 0x5752_454du32
+        ^ (attempt as u32).wrapping_mul(0x9e37_79b9)
+        ^ (rounds as u32).wrapping_mul(0x85eb_ca6b);
+    if raw == 0 { 1 } else { raw }
+}
+
+fn xorshift32(state: &mut u32) -> u32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    x
+}
+
+fn randomized_round_orders(case_count: usize, rounds: usize, seed: u32) -> Vec<Vec<usize>> {
+    let mut rng = if seed == 0 { 1 } else { seed };
+    let mut out = Vec::with_capacity(rounds);
+    let mut last_shuffled: Vec<usize> = (0..case_count).collect();
+    for r in 0..rounds {
+        if r % 2 == 0 {
+            let mut order: Vec<usize> = (0..case_count).collect();
+            for i in (1..order.len()).rev() {
+                let j = (xorshift32(&mut rng) as usize) % (i + 1);
+                order.swap(i, j);
+            }
+            last_shuffled.clone_from(&order);
+            out.push(order);
+        } else {
+            let mut rev = last_shuffled.clone();
+            rev.reverse();
+            out.push(rev);
+        }
+    }
+    out
 }
 
 fn pearson_correlation(xs: &[f64], ys: &[f64]) -> f64 {
@@ -4339,7 +4507,8 @@ fn spearman_rank_correlation(xs: &[f64], ys: &[f64]) -> f64 {
     pearson_correlation(&rx, &ry)
 }
 
-type NativeCalibrationOutput = (String, Vec<(Vec<f64>, Vec<u32>, usize)>);
+type NativeCaseMeasurement = (Vec<f64>, Vec<u32>, usize);
+type NativeCalibrationOutput = (String, Vec<NativeCaseMeasurement>);
 
 fn flush_host_caches(scratch: &mut [u8], salt: u8) -> u8 {
     let mut acc = salt;
@@ -4353,17 +4522,174 @@ fn flush_host_caches(scratch: &mut [u8], salt: u8) -> u8 {
     std::hint::black_box(acc)
 }
 
-fn run_wasmtime_calibration_with_mode(
+fn write_calibration_manifest(
+    dir: &Path,
     cases: &[CalibrationCase],
     rounds: usize,
     cache_mode: CacheMode,
+    seed: u32,
+) -> Result<PathBuf, CostEvalError> {
+    let cold_batches = configured_cold_batches_per_round();
+    let mut manifest = String::from("{\"rounds\":");
+    manifest.push_str(&rounds.to_string());
+    manifest.push_str(",\"cache_mode\":");
+    manifest.push_str(&json_escape(cache_mode.as_str()));
+    manifest.push_str(",\"cold_scratch_bytes\":");
+    manifest.push_str(&COLD_SCRATCH_FLUSH_BYTES.to_string());
+    manifest.push_str(",\"cold_batches_per_round\":");
+    manifest.push_str(&cold_batches.to_string());
+    manifest.push_str(",\"seed\":");
+    manifest.push_str(&seed.to_string());
+    manifest.push_str(",\"cases\":[");
+
+    for (idx, c) in cases.iter().enumerate() {
+        let tm = parse_trace_module(&c.wasm)?;
+        let (exp_name, arity) = tm
+            .entry_export_and_arity()
+            .ok_or_else(|| CostEvalError::Calibration(format!("no exported func in {}", c.name)))?;
+        let wasm_path = dir.join(format!("case_{idx}.wasm"));
+        fs::write(&wasm_path, &c.wasm).map_err(|e| CostEvalError::Calibration(e.to_string()))?;
+
+        let mut inp_paths = Vec::with_capacity(c.inputs.len());
+        for (j, inp) in c.inputs.iter().enumerate() {
+            let p = dir.join(format!("case_{idx}_in_{j}.bin"));
+            fs::write(&p, inp).map_err(|e| CostEvalError::Calibration(e.to_string()))?;
+            inp_paths.push(p);
+        }
+
+        if idx > 0 {
+            manifest.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(
+            manifest,
+            "{{\"wasm\":{},\"export\":{},\"arity\":{},\"has_memory\":{},\"iters\":{},\"inputs\":[",
+            json_escape(&wasm_path.to_string_lossy()),
+            json_escape(exp_name),
+            arity,
+            tm.has_memory(),
+            c.native_iters_per_round.max(1),
+        );
+        for (j, p) in inp_paths.iter().enumerate() {
+            if j > 0 {
+                manifest.push(',');
+            }
+            manifest.push_str(&json_escape(&p.to_string_lossy()));
+        }
+        manifest.push_str("]}");
+    }
+    manifest.push_str("]}");
+
+    let manifest_path = dir.join("manifest.json");
+    fs::write(&manifest_path, &manifest).map_err(|e| CostEvalError::Calibration(e.to_string()))?;
+    Ok(manifest_path)
+}
+
+fn parse_runner_stdout(
+    runner_label: &str,
+    stdout: &str,
+    expected_cases: usize,
+) -> Result<Vec<NativeCaseMeasurement>, CostEvalError> {
+    let mut parsed = Vec::with_capacity(expected_cases);
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix("CASE ") else {
+            continue;
+        };
+        let mut parts = rest.split(" | ");
+        let iters_str = parts.next().ok_or_else(|| {
+            CostEvalError::Calibration(format!("malformed {runner_label} line: {line}"))
+        })?;
+        let ms_str = parts.next().ok_or_else(|| {
+            CostEvalError::Calibration(format!("malformed {runner_label} line: {line}"))
+        })?;
+        let out_str = parts.next().ok_or_else(|| {
+            CostEvalError::Calibration(format!("malformed {runner_label} line: {line}"))
+        })?;
+        let eff_iters = iters_str
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| CostEvalError::Calibration(format!("parse iters `{iters_str}`: {e}")))?
+            .max(1);
+        let ms: Vec<f64> = ms_str
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<f64>()
+                    .map_err(|e| CostEvalError::Calibration(format!("parse ms `{s}`: {e}")))
+            })
+            .collect::<Result<_, _>>()?;
+        let outs: Vec<u32> = out_str
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<u32>()
+                    .map_err(|e| CostEvalError::Calibration(format!("parse out `{s}`: {e}")))
+            })
+            .collect::<Result<_, _>>()?;
+        parsed.push((ms, outs, eff_iters));
+    }
+    if parsed.len() != expected_cases {
+        return Err(CostEvalError::Calibration(format!(
+            "expected {expected_cases} calibration rows from {runner_label}, got {}",
+            parsed.len()
+        )));
+    }
+    Ok(parsed)
+}
+
+fn run_external_wasmtime_runner(
+    runner_path: &Path,
+    cases: &[CalibrationCase],
+    rounds: usize,
+    cache_mode: CacheMode,
+    seed: u32,
+) -> Result<NativeCalibrationOutput, CostEvalError> {
+    let seq = CALIB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "wrela_wasmtime_runner_{}_{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| CostEvalError::Calibration(e.to_string()))?;
+
+    let manifest_path = write_calibration_manifest(&dir, cases, rounds, cache_mode, seed)?;
+    let output = Command::new(runner_path)
+        .arg(&manifest_path)
+        .output()
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&dir);
+            CostEvalError::Calibration(format!(
+                "failed to execute wasmtime runner {}: {e}",
+                runner_path.display()
+            ))
+        })?;
+    let _ = fs::remove_dir_all(&dir);
+
+    if !output.status.success() {
+        return Err(CostEvalError::Calibration(format!(
+            "wasmtime runner failed (exit {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let stdout = String::from_utf8(output.stdout).map_err(|e| {
+        CostEvalError::Calibration(format!("invalid utf8 from wasmtime runner: {e}"))
+    })?;
+    let parsed = parse_runner_stdout("wasmtime-cranelift", &stdout, cases.len())?;
+    Ok(("wasmtime-cranelift".to_owned(), parsed))
+}
+
+fn run_wasmtime_cli_calibration_with_mode(
+    cases: &[CalibrationCase],
+    rounds: usize,
+    cache_mode: CacheMode,
+    seed: u32,
 ) -> Result<Option<NativeCalibrationOutput>, CostEvalError> {
     if !detect_command_exists("wasmtime") {
         return Ok(None);
     }
     // `wasmtime` CLI supports pure scalar narrow modules directly; memory-input modules
-    // require a linear-memory host loader, so fall back cleanly to node-v8-wasm-jit when
-    // any case uses linear memory.
+    // require the C-API host runner (`WRELA_WASMTIME_RUNNER` / `wrela-wasmtime-runner`).
     for c in cases {
         let tm = parse_trace_module(&c.wasm)?;
         if tm.has_memory() {
@@ -4397,13 +4723,9 @@ fn run_wasmtime_calibration_with_mode(
 
     let mut round_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(rounds); cases.len()];
     let mut outputs: Vec<Vec<u32>> = vec![Vec::new(); cases.len()];
+    let orders = randomized_round_orders(cases.len(), rounds, seed);
 
-    for r in 0..rounds {
-        let order: Vec<usize> = if r % 2 == 0 {
-            (0..cases.len()).collect()
-        } else {
-            (0..cases.len()).rev().collect()
-        };
+    for (r, order) in orders.into_iter().enumerate() {
         for idx in order {
             if cache_mode == CacheMode::ColdFlush {
                 let _ = flush_host_caches(&mut scratch, ((r * 31 + idx) & 0xff) as u8);
@@ -4455,10 +4777,11 @@ fn run_node_v8_calibration_with_mode(
     cases: &[CalibrationCase],
     rounds: usize,
     cache_mode: CacheMode,
+    seed: u32,
 ) -> Result<NativeCalibrationOutput, CostEvalError> {
     if !detect_command_exists("node") {
         return Err(CostEvalError::Calibration(
-            "neither `wasmtime` nor `node` found in PATH for native Wasm calibration".to_owned(),
+            "`node` not found in PATH for V8 native Wasm calibration".to_owned(),
         ));
     }
 
@@ -4467,61 +4790,24 @@ fn run_node_v8_calibration_with_mode(
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| CostEvalError::Calibration(e.to_string()))?;
 
-    let mut manifest = String::from("{\"rounds\":");
-    manifest.push_str(&rounds.to_string());
-    manifest.push_str(",\"cache_mode\":");
-    manifest.push_str(&json_escape(cache_mode.as_str()));
-    manifest.push_str(",\"cold_scratch_bytes\":");
-    manifest.push_str(&COLD_SCRATCH_FLUSH_BYTES.to_string());
-    manifest.push_str(",\"cold_batches_per_round\":32,\"cases\":[");
-
-    for (idx, c) in cases.iter().enumerate() {
-        let tm = parse_trace_module(&c.wasm)?;
-        let (exp_name, arity) = tm
-            .entry_export_and_arity()
-            .ok_or_else(|| CostEvalError::Calibration(format!("no exported func in {}", c.name)))?;
-        let wasm_path = dir.join(format!("case_{idx}.wasm"));
-        fs::write(&wasm_path, &c.wasm).map_err(|e| CostEvalError::Calibration(e.to_string()))?;
-
-        let mut inp_paths = Vec::with_capacity(c.inputs.len());
-        for (j, inp) in c.inputs.iter().enumerate() {
-            let p = dir.join(format!("case_{idx}_in_{j}.bin"));
-            fs::write(&p, inp).map_err(|e| CostEvalError::Calibration(e.to_string()))?;
-            inp_paths.push(p);
-        }
-
-        if idx > 0 {
-            manifest.push(',');
-        }
-        use std::fmt::Write as _;
-        let _ = write!(
-            manifest,
-            "{{\"wasm\":{:?},\"export\":{:?},\"arity\":{},\"has_memory\":{},\"iters\":{},\"inputs\":[",
-            wasm_path.to_string_lossy(),
-            exp_name,
-            arity,
-            tm.has_memory(),
-            c.native_iters_per_round.max(1),
-        );
-        for (j, p) in inp_paths.iter().enumerate() {
-            if j > 0 {
-                manifest.push(',');
-            }
-            let _ = write!(manifest, "{:?}", p.to_string_lossy());
-        }
-        manifest.push_str("]}");
-    }
-    manifest.push_str("]}");
-
-    let manifest_path = dir.join("manifest.json");
-    fs::write(&manifest_path, &manifest).map_err(|e| CostEvalError::Calibration(e.to_string()))?;
+    let manifest_path = write_calibration_manifest(&dir, cases, rounds, cache_mode, seed)?;
 
     let js_script = r#"
 const fs = require('fs');
 const manifest = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const coldMode = manifest.cache_mode === 'cold_flush';
 const coldScratch = coldMode ? new Uint8Array(manifest.cold_scratch_bytes || (32 * 1024 * 1024)) : null;
-const coldBatches = manifest.cold_batches_per_round || 16;
+const coldBatches = manifest.cold_batches_per_round || 64;
+const rngState = { s: ((manifest.seed >>> 0) || 1) >>> 0 };
+
+function rngNext() {
+  let x = rngState.s >>> 0;
+  x = (x ^ (x << 13)) >>> 0;
+  x = (x ^ (x >>> 17)) >>> 0;
+  x = (x ^ (x << 5)) >>> 0;
+  rngState.s = x;
+  return x;
+}
 
 function flushL2L3(salt) {
   if (!coldScratch) return 0;
@@ -4596,10 +4882,23 @@ if (coldMode) {
   sink ^= flushL2L3(1);
 }
 
-// Interleaved rounds (even forward, odd reverse)
+// Counterbalanced randomized interleaved A/B rounds:
+// even rounds draw a deterministic Fisher-Yates permutation, odd rounds reverse it.
+let lastOrder = prepared.map((_, i) => i);
 for (let r = 0; r < manifest.rounds; r++) {
-  const indices = prepared.map((_, i) => i);
-  if (r % 2 === 1) indices.reverse();
+  let indices;
+  if (r % 2 === 0) {
+    indices = prepared.map((_, i) => i);
+    for (let i = indices.length - 1; i > 0; i--) {
+      const j = rngNext() % (i + 1);
+      const tmp = indices[i];
+      indices[i] = indices[j];
+      indices[j] = tmp;
+    }
+    lastOrder = indices.slice();
+  } else {
+    indices = lastOrder.slice().reverse();
+  }
   for (const idx of indices) {
     const p = prepared[idx];
     if (coldMode) {
@@ -4646,7 +4945,10 @@ if (sink === 0x7fffffff) process.stderr.write('');
         .arg(&script_path)
         .arg(&manifest_path)
         .output()
-        .map_err(|e| CostEvalError::Calibration(format!("failed to execute node: {e}")))?;
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&dir);
+            CostEvalError::Calibration(format!("failed to execute node: {e}"))
+        })?;
 
     let _ = fs::remove_dir_all(&dir);
 
@@ -4660,65 +4962,119 @@ if (sink === 0x7fffffff) process.stderr.write('');
     let stdout = String::from_utf8(output.stdout)
         .map_err(|e| CostEvalError::Calibration(format!("invalid utf8 from node: {e}")))?;
 
-    let mut parsed = Vec::with_capacity(cases.len());
-    for line in stdout.lines() {
-        let Some(rest) = line.strip_prefix("CASE ") else {
-            continue;
-        };
-        let mut parts = rest.split(" | ");
-        let iters_str = parts
-            .next()
-            .ok_or_else(|| CostEvalError::Calibration(format!("malformed node line: {line}")))?;
-        let ms_str = parts
-            .next()
-            .ok_or_else(|| CostEvalError::Calibration(format!("malformed node line: {line}")))?;
-        let out_str = parts
-            .next()
-            .ok_or_else(|| CostEvalError::Calibration(format!("malformed node line: {line}")))?;
-        let eff_iters = iters_str
-            .trim()
-            .parse::<usize>()
-            .map_err(|e| CostEvalError::Calibration(format!("parse iters `{iters_str}`: {e}")))?
-            .max(1);
-        let ms: Vec<f64> = ms_str
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                s.parse::<f64>()
-                    .map_err(|e| CostEvalError::Calibration(format!("parse ms `{s}`: {e}")))
-            })
-            .collect::<Result<_, _>>()?;
-        let outs: Vec<u32> = out_str
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                s.parse::<u32>()
-                    .map_err(|e| CostEvalError::Calibration(format!("parse out `{s}`: {e}")))
-            })
-            .collect::<Result<_, _>>()?;
-        parsed.push((ms, outs, eff_iters));
-    }
-    if parsed.len() != cases.len() {
-        return Err(CostEvalError::Calibration(format!(
-            "expected {} calibration rows from node, got {}",
-            cases.len(),
-            parsed.len()
-        )));
-    }
-
+    let parsed = parse_runner_stdout("node", &stdout, cases.len())?;
     Ok(("node-v8-wasm-jit".to_owned(), parsed))
 }
 
-/// Runs interleaved native Wasm calibration via `wasmtime` CLI if available (and compatible with
-/// all cases) or `node` V8 TurboFan Wasm JIT, in either `CacheMode::Warm` or `CacheMode::ColdFlush`
-/// (32 MiB L2/L3 scratch flush between cold iterations), verifies 100% output parity with
-/// `holw_core::wasm`, and computes IQR, Pearson, and Spearman rank correlation.
-pub fn calibrate_cost_model_native_with_mode(
+fn dispatch_native_calibration(
+    cases: &[CalibrationCase],
+    rounds: usize,
+    cache_mode: CacheMode,
+    jit: CalibrationJit,
+    seed: u32,
+) -> Result<NativeCalibrationOutput, CostEvalError> {
+    match jit {
+        CalibrationJit::NodeV8 => run_node_v8_calibration_with_mode(cases, rounds, cache_mode, seed),
+        CalibrationJit::Wasmtime => {
+            if let Some(runner) = resolve_wasmtime_runner()? {
+                return run_external_wasmtime_runner(&runner, cases, rounds, cache_mode, seed);
+            }
+            if let Some(res) = run_wasmtime_cli_calibration_with_mode(cases, rounds, cache_mode, seed)? {
+                return Ok(res);
+            }
+            Err(CostEvalError::Calibration(
+                "requested `--jit wasmtime`, but neither `WRELA_WASMTIME_RUNNER` / `wrela-wasmtime-runner` (required for linear-memory modules) nor scalar-compatible `wasmtime` CLI was found".to_owned(),
+            ))
+        }
+        CalibrationJit::Auto => {
+            if let Some(runner) = resolve_wasmtime_runner()? {
+                return run_external_wasmtime_runner(&runner, cases, rounds, cache_mode, seed);
+            }
+            if let Some(res) = run_wasmtime_cli_calibration_with_mode(cases, rounds, cache_mode, seed)? {
+                return Ok(res);
+            }
+            run_node_v8_calibration_with_mode(cases, rounds, cache_mode, seed)
+        }
+    }
+}
+
+fn build_calibration_entry(
+    case: &CalibrationCase,
+    breakdown: &CostScoreBreakdown,
+    det_outcomes: &[VmOutcome],
+    round_ms: Vec<f64>,
+    native_outs: &[u32],
+    eff_iters: usize,
+) -> CalibrationEntry {
+    let mut parity_errors = 0usize;
+    if det_outcomes.len() != native_outs.len() {
+        parity_errors += det_outcomes.len().abs_diff(native_outs.len());
+    }
+    for (det_out, &nat_val) in det_outcomes.iter().zip(native_outs.iter()) {
+        match *det_out {
+            VmOutcome::Ok(Some(Val::I32(v))) if v == nat_val => {}
+            _ => parity_errors += 1,
+        }
+    }
+
+    let (med_ms, min_ms, max_ms, iqr_ms, iqr_ratio_bps) = compute_round_stats(&round_ms);
+    let iters = eff_iters.max(1);
+    let ns_per_workload = (med_ms * 1e6) / (iters as f64);
+
+    CalibrationEntry {
+        name: case.name.clone(),
+        family: case.family.clone(),
+        code_size_bytes: case.wasm.len(),
+        unit_fuel: breakdown.unit_fuel,
+        cost_model_score: breakdown.total_cost,
+        breakdown: *breakdown,
+        native_median_ms: med_ms,
+        native_min_ms: min_ms,
+        native_max_ms: max_ms,
+        native_iqr_ms: iqr_ms,
+        iqr_ratio_bps,
+        native_ns_per_workload: ns_per_workload,
+        native_iters_per_round: iters,
+        round_ms,
+        parity_errors,
+    }
+}
+
+fn family_noise_key(
+    indices: &[usize],
+    entries: &[CalibrationEntry],
+    iqr_cutoff_bps: u32,
+) -> (usize, usize, u32, u64) {
+    let mut parity_errs = 0usize;
+    let mut over_cutoff = 0usize;
+    let mut max_iqr = 0u32;
+    let mut sum_iqr = 0u64;
+    for &idx in indices {
+        let e = &entries[idx];
+        parity_errs = parity_errs.saturating_add(e.parity_errors);
+        if e.iqr_ratio_bps > iqr_cutoff_bps {
+            over_cutoff += 1;
+        }
+        max_iqr = max_iqr.max(e.iqr_ratio_bps);
+        sum_iqr = sum_iqr.saturating_add(u64::from(e.iqr_ratio_bps));
+    }
+    (parity_errs, over_cutoff, max_iqr, sum_iqr)
+}
+
+/// Runs interleaved randomized A/B native Wasm calibration on the selected JIT (`Auto`, `Wasmtime`,
+/// or `NodeV8`) in `CacheMode::Warm` or `CacheMode::ColdFlush`, with optional IQR retry filtering:
+/// when any entry in a family exceeds `iqr_cutoff_bps`, retries noisy families up to
+/// `max_retries_for_iqr` times and keeps the lowest-IQR valid paired measurement per family.
+#[allow(clippy::too_many_arguments)]
+pub fn calibrate_cost_model_with_options(
     cases: &[CalibrationCase],
     model: &CostModel,
     rounds: usize,
     cache_mode: CacheMode,
+    jit: CalibrationJit,
     cpu_label: Option<&str>,
+    max_retries_for_iqr: usize,
+    iqr_cutoff_bps: u32,
 ) -> Result<CalibrationReport, CostEvalError> {
     if cases.is_empty() {
         return Err(CostEvalError::Calibration(
@@ -4728,59 +5084,102 @@ pub fn calibrate_cost_model_native_with_mode(
     let rounds = rounds.max(1);
     let cpu = cpu_label.map_or_else(default_host_cpu_label, str::to_owned);
 
-    let (backend, native_results) =
-        match run_wasmtime_calibration_with_mode(cases, rounds, cache_mode)? {
-            Some(res) => res,
-            None => run_node_v8_calibration_with_mode(cases, rounds, cache_mode)?,
-        };
-
-    let mut entries = Vec::with_capacity(cases.len());
-    let mut total_parity_errors = 0usize;
-    let mut model_scores = Vec::with_capacity(cases.len());
-    let mut native_ns = Vec::with_capacity(cases.len());
-
-    for (case, (round_ms, native_outs, eff_iters)) in cases.iter().zip(native_results) {
+    let mut det_scored: Vec<(CostScoreBreakdown, Vec<VmOutcome>)> =
+        Vec::with_capacity(cases.len());
+    let mut family_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, case) in cases.iter().enumerate() {
         let (breakdown, _peak, det_outcomes) =
             score_module_trace(&case.wasm, &case.inputs, case.fuel_cap, model)?;
-
-        let mut parity_errors = 0usize;
-        if det_outcomes.len() != native_outs.len() {
-            parity_errors += det_outcomes.len().abs_diff(native_outs.len());
-        }
-        for (det_out, &nat_val) in det_outcomes.iter().zip(native_outs.iter()) {
-            match *det_out {
-                VmOutcome::Ok(Some(Val::I32(v))) if v == nat_val => {}
-                _ => parity_errors += 1,
-            }
-        }
-        total_parity_errors += parity_errors;
-
-        let (med_ms, min_ms, max_ms, iqr_ms, iqr_ratio_bps) = compute_round_stats(&round_ms);
-        let iters = eff_iters.max(1);
-        let ns_per_workload = (med_ms * 1e6) / (iters as f64);
-
-        model_scores.push(breakdown.total_cost as f64);
-        native_ns.push(ns_per_workload);
-
-        entries.push(CalibrationEntry {
-            name: case.name.clone(),
-            family: case.family.clone(),
-            code_size_bytes: case.wasm.len(),
-            unit_fuel: breakdown.unit_fuel,
-            cost_model_score: breakdown.total_cost,
-            breakdown,
-            native_median_ms: med_ms,
-            native_min_ms: min_ms,
-            native_max_ms: max_ms,
-            native_iqr_ms: iqr_ms,
-            iqr_ratio_bps,
-            native_ns_per_workload: ns_per_workload,
-            native_iters_per_round: iters,
-            round_ms,
-            parity_errors,
-        });
+        det_scored.push((breakdown, det_outcomes));
+        family_indices
+            .entry(case.family.clone())
+            .or_default()
+            .push(idx);
     }
 
+    let (backend, first_results) =
+        dispatch_native_calibration(cases, rounds, cache_mode, jit, seed_for_attempt(0, rounds))?;
+
+    let mut entries: Vec<CalibrationEntry> = cases
+        .iter()
+        .zip(&det_scored)
+        .zip(first_results)
+        .map(|((case, (breakdown, det_outcomes)), (round_ms, native_outs, eff_iters))| {
+            build_calibration_entry(
+                case,
+                breakdown,
+                det_outcomes,
+                round_ms,
+                &native_outs,
+                eff_iters,
+            )
+        })
+        .collect();
+
+    for attempt in 1..=max_retries_for_iqr {
+        let noisy_families: Vec<String> = family_indices
+            .iter()
+            .filter_map(|(fam, idxs)| {
+                let needs_retry = idxs.iter().any(|&i| {
+                    entries[i].iqr_ratio_bps > iqr_cutoff_bps || entries[i].parity_errors > 0
+                });
+                if needs_retry {
+                    Some(fam.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if noisy_families.is_empty() {
+            break;
+        }
+
+        let mut retry_idxs: Vec<usize> = noisy_families
+            .iter()
+            .flat_map(|fam| family_indices[fam].iter().copied())
+            .collect();
+        retry_idxs.sort_unstable();
+        let retry_cases: Vec<CalibrationCase> =
+            retry_idxs.iter().map(|&i| cases[i].clone()).collect();
+
+        let (_retry_backend, retry_results) = dispatch_native_calibration(
+            &retry_cases,
+            rounds,
+            cache_mode,
+            jit,
+            seed_for_attempt(attempt, rounds),
+        )?;
+
+        let mut candidate_entries = entries.clone();
+        for (&orig_idx, (round_ms, native_outs, eff_iters)) in
+            retry_idxs.iter().zip(retry_results)
+        {
+            let (ref breakdown, ref det_outcomes) = det_scored[orig_idx];
+            candidate_entries[orig_idx] = build_calibration_entry(
+                &cases[orig_idx],
+                breakdown,
+                det_outcomes,
+                round_ms,
+                &native_outs,
+                eff_iters,
+            );
+        }
+
+        for fam in &noisy_families {
+            let idxs = &family_indices[fam];
+            let cur_key = family_noise_key(idxs, &entries, iqr_cutoff_bps);
+            let cand_key = family_noise_key(idxs, &candidate_entries, iqr_cutoff_bps);
+            if cand_key < cur_key {
+                for &idx in idxs {
+                    entries[idx] = candidate_entries[idx].clone();
+                }
+            }
+        }
+    }
+
+    let total_parity_errors: usize = entries.iter().map(|e| e.parity_errors).sum();
+    let model_scores: Vec<f64> = entries.iter().map(|e| e.cost_model_score as f64).collect();
+    let native_ns: Vec<f64> = entries.iter().map(|e| e.native_ns_per_workload).collect();
     let pearson_r = pearson_correlation(&model_scores, &native_ns);
     let spearman_rho = spearman_rank_correlation(&model_scores, &native_ns);
 
@@ -4795,6 +5194,51 @@ pub fn calibrate_cost_model_native_with_mode(
         pearson_r,
         spearman_rho,
     })
+}
+
+/// Convenience wrapper for `calibrate_cost_model_with_options` using the host CPU label.
+pub fn run_calibration_with_options(
+    cases: &[CalibrationCase],
+    cost_model: &CostModel,
+    rounds: usize,
+    cache_mode: CacheMode,
+    jit: CalibrationJit,
+    max_retries_for_iqr: usize,
+    iqr_cutoff_bps: u32,
+) -> Result<CalibrationReport, CostEvalError> {
+    calibrate_cost_model_with_options(
+        cases,
+        cost_model,
+        rounds,
+        cache_mode,
+        jit,
+        None,
+        max_retries_for_iqr,
+        iqr_cutoff_bps,
+    )
+}
+
+/// Runs interleaved native Wasm calibration via Wasmtime (C-API runner or scalar CLI) if available
+/// or `node` V8 TurboFan Wasm JIT, in either `CacheMode::Warm` or `CacheMode::ColdFlush`
+/// (32 MiB L2/L3 scratch flush between cold iterations), verifies 100% output parity with
+/// `holw_core::wasm`, and computes IQR, Pearson, and Spearman rank correlation.
+pub fn calibrate_cost_model_native_with_mode(
+    cases: &[CalibrationCase],
+    model: &CostModel,
+    rounds: usize,
+    cache_mode: CacheMode,
+    cpu_label: Option<&str>,
+) -> Result<CalibrationReport, CostEvalError> {
+    calibrate_cost_model_with_options(
+        cases,
+        model,
+        rounds,
+        cache_mode,
+        CalibrationJit::Auto,
+        cpu_label,
+        0,
+        DEFAULT_IQR_CUTOFF_BPS,
+    )
 }
 
 /// Runs warm-cache interleaved native Wasm calibration via `wasmtime` CLI or `node` V8 Wasm JIT.
