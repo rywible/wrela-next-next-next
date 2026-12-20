@@ -1,0 +1,11 @@
+[package]
+name = "archive-optimizers"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+holw-core = { path = "../../core" }
+holw_sdk = { path = "../sdk/holw_sdk" }
+wrela-ir = { path = "../../tools/wrela_ir" }
+wrela-lower = { path = "../../tools/wrela_lower" }
+archive-policy = { path = "../policy" }

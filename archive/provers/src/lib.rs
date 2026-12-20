@@ -1,0 +1,82 @@
+#![forbid(unsafe_code)]
+
+//! Read-only archive proof producers built on `holw_sdk` and `archive-prelude`.
+//!
+//! Producers in this crate emit `.holb` proof artifacts from read-only inputs and
+//! never mutate `Core`'s CAS store or admission ledger.
+
+pub mod seats;
+pub mod trace;
+
+use holw_core::hol::{HolArena, HolError, TermId, TypeId};
+use holw_core::holb::hash_thm_concl;
+use holw_core::sha256::Hash;
+use holw_sdk::ProofBuilder;
+
+pub use seats::{
+    expected_io_table_spec_thm_hash, expected_or_def_thm_hash, expected_seats_shared_spec_thm_hash,
+    prove_io_table_implements, prove_io_table_resource_bound, prove_io_table_spec_def,
+    prove_or_def, prove_seats_refines, prove_seats_shared_spec_def, prove_shared_seats_spec,
+    SeatsSpecHashes, C_SEATS_BITSET_SPEC, C_SEATS_MIGRATE_BACK_SPEC, C_SEATS_MIGRATE_SPEC,
+    C_SEATS_REF_SPEC, C_SEATS_SPEC, C_WRELA_OR,
+};
+pub use trace::{
+    expected_trace_spec_thm_hash, prove_trace_implements, prove_trace_refines,
+    prove_trace_resource_bound, prove_trace_spec_def, C_STORE_TRACE_SPEC, C_UNIVERSE_TRACE_SPEC,
+};
+
+/// A read-only `.holb` constant-definition proof artifact plus its expected conclusion hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstDefProof {
+    pub const_id: u32,
+    pub expected_thm_hash: Hash,
+    pub holb: Vec<u8>,
+}
+
+pub(crate) fn mk_app2_const(arena: &mut HolArena, const_id: u32, a: TermId, b: TermId) -> TermId {
+    let c = arena.mk_const(const_id, Vec::new());
+    let ca = arena.mk_app(c, a);
+    arena.mk_app(ca, b)
+}
+
+pub(crate) fn expected_const_def_thm_hash(
+    const_id: u32,
+    build_ty: impl FnOnce(&mut HolArena) -> TypeId,
+    build_rhs: impl FnOnce(&mut HolArena) -> Result<TermId, HolError>,
+) -> Result<Hash, HolError> {
+    let mut arena = HolArena::new();
+    let ty = build_ty(&mut arena);
+    let rhs = build_rhs(&mut arena)?;
+    let lhs = arena.mk_const(const_id, Vec::new());
+    let concl = arena.mk_eq_typed(ty, lhs, rhs);
+    hash_thm_concl(&arena, concl)
+}
+
+pub(crate) fn build_const_def_proof(
+    const_id: u32,
+    build_ty: impl FnOnce(&mut HolArena) -> TypeId,
+    build_rhs: impl FnOnce(&mut HolArena) -> Result<TermId, HolError>,
+) -> Result<ConstDefProof, HolError> {
+    let mut arena = HolArena::new();
+    let ty = build_ty(&mut arena);
+    let rhs = build_rhs(&mut arena)?;
+    let lhs = arena.mk_const(const_id, Vec::new());
+    let concl = arena.mk_eq_typed(ty, lhs, rhs);
+    let expected_thm_hash = hash_thm_concl(&arena, concl)?;
+    let mut pb = ProofBuilder::new(&mut arena);
+    pb.def_const(const_id, 0, rhs);
+    let holb = pb.encode_holb()?;
+    Ok(ConstDefProof {
+        const_id,
+        expected_thm_hash,
+        holb,
+    })
+}
+
+pub(crate) fn ty_module_fuel_pred(arena: &mut HolArena) -> TypeId {
+    let b = arena.ty_bool();
+    let ty_h = arena.ty_hash();
+    let ty_u64 = arena.ty_u64();
+    let fb = arena.ty_fun(ty_u64, b);
+    arena.ty_fun(ty_h, fb)
+}

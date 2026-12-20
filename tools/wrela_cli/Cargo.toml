@@ -12,7 +12,8 @@ holw-core = { path = "../../core" }
 holw_sdk = { path = "../../archive/sdk/holw_sdk" }
 archive-prelude = { path = "../../archive/prelude" }
 archive-policy = { path = "../../archive/policy" }
+archive-provers = { path = "../../archive/provers" }
+archive-optimizers = { path = "../../archive/optimizers" }
 mini_rust_to_wasm = { path = "../../archive/compilers/mini_rust_to_wasm" }
 wrela-ir = { path = "../wrela_ir" }
 wrela-lower = { path = "../wrela_lower" }
-wrela-opt = { path = "../wrela_opt" }

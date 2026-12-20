@@ -19,29 +19,49 @@ use archive_policy::{
     ProofScope, RolloutDeployment, RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker,
     SeatsObligationSpec, SwitchCertificate, VerifiedObligation, WasmAbi,
 };
+use archive_optimizers::{
+    build_seats_trace_inputs, emit_baseline_only_strategy_wasm, emit_default_egraph_strategy_wasm,
+    evaluate_cas_strategy, search_machine_plans, search_machine_plans_with_cas_strategy,
+    search_machine_plans_with_optimizer, CandidateRecipeRecord, NoOpProducer, RecipeId,
+    RecipeVersion, StrategyInput, DEFAULT_STRATEGY_FUEL,
+};
 use archive_prelude::admit_prelude;
+use archive_provers::prove_seats_refines;
 use holw_core::core::Core;
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{sha256, to_hex, Hash};
 use mini_rust_to_wasm::{admit_eq_checker_spec, load_eq_checker_spec};
 use wrela_ir::{compile_wrela_file, explain_program, DeploySpec, DeployTarget, MachineIr, ProgramIr};
+use wrela_lower::cas_proofs::admit_seats_reference_baseline;
 use wrela_lower::{
     admit_seats_refinement_and_migration, all_128_cases, all_16_migration_cases, box_office_trace,
     encode_store_trace, encode_universe_trace, eval_universe_reference, lower_seats_bitset,
     lower_seats_reference, lower_store_full_scan, lower_store_ivm_indexed, lower_universe_aos,
-    lower_universe_fused_soa, particle_batch_trace, prove_seats_refines, read_heavy_store_trace,
-    run_store_plan_wasm, run_universe_plan_wasm, validate_universe_plan,
-    verify_seats_plan_exhaustive, SeatsPlanKind, StoreRefModel, DEFAULT_STEP_FUEL,
-};
-use wrela_opt::{
-    search_machine_plans,
-    search::build_seats_trace_inputs,
+    lower_universe_fused_soa, particle_batch_trace, read_heavy_store_trace, run_store_plan_wasm,
+    run_universe_plan_wasm, validate_universe_plan, verify_seats_plan_exhaustive, SeatsPlanKind,
+    StoreRefModel, DEFAULT_STEP_FUEL,
 };
 
 use crate::cas_admit::{
-    admit_trace_pair_proofs, build_trace_pair_obligations, C_STORE_TRACE_SPEC,
-    C_UNIVERSE_TRACE_SPEC,
+    admit_trace_pair_proofs, admit_trace_single_proof, build_trace_pair_obligations,
+    build_trace_single_obligation, C_STORE_TRACE_SPEC, C_UNIVERSE_TRACE_SPEC,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptimizerMode {
+    EGraph,
+    NoOp,
+}
+
+impl OptimizerMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "egraph" => Ok(Self::EGraph),
+            "noop" | "baseline" => Ok(Self::NoOp),
+            other => Err(format!("unknown --optimizer `{other}` (expected egraph|noop)")),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanSelection {
@@ -77,18 +97,21 @@ pub enum CliCommand {
         cost_model: CostModel,
         max_code_size: Option<usize>,
         cas_dir: Option<PathBuf>,
+        optimizer: OptimizerMode,
     },
     Explain {
         machine_path: PathBuf,
         cost_model: CostModel,
         max_code_size: Option<usize>,
         cas_dir: Option<PathBuf>,
+        optimizer: OptimizerMode,
     },
     Deploy {
         machine_path: PathBuf,
         cas_dir: PathBuf,
         cost_model: CostModel,
         max_code_size: Option<usize>,
+        optimizer: OptimizerMode,
     },
     Replay {
         cas_dir: PathBuf,
@@ -160,11 +183,12 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         }
         "search" => {
             let machine_path = PathBuf::from(args.get(2).ok_or(
-                "usage: wrela search <machine.wrela> [--cost-model <unit|throughput|locality|simd|compact>] [--max-code-size <bytes>] [--cas <dir>]",
+                "usage: wrela search <machine.wrela> [--cost-model <unit|throughput|locality|simd|compact>] [--max-code-size <bytes>] [--cas <dir>] [--optimizer <egraph|noop>]",
             )?);
             let mut cost_model = CostModel::throughput_x86();
             let mut max_code_size = None;
             let mut cas_dir = None;
+            let mut optimizer = OptimizerMode::EGraph;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -184,6 +208,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     "--cas" => {
                         let v = args.get(i + 1).ok_or("missing value for --cas")?;
                         cas_dir = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--optimizer" => {
+                        let v = args.get(i + 1).ok_or("missing value for --optimizer")?;
+                        optimizer = OptimizerMode::parse(v)?;
                         i += 2;
                     }
                     other => return Err(format!("unexpected argument `{other}` for search")),
@@ -194,15 +223,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 cost_model,
                 max_code_size,
                 cas_dir,
+                optimizer,
             })
         }
         "explain" => {
             let machine_path = PathBuf::from(args.get(2).ok_or(
-                "usage: wrela explain <machine.wrela> [--cost-model <unit|throughput|locality|simd|compact>] [--max-code-size <bytes>] [--cas <dir>]",
+                "usage: wrela explain <machine.wrela> [--cost-model <unit|throughput|locality|simd|compact>] [--max-code-size <bytes>] [--cas <dir>] [--optimizer <egraph|noop>]",
             )?);
             let mut cost_model = CostModel::throughput_x86();
             let mut max_code_size = None;
             let mut cas_dir = None;
+            let mut optimizer = OptimizerMode::EGraph;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -222,6 +253,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     "--cas" => {
                         let v = args.get(i + 1).ok_or("missing value for --cas")?;
                         cas_dir = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--optimizer" => {
+                        let v = args.get(i + 1).ok_or("missing value for --optimizer")?;
+                        optimizer = OptimizerMode::parse(v)?;
                         i += 2;
                     }
                     other => return Err(format!("unexpected argument `{other}` for explain")),
@@ -232,15 +268,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 cost_model,
                 max_code_size,
                 cas_dir,
+                optimizer,
             })
         }
         "deploy" => {
             let machine_path = PathBuf::from(args.get(2).ok_or(
-                "usage: wrela deploy <machine.wrela> --cas <dir> [--cost-model <...>] [--max-code-size <bytes>]",
+                "usage: wrela deploy <machine.wrela> --cas <dir> [--cost-model <...>] [--max-code-size <bytes>] [--optimizer <egraph|noop>]",
             )?);
             let mut cas_dir = None;
             let mut cost_model = CostModel::throughput_x86();
             let mut max_code_size = None;
+            let mut optimizer = OptimizerMode::EGraph;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -260,6 +298,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                             v.parse()
                                 .map_err(|_| format!("invalid --max-code-size `{v}`"))?,
                         );
+                        i += 2;
+                    }
+                    "--optimizer" => {
+                        let v = args.get(i + 1).ok_or("missing value for --optimizer")?;
+                        optimizer = OptimizerMode::parse(v)?;
                         i += 2;
                     }
                     other => return Err(format!("unexpected argument `{other}` for deploy")),
@@ -271,6 +314,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 cas_dir,
                 cost_model,
                 max_code_size,
+                optimizer,
             })
         }
         "replay" => {
@@ -414,19 +458,34 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             cost_model,
             max_code_size,
             cas_dir,
-        } => cmd_search(machine_path, cost_model, *max_code_size, cas_dir.as_deref()),
+            optimizer,
+        } => cmd_search(
+            machine_path,
+            cost_model,
+            *max_code_size,
+            cas_dir.as_deref(),
+            *optimizer,
+        ),
         CliCommand::Explain {
             machine_path,
             cost_model,
             max_code_size,
             cas_dir,
-        } => cmd_explain(machine_path, cost_model, *max_code_size, cas_dir.as_deref()),
+            optimizer,
+        } => cmd_explain(
+            machine_path,
+            cost_model,
+            *max_code_size,
+            cas_dir.as_deref(),
+            *optimizer,
+        ),
         CliCommand::Deploy {
             machine_path,
             cas_dir,
             cost_model,
             max_code_size,
-        } => cmd_deploy(machine_path, cas_dir, cost_model, *max_code_size),
+            optimizer,
+        } => cmd_deploy(machine_path, cas_dir, cost_model, *max_code_size, *optimizer),
         CliCommand::Replay { cas_dir } => cmd_replay(cas_dir),
         CliCommand::Calibrate { cost_model, rounds } => {
             let report = run_full_calibration(cost_model, *rounds)?;
@@ -779,20 +838,63 @@ fn cmd_search(
     cost_model: &CostModel,
     max_code_size: Option<usize>,
     cas_dir: Option<&Path>,
+    optimizer: OptimizerMode,
 ) -> Result<String, String> {
     let prog = compile_wrela_file(machine_path).map_err(|e| e.to_string())?;
     let (ir, deploy) = primary_machine(&prog)?;
     let util = utility_from_deploy(ir, deploy, max_code_size);
-    let report = search_machine_plans(ir, cost_model, &util, false)?;
-
-    if let Some(dir) = cas_dir {
+    let report = if let Some(dir) = cas_dir {
         let mut core = Core::open(dir).map_err(|e| format!("open cas: {e}"))?;
-        for c in &report.candidates {
+        let strategy_wasm = match optimizer {
+            OptimizerMode::EGraph => emit_default_egraph_strategy_wasm(),
+            OptimizerMode::NoOp => emit_baseline_only_strategy_wasm(),
+        };
+        let strategy_hash = core
+            .put_wasm(&strategy_wasm)
+            .map_err(|e| format!("put strategy wasm: {e}"))?;
+        let rep = search_machine_plans_with_cas_strategy(
+            &core,
+            &strategy_hash,
+            ir,
+            cost_model,
+            &util,
+            false,
+            DEFAULT_STRATEGY_FUEL,
+        )?;
+        let strategy_fuel = rep
+            .strategy_selection
+            .as_ref()
+            .map_or(0, |s| s.fuel_used);
+        for c in &rep.candidates {
             let _ = core
                 .put_wasm(&c.wasm)
                 .map_err(|e| format!("put wasm {}: {e}", c.id))?;
+            let rec = CandidateRecipeRecord {
+                machine_name: ir.name.clone(),
+                candidate_id: c.id.clone(),
+                module_hash: c.module_hash,
+                recipe: c.recipe.clone(),
+                cost_model_name: cost_model.name.clone(),
+                total_cost: c.breakdown.total_cost,
+                unit_fuel: c.unit_fuel,
+                code_size: c.code_size,
+                strategy_fuel_used: strategy_fuel,
+                implements_thm_hash: None,
+                resource_bound_thm_hash: None,
+                refines_thm_hash: None,
+            };
+            core.record_score(rec.to_score_record())
+                .map_err(|e| format!("record recipe metadata {}: {e}", c.id))?;
         }
-    }
+        rep
+    } else {
+        match optimizer {
+            OptimizerMode::EGraph => search_machine_plans(ir, cost_model, &util, false)?,
+            OptimizerMode::NoOp => {
+                search_machine_plans_with_optimizer(ir, cost_model, &util, false, &NoOpProducer)?
+            }
+        }
+    };
 
     let mut out = String::new();
     let _ = writeln!(
@@ -845,30 +947,310 @@ struct PreparedMachineDeployment {
     selection: DeploymentSelection,
     baseline_hash: Hash,
     baseline_cost: u64,
-    opt_id: String,
-    opt_hash: Hash,
-    opt_cost: u64,
-    refines_holb: Vec<u8>,
+    opt_id: Option<String>,
+    opt_hash: Option<Hash>,
+    opt_cost: Option<u64>,
+    refines_holb: Option<Vec<u8>>,
     migration_status: MigrationProofStatus,
     baseline_obligation: Obligation,
-    opt_obligation: Obligation,
-    upgrade_obligation: Obligation,
+    opt_obligation: Option<Obligation>,
+    upgrade_obligation: Option<Obligation>,
+    candidate_records: Vec<CandidateRecipeRecord>,
 }
 
 impl PreparedMachineDeployment {
     fn is_upgrade_selected(&self) -> bool {
-        self.selection.champion_hash == self.opt_hash && self.opt_cost < self.baseline_cost
+        match (self.opt_hash, self.opt_cost) {
+            (Some(opt_hash), Some(opt_cost)) => {
+                self.selection.champion_hash == opt_hash && opt_cost < self.baseline_cost
+            }
+            _ => false,
+        }
     }
 
     fn deployment_obligation(&self) -> &Obligation {
         if self.is_upgrade_selected() {
-            &self.upgrade_obligation
-        } else if self.selection.champion_hash == self.opt_hash {
-            &self.opt_obligation
+            self.upgrade_obligation
+                .as_ref()
+                .expect("upgrade obligation present when upgrade selected")
+        } else if Some(self.selection.champion_hash) == self.opt_hash {
+            self.opt_obligation
+                .as_ref()
+                .expect("opt obligation present when opt selected")
         } else {
             &self.baseline_obligation
         }
     }
+}
+
+fn prepare_verified_baseline_deployment(
+    core: &mut Core,
+    ir: &MachineIr,
+    deploy: Option<&DeploySpec>,
+    cost_model: &CostModel,
+    util: &DeploymentUtility,
+    strategy_hash: Option<Hash>,
+    strategy_fuel_used: u64,
+) -> Result<PreparedMachineDeployment, String> {
+    let mut archive = ParetoArchive::new();
+    let mut scores_by_id: BTreeMap<String, (archive_policy::CostScoreBreakdown, u64)> =
+        BTreeMap::new();
+    let mut obligations_by_id: BTreeMap<String, Obligation> = BTreeMap::new();
+    let mut candidate_records = Vec::new();
+    let baseline_recipe = RecipeVersion::baseline(strategy_hash);
+
+    let (baseline_hash, baseline_cost, baseline_obligation) = match ir.name.as_str() {
+        "Seats" => {
+            let abi = abi_from_deploy(deploy, WasmAbi::Narrow)?;
+            if abi != WasmAbi::Narrow {
+                return Err(format!("Seats requires wasm.narrow ABI, got {abi}"));
+            }
+            let adm = admit_seats_reference_baseline(core, ir, deploy)
+                .map_err(|e| format!("admit seats baseline: {e}"))?;
+            let ref_cases: Vec<(u32, u32)> = all_128_cases(ir, SeatsPlanKind::Reference)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|c| (c.input_word, c.expected_output_word))
+                .collect();
+            let bitset_cases: Vec<(u32, u32)> = all_128_cases(ir, SeatsPlanKind::Bitset)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|c| (c.input_word, c.expected_output_word))
+                .collect();
+            let ref_ob = Obligation::for_seats(SeatsObligationSpec {
+                ref_cases: &ref_cases,
+                bitset_cases: &bitset_cases,
+                old_module_hash: None,
+                old_fuel: None,
+                candidate_module_hash: adm.ref_hash,
+                candidate_fuel: adm.ref_verify.max_fuel,
+                fuel_cap: DEFAULT_STEP_FUEL,
+                migration_required: false,
+                migration: None,
+            })
+            .map_err(|e| format!("build seats baseline obligation: {e}"))?;
+
+            let ref_inputs = build_seats_trace_inputs(ir, SeatsPlanKind::Reference)?;
+            let (ref_bd, ref_peak, _) =
+                score_module_trace(&adm.ref_plan.wasm, &ref_inputs, DEFAULT_STEP_FUEL, cost_model)
+                    .map_err(|e| e.to_string())?;
+
+            archive.insert(ArchivePlanEntry {
+                id: "seats_reference".to_owned(),
+                family: CandidateFamily::BaselineV0,
+                emitter: EmitterKind::DirectNarrowWasm,
+                module_hash: adm.ref_hash,
+                wasm: adm.ref_plan.wasm.clone(),
+                metrics: PlanMetrics {
+                    train_fuel: ref_bd.unit_fuel,
+                    code_size: adm.ref_plan.code_size,
+                    peak_pair_fuel: ref_peak,
+                    held_out_fuel: ref_bd.unit_fuel,
+                },
+                sound_thm_hash: Some(adm.ref_implements_thm),
+                resource_bound_thm_hash: Some(adm.ref_resource_bound_thm),
+            });
+            scores_by_id.insert("seats_reference".to_owned(), (ref_bd, ref_peak));
+            obligations_by_id.insert("seats_reference".to_owned(), ref_ob.clone());
+            candidate_records.push(CandidateRecipeRecord {
+                machine_name: ir.name.clone(),
+                candidate_id: "seats_reference".to_owned(),
+                module_hash: adm.ref_hash,
+                recipe: baseline_recipe,
+                cost_model_name: cost_model.name.clone(),
+                total_cost: ref_bd.total_cost,
+                unit_fuel: ref_bd.unit_fuel,
+                code_size: adm.ref_plan.code_size,
+                strategy_fuel_used,
+                implements_thm_hash: Some(adm.ref_implements_thm),
+                resource_bound_thm_hash: Some(adm.ref_resource_bound_thm),
+                refines_thm_hash: None,
+            });
+            (adm.ref_hash, ref_bd.total_cost.max(1), ref_ob)
+        }
+        "Store" => {
+            let abi = abi_from_deploy(deploy, WasmAbi::Mem)?;
+            let scan_plan = lower_store_full_scan(ir).map_err(|e| e.to_string())?;
+            let trace = read_heavy_store_trace();
+            let mut ref_model = StoreRefModel::new();
+            let (ref_outs, digest) = ref_model.run_trace(&trace);
+            let fuel_cap = 10_000_000u64;
+            let scan_run =
+                run_store_plan_wasm(&scan_plan, &trace, fuel_cap).map_err(|e| e.to_string())?;
+            if scan_run.digest != digest || scan_run.outputs != ref_outs {
+                return Err("Store baseline plan failed reference trace validation".to_owned());
+            }
+            let enc = encode_store_trace(&trace);
+            let adm = admit_trace_single_proof(
+                core,
+                C_STORE_TRACE_SPEC,
+                &scan_plan.wasm,
+                scan_run.fuel_used,
+                &enc,
+                digest,
+            )?;
+            let ref_ob = build_trace_single_obligation(
+                "store",
+                abi,
+                &adm,
+                &enc,
+                digest,
+                fuel_cap,
+                util.allow_trace_only,
+            )
+            .map_err(|e| format!("build store baseline obligation: {e}"))?;
+
+            let inputs = vec![enc];
+            let (scan_bd, scan_peak, _) =
+                score_module_trace(&scan_plan.wasm, &inputs, fuel_cap, cost_model)
+                    .map_err(|e| e.to_string())?;
+
+            archive.insert(ArchivePlanEntry {
+                id: scan_plan.name.clone(),
+                family: CandidateFamily::BaselineV0,
+                emitter: EmitterKind::DirectNarrowWasm,
+                module_hash: adm.module_hash,
+                wasm: scan_plan.wasm.clone(),
+                metrics: PlanMetrics {
+                    train_fuel: scan_bd.unit_fuel,
+                    code_size: scan_plan.code_size,
+                    peak_pair_fuel: scan_peak,
+                    held_out_fuel: scan_bd.unit_fuel,
+                },
+                sound_thm_hash: Some(adm.implements_thm),
+                resource_bound_thm_hash: Some(adm.resource_bound_thm),
+            });
+            scores_by_id.insert(scan_plan.name.clone(), (scan_bd, scan_peak));
+            obligations_by_id.insert(scan_plan.name.clone(), ref_ob.clone());
+            candidate_records.push(CandidateRecipeRecord {
+                machine_name: ir.name.clone(),
+                candidate_id: scan_plan.name,
+                module_hash: adm.module_hash,
+                recipe: baseline_recipe,
+                cost_model_name: cost_model.name.clone(),
+                total_cost: scan_bd.total_cost,
+                unit_fuel: scan_bd.unit_fuel,
+                code_size: scan_plan.code_size,
+                strategy_fuel_used,
+                implements_thm_hash: Some(adm.implements_thm),
+                resource_bound_thm_hash: Some(adm.resource_bound_thm),
+                refines_thm_hash: None,
+            });
+            (adm.module_hash, scan_bd.total_cost.max(1), ref_ob)
+        }
+        "Universe" => {
+            let abi = abi_from_deploy(deploy, WasmAbi::Mem)?;
+            let aos_plan = lower_universe_aos(ir).map_err(|e| e.to_string())?;
+            let trace = particle_batch_trace();
+            let (_, _, digest) = eval_universe_reference(&trace);
+            let fuel_cap = 10_000_000u64;
+            validate_universe_plan(&aos_plan, &trace, None, fuel_cap)
+                .map_err(|e| e.to_string())?;
+            let aos_run =
+                run_universe_plan_wasm(&aos_plan, &trace, fuel_cap).map_err(|e| e.to_string())?;
+            let enc = encode_universe_trace(&trace);
+            let adm = admit_trace_single_proof(
+                core,
+                C_UNIVERSE_TRACE_SPEC,
+                &aos_plan.wasm,
+                aos_run.fuel_used,
+                &enc,
+                digest,
+            )?;
+            let ref_ob = build_trace_single_obligation(
+                "universe",
+                abi,
+                &adm,
+                &enc,
+                digest,
+                fuel_cap,
+                util.allow_trace_only,
+            )
+            .map_err(|e| format!("build universe baseline obligation: {e}"))?;
+
+            let inputs = vec![enc];
+            let (aos_bd, aos_peak, _) =
+                score_module_trace(&aos_plan.wasm, &inputs, fuel_cap, cost_model)
+                    .map_err(|e| e.to_string())?;
+
+            archive.insert(ArchivePlanEntry {
+                id: aos_plan.name.clone(),
+                family: CandidateFamily::BaselineV0,
+                emitter: EmitterKind::DirectNarrowWasm,
+                module_hash: adm.module_hash,
+                wasm: aos_plan.wasm.clone(),
+                metrics: PlanMetrics {
+                    train_fuel: aos_bd.unit_fuel,
+                    code_size: aos_plan.code_size,
+                    peak_pair_fuel: aos_peak,
+                    held_out_fuel: aos_bd.unit_fuel,
+                },
+                sound_thm_hash: Some(adm.implements_thm),
+                resource_bound_thm_hash: Some(adm.resource_bound_thm),
+            });
+            scores_by_id.insert(aos_plan.name.clone(), (aos_bd, aos_peak));
+            obligations_by_id.insert(aos_plan.name.clone(), ref_ob.clone());
+            candidate_records.push(CandidateRecipeRecord {
+                machine_name: ir.name.clone(),
+                candidate_id: aos_plan.name,
+                module_hash: adm.module_hash,
+                recipe: baseline_recipe,
+                cost_model_name: cost_model.name.clone(),
+                total_cost: aos_bd.total_cost,
+                unit_fuel: aos_bd.unit_fuel,
+                code_size: aos_plan.code_size,
+                strategy_fuel_used,
+                implements_thm_hash: Some(adm.implements_thm),
+                resource_bound_thm_hash: Some(adm.resource_bound_thm),
+                refines_thm_hash: None,
+            });
+            (adm.module_hash, aos_bd.total_cost.max(1), ref_ob)
+        }
+        other => {
+            return Err(format!(
+                "deploy currently supports Seats, Store, and Universe (got `{other}`)"
+            ));
+        }
+    };
+
+    let selection = select_for_deployment_checked(
+        &archive,
+        core,
+        cost_model,
+        util,
+        |entry| {
+            obligations_by_id
+                .get(&entry.id)
+                .cloned()
+                .ok_or_else(|| {
+                    archive_policy::ObligationError::SpecMismatch(format!(
+                        "missing obligation for candidate `{}`",
+                        entry.id
+                    ))
+                })
+        },
+        |e, _| {
+            scores_by_id
+                .get(&e.id)
+                .copied()
+                .ok_or_else(|| format!("missing score for {}", e.id))
+        },
+    )?;
+
+    Ok(PreparedMachineDeployment {
+        selection,
+        baseline_hash,
+        baseline_cost,
+        opt_id: None,
+        opt_hash: None,
+        opt_cost: None,
+        refines_holb: None,
+        migration_status: MigrationProofStatus::NotRequired,
+        baseline_obligation,
+        opt_obligation: None,
+        upgrade_obligation: None,
+        candidate_records,
+    })
 }
 
 fn prepare_verified_machine_deployment(
@@ -877,11 +1259,16 @@ fn prepare_verified_machine_deployment(
     deploy: Option<&DeploySpec>,
     cost_model: &CostModel,
     util: &DeploymentUtility,
+    strategy_hash: Option<Hash>,
+    strategy_fuel_used: u64,
 ) -> Result<PreparedMachineDeployment, String> {
     let mut archive = ParetoArchive::new();
     let mut scores_by_id: BTreeMap<String, (archive_policy::CostScoreBreakdown, u64)> =
         BTreeMap::new();
     let mut obligations_by_id: BTreeMap<String, Obligation> = BTreeMap::new();
+    let mut candidate_records = Vec::new();
+    let baseline_recipe = RecipeVersion::baseline(strategy_hash);
+    let egraph_recipe = RecipeVersion::egraph_exact(strategy_hash);
 
     let (
         baseline_hash,
@@ -1014,6 +1401,34 @@ fn prepare_verified_machine_deployment(
             scores_by_id.insert("seats_bitset".to_owned(), (bit_bd, bit_peak));
             obligations_by_id.insert("seats_reference".to_owned(), ref_ob.clone());
             obligations_by_id.insert("seats_bitset".to_owned(), bitset_ob.clone());
+            candidate_records.push(CandidateRecipeRecord {
+                machine_name: ir.name.clone(),
+                candidate_id: "seats_reference".to_owned(),
+                module_hash: adm.ref_hash,
+                recipe: baseline_recipe,
+                cost_model_name: cost_model.name.clone(),
+                total_cost: ref_bd.total_cost,
+                unit_fuel: ref_bd.unit_fuel,
+                code_size: adm.ref_plan.code_size,
+                strategy_fuel_used,
+                implements_thm_hash: Some(adm.ref_implements_thm),
+                resource_bound_thm_hash: Some(adm.ref_resource_bound_thm),
+                refines_thm_hash: None,
+            });
+            candidate_records.push(CandidateRecipeRecord {
+                machine_name: ir.name.clone(),
+                candidate_id: "seats_bitset".to_owned(),
+                module_hash: adm.bitset_hash,
+                recipe: egraph_recipe,
+                cost_model_name: cost_model.name.clone(),
+                total_cost: bit_bd.total_cost,
+                unit_fuel: bit_bd.unit_fuel,
+                code_size: adm.bitset_plan.code_size,
+                strategy_fuel_used,
+                implements_thm_hash: Some(adm.bitset_implements_thm),
+                resource_bound_thm_hash: Some(adm.bitset_resource_bound_thm),
+                refines_thm_hash: Some(adm.refines_thm),
+            });
 
             let refines_holb = prove_seats_refines(
                 &adm.specs.prelude.refs,
@@ -1123,8 +1538,36 @@ fn prepare_verified_machine_deployment(
             });
             scores_by_id.insert(scan_plan.name.clone(), (scan_bd, scan_peak));
             scores_by_id.insert(ivm_plan.name.clone(), (ivm_bd, ivm_peak));
-            obligations_by_id.insert(scan_plan.name, ref_ob.clone());
+            obligations_by_id.insert(scan_plan.name.clone(), ref_ob.clone());
             obligations_by_id.insert(ivm_plan.name.clone(), opt_ob.clone());
+            candidate_records.push(CandidateRecipeRecord {
+                machine_name: ir.name.clone(),
+                candidate_id: scan_plan.name,
+                module_hash: adm.ref_hash,
+                recipe: baseline_recipe,
+                cost_model_name: cost_model.name.clone(),
+                total_cost: scan_bd.total_cost,
+                unit_fuel: scan_bd.unit_fuel,
+                code_size: scan_plan.code_size,
+                strategy_fuel_used,
+                implements_thm_hash: Some(adm.ref_implements_thm),
+                resource_bound_thm_hash: Some(adm.ref_resource_bound_thm),
+                refines_thm_hash: None,
+            });
+            candidate_records.push(CandidateRecipeRecord {
+                machine_name: ir.name.clone(),
+                candidate_id: ivm_plan.name.clone(),
+                module_hash: adm.opt_hash,
+                recipe: egraph_recipe,
+                cost_model_name: cost_model.name.clone(),
+                total_cost: ivm_bd.total_cost,
+                unit_fuel: ivm_bd.unit_fuel,
+                code_size: ivm_plan.code_size,
+                strategy_fuel_used,
+                implements_thm_hash: Some(adm.opt_implements_thm),
+                resource_bound_thm_hash: Some(adm.opt_resource_bound_thm),
+                refines_thm_hash: None,
+            });
 
             (
                 adm.ref_hash,
@@ -1214,8 +1657,36 @@ fn prepare_verified_machine_deployment(
             });
             scores_by_id.insert(aos_plan.name.clone(), (aos_bd, aos_peak));
             scores_by_id.insert(soa_plan.name.clone(), (soa_bd, soa_peak));
-            obligations_by_id.insert(aos_plan.name, ref_ob.clone());
+            obligations_by_id.insert(aos_plan.name.clone(), ref_ob.clone());
             obligations_by_id.insert(soa_plan.name.clone(), opt_ob.clone());
+            candidate_records.push(CandidateRecipeRecord {
+                machine_name: ir.name.clone(),
+                candidate_id: aos_plan.name,
+                module_hash: adm.ref_hash,
+                recipe: baseline_recipe,
+                cost_model_name: cost_model.name.clone(),
+                total_cost: aos_bd.total_cost,
+                unit_fuel: aos_bd.unit_fuel,
+                code_size: aos_plan.code_size,
+                strategy_fuel_used,
+                implements_thm_hash: Some(adm.ref_implements_thm),
+                resource_bound_thm_hash: Some(adm.ref_resource_bound_thm),
+                refines_thm_hash: None,
+            });
+            candidate_records.push(CandidateRecipeRecord {
+                machine_name: ir.name.clone(),
+                candidate_id: soa_plan.name.clone(),
+                module_hash: adm.opt_hash,
+                recipe: egraph_recipe,
+                cost_model_name: cost_model.name.clone(),
+                total_cost: soa_bd.total_cost,
+                unit_fuel: soa_bd.unit_fuel,
+                code_size: soa_plan.code_size,
+                strategy_fuel_used,
+                implements_thm_hash: Some(adm.opt_implements_thm),
+                resource_bound_thm_hash: Some(adm.opt_resource_bound_thm),
+                refines_thm_hash: None,
+            });
 
             (
                 adm.ref_hash,
@@ -1265,14 +1736,15 @@ fn prepare_verified_machine_deployment(
         selection,
         baseline_hash,
         baseline_cost,
-        opt_id,
-        opt_hash,
-        opt_cost,
-        refines_holb,
+        opt_id: Some(opt_id),
+        opt_hash: Some(opt_hash),
+        opt_cost: Some(opt_cost),
+        refines_holb: Some(refines_holb),
         migration_status,
         baseline_obligation,
-        opt_obligation,
-        upgrade_obligation,
+        opt_obligation: Some(opt_obligation),
+        upgrade_obligation: Some(upgrade_obligation),
+        candidate_records,
     })
 }
 
@@ -1387,11 +1859,17 @@ fn cmd_explain(
     cost_model: &CostModel,
     max_code_size: Option<usize>,
     cas_dir: Option<&Path>,
+    optimizer: OptimizerMode,
 ) -> Result<String, String> {
     let prog = compile_wrela_file(machine_path).map_err(|e| e.to_string())?;
     let (ir, deploy) = primary_machine(&prog)?;
     let util = utility_from_deploy(ir, deploy, max_code_size);
-    let report = search_machine_plans(ir, cost_model, &util, false)?;
+    let report = match optimizer {
+        OptimizerMode::EGraph => search_machine_plans(ir, cost_model, &util, false)?,
+        OptimizerMode::NoOp => {
+            search_machine_plans_with_optimizer(ir, cost_model, &util, false, &NoOpProducer)?
+        }
+    };
 
     let mut out = String::new();
     out.push_str(&explain_program(&prog));
@@ -1444,12 +1922,34 @@ fn cmd_explain(
 
     if matches!(ir.name.as_str(), "Seats" | "Store" | "Universe") {
         let mut mem_core = Core::in_memory();
-        let prep =
-            prepare_verified_machine_deployment(&mut mem_core, ir, deploy, cost_model, &util)?;
+        let prep = match optimizer {
+            OptimizerMode::EGraph => prepare_verified_machine_deployment(
+                &mut mem_core,
+                ir,
+                deploy,
+                cost_model,
+                &util,
+                None,
+                0,
+            )?,
+            OptimizerMode::NoOp => prepare_verified_baseline_deployment(
+                &mut mem_core,
+                ir,
+                deploy,
+                cost_model,
+                &util,
+                None,
+                0,
+            )?,
+        };
         let active_ob = prep.deployment_obligation();
         if prep.is_upgrade_selected() {
+            let refines_holb = prep
+                .refines_holb
+                .as_ref()
+                .expect("refines proof present for upgrade");
             mem_core
-                .admit(&prep.refines_holb, active_ob.expected_relationship())
+                .admit(refines_holb, active_ob.expected_relationship())
                 .map_err(|e| format!("admit explain refines: {e}"))?;
         }
         let verified = active_ob
@@ -1471,13 +1971,53 @@ fn cmd_deploy(
     cas_dir: &Path,
     cost_model: &CostModel,
     max_code_size: Option<usize>,
+    optimizer: OptimizerMode,
 ) -> Result<String, String> {
     let prog = compile_wrela_file(machine_path).map_err(|e| e.to_string())?;
     let (ir, deploy) = primary_machine(&prog)?;
     let util = utility_from_deploy(ir, deploy, max_code_size);
 
     let mut core = Core::open(cas_dir).map_err(|e| format!("open cas: {e}"))?;
-    let prep = prepare_verified_machine_deployment(&mut core, ir, deploy, cost_model, &util)?;
+
+    // Register the metered Wasm strategy in CAS and evaluate it under an explicit fuel budget.
+    let strategy_wasm = match optimizer {
+        OptimizerMode::EGraph => emit_default_egraph_strategy_wasm(),
+        OptimizerMode::NoOp => emit_baseline_only_strategy_wasm(),
+    };
+    let strategy_hash = core
+        .put_wasm(&strategy_wasm)
+        .map_err(|e| format!("put strategy wasm: {e}"))?;
+    let strategy_input = StrategyInput::for_machine(
+        ir,
+        cost_model,
+        false,
+        matches!(optimizer, OptimizerMode::NoOp),
+    );
+    let strategy_sel =
+        evaluate_cas_strategy(&core, &strategy_hash, strategy_input, DEFAULT_STRATEGY_FUEL);
+
+    let mut prep = match strategy_sel.recipe_id {
+        RecipeId::BaselineReference => prepare_verified_baseline_deployment(
+            &mut core,
+            ir,
+            deploy,
+            cost_model,
+            &util,
+            Some(strategy_hash),
+            strategy_sel.fuel_used,
+        )?,
+        RecipeId::EGraphExact | RecipeId::EGraphApproxContract => {
+            prepare_verified_machine_deployment(
+                &mut core,
+                ir,
+                deploy,
+                cost_model,
+                &util,
+                Some(strategy_hash),
+                strategy_sel.fuel_used,
+            )?
+        }
+    };
 
     let policy_hash = sha256(format!("wrela.deploy.policy.{}", cost_model.name).as_bytes());
     let horizon = util
@@ -1489,17 +2029,26 @@ fn cmd_deploy(
     let mut activator = Activator::new(init_snap, vec![1, 2]);
 
     let act_rec = if prep.is_upgrade_selected() {
+        let opt_id = prep.opt_id.as_ref().expect("opt_id for upgrade");
+        let opt_hash = prep.opt_hash.expect("opt_hash for upgrade");
+        let opt_cost = prep.opt_cost.expect("opt_cost for upgrade");
+        let refines_holb = prep.refines_holb.as_ref().expect("refines_holb for upgrade");
+        let upgrade_ob = prep
+            .upgrade_obligation
+            .as_ref()
+            .expect("upgrade_obligation for upgrade");
+
         let rollout = ContinuationRollout::for_worker_upgrade(
             prep.baseline_cost,
-            prep.opt_cost,
+            opt_cost,
             util.jobs_per_workload,
             100,
             50,
             100,
         );
         let patch = ActivationPatch {
-            candidate_module_hash: prep.opt_hash,
-            label: format!("deploy:{}:{}", ir.name, prep.opt_id),
+            candidate_module_hash: opt_hash,
+            label: format!("deploy:{}:{}", ir.name, opt_id),
             kind: PatchKind::WorkerUpgrade,
             migration_status: prep.migration_status,
         };
@@ -1517,12 +2066,12 @@ fn cmd_deploy(
             activator.snapshot(),
             &patch,
             &outcome,
-            &prep.upgrade_obligation,
+            upgrade_ob,
         )
         .map_err(|e| format!("issue v2 switch certificate: {e}"))?;
         let admit_ob = CoreAdmitObligation {
-            holb: &prep.refines_holb,
-            relationship: prep.upgrade_obligation.expected_relationship(),
+            holb: refines_holb,
+            relationship: upgrade_ob.expected_relationship(),
         };
         activator
             .activate_with_obligation(
@@ -1532,12 +2081,17 @@ fn cmd_deploy(
                 &patch,
                 &cert,
                 Some(admit_ob),
-                &prep.upgrade_obligation,
+                upgrade_ob,
             )
             .map_err(|e| format!("activator rejected deployment: {e}"))?
     } else {
-        let (bootstrap_ob, mig_status) = if prep.selection.champion_hash == prep.opt_hash {
-            (&prep.opt_obligation, prep.migration_status)
+        let (bootstrap_ob, mig_status) = if Some(prep.selection.champion_hash) == prep.opt_hash {
+            (
+                prep.opt_obligation
+                    .as_ref()
+                    .expect("opt obligation present"),
+                prep.migration_status,
+            )
         } else {
             (&prep.baseline_obligation, MigrationProofStatus::NotRequired)
         };
@@ -1554,6 +2108,15 @@ fn cmd_deploy(
         .map_err(|e| format!("activator rejected bootstrap deployment: {e}"))?
     };
 
+    // Persist candidate recipe versions + admitted proof references in CAS (never live e-graphs).
+    for rec in &mut prep.candidate_records {
+        if Some(rec.module_hash) == prep.opt_hash && rec.refines_thm_hash.is_none() {
+            rec.refines_thm_hash = act_rec.refines_thm_hash;
+        }
+        core.record_score(rec.to_score_record())
+            .map_err(|e| format!("record candidate recipe metadata: {e}"))?;
+    }
+
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -1563,6 +2126,14 @@ fn cmd_deploy(
         to_hex(&prep.selection.champion_hash),
         cost_model.name,
         prep.selection.utility_score
+    );
+    let _ = writeln!(
+        out,
+        "strategy: recipe={} hash={} fuel_used={} fallback={}",
+        strategy_sel.recipe_id,
+        &to_hex(&strategy_sel.strategy_hash)[..16],
+        strategy_sel.fuel_used,
+        strategy_sel.fell_back_to_baseline
     );
     if let Some(ref persisted) = act_rec.obligation {
         let _ = writeln!(
@@ -2267,6 +2838,130 @@ mod tests {
         for e in &report.entries {
             assert_eq!(e.parity_errors, 0);
             assert!(e.native_median_ms > 0.0);
+        }
+    }
+
+    #[test]
+    fn noop_optimizer_compiles_via_baseline_and_replays_prior_egraph_cas_artifacts() {
+        use archive_optimizers::{read_candidate_recipe_records, RecipeId};
+        use archive_policy::verify_activation_audit_log;
+        use holw_core::core::Core;
+
+        for (short, machine_name, expected_egraph_champ, expected_baseline_champ) in [
+            ("seats", "Seats", "seats_bitset", "seats_reference"),
+            ("store", "Store", "store_ivm_indexed", "store_full_scan"),
+            (
+                "universe",
+                "Universe",
+                "universe_fused_soa",
+                "universe_aos_two_pass",
+            ),
+        ] {
+            let file = machine_file(short);
+            let cas_egraph = temp_dir(&format!("pr17_egraph_{short}"));
+            let cas_noop = temp_dir(&format!("pr17_noop_{short}"));
+            let cas_egraph_s = cas_egraph.to_string_lossy().into_owned();
+            let cas_noop_s = cas_noop.to_string_lossy().into_owned();
+
+            // 1. Deploy with default e-graph optimizer -> stores strategy, candidate bytes,
+            //    reproducible recipe versions, and admitted proof refs (never live e-graphs).
+            let dep_eg = run_args(&[
+                "wrela",
+                "deploy",
+                &file,
+                "--cas",
+                &cas_egraph_s,
+                "--cost-model",
+                "throughput",
+            ]);
+            assert!(dep_eg.contains(&format!("DEPLOYED machine={machine_name}")));
+            assert!(dep_eg.contains(&format!("champion={expected_egraph_champ}")));
+            assert!(dep_eg.contains("strategy: recipe=egraph_exact"));
+
+            let replayed_eg = Core::replay(&cas_egraph).expect("Core::replay egraph CAS");
+            let acts_eg =
+                verify_activation_audit_log(&replayed_eg).expect("verify egraph activation log");
+            assert_eq!(acts_eg.len(), 1);
+            let records_eg =
+                read_candidate_recipe_records(&replayed_eg).expect("read egraph recipe records");
+            assert_eq!(records_eg.len(), 2);
+            assert!(records_eg
+                .iter()
+                .all(|r| r.recipe.strategy_module_hash.is_some()));
+            assert!(records_eg
+                .iter()
+                .all(|r| r.implements_thm_hash.is_some() && r.resource_bound_thm_hash.is_some()));
+            assert!(records_eg
+                .iter()
+                .any(|r| r.candidate_id == expected_egraph_champ
+                    && r.recipe.recipe_id == RecipeId::EGraphExact
+                    && r.refines_thm_hash.is_some()));
+            for score in replayed_eg.scores().expect("read raw scores") {
+                assert!(!score.note.contains("eclass"));
+                assert!(!score.note.contains("enode"));
+            }
+
+            // 2. Swap out the e-graph producer for NoOpProducer (--optimizer noop):
+            //    search, explain, and deploy all succeed via the baseline plan alone.
+            let searched_noop = run_args(&[
+                "wrela",
+                "search",
+                &file,
+                "--cost-model",
+                "throughput",
+                "--optimizer",
+                "noop",
+            ]);
+            assert!(searched_noop.contains(&format!("champion={expected_baseline_champ}")));
+            assert!(!searched_noop.contains("egraph["));
+
+            let explained_noop = run_args(&[
+                "wrela",
+                "explain",
+                &file,
+                "--cost-model",
+                "throughput",
+                "--optimizer",
+                "noop",
+            ]);
+            assert!(!explained_noop.contains("=== E-Graph Expression Saturation ==="));
+            assert!(explained_noop.contains("=== Verified Deployment Obligation ==="));
+
+            let dep_noop = run_args(&[
+                "wrela",
+                "deploy",
+                &file,
+                "--cas",
+                &cas_noop_s,
+                "--cost-model",
+                "throughput",
+                "--optimizer",
+                "noop",
+            ]);
+            assert!(dep_noop.contains(&format!("DEPLOYED machine={machine_name}")));
+            assert!(dep_noop.contains(&format!("champion={expected_baseline_champ}")));
+            assert!(dep_noop.contains("strategy: recipe=baseline_reference"));
+
+            // 3. Both CAS directories replay cleanly from genesis.
+            let rep_eg_cli = run_args(&["wrela", "replay", "--cas", &cas_egraph_s]);
+            assert!(rep_eg_cli.contains("REPLAY_OK"));
+            assert!(rep_eg_cli.contains("activations_verified=1"));
+
+            let rep_noop_cli = run_args(&["wrela", "replay", "--cas", &cas_noop_s]);
+            assert!(rep_noop_cli.contains("REPLAY_OK"));
+            assert!(rep_noop_cli.contains("activations_verified=1"));
+
+            let replayed_noop = Core::replay(&cas_noop).expect("Core::replay noop CAS");
+            let records_noop =
+                read_candidate_recipe_records(&replayed_noop).expect("read noop recipe records");
+            assert_eq!(records_noop.len(), 1);
+            assert_eq!(records_noop[0].candidate_id, expected_baseline_champ);
+            assert_eq!(records_noop[0].recipe.recipe_id, RecipeId::BaselineReference);
+            assert!(records_noop[0].implements_thm_hash.is_some());
+            assert!(records_noop[0].resource_bound_thm_hash.is_some());
+
+            let _ = fs::remove_dir_all(&cas_egraph);
+            let _ = fs::remove_dir_all(&cas_noop);
         }
     }
 }
