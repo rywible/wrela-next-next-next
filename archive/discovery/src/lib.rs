@@ -14,6 +14,7 @@
 pub mod expr;
 pub mod filter;
 pub mod generator;
+pub mod invention;
 pub mod mining;
 pub mod probes;
 pub mod separating;
@@ -27,6 +28,15 @@ pub use filter::{CandidateFilter, FilterDecision, FilterStats};
 pub use generator::{
     inspect_theory_context, run_discovery, DiscoveryReport, DiscoveryStats, ExplorationBudget,
     TheoryContext,
+};
+pub use invention::{
+    anti_unify_exprs, benchmark_pr28_corpus_compression, check_seats_representation_candidate,
+    discover_and_admit_seats_representation, discover_def_const_candidates,
+    pr28_wasm_step_benchmark_corpus, run_full_definition_invention,
+    run_wasm_step_def_const_invention, AntiUnificationResult, CorpusTheoremCompressionRow,
+    CorpusTheoremGoal, DefConstInventionConfig, DefConstPerfReport, DiscoveredDefConstCandidate,
+    FullInventionReport, SeatsRepCandidateKind, SeatsRepresentationInventionReport,
+    WasmStepInventionReport,
 };
 pub use mining::{
     benchmark_mining_before_vs_after, classify_lemma_niche, conjecture_to_proof_goal,

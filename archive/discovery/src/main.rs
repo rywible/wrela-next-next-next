@@ -6,7 +6,8 @@ use std::{env, fs, process};
 
 use archive_discovery::{
     ensure_outside_cas_ledger, run_autonomous_lemma_mining, run_discovery,
-    seed_fresh_store_with_theories, write_conjectures_jsonl, ExplorationBudget, MiningConfig,
+    run_full_definition_invention, seed_fresh_store_with_theories, write_conjectures_jsonl,
+    DefConstInventionConfig, ExplorationBudget, MiningConfig,
 };
 use archive_prelude::admit_prelude;
 use archive_theories::rewrites::admit_rewrite_theory_package;
@@ -20,13 +21,14 @@ struct CliArgs {
     budget: ExplorationBudget,
     seed_theories: bool,
     mine_mode: bool,
+    invent_mode: bool,
     max_round1_attempts: usize,
     max_round2_attempts: usize,
     skip_downstream_bench: bool,
 }
 
 fn usage() -> &'static str {
-    "usage:\n  wrela-discover --cas <dir> --out <conjectures.jsonl> --seed <u64> --budget <usize> [--seed-theories] [--max-depth <usize>] [--max-expressions <usize>] [--fuel <u64>] [--max-emitted <usize>] [--random-probes <usize>]\n  wrela-discover [mine | --mine] --cas <dir> [--out <conjectures.jsonl>] [--seed <u64>] [--budget <usize>] [--seed-theories] [--max-round1 <usize>] [--max-round2 <usize>] [--no-downstream-bench]"
+    "usage:\n  wrela-discover --cas <dir> --out <conjectures.jsonl> --seed <u64> --budget <usize> [--seed-theories] [--max-depth <usize>] [--max-expressions <usize>] [--fuel <u64>] [--max-emitted <usize>] [--random-probes <usize>]\n  wrela-discover [mine | --mine] --cas <dir> [--out <conjectures.jsonl>] [--seed <u64>] [--budget <usize>] [--seed-theories] [--max-round1 <usize>] [--max-round2 <usize>] [--no-downstream-bench]\n  wrela-discover [invent | --invent] --cas <dir>"
 }
 
 fn parse_args(args: &[String]) -> Result<CliArgs, String> {
@@ -36,6 +38,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut max_candidates: usize = 10_000;
     let mut seed_theories = false;
     let mut mine_mode = false;
+    let mut invent_mode = false;
     let mut max_depth: Option<usize> = None;
     let mut max_expressions: Option<usize> = None;
     let mut fuel: Option<u64> = None;
@@ -49,6 +52,9 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     if args.get(1).map(String::as_str) == Some("mine") {
         mine_mode = true;
         i = 2;
+    } else if args.get(1).map(String::as_str) == Some("invent") {
+        invent_mode = true;
+        i = 2;
     }
 
     while i < args.len() {
@@ -59,6 +65,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             }
             "--mine" => {
                 mine_mode = true;
+                i += 1;
+            }
+            "--invent" => {
+                invent_mode = true;
                 i += 1;
             }
             "--no-downstream-bench" => {
@@ -154,7 +164,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     }
 
     let cas_dir = cas_dir.ok_or_else(|| format!("missing required --cas\n{}", usage()))?;
-    if !mine_mode && out_path.is_none() {
+    if !mine_mode && !invent_mode && out_path.is_none() {
         return Err(format!("missing required --out\n{}", usage()));
     }
 
@@ -182,6 +192,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         budget,
         seed_theories,
         mine_mode,
+        invent_mode,
         max_round1_attempts,
         max_round2_attempts,
         skip_downstream_bench,
@@ -277,8 +288,91 @@ fn run_mine(cfg: CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn run_invent(cfg: CliArgs) -> Result<(), String> {
+    let mut core = Core::open(&cfg.cas_dir)
+        .map_err(|e| format!("Core::open({}) failed: {e}", cfg.cas_dir.display()))?;
+    let ledger_entries_before = core.entries().len();
+
+    let t0 = Instant::now();
+    let report = run_full_definition_invention(&mut core, &DefConstInventionConfig::default())?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    let ledger_entries_after = core.entries().len();
+
+    let w = &report.wasm_step;
+    let s = &report.seats;
+    let sh = &s.hashes;
+
+    println!(
+        "INVENT_OK corpus_theorems={} invented_defconsts={} dedup_reused={} before_corpus_bytes={} after_corpus_bytes={} def_overhead_bytes={} after_net_bytes={} corpus_bytes_saved={} net_bytes_saved={} before_corpus_ops={} after_corpus_ops={} def_overhead_ops={} after_net_ops={} seats_candidates={} seats_lossy_rejected={} seats_ty_id=0x{:08x} seats_union_axioms=0x{:x} ledger_entries_before={} ledger_entries_after={} elapsed_ms={:.3}",
+        w.scanned_corpus_theorems,
+        w.invented_defs.len(),
+        w.dedup_check_reused_existing,
+        w.before_corpus_holb_bytes,
+        w.after_corpus_holb_bytes,
+        w.def_overhead_holb_bytes,
+        w.after_net_holb_bytes,
+        (w.before_corpus_holb_bytes as i64) - (w.after_corpus_holb_bytes as i64),
+        (w.before_corpus_holb_bytes as i64) - (w.after_net_holb_bytes as i64),
+        w.before_corpus_proof_ops,
+        w.after_corpus_proof_ops,
+        w.def_overhead_proof_ops,
+        w.after_net_proof_ops,
+        s.evaluated_candidates,
+        s.rejected_lossy_candidates.len(),
+        s.ty_id,
+        s.union_used_axioms,
+        ledger_entries_before,
+        ledger_entries_after,
+        elapsed_ms,
+    );
+
+    for def in &w.invented_defs {
+        println!(
+            "INVENTED_DEFCONST name={} const_id=0x{:08x} arity={} overhead_bytes={} overhead_ops={} def_thm={} fold_simp_thm={} rhs={} => {}",
+            def.name,
+            def.const_id,
+            def.binders.len(),
+            def.overhead_holb_bytes(),
+            def.overhead_proof_ops(),
+            to_hex(&def.def_thm_hash),
+            to_hex(&def.fold_thm_hash),
+            def.pattern,
+            def.simplified,
+        );
+    }
+
+    println!(
+        "INVENTED_DEFTYPE name={} ty_id=0x{:08x} abs_id=0x{:08x} rep_id=0x{:08x} witness_thm={} abs_rep_thm={} step_128_thm={} forward_sim_thm={} trace_refines_thm={} obs_eq_thm={} migrate_to_free_refines_thm={} migrate_from_free_refines_thm={} migrate_to_free_obs_eq_thm={} migrate_from_free_obs_eq_thm={} lossy_1bit_refutation_thm={} lossy_2bit_refutation_thm={}",
+        s.accepted_candidate.name(),
+        s.ty_id,
+        s.abs_id,
+        s.rep_id,
+        to_hex(&sh.nonemptiness_witness),
+        to_hex(&sh.rep_free_mask_bij.abs_rep),
+        to_hex(&sh.seats_free_mask_step_128),
+        to_hex(&sh.seats_free_mask_forward_sim),
+        to_hex(&sh.seats_free_mask_trace_refines),
+        to_hex(&sh.seats_bitset_free_trace_obs_eq),
+        to_hex(&sh.seats_live_migration_to_free_refines),
+        to_hex(&sh.seats_live_migration_from_free_refines),
+        to_hex(&sh.seats_live_migration_to_free_obs_eq),
+        to_hex(&sh.seats_live_migration_from_free_obs_eq),
+        to_hex(&sh.lossy_1bit_cannot_preserve_seats_obs),
+        to_hex(&sh.lossy_2bit_cannot_preserve_seats_obs),
+    );
+
+    for rej in &s.rejected_lossy_candidates {
+        println!("REJECTED_LOSSY_SEATS_REP {rej}");
+    }
+
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let cfg = parse_args(args)?;
+    if cfg.invent_mode {
+        return run_invent(cfg);
+    }
     if cfg.mine_mode {
         return run_mine(cfg);
     }
