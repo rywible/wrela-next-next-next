@@ -637,12 +637,14 @@ fn pr31_negative1_rejects_obligation_weakening_replay_bypass_anchor_tamper_and_l
         1
     );
 
+    let clean_axioms = format!("anchor_axioms={ALLOWED_FOUNDATIONAL_AXIOMS}");
+    let tampered_axioms = format!("anchor_axioms={}", ALLOWED_FOUNDATIONAL_AXIOMS | (1 << 6));
     let tamper_cases = [
         ("anchor_replay=1", "anchor_replay=0"),
         ("anchor_admit=1", "anchor_admit=0"),
         ("anchor_unproved=0", "anchor_unproved=1"),
         ("anchor_scope=UniversalFunction", "anchor_scope=ConcreteWitness"),
-        ("anchor_axioms=31", "anchor_axioms=63"),
+        (clean_axioms.as_str(), tampered_axioms.as_str()),
     ];
     for (from, to) in tamper_cases {
         let tampered = clean_scores.replacen(from, to, 1);

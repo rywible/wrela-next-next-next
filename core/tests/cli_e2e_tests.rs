@@ -549,7 +549,7 @@ fn bin_path() -> &'static str {
 
 #[test]
 fn relation_cli_and_jsonl_roundtrip_and_strict_rejections() {
-    assert_eq!(ALLOWED_FOUNDATIONAL_AXIOMS, 0x1f);
+    assert_eq!(ALLOWED_FOUNDATIONAL_AXIOMS, 0x3f);
     let h1 = sha256(b"one");
     let h2 = sha256(b"two");
     let h3 = sha256(b"three");

@@ -183,7 +183,7 @@ for rel, full in rs_files:
             print(f"FAIL: forbidden escape hatch `{label}` in {rel}:{lineno}", file=sys.stderr)
             sys.exit(1)
 
-# 2. Exact 5-bit ALLOWED_FOUNDATIONAL_AXIOMS check
+# 2. Exact 6-bit ALLOWED_FOUNDATIONAL_AXIOMS check
 rel_src = strip_comments_and_strings(open(os.path.join(core_src, "relation.rs"), encoding="utf-8").read())
 m_ax = re.search(r"pub\s+const\s+ALLOWED_FOUNDATIONAL_AXIOMS\s*:\s*u32\s*=\s*([^;]+);", rel_src)
 if not m_ax:
@@ -195,6 +195,7 @@ expected_ax_terms = [
     "AxiomSet::HOL_INFINITY.0",
     "AxiomSet::WASM_EVAL_REFL.0",
     "AxiomSet::WASM_SMALL_STEP.0",
+    "AxiomSet::WASM_BYTECODE_BRIDGE.0",
 ]
 got_ax_terms = [t.strip() for t in m_ax.group(1).split("|")]
 if got_ax_terms != expected_ax_terms:
@@ -214,12 +215,13 @@ expected_ax_consts = [
     ("HOL_INFINITY", "1 << 2"),
     ("WASM_EVAL_REFL", "1 << 3"),
     ("WASM_SMALL_STEP", "1 << 4"),
+    ("WASM_BYTECODE_BRIDGE", "1 << 5"),
 ]
 if [(k, " ".join(v.split())) for k, v in ax_consts] != expected_ax_consts:
     print(f"FAIL: AxiomSet bit definitions mismatch: {ax_consts}", file=sys.stderr)
     sys.exit(1)
 
-# 3. Exact 15-variant ProofOp enum check
+# 3. Exact 16-variant ProofOp enum check
 m_op = re.search(r"pub\s+enum\s+ProofOp\s*\{(.*?)\n\}", hol_src, re.S)
 if not m_op:
     print("FAIL: pub enum ProofOp not found in core/src/hol.rs", file=sys.stderr)
@@ -250,6 +252,7 @@ if tok:
 expected_variants = [
     "Refl", "Trans", "MkComb", "Abs", "Beta", "Assume", "EqMp", "DeductAntisym",
     "InstType", "InstTerm", "DefConst", "DefType", "FoundationalAxiom", "RefThm", "WasmEval",
+    "WasmBridge",
 ]
 if variants != expected_variants:
     print(f"FAIL: ProofOp variants mismatch ({len(variants)}): {variants} != {expected_variants}", file=sys.stderr)
@@ -301,5 +304,5 @@ for req in required_paths:
         print(f"FAIL: .github/CODEOWNERS missing required TCB ownership entry for {req}", file=sys.stderr)
         sys.exit(1)
 
-print(f"PASS: Layer 1 TCB gate verified ({len(expected_files)} locked files, 5 axioms, 15 ProofOps, 0 panic paths, 0 escape hatches).")
+print(f"PASS: Layer 1 TCB gate verified ({len(expected_files)} locked files, 6 axioms, 16 ProofOps, 0 panic paths, 0 escape hatches).")
 PY

@@ -1,6 +1,6 @@
 use holw_core::hol::{
-    FoundationalAxiomKind, HolArena, HolError, ProofOp, TermId, TermKind, TypeId, CONST_EQ,
-    CONST_EVAL_WASM,
+    FoundationalAxiomKind, HolArena, HolError, ProofOp, TermId, TermKind, TypeId,
+    CONST_ENCODE_I32_LE, CONST_EQ, CONST_EVAL_WASM, CONST_OUTCOME_OK_I32, CONST_WASM_IS_OK,
 };
 use holw_core::holb::encode_holb;
 use holw_core::sha256::Hash;
@@ -120,6 +120,21 @@ pub fn mk_imp_rhs(arena: &mut HolArena) -> TermId {
 
 pub fn mk_le32_input(arena: &mut HolArena, x: u32) -> TermId {
     arena.intern_bytes(&x.to_le_bytes())
+}
+
+pub fn mk_encode_i32_le_term(arena: &mut HolArena, x: TermId) -> TermId {
+    let c = arena.mk_const0(CONST_ENCODE_I32_LE);
+    arena.mk_app(c, x)
+}
+
+pub fn mk_outcome_ok_i32_term(arena: &mut HolArena, y: TermId) -> TermId {
+    let c = arena.mk_const0(CONST_OUTCOME_OK_I32);
+    arena.mk_app(c, y)
+}
+
+pub fn mk_wasm_is_ok_term(arena: &mut HolArena, out: TermId) -> TermId {
+    let c = arena.mk_const0(CONST_WASM_IS_OK);
+    arena.mk_app(c, out)
 }
 
 pub fn mk_eval_wasm_term(
@@ -264,6 +279,10 @@ impl<'a> ProofBuilder<'a> {
             input_bytes,
             fuel,
         })
+    }
+
+    pub fn wasm_bridge(&mut self, module_hash: Hash, fuel: u64) -> u32 {
+        self.emit(ProofOp::WasmBridge { module_hash, fuel })
     }
 
     pub fn sym(&mut self, eq_thm: u32, lhs: TermId, ty: TypeId) -> u32 {

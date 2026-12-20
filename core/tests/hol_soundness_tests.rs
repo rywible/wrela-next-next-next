@@ -13,7 +13,7 @@ use holw_core::holb::{decode_holb, encode_holb, encode_term_canonical, hash_thm_
 use holw_core::isa::{decode_alu, ALU_TABLE};
 use holw_core::sha256::Hash;
 use holw_core::wasm::{eval_module_bytes, parse_det_wasm, ParseError, Trap, Val, VmOutcome};
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind, WasmBridgeAxiomKind};
 
 const C_TRUE: u32 = 100;
 const C_AND: u32 = 101;
@@ -600,6 +600,14 @@ fn foundational_axioms_and_wasm_axioms_manifest() {
     ] {
         let (_, thm) = k.verify_ops(&[ProofOp::FoundationalAxiom(FoundationalAxiomKind::Wasm(wk))]).unwrap();
         assert_eq!(thm.used_axioms, AxiomSet::WASM_SMALL_STEP);
+        assert_eq!(k.arena().type_of(thm.concl), Ok(b));
+    }
+
+    for bk in [WasmBridgeAxiomKind::OkIsOk, WasmBridgeAxiomKind::OkNeqOof] {
+        let (_, thm) = k
+            .verify_ops(&[ProofOp::FoundationalAxiom(FoundationalAxiomKind::WasmBridge(bk))])
+            .unwrap();
+        assert_eq!(thm.used_axioms, AxiomSet::WASM_BYTECODE_BRIDGE);
         assert_eq!(k.arena().type_of(thm.concl), Ok(b));
     }
 

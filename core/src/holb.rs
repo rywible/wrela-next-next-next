@@ -4,7 +4,7 @@ use crate::hol::{
 };
 use crate::sha256::{Hash, Sha256};
 use crate::wasm::{Val, VmOutcome};
-use crate::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use crate::wasm_axioms::{SymbolicAluOp, WasmAxiomKind, WasmBridgeAxiomKind};
 
 pub const HOLB_MAGIC: &[u8; 4] = b"HOLW";
 pub const HOLB_VERSION: u8 = 1;
@@ -340,6 +340,8 @@ pub fn encode_holb(arena: &HolArena, ops: &[ProofOp]) -> Result<Vec<u8>, HolErro
                     FoundationalAxiomKind::Wasm(WasmAxiomKind::AluStepEval { op, a, b }) => {
                         out.push(7); out.push(op.to_tag()); write_var32(&mut out, *a); write_var32(&mut out, *b);
                     }
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkIsOk) => out.push(8),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkNeqOof) => out.push(9),
                 }
             }
             ProofOp::RefThm(h) => { out.push(13); out.extend_from_slice(h); }
@@ -348,6 +350,11 @@ pub fn encode_holb(arena: &HolArena, ops: &[ProofOp]) -> Result<Vec<u8>, HolErro
                 out.extend_from_slice(wasm_hash);
                 write_var32(&mut out, input_bytes.len() as u32);
                 out.extend_from_slice(input_bytes);
+                write_var64(&mut out, *fuel);
+            }
+            ProofOp::WasmBridge { module_hash, fuel } => {
+                out.push(15);
+                out.extend_from_slice(module_hash);
                 write_var64(&mut out, *fuel);
             }
         }
@@ -482,6 +489,8 @@ pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, H
                         let op = SymbolicAluOp::from_tag(t).ok_or(HolError::UnknownAxiom(t))?;
                         FoundationalAxiomKind::Wasm(WasmAxiomKind::AluStepEval { op, a: r.read_u32()?, b: r.read_u32()? })
                     }
+                    8 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkIsOk),
+                    9 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkNeqOof),
                     tag => return Err(HolError::UnknownAxiom(tag)),
                 };
                 ProofOp::FoundationalAxiom(ax)
@@ -493,6 +502,7 @@ pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, H
                 let input_bytes = r.read_slice(n)?.to_vec();
                 ProofOp::WasmEval { wasm_hash, input_bytes, fuel: r.read_u64()? }
             }
+            15 => ProofOp::WasmBridge { module_hash: r.read_hash()?, fuel: r.read_u64()? },
             tag => return Err(HolError::UnknownTag(tag)),
         };
         ops.push(op);

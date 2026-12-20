@@ -11,8 +11,9 @@ pub const fn sdk_version() -> u32 {
 }
 
 pub use proof::{
-    mk_and_rhs, mk_c_and, mk_c_imp, mk_c_true, mk_conj_list, mk_eval_eq_term, mk_eval_wasm_term,
-    mk_imp_rhs, mk_le32_input, PreludeRefs, ProofBuilder, C_AND, C_IMP, C_TRUE,
+    mk_and_rhs, mk_c_and, mk_c_imp, mk_c_true, mk_conj_list, mk_encode_i32_le_term,
+    mk_eval_eq_term, mk_eval_wasm_term, mk_imp_rhs, mk_le32_input, mk_outcome_ok_i32_term,
+    mk_wasm_is_ok_term, PreludeRefs, ProofBuilder, C_AND, C_IMP, C_TRUE,
 };
 pub use proofs::{
     checker_spec_formula, policy_surjective_formula, prove_policy_refines,

@@ -4,10 +4,12 @@ use std::hash::{BuildHasherDefault, Hash as StdHash, Hasher};
 use crate::holb::{decode_holb, hash_thm_concl};
 use crate::sha256::{sha256, Hash};
 use crate::wasm::{
-    eval_into_scratch, parse_det_wasm, DetModule, ParseError, Trap, Val, VmMemoryConfig, VmOutcome,
-    VmScratch,
+    eval_into_scratch, lift_straight_line_i32, parse_det_wasm, BridgeNode, DetModule, ParseError,
+    Trap, Val, VmMemoryConfig, VmOutcome, VmScratch,
 };
-use crate::wasm_axioms::{instantiate_wasm_axiom, WasmAxiomKind};
+use crate::wasm_axioms::{
+    instantiate_wasm_axiom, instantiate_wasm_bridge_axiom, WasmAxiomKind, WasmBridgeAxiomKind,
+};
 
 pub const MAX_AST_DEPTH: u16 = 1024;
 const MAX_TC_STEPS: usize = 262_144;
@@ -27,6 +29,8 @@ pub const CONST_CHOICE: u32 = 2;
 pub const CONST_WASM_DECODE_OK: u32 = 3;
 pub const CONST_WASM_STEP: u32 = 4;
 pub const CONST_WASM_IS_OK: u32 = 5;
+pub const CONST_ENCODE_I32_LE: u32 = 6;
+pub const CONST_OUTCOME_OK_I32: u32 = 7;
 
 const TRAPS: [Trap; 12] = [
     Trap::Unreachable, Trap::OutOfFuel, Trap::StackUnderflow, Trap::TypeMismatch,
@@ -119,13 +123,20 @@ impl AxiomSet {
     pub const HOL_INFINITY: Self = Self(1 << 2);
     pub const WASM_EVAL_REFL: Self = Self(1 << 3);
     pub const WASM_SMALL_STEP: Self = Self(1 << 4);
+    pub const WASM_BYTECODE_BRIDGE: Self = Self(1 << 5);
     #[inline] pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
     #[inline] pub const fn contains(self, other: Self) -> bool { (self.0 & other.0) == other.0 }
     #[inline] pub const fn is_empty(self) -> bool { self.0 == 0 }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FoundationalAxiomKind { HolEta, HolChoice, HolInfinity, Wasm(WasmAxiomKind) }
+pub enum FoundationalAxiomKind {
+    HolEta,
+    HolChoice,
+    HolInfinity,
+    Wasm(WasmAxiomKind),
+    WasmBridge(WasmBridgeAxiomKind),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thm {
@@ -157,6 +168,7 @@ pub enum ProofOp {
     FoundationalAxiom(FoundationalAxiomKind),
     RefThm(Hash),
     WasmEval { wasm_hash: Hash, input_bytes: Vec<u8>, fuel: u64 },
+    WasmBridge { module_hash: Hash, fuel: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +311,8 @@ impl HolArena {
         let u2 = t.intern_fun(ty_u32, u1);
         let step_ty = t.intern_fun(ty_u32, u2);
         let is_ok_ty = t.intern_fun(ty_outcome, ty_bool);
+        let enc_ty = t.intern_fun(ty_u32, ty_bytes);
+        let ok_i32_ty = t.intern_fun(ty_u32, ty_outcome);
         let consts = [
             (CONST_EQ, ConstSig { ty_arity: 1, ty: eq_ty }),
             (CONST_EVAL_WASM, ConstSig { ty_arity: 0, ty: eval_ty }),
@@ -306,6 +320,8 @@ impl HolArena {
             (CONST_WASM_DECODE_OK, ConstSig { ty_arity: 0, ty: dec_ty }),
             (CONST_WASM_STEP, ConstSig { ty_arity: 0, ty: step_ty }),
             (CONST_WASM_IS_OK, ConstSig { ty_arity: 0, ty: is_ok_ty }),
+            (CONST_ENCODE_I32_LE, ConstSig { ty_arity: 0, ty: enc_ty }),
+            (CONST_OUTCOME_OK_I32, ConstSig { ty_arity: 0, ty: ok_i32_ty }),
         ].into_iter().collect();
         let mut a = Self {
             types: t, terms: TermArena::default(), consts, type_arities,
@@ -853,6 +869,7 @@ fn instantiate_foundational_axiom(arena: &mut HolArena, kind: FoundationalAxiomK
             Thm::pure(arena.mk_exists(0, ind_fn, both, 11), AxiomSet::HOL_INFINITY)
         }
         FoundationalAxiomKind::Wasm(wk) => instantiate_wasm_axiom(arena, wk),
+        FoundationalAxiomKind::WasmBridge(bk) => instantiate_wasm_bridge_axiom(arena, bk),
     }
 }
 
@@ -908,6 +925,11 @@ impl Kernel {
         let Ok(TermKind::BytesLit(inp)) = self.arena.terms.get(input_term) else { return None };
         let module = self.modules.get(wasm_hash)?.as_ref().ok()?;
         Some(eval_into_scratch(&mut self.vm_scratch, module, inp, fuel, self.vm_mem_cfg).outcome)
+    }
+
+    pub(crate) fn eval_registered_probe_u32(&mut self, wasm_hash: &Hash, x: u32, fuel: u64) -> Option<VmOutcome> {
+        let module = self.modules.get(wasm_hash)?.as_ref().ok()?;
+        Some(eval_into_scratch(&mut self.vm_scratch, module, &x.to_le_bytes(), fuel, self.vm_mem_cfg).outcome)
     }
 
     fn rollback_parts(&mut self, saved_types: usize, saved_terms: usize, consts: &[u32], types: &[u32], added_thms: &[Hash]) {
@@ -1105,7 +1127,7 @@ impl Kernel {
                     return Err(HolError::FreeTypeVarInDef);
                 }
                 self.arena.consts.insert(*id, ConstSig { ty_arity: *ty_arity, ty: rhs_ty });
-                if *ty_arity == 0 { self.const_defs.insert(*id, *rhs); }
+                if *ty_arity <= 1 { self.const_defs.insert(*id, *rhs); }
                 sc.consts.push(*id);
                 let ty_args = (0..*ty_arity).map(|v| self.arena.ty_var(v)).collect();
                 let lhs = self.arena.mk_const(*id, ty_args);
@@ -1187,6 +1209,59 @@ impl Kernel {
                 let concl = self.arena.mk_eq_typed(self.arena.ty_outcome(), lhs, o_lit);
                 let mods = push_span(&mut sc.mods, &[*wasm_hash])?;
                 Ok(StepThm { mods, ..sc.pure(concl, AxiomSet::WASM_EVAL_REFL) })
+            }
+            ProofOp::WasmBridge { module_hash, fuel } => {
+                let module = self.modules.get(module_hash).ok_or(HolError::UnknownWasmModule(*module_hash))?
+                    .as_ref().map_err(|&e| HolError::WasmParse(e))?;
+                let lifted = lift_straight_line_i32(module, self.vm_mem_cfg).map_err(HolError::InvalidHolb)?;
+                if *fuel < lifted.required_fuel {
+                    return Err(HolError::InvalidHolb("wasm bridge: insufficient fuel"));
+                }
+                for probe in [0u32, 0x5a5a_a5a5u32] {
+                    let expected = lifted.eval(probe).ok_or(HolError::InvalidHolb("wasm bridge: eval failed"))?;
+                    let run = eval_into_scratch(&mut self.vm_scratch, module, &probe.to_le_bytes(), *fuel, self.vm_mem_cfg);
+                    if run.outcome != VmOutcome::Ok(Some(Val::I32(expected))) || run.fuel_used != lifted.required_fuel {
+                        return Err(HolError::InvalidHolb("wasm bridge: cross-check mismatch"));
+                    }
+                }
+                let tu32 = self.arena.ty_u32();
+                let x0 = self.arena.mk_bvar(0, tu32);
+                let step_c = self.arena.mk_const0(CONST_WASM_STEP);
+                let mut term_ids = Vec::with_capacity(lifted.nodes.len());
+                for &node in &lifted.nodes {
+                    let tm = match node {
+                        BridgeNode::Param => x0,
+                        BridgeNode::Const(v) => self.arena.intern_term(TermKind::U32Lit(v)),
+                        BridgeNode::Alu { op, lhs, rhs } => {
+                            let &lt = term_ids.get(lhs).ok_or(HolError::InvalidHolb("wasm bridge: invalid node"))?;
+                            let &rt = term_ids.get(rhs).ok_or(HolError::InvalidHolb("wasm bridge: invalid node"))?;
+                            let op_lit = self.arena.intern_term(TermKind::U32Lit(u32::from(op.opcode_byte())));
+                            let s1 = self.arena.mk_app(step_c, op_lit);
+                            let s2 = self.arena.mk_app(s1, lt);
+                            self.arena.mk_app(s2, rt)
+                        }
+                    };
+                    if self.arena.terms.depth(tm) > MAX_AST_DEPTH - 8 {
+                        return Err(HolError::InvalidHolb("wasm bridge: ast depth limit exceeded"));
+                    }
+                    term_ids.push(tm);
+                }
+                let &dx = term_ids.get(lifted.root).ok_or(HolError::InvalidHolb("wasm bridge: invalid root"))?;
+                let enc_c = self.arena.mk_const0(CONST_ENCODE_I32_LE);
+                let enc_x = self.arena.mk_app(enc_c, x0);
+                let h_lit = self.arena.intern_term(TermKind::HashLit(*module_hash));
+                let f_lit = self.arena.intern_term(TermKind::U64Lit(*fuel));
+                let a1 = self.arena.mk_app(self.arena.eval_wasm_const, h_lit);
+                let a2 = self.arena.mk_app(a1, enc_x);
+                let eval_x = self.arena.mk_app(a2, f_lit);
+                let lhs = self.arena.mk_abs(tu32, eval_x);
+                let ok_c = self.arena.mk_const0(CONST_OUTCOME_OK_I32);
+                let ok_dx = self.arena.mk_app(ok_c, dx);
+                let rhs = self.arena.mk_abs(tu32, ok_dx);
+                let fn_ty = self.arena.ty_fun(tu32, self.arena.ty_outcome());
+                let concl = self.arena.mk_eq_typed(fn_ty, lhs, rhs);
+                let mods = push_span(&mut sc.mods, &[*module_hash])?;
+                Ok(StepThm { mods, ..sc.pure(concl, AxiomSet::WASM_BYTECODE_BRIDGE) })
             }
         }
     }

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use crate::isa::{decode_alu, eval_alu_floor, AluOp};
+use crate::wasm_axioms::SymbolicAluOp;
 
 pub const MAX_MEM_PAGES: u32 = 4096;
 pub const DEFAULT_MAX_MEM_PAGES: u32 = 64;
@@ -21,6 +22,10 @@ const MAX_TOTAL_LOCALS: usize = 1_048_576;
 const MAX_TOTAL_OPS: usize = 4_194_304;
 const MAX_BR_TABLE: usize = 65_536;
 const MAX_DATA_SEGS: usize = 16_384;
+const MAX_BRIDGE_OPS: usize = 4096;
+const MAX_BRIDGE_NODES: usize = 16_384;
+const MAX_BRIDGE_TREE_SIZE: u32 = 16_384;
+const MAX_BRIDGE_DEPTH: u16 = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValType { I32, I64, V128 }
@@ -1757,4 +1762,170 @@ pub fn eval_module_bytes_with_config(
 
 pub fn eval_module_bytes(module: &DetModule, input_bytes: &[u8], fuel: u64) -> RunResult {
     eval_module_bytes_with_config(module, input_bytes, fuel, VmMemoryConfig::default_4mib())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeNode {
+    Param,
+    Const(u32),
+    Alu { op: SymbolicAluOp, lhs: usize, rhs: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StraightLineLift {
+    pub nodes: Vec<BridgeNode>,
+    pub root: usize,
+    pub required_fuel: u64,
+}
+
+impl StraightLineLift {
+    pub fn eval(&self, x: u32) -> Option<u32> {
+        let mut vals = Vec::with_capacity(self.nodes.len());
+        for &node in &self.nodes {
+            let v = match node {
+                BridgeNode::Param => x,
+                BridgeNode::Const(c) => c,
+                BridgeNode::Alu { op, lhs, rhs } => op.eval(*vals.get(lhs)?, *vals.get(rhs)?),
+            };
+            vals.push(v);
+        }
+        vals.get(self.root).copied()
+    }
+}
+
+pub fn lift_straight_line_i32(
+    module: &DetModule,
+    cfg: VmMemoryConfig,
+) -> Result<StraightLineLift, &'static str> {
+    let eff_max_pages = cfg.max_mem_pages.min(MAX_MEM_PAGES);
+    if module.mem_min > eff_max_pages {
+        return Err("wasm bridge: memory exceeds config limit");
+    }
+    if module.has_memory || !module.data_segments.is_empty() {
+        return Err("wasm bridge: module uses memory");
+    }
+    let find = |n: &str| module.exports.iter().find(|e| e.kind == ExportKind::Func && e.name == n);
+    let exp = find("check")
+        .or_else(|| find("run"))
+        .or_else(|| find("search"))
+        .or_else(|| module.exports.iter().find(|e| e.kind == ExportKind::Func))
+        .ok_or("wasm bridge: no exported function")?;
+    let func = *module.funcs.get(exp.index as usize).ok_or("wasm bridge: bad entry func")?;
+    let ft = *module.types.get(func.type_idx as usize).ok_or("wasm bridge: bad func type")?;
+    if module.params_of(ft) != [ValType::I32] || ft.result != Some(ValType::I32) {
+        return Err("wasm bridge: entry must have signature (i32) -> (i32)");
+    }
+    let extra_locals = module.locals_of(func);
+    if !extra_locals.iter().all(|&ty| ty == ValType::I32) {
+        return Err("wasm bridge: non-i32 local unsupported");
+    }
+    let ops = module.ops_of(func);
+    let (&last_op, body) = ops.split_last().ok_or("wasm bridge: empty function")?;
+    if !matches!(last_op, Op::End) {
+        return Err("wasm bridge: function must end with end");
+    }
+    if ops.len() > MAX_BRIDGE_OPS {
+        return Err("wasm bridge: function exceeds op limit");
+    }
+
+    let mut nodes = vec![BridgeNode::Param];
+    let mut depths = vec![1u16];
+    let mut sizes = vec![1u32];
+    let mut locals = Vec::with_capacity(1 + extra_locals.len());
+    locals.push(0usize);
+    if !extra_locals.is_empty() {
+        nodes.push(BridgeNode::Const(0));
+        depths.push(1);
+        sizes.push(1);
+        locals.resize(1 + extra_locals.len(), 1usize);
+    }
+
+    let mut stack: Vec<usize> = Vec::with_capacity(16);
+    for &op in body {
+        match op {
+            Op::Nop => {}
+            Op::Drop => {
+                stack.pop().ok_or("wasm bridge: stack underflow")?;
+            }
+            Op::I32Const(v) => {
+                if stack.len() >= MAX_STACK_HEIGHT {
+                    return Err("wasm bridge: stack overflow");
+                }
+                let id = push_bridge_node(&mut nodes, &mut depths, &mut sizes, BridgeNode::Const(v), 1, 1)?;
+                stack.push(id);
+            }
+            Op::LocalGet(idx) => {
+                if stack.len() >= MAX_STACK_HEIGHT {
+                    return Err("wasm bridge: stack overflow");
+                }
+                let &id = locals.get(idx as usize).ok_or("wasm bridge: bad local")?;
+                stack.push(id);
+            }
+            Op::LocalSet(idx) => {
+                let id = stack.pop().ok_or("wasm bridge: stack underflow")?;
+                let slot = locals.get_mut(idx as usize).ok_or("wasm bridge: bad local")?;
+                *slot = id;
+            }
+            Op::LocalTee(idx) => {
+                let &id = stack.last().ok_or("wasm bridge: stack underflow")?;
+                let slot = locals.get_mut(idx as usize).ok_or("wasm bridge: bad local")?;
+                *slot = id;
+            }
+            Op::Alu(alu_op) => {
+                let sym = SymbolicAluOp::from_alu_op(alu_op).ok_or("wasm bridge: unsupported alu op")?;
+                let (lhs, rhs) = if sym.is_unary() {
+                    let a = stack.pop().ok_or("wasm bridge: stack underflow")?;
+                    let z = push_bridge_node(&mut nodes, &mut depths, &mut sizes, BridgeNode::Const(0), 1, 1)?;
+                    (a, z)
+                } else {
+                    let b = stack.pop().ok_or("wasm bridge: stack underflow")?;
+                    let a = stack.pop().ok_or("wasm bridge: stack underflow")?;
+                    (a, b)
+                };
+                let dl = *depths.get(lhs).ok_or("wasm bridge: invalid node")?;
+                let dr = *depths.get(rhs).ok_or("wasm bridge: invalid node")?;
+                let sl = *sizes.get(lhs).ok_or("wasm bridge: invalid node")?;
+                let sr = *sizes.get(rhs).ok_or("wasm bridge: invalid node")?;
+                let d = dl.max(dr).saturating_add(1);
+                let sz = sl.saturating_add(sr).saturating_add(1);
+                let id = push_bridge_node(
+                    &mut nodes,
+                    &mut depths,
+                    &mut sizes,
+                    BridgeNode::Alu { op: sym, lhs, rhs },
+                    d,
+                    sz,
+                )?;
+                stack.push(id);
+            }
+            _ => return Err("wasm bridge: unsupported opcode"),
+        }
+    }
+
+    let &[root] = stack.as_slice() else {
+        return Err("wasm bridge: expected single i32 result on stack");
+    };
+    let required_fuel = u64::from(module.mem_min)
+        .saturating_mul(cfg.page_alloc_fuel)
+        .saturating_add(ops.len() as u64);
+    Ok(StraightLineLift { nodes, root, required_fuel })
+}
+
+#[inline]
+fn push_bridge_node(
+    nodes: &mut Vec<BridgeNode>,
+    depths: &mut Vec<u16>,
+    sizes: &mut Vec<u32>,
+    node: BridgeNode,
+    d: u16,
+    sz: u32,
+) -> Result<usize, &'static str> {
+    if nodes.len() >= MAX_BRIDGE_NODES || d > MAX_BRIDGE_DEPTH || sz > MAX_BRIDGE_TREE_SIZE {
+        return Err("wasm bridge: symbolic expression exceeds complexity bound");
+    }
+    let id = nodes.len();
+    nodes.push(node);
+    depths.push(d);
+    sizes.push(sz);
+    Ok(id)
 }
