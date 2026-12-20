@@ -10,12 +10,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
+use std::sync::OnceLock;
 
+use archive_theories::godel_switch::{
+    mk_list_len, mk_nat_le, mk_nat_mul, C_NAT_BIT0, C_NAT_BIT1, C_NAT_LE, C_NAT_MUL,
+};
+use archive_theories::logic::{mk_c_false, mk_lam, mk_lam_many, C_NOT};
+use archive_theories::nat_list::{ty_list, ty_nat, C_NAT_SUC, C_NAT_ZERO, TY_LIST, TY_NAT};
+use archive_theories::probability::{
+    mk_count, C_ALL_PASS, C_EQUIV_MPOLY, C_FIN_RANGE, C_IS_MAT_MOD, C_IS_MPOLY_DEG_LE, C_IS_PRIME,
+    C_MAT_MUL_MOD, C_MAT_VEC_MOD, C_NAT_POW, C_PR_LE, C_TRIAL_SPACE,
+};
+pub use archive_theories::probability::{admit_probability_theories, ProbabilityTheoryHashes};
 use holw_core::core::Core;
-use holw_core::hol::{HolArena, TermKind, CONST_EVAL_WASM};
+use holw_core::hol::{HolArena, TermId, TermKind, TypeId, TypeKind, CONST_EQ, CONST_EVAL_WASM, TY_FUN, TY_HASH};
+use holw_core::holb::hash_thm_concl;
 use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
 use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::{mk_and_rhs, mk_c_imp, mk_imp_rhs, C_AND, C_IMP, C_TRUE};
 
 use crate::obligation::ProofScope;
 
@@ -1360,10 +1373,1132 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, RiskLedgerError> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+const MAX_HOL_NAT_DECODE_DEPTH: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExpectedPr35DefHashes {
+    imp_rhs: Hash,
+    and_rhs: Hash,
+    not_rhs: Hash,
+    pr_le_rhs: Hash,
+}
+
+fn expected_pr35_def_hashes() -> &'static ExpectedPr35DefHashes {
+    static CACHE: OnceLock<ExpectedPr35DefHashes> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let imp_rhs = {
+            let mut a = HolArena::new();
+            let rhs = mk_imp_rhs(&mut a);
+            hash_thm_concl(&a, rhs).expect("hash canonical C_IMP rhs")
+        };
+        let and_rhs = {
+            let mut a = HolArena::new();
+            let rhs = mk_and_rhs(&mut a);
+            hash_thm_concl(&a, rhs).expect("hash canonical C_AND rhs")
+        };
+        let not_rhs = {
+            let mut a = HolArena::new();
+            let b = a.ty_bool();
+            let vp = a.mk_fvar(0, b);
+            let cf = mk_c_false(&mut a);
+            let body = mk_c_imp(&mut a, vp, cf);
+            let rhs = mk_lam(&mut a, 0, b, body);
+            hash_thm_concl(&a, rhs).expect("hash canonical C_NOT rhs")
+        };
+        let pr_le_rhs = {
+            let mut a = HolArena::new();
+            let tv0 = a.ty_var(0);
+            let b = a.ty_bool();
+            let nat = ty_nat(&mut a);
+            let pty = a.ty_fun(tv0, b);
+            let l0 = ty_list(&mut a, tv0);
+            let vev = a.mk_fvar(0, pty);
+            let vsp = a.mk_fvar(1, l0);
+            let vnum = a.mk_fvar(2, nat);
+            let vden = a.mk_fvar(3, nat);
+            let cnt = mk_count(&mut a, tv0, vev, vsp);
+            let sz = mk_list_len(&mut a, tv0, vsp);
+            let lhs = mk_nat_mul(&mut a, cnt, vden);
+            let rhs_mul = mk_nat_mul(&mut a, vnum, sz);
+            let body = mk_nat_le(&mut a, lhs, rhs_mul);
+            let rhs = mk_lam_many(&mut a, &[(0, pty), (1, l0), (2, nat), (3, nat)], body);
+            hash_thm_concl(&a, rhs).expect("hash canonical C_PR_LE rhs")
+        };
+        ExpectedPr35DefHashes {
+            imp_rhs,
+            and_rhs,
+            not_rhs,
+            pr_le_rhs,
+        }
+    })
+}
+
+fn verify_pr35_core_defs(core: &Core) -> Result<(), RiskLedgerError> {
+    let expected = expected_pr35_def_hashes();
+    let arena = core.kernel().arena();
+    for (name, const_id, exp_hash) in [
+        ("C_IMP", C_IMP, expected.imp_rhs),
+        ("C_AND", C_AND, expected.and_rhs),
+        ("C_NOT", C_NOT, expected.not_rhs),
+        ("C_PR_LE", C_PR_LE, expected.pr_le_rhs),
+    ] {
+        let Some(rhs) = core.kernel().const_def(const_id) else {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "PR-35 constant {name} (0x{const_id:08x}) is not defined in Core"
+            )));
+        };
+        let actual = hash_thm_concl(arena, rhs).map_err(|e| {
+            RiskLedgerError::ChallengeBindingMismatch(format!("hash {name} def: {e:?}"))
+        })?;
+        if actual != exp_hash {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "PR-35 constant {name} definition tampered: expected {}, got {}",
+                to_hex(&exp_hash),
+                to_hex(&actual)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_const_true_term(arena: &HolArena, t: TermId) -> bool {
+    matches!(arena.terms.get(t), Ok(TermKind::Const(id, args)) if *id == C_TRUE && args.is_empty())
+}
+
+fn is_ty_nat(arena: &HolArena, ty: TypeId) -> bool {
+    matches!(arena.types.get(ty), Ok(TypeKind::App(c, args)) if *c == TY_NAT && args.is_empty())
+}
+
+fn is_ty_list_nat(arena: &HolArena, ty: TypeId) -> bool {
+    matches!(arena.types.get(ty), Ok(TypeKind::App(c, args)) if *c == TY_LIST && args.len() == 1 && is_ty_nat(arena, args[0]))
+}
+
+fn is_ty_mat_nat(arena: &HolArena, ty: TypeId) -> bool {
+    matches!(arena.types.get(ty), Ok(TypeKind::App(c, args)) if *c == TY_LIST && args.len() == 1 && is_ty_list_nat(arena, args[0]))
+}
+
+fn is_ty_mpoly_fn(arena: &HolArena, ty: TypeId) -> bool {
+    matches!(arena.types.get(ty), Ok(TypeKind::App(c, args)) if *c == TY_FUN && args.len() == 2 && is_ty_list_nat(arena, args[0]) && is_ty_nat(arena, args[1]))
+}
+
+fn is_ty_hash(arena: &HolArena, ty: TypeId) -> bool {
+    matches!(arena.types.get(ty), Ok(TypeKind::App(c, args)) if *c == TY_HASH && args.is_empty())
+}
+
+fn strip_const_app(
+    arena: &HolArena,
+    mut t: TermId,
+    expected_const_id: u32,
+    expected_arity: usize,
+) -> Option<(Vec<TypeId>, Vec<TermId>)> {
+    let mut rev_args = Vec::with_capacity(expected_arity);
+    for _ in 0..expected_arity {
+        let Ok(TermKind::App(f, a)) = arena.terms.get(t) else {
+            return None;
+        };
+        rev_args.push(*a);
+        t = *f;
+    }
+    let Ok(TermKind::Const(id, ty_args)) = arena.terms.get(t) else {
+        return None;
+    };
+    if *id != expected_const_id {
+        return None;
+    }
+    rev_args.reverse();
+    Some((ty_args.clone(), rev_args))
+}
+
+fn strip_imp(arena: &HolArena, t: TermId) -> Option<(TermId, TermId)> {
+    let (ty_args, args) = strip_const_app(arena, t, C_IMP, 2)?;
+    if !ty_args.is_empty() {
+        return None;
+    }
+    Some((args[0], args[1]))
+}
+
+fn strip_not(arena: &HolArena, t: TermId) -> Option<TermId> {
+    let (ty_args, args) = strip_const_app(arena, t, C_NOT, 1)?;
+    if !ty_args.is_empty() {
+        return None;
+    }
+    Some(args[0])
+}
+
+fn strip_eq(arena: &HolArena, t: TermId) -> Option<(TypeId, TermId, TermId)> {
+    let (ty_args, args) = strip_const_app(arena, t, CONST_EQ, 2)?;
+    if ty_args.len() != 1 {
+        return None;
+    }
+    Some((ty_args[0], args[0], args[1]))
+}
+
+fn decode_hol_nat_rec(
+    arena: &HolArena,
+    t: TermId,
+    depth: usize,
+) -> Result<ExactBigUint, RiskLedgerError> {
+    if depth > MAX_HOL_NAT_DECODE_DEPTH {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "HOL-W Nat numeral exceeded decode depth limit".to_owned(),
+        ));
+    }
+    match arena
+        .terms
+        .get(t)
+        .map_err(|e| RiskLedgerError::ChallengeBindingMismatch(format!("hol term: {e:?}")))?
+    {
+        TermKind::Const(id, ty_args) if *id == C_NAT_ZERO && ty_args.is_empty() => {
+            Ok(ExactBigUint::zero())
+        }
+        TermKind::App(f, arg) => match arena
+            .terms
+            .get(*f)
+            .map_err(|e| RiskLedgerError::ChallengeBindingMismatch(format!("hol term: {e:?}")))?
+        {
+            TermKind::Const(id, ty_args) if *id == C_NAT_SUC && ty_args.is_empty() => {
+                Ok(decode_hol_nat_rec(arena, *arg, depth + 1)?.add(&ExactBigUint::one()))
+            }
+            TermKind::Const(id, ty_args) if *id == C_NAT_BIT0 && ty_args.is_empty() => {
+                Ok(decode_hol_nat_rec(arena, *arg, depth + 1)?.shl(1))
+            }
+            TermKind::Const(id, ty_args) if *id == C_NAT_BIT1 && ty_args.is_empty() => Ok(
+                decode_hol_nat_rec(arena, *arg, depth + 1)?
+                    .shl(1)
+                    .add(&ExactBigUint::one()),
+            ),
+            _ => Err(RiskLedgerError::ChallengeBindingMismatch(
+                "expected ground HOL-W Nat numeral".to_owned(),
+            )),
+        },
+        _ => Err(RiskLedgerError::ChallengeBindingMismatch(
+            "expected ground HOL-W Nat numeral".to_owned(),
+        )),
+    }
+}
+
+fn decode_hol_nat(arena: &HolArena, t: TermId) -> Result<ExactBigUint, RiskLedgerError> {
+    decode_hol_nat_rec(arena, t, 0)
+}
+
+fn decode_hol_nat_u64(
+    arena: &HolArena,
+    t: TermId,
+    label: &str,
+) -> Result<u64, RiskLedgerError> {
+    let v = decode_hol_nat(arena, t)?;
+    let Some(u128_v) = v.to_u128() else {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+            "HOL-W Nat {label} exceeds u64"
+        )));
+    };
+    u64::try_from(u128_v).map_err(|_| {
+        RiskLedgerError::ChallengeBindingMismatch(format!("HOL-W Nat {label} exceeds u64"))
+    })
+}
+
+fn exact_biguint_pow_capped(
+    base: &ExactBigUint,
+    exp: u64,
+    max_bits: u32,
+) -> Result<ExactBigUint, RiskLedgerError> {
+    if exp == 0 {
+        return Ok(ExactBigUint::one());
+    }
+    if base.is_zero() {
+        return Ok(ExactBigUint::zero());
+    }
+    if base.is_one() {
+        return Ok(ExactBigUint::one());
+    }
+    let est_bits = u128::from(base.bit_len().saturating_sub(1)).saturating_mul(u128::from(exp));
+    if est_bits > u128::from(max_bits) {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+            "HOL-W NAT_POW result bit-length exceeds safety cap ({max_bits} bits)"
+        )));
+    }
+    let mut acc = ExactBigUint::one();
+    let mut cur = base.clone();
+    let mut e = exp;
+    while e > 0 {
+        if (e & 1) == 1 {
+            acc = acc.mul(&cur);
+            if acc.bit_len() > max_bits {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                    "HOL-W NAT_POW result exceeds {max_bits} bits"
+                )));
+            }
+        }
+        e >>= 1;
+        if e > 0 {
+            cur = cur.mul(&cur);
+            if cur.bit_len() > max_bits {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                    "HOL-W NAT_POW intermediate exceeds {max_bits} bits"
+                )));
+            }
+        }
+    }
+    Ok(acc)
+}
+
+fn decode_hol_nat_or_pow(
+    arena: &HolArena,
+    t: TermId,
+    label: &str,
+) -> Result<ExactBigUint, RiskLedgerError> {
+    if let Some((ty_args, args)) = strip_const_app(arena, t, C_NAT_POW, 2) {
+        if ty_args.is_empty() {
+            let base = decode_hol_nat(arena, args[0])?;
+            let exp = decode_hol_nat_u64(arena, args[1], label)?;
+            return exact_biguint_pow_capped(&base, exp, MAX_DYADIC_RISK_SHIFT);
+        }
+    }
+    decode_hol_nat(arena, t)
+}
+
+/// Decodes the proved rational error bound `num / den` from a HOL-W `C_PR_LE`
+/// conclusion and requires `den > 0` AND `num / den <= 2^-required_max_eps_neg_log2`,
+/// returning the exact integer `proved_neg_log2 = floor(-log2(num / den))` (or
+/// `u32::MAX` when `num == 0`).
+fn decode_and_check_pr_le_bound(
+    arena: &HolArena,
+    num_tm: TermId,
+    den_tm: TermId,
+    required_max_eps_neg_log2: u16,
+) -> Result<u32, RiskLedgerError> {
+    let num = decode_hol_nat_or_pow(arena, num_tm, "pr_le_num")?;
+
+    // Fast, exact O(1) path for PR-35's canonical `den = NAT_POW 2 proved_exp`:
+    if let Some((ty_args, args)) = strip_const_app(arena, den_tm, C_NAT_POW, 2) {
+        if ty_args.is_empty() {
+            let base = decode_hol_nat(arena, args[0])?;
+            let exp = decode_hol_nat_u64(arena, args[1], "pr_le_den_exp")?;
+            if base.is_zero() && exp > 0 {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(
+                    "PR_LE denominator evaluates to 0 (vacuous bound)".to_owned(),
+                ));
+            }
+            if base == ExactBigUint::from_u64(2) {
+                if num.is_zero() {
+                    return Ok(u32::MAX);
+                }
+                let num_minus_one = num
+                    .checked_sub(&ExactBigUint::one())
+                    .expect("nonzero ExactBigUint >= 1");
+                let ceil_log2_num = u64::from(num_minus_one.bit_len());
+                let proved_neg_log2 = exp.saturating_sub(ceil_log2_num);
+                let needed_exp = u64::from(required_max_eps_neg_log2).saturating_add(ceil_log2_num);
+                if exp < needed_exp {
+                    return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                        "PR_LE target bound proves only eps <= 2^-{proved_neg_log2} (< required 2^-{required_max_eps_neg_log2})"
+                    )));
+                }
+                return Ok(u32::try_from(proved_neg_log2).unwrap_or(u32::MAX));
+            }
+            let den = exact_biguint_pow_capped(&base, exp, MAX_DYADIC_RISK_SHIFT)?;
+            return check_rational_bound_against_pow2(&num, &den, required_max_eps_neg_log2);
+        }
+    }
+
+    let den = decode_hol_nat(arena, den_tm)?;
+    check_rational_bound_against_pow2(&num, &den, required_max_eps_neg_log2)
+}
+
+fn check_rational_bound_against_pow2(
+    num: &ExactBigUint,
+    den: &ExactBigUint,
+    required_max_eps_neg_log2: u16,
+) -> Result<u32, RiskLedgerError> {
+    if den.is_zero() {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "PR_LE denominator is 0 (vacuous bound)".to_owned(),
+        ));
+    }
+    if num.is_zero() {
+        return Ok(u32::MAX);
+    }
+    let lhs = num.shl(u32::from(required_max_eps_neg_log2));
+    if lhs > *den {
+        let approx_neg_log2 = den.bit_len().saturating_sub(num.bit_len());
+        return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+            "PR_LE target bound ratio exceeds required 2^-{required_max_eps_neg_log2} (approx 2^-{approx_neg_log2})"
+        )));
+    }
+    let mut k = den.bit_len().saturating_sub(num.bit_len());
+    while num.shl(k) > *den && k > 0 {
+        k -= 1;
+    }
+    while k < u32::MAX && num.shl(k + 1) <= *den {
+        k += 1;
+    }
+    Ok(k)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecodedTargetBound {
+    prime: u64,
+    dim: usize,
+    trials: usize,
+    proved_neg_log2: u32,
+}
+
+fn thm_depends_on(core: &Core, root_thm_hash: Hash, required_dep: Hash) -> bool {
+    if root_thm_hash == required_dep {
+        return false;
+    }
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_thm_hash];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        for entry in core.entries_by_thm(&cur) {
+            for &dep in &entry.used_thms {
+                if dep == required_dep {
+                    return true;
+                }
+                if !visited.contains(&dep) {
+                    stack.push(dep);
+                }
+            }
+        }
+        if let Some(thm) = core.kernel().get_thm(&cur) {
+            for &dep in &thm.used_thms {
+                if dep == required_dep {
+                    return true;
+                }
+                if !visited.contains(&dep) {
+                    stack.push(dep);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn expect_fvar(
+    arena: &HolArena,
+    t: TermId,
+    ty_check: impl FnOnce(&HolArena, TypeId) -> bool,
+    role: &str,
+) -> Result<(u32, TypeId), RiskLedgerError> {
+    let Ok(TermKind::FVar(id, ty)) = arena.terms.get(t) else {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+            "soundness theorem {role} is not a free variable"
+        )));
+    };
+    if !ty_check(arena, *ty) {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+            "soundness theorem {role} has unexpected HOL type"
+        )));
+    }
+    Ok((*id, *ty))
+}
+
+fn verify_sz_soundness_concl(arena: &HolArena, concl: TermId) -> Result<(), RiskLedgerError> {
+    let (h_pr, r1) = strip_imp(arena, concl).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness conclusion missing IS_PRIME premise".to_owned(),
+        )
+    })?;
+    let (h_p, r2) = strip_imp(arena, r1).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness conclusion missing first IS_MPOLY_DEG_LE premise".to_owned(),
+        )
+    })?;
+    let (h_q, r3) = strip_imp(arena, r2).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness conclusion missing second IS_MPOLY_DEG_LE premise"
+                .to_owned(),
+        )
+    })?;
+    let (h_neq, r4) = strip_imp(arena, r3).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness conclusion missing NOT EQUIV_MPOLY premise".to_owned(),
+        )
+    })?;
+    let (h_rat, goal) = strip_imp(arena, r4).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness conclusion missing rational error premise".to_owned(),
+        )
+    })?;
+
+    let (pr_ty, pr_args) = strip_const_app(arena, h_pr, C_IS_PRIME, 1).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness premise 1 is not IS_PRIME".to_owned(),
+        )
+    })?;
+    if !pr_ty.is_empty() {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "IS_PRIME unexpected type args".to_owned(),
+        ));
+    }
+    let vq = pr_args[0];
+    let vq_id = expect_fvar(arena, vq, is_ty_nat, "q")?;
+
+    let (mp1_ty, mp1_args) = strip_const_app(arena, h_p, C_IS_MPOLY_DEG_LE, 4).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness premise 2 is not IS_MPOLY_DEG_LE".to_owned(),
+        )
+    })?;
+    if !mp1_ty.is_empty() || mp1_args[0] != vq {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness premise 2 q mismatch".to_owned(),
+        ));
+    }
+    let (vm, vd, vp) = (mp1_args[1], mp1_args[2], mp1_args[3]);
+    let vm_id = expect_fvar(arena, vm, is_ty_nat, "m")?;
+    let vd_id = expect_fvar(arena, vd, is_ty_nat, "d")?;
+    let vp_id = expect_fvar(arena, vp, is_ty_mpoly_fn, "P")?;
+
+    let (mp2_ty, mp2_args) = strip_const_app(arena, h_q, C_IS_MPOLY_DEG_LE, 4).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness premise 3 is not IS_MPOLY_DEG_LE".to_owned(),
+        )
+    })?;
+    if !mp2_ty.is_empty() || mp2_args[0] != vq || mp2_args[1] != vm || mp2_args[2] != vd {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness premise 3 (q, m, d) mismatch".to_owned(),
+        ));
+    }
+    let vqf = mp2_args[3];
+    let vqf_id = expect_fvar(arena, vqf, is_ty_mpoly_fn, "Q")?;
+
+    let eqv_tm = strip_not(arena, h_neq).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness premise 4 is not NOT(...)".to_owned(),
+        )
+    })?;
+    let (eqv_ty, eqv_args) =
+        strip_const_app(arena, eqv_tm, C_EQUIV_MPOLY, 4).ok_or_else(|| {
+            RiskLedgerError::ChallengeBindingMismatch(
+                "Schwartz-Zippel soundness premise 4 is not NOT(EQUIV_MPOLY ...)".to_owned(),
+            )
+        })?;
+    if !eqv_ty.is_empty()
+        || eqv_args[0] != vq
+        || eqv_args[1] != vm
+        || eqv_args[2] != vp
+        || eqv_args[3] != vqf
+    {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness EQUIV_MPOLY argument mismatch".to_owned(),
+        ));
+    }
+
+    let (le_ty, le_args) = strip_const_app(arena, h_rat, C_NAT_LE, 2).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness premise 5 is not NAT_LE".to_owned(),
+        )
+    })?;
+    if !le_ty.is_empty() {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "NAT_LE unexpected type args".to_owned(),
+        ));
+    }
+    let (_, lm_args) = strip_const_app(arena, le_args[0], C_NAT_MUL, 2).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness rational LHS is not NAT_MUL".to_owned(),
+        )
+    })?;
+    let (_, dp_args) = strip_const_app(arena, lm_args[0], C_NAT_POW, 2).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness rational LHS missing NAT_POW d k".to_owned(),
+        )
+    })?;
+    let (_, rm_args) = strip_const_app(arena, le_args[1], C_NAT_MUL, 2).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness rational RHS is not NAT_MUL".to_owned(),
+        )
+    })?;
+    let (_, qp_args) = strip_const_app(arena, rm_args[1], C_NAT_POW, 2).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness rational RHS missing NAT_POW q k".to_owned(),
+        )
+    })?;
+    let (vk, ven, ved) = (dp_args[1], rm_args[0], lm_args[1]);
+    if dp_args[0] != vd || qp_args[0] != vq || qp_args[1] != vk {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness rational bound variable mismatch".to_owned(),
+        ));
+    }
+    let vk_id = expect_fvar(arena, vk, is_ty_nat, "k")?;
+    let ven_id = expect_fvar(arena, ven, is_ty_nat, "eps_num")?;
+    let ved_id = expect_fvar(arena, ved, is_ty_nat, "eps_den")?;
+
+    let nat_vars = [vq_id, vm_id, vd_id, vk_id, ven_id, ved_id];
+    let distinct_nat: BTreeSet<(u32, TypeId)> = nat_vars.into_iter().collect();
+    if distinct_nat.len() != nat_vars.len() || vp_id == vqf_id {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel soundness theorem variables are not distinct".to_owned(),
+        ));
+    }
+
+    verify_sz_pr_le_goal(arena, goal, vq, vm, vp, vqf, vk, ven, ved)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_sz_pr_le_goal(
+    arena: &HolArena,
+    goal: TermId,
+    q_tm: TermId,
+    m_tm: TermId,
+    p_tm: TermId,
+    qf_tm: TermId,
+    k_tm: TermId,
+    num_tm: TermId,
+    den_tm: TermId,
+) -> Result<(), RiskLedgerError> {
+    let (pr_ty, pr_args) = strip_const_app(arena, goal, C_PR_LE, 4).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel conclusion RHS is not PR_LE".to_owned(),
+        )
+    })?;
+    if pr_ty.len() != 1 || !is_ty_mat_nat(arena, pr_ty[0]) {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel PR_LE element type is not List (List Nat)".to_owned(),
+        ));
+    }
+    if pr_args[2] != num_tm || pr_args[3] != den_tm {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel PR_LE rational bound terms mismatch".to_owned(),
+        ));
+    }
+
+    let (ap_ty, ap_args) = strip_const_app(arena, pr_args[0], C_ALL_PASS, 1).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel PR_LE event is not ALL_PASS".to_owned(),
+        )
+    })?;
+    if ap_ty.len() != 1 || !is_ty_list_nat(arena, ap_ty[0]) {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel ALL_PASS element type is not List Nat".to_owned(),
+        ));
+    }
+    let Ok(TermKind::Abs(ev_ty, ev_body)) = arena.terms.get(ap_args[0]) else {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel ALL_PASS predicate is not a lambda".to_owned(),
+        ));
+    };
+    if !is_ty_list_nat(arena, *ev_ty) {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel ALL_PASS lambda binder is not List Nat".to_owned(),
+        ));
+    }
+    let Some((eq_ty, eq_lhs, eq_rhs)) = strip_eq(arena, *ev_body) else {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel event body is not an equality".to_owned(),
+        ));
+    };
+    if !is_ty_nat(arena, eq_ty) {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel event equality is not over Nat".to_owned(),
+        ));
+    }
+    let (Ok(TermKind::App(p_ev, p_arg)), Ok(TermKind::App(q_ev, q_arg))) =
+        (arena.terms.get(eq_lhs), arena.terms.get(eq_rhs))
+    else {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel event equality is not (P v = Q v)".to_owned(),
+        ));
+    };
+    if *p_ev != p_tm || *q_ev != qf_tm {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel event polynomials do not match EQUIV_MPOLY polynomials".to_owned(),
+        ));
+    }
+    if !matches!(arena.terms.get(*p_arg), Ok(TermKind::BVar(0, ty)) if *ty == *ev_ty)
+        || !matches!(arena.terms.get(*q_arg), Ok(TermKind::BVar(0, ty)) if *ty == *ev_ty)
+    {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel event polynomials are not evaluated at bound sample vector".to_owned(),
+        ));
+    }
+
+    let (ts2_ty, ts2_args) =
+        strip_const_app(arena, pr_args[1], C_TRIAL_SPACE, 2).ok_or_else(|| {
+            RiskLedgerError::ChallengeBindingMismatch(
+                "Schwartz-Zippel sample space is not outer TRIAL_SPACE".to_owned(),
+            )
+        })?;
+    if ts2_ty.len() != 1 || !is_ty_list_nat(arena, ts2_ty[0]) || ts2_args[1] != k_tm {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel outer TRIAL_SPACE type or trials mismatch".to_owned(),
+        ));
+    }
+    let (ts1_ty, ts1_args) =
+        strip_const_app(arena, ts2_args[0], C_TRIAL_SPACE, 2).ok_or_else(|| {
+            RiskLedgerError::ChallengeBindingMismatch(
+                "Schwartz-Zippel sample space missing inner TRIAL_SPACE".to_owned(),
+            )
+        })?;
+    if ts1_ty.len() != 1 || !is_ty_nat(arena, ts1_ty[0]) || ts1_args[1] != m_tm {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel inner TRIAL_SPACE type or num_vars mismatch".to_owned(),
+        ));
+    }
+    let (fr_ty, fr_args) = strip_const_app(arena, ts1_args[0], C_FIN_RANGE, 1).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel sample space missing FIN_RANGE".to_owned(),
+        )
+    })?;
+    if !fr_ty.is_empty() || fr_args[0] != q_tm {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel FIN_RANGE prime mismatch".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_freivalds_soundness_concl(arena: &HolArena, concl: TermId) -> Result<(), RiskLedgerError> {
+    let (h_pr, r1) = strip_imp(arena, concl).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness conclusion missing IS_PRIME premise".to_owned(),
+        )
+    })?;
+    let (h_ma, r2) = strip_imp(arena, r1).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness conclusion missing IS_MAT_MOD A premise".to_owned(),
+        )
+    })?;
+    let (h_mb, r3) = strip_imp(arena, r2).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness conclusion missing IS_MAT_MOD B premise".to_owned(),
+        )
+    })?;
+    let (h_mc, r4) = strip_imp(arena, r3).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness conclusion missing IS_MAT_MOD C premise".to_owned(),
+        )
+    })?;
+    let (h_neq, r5) = strip_imp(arena, r4).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness conclusion missing NOT(MAT_MUL_MOD A B = C) premise".to_owned(),
+        )
+    })?;
+    let (h_rat, goal) = strip_imp(arena, r5).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness conclusion missing rational error premise".to_owned(),
+        )
+    })?;
+
+    let (pr_ty, pr_args) = strip_const_app(arena, h_pr, C_IS_PRIME, 1).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness premise 1 is not IS_PRIME".to_owned(),
+        )
+    })?;
+    if !pr_ty.is_empty() {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "IS_PRIME unexpected type args".to_owned(),
+        ));
+    }
+    let vq = pr_args[0];
+    let vq_id = expect_fvar(arena, vq, is_ty_nat, "q")?;
+
+    let (_, ma_args) = strip_const_app(arena, h_ma, C_IS_MAT_MOD, 3).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness premise 2 is not IS_MAT_MOD".to_owned(),
+        )
+    })?;
+    if ma_args[0] != vq {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness IS_MAT_MOD A q mismatch".to_owned(),
+        ));
+    }
+    let (vn, va) = (ma_args[1], ma_args[2]);
+    let vn_id = expect_fvar(arena, vn, is_ty_nat, "n")?;
+    let va_id = expect_fvar(arena, va, is_ty_mat_nat, "A")?;
+
+    let (_, mb_args) = strip_const_app(arena, h_mb, C_IS_MAT_MOD, 3).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness premise 3 is not IS_MAT_MOD".to_owned(),
+        )
+    })?;
+    if mb_args[0] != vq || mb_args[1] != vn {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness IS_MAT_MOD B (q, n) mismatch".to_owned(),
+        ));
+    }
+    let vb = mb_args[2];
+    let vb_id = expect_fvar(arena, vb, is_ty_mat_nat, "B")?;
+
+    let (_, mc_args) = strip_const_app(arena, h_mc, C_IS_MAT_MOD, 3).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness premise 4 is not IS_MAT_MOD".to_owned(),
+        )
+    })?;
+    if mc_args[0] != vq || mc_args[1] != vn {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness IS_MAT_MOD C (q, n) mismatch".to_owned(),
+        ));
+    }
+    let vc = mc_args[2];
+    let vc_id = expect_fvar(arena, vc, is_ty_mat_nat, "C")?;
+
+    let eq_ab_c = strip_not(arena, h_neq).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness premise 5 is not NOT(...)".to_owned(),
+        )
+    })?;
+    let (eq_ty, eq_lhs, eq_rhs) = strip_eq(arena, eq_ab_c).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness premise 5 is not NOT(MAT_MUL_MOD ... = C)".to_owned(),
+        )
+    })?;
+    if !is_ty_mat_nat(arena, eq_ty) || eq_rhs != vc {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness matrix equality RHS mismatch".to_owned(),
+        ));
+    }
+    let (_, mm_args) = strip_const_app(arena, eq_lhs, C_MAT_MUL_MOD, 4).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness matrix equality LHS is not MAT_MUL_MOD".to_owned(),
+        )
+    })?;
+    if mm_args[0] != vq || mm_args[1] != vn || mm_args[2] != va || mm_args[3] != vb {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness MAT_MUL_MOD args mismatch".to_owned(),
+        ));
+    }
+
+    let (_, le_args) = strip_const_app(arena, h_rat, C_NAT_LE, 2).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness premise 6 is not NAT_LE".to_owned(),
+        )
+    })?;
+    let ved = le_args[0];
+    let (_, rm_args) = strip_const_app(arena, le_args[1], C_NAT_MUL, 2).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness rational RHS is not NAT_MUL".to_owned(),
+        )
+    })?;
+    let ven = rm_args[0];
+    let (_, qp_args) = strip_const_app(arena, rm_args[1], C_NAT_POW, 2).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness rational RHS missing NAT_POW q k".to_owned(),
+        )
+    })?;
+    if qp_args[0] != vq {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness NAT_POW base != q".to_owned(),
+        ));
+    }
+    let vk = qp_args[1];
+    let vk_id = expect_fvar(arena, vk, is_ty_nat, "k")?;
+    let ven_id = expect_fvar(arena, ven, is_ty_nat, "eps_num")?;
+    let ved_id = expect_fvar(arena, ved, is_ty_nat, "eps_den")?;
+
+    let nat_vars = [vq_id, vn_id, vk_id, ven_id, ved_id];
+    let distinct_nat: BTreeSet<(u32, TypeId)> = nat_vars.into_iter().collect();
+    let mat_vars = [va_id, vb_id, vc_id];
+    let distinct_mat: BTreeSet<(u32, TypeId)> = mat_vars.into_iter().collect();
+    if distinct_nat.len() != nat_vars.len() || distinct_mat.len() != mat_vars.len() {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds soundness theorem variables are not distinct".to_owned(),
+        ));
+    }
+
+    verify_freivalds_pr_le_goal(arena, goal, vq, vn, va, vb, vc, vk, ven, ved)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_freivalds_pr_le_goal(
+    arena: &HolArena,
+    goal: TermId,
+    q_tm: TermId,
+    n_tm: TermId,
+    a_tm: TermId,
+    b_tm: TermId,
+    c_tm: TermId,
+    k_tm: TermId,
+    num_tm: TermId,
+    den_tm: TermId,
+) -> Result<(), RiskLedgerError> {
+    let (pr_ty, pr_args) = strip_const_app(arena, goal, C_PR_LE, 4).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds conclusion RHS is not PR_LE".to_owned(),
+        )
+    })?;
+    if pr_ty.len() != 1 || !is_ty_mat_nat(arena, pr_ty[0]) {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds PR_LE element type is not List (List Nat)".to_owned(),
+        ));
+    }
+    if pr_args[2] != num_tm || pr_args[3] != den_tm {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds PR_LE rational bound terms mismatch".to_owned(),
+        ));
+    }
+
+    let (ap_ty, ap_args) = strip_const_app(arena, pr_args[0], C_ALL_PASS, 1).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds PR_LE event is not ALL_PASS".to_owned(),
+        )
+    })?;
+    if ap_ty.len() != 1 || !is_ty_list_nat(arena, ap_ty[0]) {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds ALL_PASS element type is not List Nat".to_owned(),
+        ));
+    }
+    let Ok(TermKind::Abs(ev_ty, ev_body)) = arena.terms.get(ap_args[0]) else {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds ALL_PASS predicate is not a lambda".to_owned(),
+        ));
+    };
+    if !is_ty_list_nat(arena, *ev_ty) {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds ALL_PASS lambda binder is not List Nat".to_owned(),
+        ));
+    }
+    let Some((eq_ty, eq_lhs, eq_rhs)) = strip_eq(arena, *ev_body) else {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds event body is not an equality".to_owned(),
+        ));
+    };
+    if !is_ty_list_nat(arena, eq_ty) {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds event equality is not over List Nat".to_owned(),
+        ));
+    }
+    let (_, abr_args) = strip_const_app(arena, eq_lhs, C_MAT_VEC_MOD, 3).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds event LHS is not MAT_VEC_MOD q A (MAT_VEC_MOD q B r)".to_owned(),
+        )
+    })?;
+    let (_, br_args) = strip_const_app(arena, abr_args[2], C_MAT_VEC_MOD, 3).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds event LHS inner term is not MAT_VEC_MOD q B r".to_owned(),
+        )
+    })?;
+    let (_, cr_args) = strip_const_app(arena, eq_rhs, C_MAT_VEC_MOD, 3).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds event RHS is not MAT_VEC_MOD q C r".to_owned(),
+        )
+    })?;
+    if abr_args[0] != q_tm
+        || abr_args[1] != a_tm
+        || br_args[0] != q_tm
+        || br_args[1] != b_tm
+        || cr_args[0] != q_tm
+        || cr_args[1] != c_tm
+    {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds event matrices or prime do not match MAT_MUL_MOD claim".to_owned(),
+        ));
+    }
+    if !matches!(arena.terms.get(br_args[2]), Ok(TermKind::BVar(0, ty)) if *ty == *ev_ty)
+        || !matches!(arena.terms.get(cr_args[2]), Ok(TermKind::BVar(0, ty)) if *ty == *ev_ty)
+    {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds event matrices are not applied to bound challenge vector".to_owned(),
+        ));
+    }
+
+    let (ts2_ty, ts2_args) =
+        strip_const_app(arena, pr_args[1], C_TRIAL_SPACE, 2).ok_or_else(|| {
+            RiskLedgerError::ChallengeBindingMismatch(
+                "Freivalds sample space is not outer TRIAL_SPACE".to_owned(),
+            )
+        })?;
+    if ts2_ty.len() != 1 || !is_ty_list_nat(arena, ts2_ty[0]) || ts2_args[1] != k_tm {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds outer TRIAL_SPACE type or trials mismatch".to_owned(),
+        ));
+    }
+    let (ts1_ty, ts1_args) =
+        strip_const_app(arena, ts2_args[0], C_TRIAL_SPACE, 2).ok_or_else(|| {
+            RiskLedgerError::ChallengeBindingMismatch(
+                "Freivalds sample space missing inner TRIAL_SPACE".to_owned(),
+            )
+        })?;
+    if ts1_ty.len() != 1 || !is_ty_nat(arena, ts1_ty[0]) || ts1_args[1] != n_tm {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds inner TRIAL_SPACE type or matrix dim mismatch".to_owned(),
+        ));
+    }
+    let (fr_ty, fr_args) = strip_const_app(arena, ts1_args[0], C_FIN_RANGE, 1).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds sample space missing FIN_RANGE".to_owned(),
+        )
+    })?;
+    if !fr_ty.is_empty() || fr_args[0] != q_tm {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds FIN_RANGE prime mismatch".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_sz_target_bound_concl(
+    arena: &HolArena,
+    concl: TermId,
+    required_max_eps_neg_log2: u16,
+) -> Result<DecodedTargetBound, RiskLedgerError> {
+    let (lhs, rhs) = strip_imp(arena, concl).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel target_bound_thm conclusion is not an implication".to_owned(),
+        )
+    })?;
+    let eqv_tm = strip_not(arena, lhs).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel target_bound_thm premise is not NOT(EQUIV_MPOLY ...)".to_owned(),
+        )
+    })?;
+    let (eqv_ty, eqv_args) = strip_const_app(arena, eqv_tm, C_EQUIV_MPOLY, 4).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel target_bound_thm premise is not EQUIV_MPOLY".to_owned(),
+        )
+    })?;
+    if !eqv_ty.is_empty() {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "EQUIV_MPOLY unexpected type args".to_owned(),
+        ));
+    }
+    let (q_tm, m_tm, p_tm, qf_tm) = (eqv_args[0], eqv_args[1], eqv_args[2], eqv_args[3]);
+    let (_, pr_args) = strip_const_app(arena, rhs, C_PR_LE, 4).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel target_bound_thm conclusion RHS is not PR_LE".to_owned(),
+        )
+    })?;
+    let (_, ts2_args) = strip_const_app(arena, pr_args[1], C_TRIAL_SPACE, 2).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel target_bound_thm missing outer TRIAL_SPACE".to_owned(),
+        )
+    })?;
+    let k_tm = ts2_args[1];
+    let num_tm = pr_args[2];
+    let den_tm = pr_args[3];
+
+    verify_sz_pr_le_goal(arena, rhs, q_tm, m_tm, p_tm, qf_tm, k_tm, num_tm, den_tm)?;
+
+    let prime = decode_hol_nat_u64(arena, q_tm, "sz_prime")?;
+    let num_vars = usize::try_from(decode_hol_nat_u64(arena, m_tm, "sz_num_vars")?).map_err(
+        |_| RiskLedgerError::ChallengeBindingMismatch("sz_num_vars overflows usize".to_owned()),
+    )?;
+    let trials = usize::try_from(decode_hol_nat_u64(arena, k_tm, "sz_trials")?).map_err(|_| {
+        RiskLedgerError::ChallengeBindingMismatch("sz_trials overflows usize".to_owned())
+    })?;
+    let proved_neg_log2 =
+        decode_and_check_pr_le_bound(arena, num_tm, den_tm, required_max_eps_neg_log2)?;
+
+    Ok(DecodedTargetBound {
+        prime,
+        dim: num_vars,
+        trials,
+        proved_neg_log2,
+    })
+}
+
+fn inspect_freivalds_target_bound_concl(
+    arena: &HolArena,
+    concl: TermId,
+    required_max_eps_neg_log2: u16,
+) -> Result<DecodedTargetBound, RiskLedgerError> {
+    let (lhs, rhs) = strip_imp(arena, concl).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds target_bound_thm conclusion is not an implication".to_owned(),
+        )
+    })?;
+    let eq_ab_c = strip_not(arena, lhs).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds target_bound_thm premise is not NOT(MAT_MUL_MOD ... = C)".to_owned(),
+        )
+    })?;
+    let (eq_ty, eq_lhs, c_tm) = strip_eq(arena, eq_ab_c).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds target_bound_thm premise is not a matrix equality".to_owned(),
+        )
+    })?;
+    if !is_ty_mat_nat(arena, eq_ty) {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds target_bound_thm premise equality is not over List (List Nat)".to_owned(),
+        ));
+    }
+    let (mm_ty, mm_args) = strip_const_app(arena, eq_lhs, C_MAT_MUL_MOD, 4).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds target_bound_thm premise LHS is not MAT_MUL_MOD".to_owned(),
+        )
+    })?;
+    if !mm_ty.is_empty() {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "MAT_MUL_MOD unexpected type args".to_owned(),
+        ));
+    }
+    let (q_tm, n_tm, a_tm, b_tm) = (mm_args[0], mm_args[1], mm_args[2], mm_args[3]);
+    let (_, pr_args) = strip_const_app(arena, rhs, C_PR_LE, 4).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds target_bound_thm conclusion RHS is not PR_LE".to_owned(),
+        )
+    })?;
+    let (_, ts2_args) = strip_const_app(arena, pr_args[1], C_TRIAL_SPACE, 2).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds target_bound_thm missing outer TRIAL_SPACE".to_owned(),
+        )
+    })?;
+    let k_tm = ts2_args[1];
+    let num_tm = pr_args[2];
+    let den_tm = pr_args[3];
+
+    verify_freivalds_pr_le_goal(arena, rhs, q_tm, n_tm, a_tm, b_tm, c_tm, k_tm, num_tm, den_tm)?;
+
+    let prime = decode_hol_nat_u64(arena, q_tm, "freivalds_prime")?;
+    let n = usize::try_from(decode_hol_nat_u64(arena, n_tm, "freivalds_n")?).map_err(|_| {
+        RiskLedgerError::ChallengeBindingMismatch("freivalds_n overflows usize".to_owned())
+    })?;
+    let trials = usize::try_from(decode_hol_nat_u64(arena, k_tm, "freivalds_trials")?).map_err(
+        |_| RiskLedgerError::ChallengeBindingMismatch("freivalds_trials overflows usize".to_owned()),
+    )?;
+    let proved_neg_log2 =
+        decode_and_check_pr_le_bound(arena, num_tm, den_tm, required_max_eps_neg_log2)?;
+
+    Ok(DecodedTargetBound {
+        prime,
+        dim: n,
+        trials,
+        proved_neg_log2,
+    })
+}
+
+fn looks_like_sz_target_bound(arena: &HolArena, concl: TermId) -> bool {
+    let Some((lhs, _)) = strip_imp(arena, concl) else {
+        return false;
+    };
+    let Some(inner) = strip_not(arena, lhs) else {
+        return false;
+    };
+    strip_const_app(arena, inner, C_EQUIV_MPOLY, 4).is_some()
+}
+
+fn looks_like_freivalds_target_bound(arena: &HolArena, concl: TermId) -> bool {
+    let Some((lhs, _)) = strip_imp(arena, concl) else {
+        return false;
+    };
+    let Some(inner) = strip_not(arena, lhs) else {
+        return false;
+    };
+    let Some((_, eq_lhs, _)) = strip_eq(arena, inner) else {
+        return false;
+    };
+    strip_const_app(arena, eq_lhs, C_MAT_MUL_MOD, 4).is_some()
+}
+
+fn extract_hash_refl_concl(arena: &HolArena, concl: TermId) -> Option<Hash> {
+    let (ty, lhs, rhs) = strip_eq(arena, concl)?;
+    if !is_ty_hash(arena, ty) || lhs != rhs {
+        return None;
+    }
+    match arena.terms.get(lhs) {
+        Ok(TermKind::HashLit(h)) => Some(*h),
+        _ => None,
+    }
+}
+
 /// Verifies that the admitted PR-35 checker theorems (`soundness_thm_hash`,
-/// `target_bound_thm_hash`, `wasm_eval_thm_hash`) are valid in `core` AND that the
-/// `WasmEval` input bytes were evaluated against the exact `challenge_digest`-derived
-/// challenge vectors!
+/// `target_bound_thm_hash`, `wasm_eval_thm_hash`) are valid in `core`, structurally
+/// establish `eps <= 2^-required_max_eps_neg_log2` for this checker kind and exact
+/// `(prime, dim, trials)` parameters, AND that the `WasmEval` input bytes were
+/// evaluated against the exact `challenge_digest`-derived challenge vectors.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_probabilistic_checker_binding(
     core: &Core,
@@ -1373,7 +2508,14 @@ pub fn verify_probabilistic_checker_binding(
     target_bound_thm_hash: Hash,
     wasm_eval_thm_hash: Hash,
     challenge_digest: &Hash,
+    required_max_eps_neg_log2: u16,
 ) -> Result<(), RiskLedgerError> {
+    if required_max_eps_neg_log2 == 0 {
+        return Err(RiskLedgerError::ScopeViolation(
+            "required_max_eps_neg_log2 must be >= 1".to_owned(),
+        ));
+    }
+
     for (role, thm_hash) in [
         ("soundness_thm", soundness_thm_hash),
         ("target_bound_thm", target_bound_thm_hash),
@@ -1399,7 +2541,25 @@ pub fn verify_probabilistic_checker_binding(
                 "{role} has open hypotheses"
             )));
         }
+        if is_const_true_term(core.kernel().arena(), thm.concl) {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "{role} cannot be trivial theorem TRUE"
+            )));
+        }
     }
+
+    let arena = core.kernel().arena();
+    let snd_thm = core.kernel().get_thm(&soundness_thm_hash).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch("soundness_thm missing from kernel".to_owned())
+    })?;
+    let bnd_thm = core
+        .kernel()
+        .get_thm(&target_bound_thm_hash)
+        .ok_or_else(|| {
+            RiskLedgerError::ChallengeBindingMismatch(
+                "target_bound_thm missing from kernel".to_owned(),
+            )
+        })?;
 
     let (actual_wasm_hash, input_bytes, _fuel) =
         inspect_wasm_eval_accept_thm(core, wasm_eval_thm_hash)?;
@@ -1413,6 +2573,20 @@ pub fn verify_probabilistic_checker_binding(
 
     match checker_kind {
         ProbabilisticCheckerKind::SchwartzZippel => {
+            verify_pr35_core_defs(core)?;
+            verify_sz_soundness_concl(arena, snd_thm.concl)?;
+            if !thm_depends_on(core, target_bound_thm_hash, soundness_thm_hash) {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(
+                    "Schwartz-Zippel target_bound_thm does not depend on soundness_thm".to_owned(),
+                ));
+            }
+            let bound = inspect_sz_target_bound_concl(
+                arena,
+                bnd_thm.concl,
+                required_max_eps_neg_log2,
+            )?;
+            debug_assert!(bound.proved_neg_log2 >= u32::from(required_max_eps_neg_log2));
+
             if input_bytes.len() < 20 {
                 return Err(RiskLedgerError::ChallengeBindingMismatch(
                     "Schwartz-Zippel input shorter than 20-byte header".to_owned(),
@@ -1427,6 +2601,15 @@ pub fn verify_probabilistic_checker_binding(
                 return Err(RiskLedgerError::ChallengeBindingMismatch(
                     "Schwartz-Zippel input header has invalid prime/num_vars/num_trials".to_owned(),
                 ));
+            }
+            if bound.prime != u64::from(prime)
+                || bound.dim != num_vars
+                || bound.trials != num_trials
+            {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                    "Schwartz-Zippel target_bound_thm params (prime={}, num_vars={}, trials={}) != WasmEval input params (prime={prime}, num_vars={num_vars}, trials={num_trials})",
+                    bound.prime, bound.dim, bound.trials
+                )));
             }
             let chal_offset = 20usize
                 .checked_add(p_len.checked_mul(8).ok_or_else(|| {
@@ -1465,6 +2648,20 @@ pub fn verify_probabilistic_checker_binding(
             }
         }
         ProbabilisticCheckerKind::Freivalds => {
+            verify_pr35_core_defs(core)?;
+            verify_freivalds_soundness_concl(arena, snd_thm.concl)?;
+            if !thm_depends_on(core, target_bound_thm_hash, soundness_thm_hash) {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(
+                    "Freivalds target_bound_thm does not depend on soundness_thm".to_owned(),
+                ));
+            }
+            let bound = inspect_freivalds_target_bound_concl(
+                arena,
+                bnd_thm.concl,
+                required_max_eps_neg_log2,
+            )?;
+            debug_assert!(bound.proved_neg_log2 >= u32::from(required_max_eps_neg_log2));
+
             if input_bytes.len() < 12 {
                 return Err(RiskLedgerError::ChallengeBindingMismatch(
                     "Freivalds input shorter than 12-byte header".to_owned(),
@@ -1477,6 +2674,12 @@ pub fn verify_probabilistic_checker_binding(
                 return Err(RiskLedgerError::ChallengeBindingMismatch(
                     "Freivalds input header has invalid prime/n/num_trials".to_owned(),
                 ));
+            }
+            if bound.prime != u64::from(prime) || bound.dim != n || bound.trials != num_trials {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                    "Freivalds target_bound_thm params (prime={}, n={}, trials={}) != WasmEval input params (prime={prime}, n={n}, trials={num_trials})",
+                    bound.prime, bound.dim, bound.trials
+                )));
             }
             let mats_bytes = n
                 .checked_mul(n)
@@ -1516,6 +2719,35 @@ pub fn verify_probabilistic_checker_binding(
             }
         }
         ProbabilisticCheckerKind::CustomChallengeBound => {
+            if soundness_thm_hash == target_bound_thm_hash {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(
+                    "custom checker soundness_thm and target_bound_thm must be distinct".to_owned(),
+                ));
+            }
+            let Some(snd_tag) = extract_hash_refl_concl(arena, snd_thm.concl) else {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(
+                    "custom checker soundness_thm must be a scoped HashLit equality theorem"
+                        .to_owned(),
+                ));
+            };
+            if snd_tag == [0u8; 32] || snd_tag == *challenge_digest {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(
+                    "custom checker soundness_thm hash tag is degenerate".to_owned(),
+                ));
+            }
+            let Some(bnd_digest) = extract_hash_refl_concl(arena, bnd_thm.concl) else {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(
+                    "custom checker target_bound_thm must bind challenge_digest via HashLit equality"
+                        .to_owned(),
+                ));
+            };
+            if bnd_digest != *challenge_digest {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                    "custom checker target_bound_thm digest {} != challenge_digest {}",
+                    to_hex(&bnd_digest),
+                    to_hex(challenge_digest)
+                )));
+            }
             if input_bytes.len() < 32 || &input_bytes[input_bytes.len() - 32..] != challenge_digest {
                 return Err(RiskLedgerError::ChallengeBindingMismatch(
                     "custom checker WasmEval input does not end with exact post-commit challenge_digest"
@@ -1525,6 +2757,60 @@ pub fn verify_probabilistic_checker_binding(
         }
     }
     Ok(())
+}
+
+/// Shared structural probabilistic claim verifier invoked by `Obligation::verify`
+/// when `ObligationDomain::ProbabilisticClaim` does not carry an explicit
+/// `ProbabilisticCheckerKind`: infers Schwartz-Zippel vs Freivalds vs custom
+/// challenge-bound checker from the admitted HOL-W theorem conclusions and runs
+/// the exact same [`verify_probabilistic_checker_binding`] check.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_probabilistic_claim_binding(
+    core: &Core,
+    checker_wasm_hash: Hash,
+    soundness_thm_hash: Hash,
+    target_bound_thm_hash: Hash,
+    wasm_eval_thm_hash: Hash,
+    challenge_digest: &Hash,
+    required_max_eps_neg_log2: u16,
+) -> Result<(), RiskLedgerError> {
+    let snd_thm = core.kernel().get_thm(&soundness_thm_hash).ok_or_else(|| {
+        RiskLedgerError::ChallengeBindingMismatch(format!(
+            "soundness_thm {} not admitted in Core",
+            to_hex(&soundness_thm_hash)
+        ))
+    })?;
+    let bnd_thm = core
+        .kernel()
+        .get_thm(&target_bound_thm_hash)
+        .ok_or_else(|| {
+            RiskLedgerError::ChallengeBindingMismatch(format!(
+                "target_bound_thm {} not admitted in Core",
+                to_hex(&target_bound_thm_hash)
+            ))
+        })?;
+    let arena = core.kernel().arena();
+    let inferred_kind = if verify_sz_soundness_concl(arena, snd_thm.concl).is_ok()
+        || looks_like_sz_target_bound(arena, bnd_thm.concl)
+    {
+        ProbabilisticCheckerKind::SchwartzZippel
+    } else if verify_freivalds_soundness_concl(arena, snd_thm.concl).is_ok()
+        || looks_like_freivalds_target_bound(arena, bnd_thm.concl)
+    {
+        ProbabilisticCheckerKind::Freivalds
+    } else {
+        ProbabilisticCheckerKind::CustomChallengeBound
+    };
+    verify_probabilistic_checker_binding(
+        core,
+        inferred_kind,
+        checker_wasm_hash,
+        soundness_thm_hash,
+        target_bound_thm_hash,
+        wasm_eval_thm_hash,
+        challenge_digest,
+        required_max_eps_neg_log2,
+    )
 }
 
 // ============================================================================
