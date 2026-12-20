@@ -7,6 +7,7 @@
 
 pub mod deciders;
 pub mod def_compress;
+pub mod probability;
 pub mod proof_compress;
 pub mod proof_search;
 pub mod seats;
@@ -44,6 +45,20 @@ pub use def_compress::{
     prove_expr_with_def_consts, scan_admitted_wasm_step_corpus,
     simplify_wrapping_i32_foundational, AdmittedWasmStepTheorem, CompressedProofArtifact,
     DefConstAbstraction, DefConstRegistry,
+};
+pub use probability::{
+    build_fresh_freivalds_gf2_target, build_fresh_freivalds_prime_target,
+    build_fresh_freivalds_prime_target_seeded, build_fresh_sz_target_5var_deg4,
+    build_fresh_sz_target_5var_deg4_seeded, compose_probabilistic_bounds,
+    emit_freivalds_u16_checker_wasm, emit_freivalds_u16_deterministic_matmul_wasm,
+    emit_schwartz_zippel_checker_wasm, emit_schwartz_zippel_deterministic_grid_wasm,
+    emit_uncertified_prob_always_one_wasm, encode_freivalds_input, encode_matmul_input,
+    encode_sz_grid_input, encode_sz_input, generate_freivalds_challenges, generate_sz_challenges,
+    prove_freivalds_certified, prove_freivalds_deterministic_matmul_baseline,
+    prove_schwartz_zippel_certified, prove_sz_deterministic_grid_baseline,
+    run_probabilistic_checker_wasm, verify_probabilistic_wasm_claim_strict,
+    DeterministicBaselineCert, ErrorBoundSpec, FreivaldsTarget, MPolyExpr, MatrixSpec,
+    ProbabilisticCert, ProbabilisticError, ProbabilisticWasmVerdictRequest, RpnOp, UnionBoundCert,
 };
 pub use proof_compress::{
     admit_io_table_certified, benchmark_corpus_replay, compress_cas_corpus, compress_holb_ops,

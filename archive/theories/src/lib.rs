@@ -58,6 +58,7 @@ pub mod godel_switch;
 pub mod inventions;
 pub mod logic;
 pub mod nat_list;
+pub mod probability;
 pub mod rewrites;
 pub mod seats;
 pub mod simulation;
