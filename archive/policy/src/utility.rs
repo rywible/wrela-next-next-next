@@ -9,6 +9,10 @@ use crate::cost_model::{
 use crate::frontier::{ArchivePlanEntry, ParetoArchive};
 use crate::obligation::{Obligation, ObligationError, ProofScope, VerifiedObligation};
 use crate::proof_cost::{ProofCostMetrics, ProofCostWeights};
+use crate::risk_ledger::{
+    expected_continuation_utility_dominates_i64, expected_continuation_utility_dominates_u64,
+    DyadicRisk, RiskLedgerError,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeploymentUtility {
@@ -44,6 +48,29 @@ impl UtilityInterval {
     pub const fn strictly_dominates(&self, incumbent: &Self) -> bool {
         self.lower > incumbent.upper
     }
+
+    /// Exact PR-36 expected continuation utility dominance integrating PR-32's calibrated
+    /// error band: checks `(1 - eps) * V_D_lower(cand) - eps * L_bug > V_D_upper(inc)`
+    /// using exact arbitrary-precision integer arithmetic (ZERO floating-point loss).
+    pub fn expected_utility_strictly_dominates(
+        &self,
+        incumbent: &Self,
+        l_bug: u64,
+        eps: &DyadicRisk,
+    ) -> Result<bool, RiskLedgerError> {
+        expected_continuation_utility_dominates_i64(self.lower, incumbent.upper, l_bug, eps)
+    }
+}
+
+/// Exact integer verification of `(1 - eps) * V_fast - eps * L_bug > V_continue` for
+/// unsigned continuation rollout rewards.
+pub fn expected_switch_utility_dominates(
+    v_fast: u64,
+    v_continue: u64,
+    l_bug: u64,
+    eps: &DyadicRisk,
+) -> Result<bool, RiskLedgerError> {
+    expected_continuation_utility_dominates_u64(v_fast, v_continue, l_bug, eps)
 }
 
 impl DeploymentUtility {

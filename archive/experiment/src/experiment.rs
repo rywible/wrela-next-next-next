@@ -175,6 +175,9 @@ impl PolicyStack {
             ActivationError::CoreAdmitFailed(_) => {
                 CoreError::UnboundRelationship("core admit failed during policy activation")
             }
+            ActivationError::RiskLedger(_) => {
+                CoreError::UnboundRelationship("risk ledger rejected policy activation")
+            }
         })?;
         debug_assert_eq!(self.activator.active_policy_hash(), module_hash);
 
