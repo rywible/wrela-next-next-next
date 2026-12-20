@@ -11,6 +11,7 @@
 //! - Empirical agreement generates conjectures only — NEVER admissions or
 //!   `RefThm` authority.
 
+pub mod catalog;
 pub mod constraint_profiler;
 pub mod decider_discovery;
 pub mod expr;
@@ -24,6 +25,13 @@ pub mod probes;
 pub mod separating;
 pub mod store;
 
+pub use catalog::{
+    build_mechanical_catalog, build_seeded_catalog_cas, compute_statement_digest,
+    const_display_name, count_term_nodes, format_canonical_term, format_canonical_type,
+    parse_mechanical_jsonl, serialize_mechanical_jsonl, sync_mechanical_catalog,
+    type_display_name, CatalogProofScope, CatalogSyncReport, MechanicalCatalogRow,
+    CATALOG_SCHEMA_VERSION, DEFAULT_DIGEST_ALG, STATEMENT_DIGEST_DOMAIN,
+};
 pub use constraint_profiler::{
     apply_unified_diff, build_unified_diff, evaluate_relaxation_proposal,
     profile_machine_constraints, profile_wrela_constraints, profile_wrela_file, BindingConstraint,
