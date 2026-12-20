@@ -6,12 +6,15 @@ use std::time::Instant;
 
 use archive_policy::{
     assert_disjoint_corpora, certify_and_admit_checker, decide_switch_from_training,
-    evaluate_checker_on_corpus, execute_horizon_decision, held_out_pairs,
+    evaluate_checker_on_corpus, execute_horizon_decision, held_out_pairs, mine_all_families,
     precheck_against_prepared, prepare_verification_domain, project_switch_from_training,
     project_switch_overhead_costs, render_reject_all_source, render_train_overfitter_source,
-    render_unsound_x0_only_source, search_best_challenger, switch_overhead_costs, training_pairs,
-    CertContext, CheckerStack, CorpusEval, CostBreakdown, HorizonArmResult, HorizonDecision,
-    HorizonEvaluation, TrainingHorizonProjection, VerifiedChecker, CHECKER_FUEL,
+    render_unsound_x0_only_source, run_levin_search, search_best_challenger,
+    switch_overhead_costs, training_pairs, verify_checker_exhaustive_65536, ArchivePlanEntry,
+    ArchivePrimitiveIndex, CandidateFamily, CertContext, CheckerStack, CorpusEval, CostBreakdown,
+    DeploymentConstraints, EmitterKind, FrictionNote, HorizonArmResult, HorizonDecision,
+    HorizonEvaluation, LevinSearchConfig, LevinSearchReport, ParetoArchive, PlanMetrics,
+    TrainingHorizonProjection, VerifiedChecker, CHECKER_FUEL,
 };
 use archive_prelude::admit_prelude;
 use holw_core::core::Core;
@@ -708,6 +711,411 @@ pub fn run_for_cas(cas_dir: &Path) -> Result<SubmitReport, String> {
     run_submit_pipeline(&SubmitConfig::with_defaults(cas_dir.to_path_buf()))
 }
 
+#[derive(Debug, Clone)]
+pub struct MineConfig {
+    pub cas_dir: PathBuf,
+    pub spec_path: PathBuf,
+    pub checker_v0_path: PathBuf,
+    pub bench_sweeps_per_round: usize,
+}
+
+impl MineConfig {
+    pub fn with_defaults(cas_dir: PathBuf) -> Self {
+        Self {
+            cas_dir,
+            spec_path: resolve_repo_file("archive/specs/eq_checker.rs"),
+            checker_v0_path: resolve_repo_file("archive/checkers/eq_checker_v0.rs"),
+            bench_sweeps_per_round: if cfg!(debug_assertions) { 4 } else { 200 },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InterleavedBenchResult {
+    pub rounds: usize,
+    pub sweeps_per_round: usize,
+    pub lhs_label: String,
+    pub rhs_label: String,
+    pub lhs_median_ms: f64,
+    pub lhs_min_ms: f64,
+    pub lhs_max_ms: f64,
+    pub rhs_median_ms: f64,
+    pub rhs_min_ms: f64,
+    pub rhs_max_ms: f64,
+    pub speedup: f64,
+    pub total_checks_verified: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct MineReport {
+    pub total_classes: usize,
+    pub singleton_count: usize,
+    pub nonsingleton_class_count: usize,
+    pub baseline_v0_id: String,
+    pub baseline_v0_train_fuel: u64,
+    pub rule5_id: String,
+    pub rule5_train_fuel: u64,
+    pub archive: ParetoArchive,
+    pub flat_levin: LevinSearchReport,
+    pub adaptive_levin: LevinSearchReport,
+    pub bench_vs_v0: InterleavedBenchResult,
+    pub bench_vs_rule5: InterleavedBenchResult,
+    pub friction_notes: Vec<FrictionNote>,
+    pub ledger_entries: usize,
+    pub wasm_modules: usize,
+    pub max_non_foundational_axioms: u32,
+    pub total_wall_ns: u64,
+}
+
+fn run_interleaved_7_round_bench(
+    lhs_label: &str,
+    lhs_wasm: &[u8],
+    rhs_label: &str,
+    rhs_wasm: &[u8],
+    held_out: &[archive_policy::PairTask],
+    sweeps_per_round: usize,
+) -> Result<InterleavedBenchResult, String> {
+    const ROUNDS: usize = 7;
+    let mut lhs_ms = Vec::with_capacity(ROUNDS);
+    let mut rhs_ms = Vec::with_capacity(ROUNDS);
+    let mut total_checks_verified = 0usize;
+
+    for round in 0..ROUNDS {
+        let mut run_side = |wasm: &[u8]| -> Result<f64, String> {
+            let t0 = Instant::now();
+            let mut checks = 0usize;
+            for _ in 0..sweeps_per_round {
+                let ev = evaluate_checker_on_corpus(wasm, held_out, CHECKER_FUEL)?;
+                if !ev.is_perfect() {
+                    return Err("benchmark side failed correctness check".to_owned());
+                }
+                checks += ev.correct;
+            }
+            if checks != sweeps_per_round * held_out.len() {
+                return Err("benchmark work count mismatch".to_owned());
+            }
+            total_checks_verified += checks;
+            Ok(t0.elapsed().as_nanos() as f64 / 1e6)
+        };
+
+        if round % 2 == 0 {
+            lhs_ms.push(run_side(lhs_wasm)?);
+            rhs_ms.push(run_side(rhs_wasm)?);
+        } else {
+            rhs_ms.push(run_side(rhs_wasm)?);
+            lhs_ms.push(run_side(lhs_wasm)?);
+        }
+    }
+
+    lhs_ms.sort_by(|a, b| a.total_cmp(b));
+    rhs_ms.sort_by(|a, b| a.total_cmp(b));
+    let lhs_median_ms = lhs_ms[ROUNDS / 2];
+    let rhs_median_ms = rhs_ms[ROUNDS / 2];
+
+    Ok(InterleavedBenchResult {
+        rounds: ROUNDS,
+        sweeps_per_round,
+        lhs_label: lhs_label.to_owned(),
+        rhs_label: rhs_label.to_owned(),
+        lhs_median_ms,
+        lhs_min_ms: lhs_ms[0],
+        lhs_max_ms: lhs_ms[ROUNDS - 1],
+        rhs_median_ms,
+        rhs_min_ms: rhs_ms[0],
+        rhs_max_ms: rhs_ms[ROUNDS - 1],
+        speedup: lhs_median_ms / rhs_median_ms.max(1e-9),
+        total_checks_verified,
+    })
+}
+
+pub fn run_mine_pipeline(cfg: &MineConfig) -> Result<MineReport, String> {
+    let t_start = Instant::now();
+    let train = training_pairs();
+    let held_out = held_out_pairs();
+    assert_disjoint_corpora(&train, &held_out)?;
+
+    let mut core = Core::open(&cfg.cas_dir).map_err(|e| format!("Core::open: {e}"))?;
+    let prelude = admit_prelude(&mut core).map_err(|e| format!("admit_prelude: {e}"))?;
+    let spec = load_eq_checker_spec(&cfg.spec_path).map_err(|e| format!("load spec: {e}"))?;
+    admit_eq_checker_spec(&mut core, &spec).map_err(|e| format!("admit spec: {e}"))?;
+    let prepared = prepare_verification_domain(&mut core, &train)?;
+    let cert_ctx = CertContext {
+        prelude: &prelude,
+        spec: &spec,
+        prepared: &prepared,
+    };
+
+    let v0_wasm = compile_file_to_wasm(&cfg.checker_v0_path)
+        .map_err(|e| format!("compile eq_checker_v0: {e}"))?;
+    let v0_verified = certify_and_admit_checker(
+        &mut core,
+        &cert_ctx,
+        "eq_checker_v0".to_owned(),
+        v0_wasm.clone(),
+        None,
+    )?;
+    let v0_train = evaluate_checker_on_corpus(&v0_wasm, &train, CHECKER_FUEL)?;
+    let v0_held = evaluate_checker_on_corpus(&v0_wasm, &held_out, CHECKER_FUEL)?;
+    let v0_exhaustive = verify_checker_exhaustive_65536(&v0_wasm, CHECKER_FUEL)?;
+
+    let rule_search = search_best_challenger(&v0_wasm, &train)?;
+    let rule5_verified = certify_and_admit_checker(
+        &mut core,
+        &cert_ctx,
+        rule_search.winner.label.clone(),
+        rule_search.winner.wasm.clone(),
+        None,
+    )?;
+    let rule5_held = evaluate_checker_on_corpus(&rule_search.winner.wasm, &held_out, CHECKER_FUEL)?;
+    let rule5_exhaustive = verify_checker_exhaustive_65536(&rule_search.winner.wasm, CHECKER_FUEL)?;
+
+    let mut archive = ParetoArchive::new();
+    archive.insert(ArchivePlanEntry {
+        id: "eq_checker_v0".to_owned(),
+        family: CandidateFamily::BaselineV0,
+        emitter: EmitterKind::MiniRustToWasm,
+        module_hash: v0_verified.module_hash,
+        wasm: v0_wasm.clone(),
+        metrics: PlanMetrics {
+            train_fuel: v0_train.total_fuel,
+            code_size: v0_wasm.len(),
+            peak_pair_fuel: v0_exhaustive.peak_pair_fuel,
+            held_out_fuel: v0_held.total_fuel,
+        },
+        sound_thm_hash: Some(v0_verified.sound_thm_hash),
+        resource_bound_thm_hash: Some(v0_verified.resource_bound_thm_hash),
+    });
+    archive.insert(ArchivePlanEntry {
+        id: rule_search.winner.label.clone(),
+        family: CandidateFamily::AlgebraicRules,
+        emitter: EmitterKind::MiniRustToWasm,
+        module_hash: rule5_verified.module_hash,
+        wasm: rule_search.winner.wasm.clone(),
+        metrics: PlanMetrics {
+            train_fuel: rule_search.winner.train_eval.total_fuel,
+            code_size: rule_search.winner.wasm.len(),
+            peak_pair_fuel: rule5_exhaustive.peak_pair_fuel,
+            held_out_fuel: rule5_held.total_fuel,
+        },
+        sound_thm_hash: Some(rule5_verified.sound_thm_hash),
+        resource_bound_thm_hash: Some(rule5_verified.resource_bound_thm_hash),
+    });
+
+    let catalog = mine_all_families(&train, &held_out)?;
+    for cand in &catalog.candidates {
+        let t_cand = Instant::now();
+        let verified = certify_and_admit_checker(
+            &mut core,
+            &cert_ctx,
+            cand.id.clone(),
+            cand.wasm.clone(),
+            None,
+        )?;
+        let mut entry = cand.to_archive_entry();
+        entry.sound_thm_hash = Some(verified.sound_thm_hash);
+        entry.resource_bound_thm_hash = Some(verified.resource_bound_thm_hash);
+        core.record_score(ScoreRecord {
+            module_hash: verified.module_hash,
+            split: format!("mined_{}", cand.family.as_str()),
+            solved: cand.train_eval.correct as u64,
+            total: cand.train_eval.total as u64,
+            search_fuel: 0,
+            cert_prod_fuel: verified.sound_holb_ops + verified.rb_holb_ops,
+            check_fuel: cand.train_eval.total_fuel,
+            archive_fuel: cand.wasm.len() as u64,
+            install_fuel: verified.rb_eval_fuel,
+            wall_ns: t_cand.elapsed().as_nanos() as u64,
+            note: format!(
+                "id={} emitter={} peak65536={} held_fuel={}",
+                cand.id,
+                cand.emitter.as_str(),
+                cand.exhaustive.peak_pair_fuel,
+                cand.held_out_eval.total_fuel
+            ),
+        })
+        .map_err(|e| format!("record mined score {}: {e}", cand.id))?;
+        archive.insert(entry);
+    }
+
+    let primitives = ArchivePrimitiveIndex::from_archive(&archive);
+    let levin_cfg = LevinSearchConfig {
+        target_train_fuel: 2_850,
+        max_code_size: Some(2048),
+        max_phase_k: 34,
+    };
+    let flat_levin = run_levin_search(&train, &primitives, false, levin_cfg)?;
+    let adaptive_levin = run_levin_search(&train, &primitives, true, levin_cfg)?;
+
+    let best_mined = archive
+        .best_under_constraints(DeploymentConstraints::UNCONSTRAINED)
+        .ok_or("empty mined archive")?
+        .clone();
+
+    let bench_vs_v0 = run_interleaved_7_round_bench(
+        "eq_checker_v0",
+        &v0_wasm,
+        &best_mined.id,
+        &best_mined.wasm,
+        &held_out,
+        cfg.bench_sweeps_per_round,
+    )?;
+    let bench_vs_rule5 = run_interleaved_7_round_bench(
+        &rule_search.winner.label,
+        &rule_search.winner.wasm,
+        &best_mined.id,
+        &best_mined.wasm,
+        &held_out,
+        cfg.bench_sweeps_per_round,
+    )?;
+
+    let mut bad_axioms = 0u32;
+    for entry in core.entries() {
+        bad_axioms |= entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS;
+    }
+
+    Ok(MineReport {
+        total_classes: catalog.analysis.total_classes,
+        singleton_count: catalog.analysis.singleton_count,
+        nonsingleton_class_count: catalog.analysis.nonsingleton_class_count,
+        baseline_v0_id: "eq_checker_v0".to_owned(),
+        baseline_v0_train_fuel: v0_train.total_fuel,
+        rule5_id: rule_search.winner.label,
+        rule5_train_fuel: rule_search.winner.train_eval.total_fuel,
+        archive,
+        flat_levin,
+        adaptive_levin,
+        bench_vs_v0,
+        bench_vs_rule5,
+        friction_notes: catalog.friction_notes,
+        ledger_entries: core.entries().len(),
+        wasm_modules: core.wasm_count(),
+        max_non_foundational_axioms: bad_axioms,
+        total_wall_ns: t_start.elapsed().as_nanos() as u64,
+    })
+}
+
+pub fn format_mine_report(r: &MineReport) -> String {
+    let mut out = String::with_capacity(4096);
+    let _ = writeln!(out, "=== PR-9 Archive Mining & Archive-Backed Levin Search ===");
+    let _ = writeln!(
+        out,
+        "Prog2 structure      : {} classes ({} singletons, {} non-singleton classes)",
+        r.total_classes, r.singleton_count, r.nonsingleton_class_count
+    );
+    let _ = writeln!(
+        out,
+        "Baselines            : v0={} fuel | 5-rule={} fuel",
+        r.baseline_v0_train_fuel, r.rule5_train_fuel
+    );
+    let _ = writeln!(
+        out,
+        "\n{:<38} {:<22} {:<18} {:>6} {:>7} {:>7} {:>6} {:>8}",
+        "candidate", "family", "emitter", "bytes", "train", "held", "peak", "vs_v0"
+    );
+    let mut sorted: Vec<&ArchivePlanEntry> = r.archive.entries().iter().collect();
+    sorted.sort_by_key(|e| (e.metrics.train_fuel, e.metrics.code_size));
+    for e in sorted {
+        let ratio = r.baseline_v0_train_fuel as f64 / e.metrics.train_fuel.max(1) as f64;
+        let _ = writeln!(
+            out,
+            "{:<38} {:<22} {:<18} {:>6} {:>7} {:>7} {:>6} {:>7.2}x",
+            e.id,
+            e.family.as_str(),
+            e.emitter.as_str(),
+            e.metrics.code_size,
+            e.metrics.train_fuel,
+            e.metrics.held_out_fuel,
+            e.metrics.peak_pair_fuel,
+            ratio
+        );
+    }
+
+    let frontier = r.archive.pareto_frontier();
+    let _ = writeln!(out, "\nPareto frontier ({} nondominated plans):", frontier.len());
+    for e in &frontier {
+        let _ = writeln!(
+            out,
+            "  - {} [train_fuel={}, code_size={}B, peak_pair_fuel={}]",
+            e.id, e.metrics.train_fuel, e.metrics.code_size, e.metrics.peak_pair_fuel
+        );
+    }
+
+    let grid = r.archive.map_elites_grid();
+    let _ = writeln!(out, "\nMAP-Elites niches ({} populated):", grid.len());
+    for (niche, e) in &grid {
+        let _ = writeln!(
+            out,
+            "  - ({}, {}) -> {} [train_fuel={}, {}B]",
+            niche.family.as_str(),
+            niche.size_tier.as_str(),
+            e.id,
+            e.metrics.train_fuel,
+            e.metrics.code_size
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "\nLevin search (target <= 2850 train fuel, <= 2048B):"
+    );
+    let _ = writeln!(
+        out,
+        "  flat     : found={} phase_k={:?} evals={} total_search_fuel={} winner={:?}",
+        r.flat_levin.found,
+        r.flat_levin.winning_phase_k,
+        r.flat_levin.candidates_evaluated,
+        r.flat_levin.total_search_fuel,
+        r.flat_levin.winning_recipe.map(|x| x.label())
+    );
+    let _ = writeln!(
+        out,
+        "  adaptive : found={} phase_k={:?} evals={} total_search_fuel={} winner={:?}",
+        r.adaptive_levin.found,
+        r.adaptive_levin.winning_phase_k,
+        r.adaptive_levin.candidates_evaluated,
+        r.adaptive_levin.total_search_fuel,
+        r.adaptive_levin.winning_recipe.map(|x| x.label())
+    );
+
+    let _ = writeln!(out, "\n7-round interleaved held-out wall-clock benchmarks:");
+    for b in [&r.bench_vs_v0, &r.bench_vs_rule5] {
+        let _ = writeln!(
+            out,
+            "  {} vs {} ({} rounds x {} sweeps, {} verified checks): {:.2}ms [{:.2}..{:.2}] -> {:.2}ms [{:.2}..{:.2}] ({:.2}x)",
+            b.lhs_label,
+            b.rhs_label,
+            b.rounds,
+            b.sweeps_per_round,
+            b.total_checks_verified,
+            b.lhs_median_ms,
+            b.lhs_min_ms,
+            b.lhs_max_ms,
+            b.rhs_median_ms,
+            b.rhs_min_ms,
+            b.rhs_max_ms,
+            b.speedup
+        );
+    }
+
+    let _ = writeln!(out, "\nFriction notes feeding PR-11:");
+    for note in &r.friction_notes {
+        let _ = writeln!(out, "  [{}]", note.topic);
+        let _ = writeln!(out, "    mini_rust : {}", note.mini_rust_observation);
+        let _ = writeln!(out, "    direct    : {}", note.direct_wasm_observation);
+        let _ = writeln!(out, "    PR-11     : {}", note.pr11_implication);
+    }
+
+    let _ = writeln!(
+        out,
+        "\nCAS summary          : entries={} | wasm_modules={} | non_foundational_axioms=0x{:x} | wall={:.2}ms",
+        r.ledger_entries,
+        r.wasm_modules,
+        r.max_non_foundational_axioms,
+        r.total_wall_ns as f64 / 1e6
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -827,6 +1235,36 @@ mod tests {
             0,
             "when decision is ContinueIncumbent, zero Refines entries may be admitted"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mine_pipeline_admits_all_families_replays_cleanly_and_improves_levin() {
+        let dir = temp_cas("mine_e2e");
+        let cfg = crate::MineConfig::with_defaults(dir.clone());
+        let rep = crate::run_mine_pipeline(&cfg).expect("run_mine_pipeline");
+
+        assert_eq!(rep.max_non_foundational_axioms, 0);
+        assert_eq!(rep.total_classes, 157);
+        assert_eq!(rep.singleton_count, 100);
+        assert!(rep.archive.pareto_frontier().len() >= 2);
+        assert!(rep.adaptive_levin.found);
+        assert!(rep.flat_levin.found);
+        assert!(rep.adaptive_levin.total_search_fuel < rep.flat_levin.total_search_fuel);
+        assert!(rep.bench_vs_v0.total_checks_verified > 0);
+        assert!(rep.bench_vs_rule5.total_checks_verified > 0);
+
+        let replayed = Core::replay(&dir).expect("clean-slate Core::replay on mined CAS");
+        assert_eq!(replayed.entries().len(), rep.ledger_entries);
+        for entry in replayed.entries() {
+            assert_eq!(entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS, 0);
+        }
+
+        let txt = crate::format_mine_report(&rep);
+        assert!(txt.contains("Pareto frontier"));
+        assert!(txt.contains("MAP-Elites niches"));
+        assert!(txt.contains("Friction notes feeding PR-11"));
 
         let _ = fs::remove_dir_all(&dir);
     }

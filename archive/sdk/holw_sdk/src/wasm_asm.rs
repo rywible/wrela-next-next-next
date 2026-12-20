@@ -177,6 +177,11 @@ impl WasmBuilder {
         self
     }
 
+    pub fn i32_le_s(&mut self) -> &mut Self {
+        self.body.push(0x4c);
+        self
+    }
+
     pub fn i32_le_u(&mut self) -> &mut Self {
         self.mark_non_narrow(0x4d);
         self.body.push(0x4d);
@@ -200,6 +205,26 @@ impl WasmBuilder {
 
     pub fn i32_mul(&mut self) -> &mut Self {
         self.body.push(0x6c);
+        self
+    }
+
+    pub fn i32_div_s(&mut self) -> &mut Self {
+        self.body.push(0x6d);
+        self
+    }
+
+    pub fn i32_div_u(&mut self) -> &mut Self {
+        self.body.push(0x6e);
+        self
+    }
+
+    pub fn i32_rem_s(&mut self) -> &mut Self {
+        self.body.push(0x6f);
+        self
+    }
+
+    pub fn i32_rem_u(&mut self) -> &mut Self {
+        self.body.push(0x70);
         self
     }
 

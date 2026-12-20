@@ -1,11 +1,17 @@
 #![forbid(unsafe_code)]
 
 pub mod domain;
+pub mod frontier;
 pub mod horizon;
+pub mod miner;
 pub mod search;
 
 pub use domain::{
     assert_disjoint_corpora, held_out_pairs, training_pairs, Op4, PairTask, Prog2, CHECKER_FUEL,
+};
+pub use frontier::{
+    ArchivePlanEntry, BehavioralNiche, CandidateFamily, DeploymentConstraints, EmitterKind,
+    ParetoArchive, PlanMetrics, SizeTier,
 };
 pub use horizon::{
     certify_and_admit_checker, decide_switch_from_training, evaluate_horizon_with_decision,
@@ -14,6 +20,15 @@ pub use horizon::{
     run_workload_stream_budgeted, switch_overhead_costs, CertContext, CheckerStack, CostBreakdown,
     HorizonArmResult, HorizonDecision, HorizonEvaluation, PreparedDomain,
     TrainingHorizonProjection, VerifiedChecker,
+};
+pub use miner::{
+    analyze_prog2_classes, compile_recipe, emit_class_lut64_wasm, emit_singleton_bitmask_lut6_wasm,
+    emit_swar3_wasm, emit_unrolled_sep3_wasm, is_universal_separating_set, levin_slice_fuel,
+    mine_all_families, prog2_from_code, render_class_lut64_rust, render_swar3_rust,
+    render_unrolled_sep3_rust, run_levin_search, swar3_op0_table, verify_checker_exhaustive_65536,
+    ArchivePrimitiveIndex, CompositionalRecipe, ExhaustiveCheckStats, FrictionNote,
+    LevinSearchConfig, LevinSearchReport, MinedCandidate, MiningCatalog, Prog2ClassAnalysis,
+    RecipeBasis, RecipeEvaluator, RecipeFastPath, SEP_BASES,
 };
 pub use search::{
     evaluate_checker_on_corpus, render_candidate_source, render_reject_all_source,
@@ -672,6 +687,203 @@ mod tests {
             assert_eq!(
                 rust_line, lean_line,
                 "Lean vs Rust mismatch for checker {label} on {pair_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn mined_families_exhaustive_65536_certification_pareto_map_elites_and_levin() {
+        let train = training_pairs();
+        let held_out = held_out_pairs();
+        let catalog = crate::mine_all_families(&train, &held_out).expect("mine all families");
+        assert_eq!(catalog.analysis.total_classes, 157);
+        assert_eq!(catalog.analysis.singleton_count, 100);
+        assert_eq!(catalog.analysis.nonsingleton_class_count, 57);
+        assert!(catalog.candidates.len() >= 15);
+        assert!(catalog.friction_notes.len() >= 3);
+
+        let spec = load_eq_checker_spec(&repo_spec_path()).expect("load spec");
+        let mut core = Core::in_memory();
+        let prelude = admit_prelude(&mut core).expect("admit prelude");
+        admit_eq_checker_spec(&mut core, &spec).expect("admit spec");
+        let prepared = prepare_verification_domain(&mut core, &train).expect("prepare domain");
+        let ctx = CertContext {
+            prelude: &prelude,
+            spec: &spec,
+            prepared: &prepared,
+        };
+
+        let mut archive = crate::ParetoArchive::new();
+        for cand in &catalog.candidates {
+            assert_eq!(cand.exhaustive.checked_canonical_pairs, 65536);
+            assert!(cand.exhaustive.high_bit_witness_checks >= 40);
+            let verified = certify_and_admit_checker(
+                &mut core,
+                &ctx,
+                cand.id.clone(),
+                cand.wasm.clone(),
+                None,
+            )
+            .expect("certify mined candidate");
+            let mut entry = cand.to_archive_entry();
+            entry.sound_thm_hash = Some(verified.sound_thm_hash);
+            entry.resource_bound_thm_hash = Some(verified.resource_bound_thm_hash);
+            archive.insert(entry);
+        }
+
+        for entry in core.entries() {
+            assert_eq!(entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS, 0);
+        }
+
+        let frontier = archive.pareto_frontier();
+        assert!(
+            frontier.len() >= 2,
+            "Pareto frontier should retain multiple nondominated fuel/size tradeoffs"
+        );
+        let grid = archive.map_elites_grid();
+        assert!(
+            grid.len() >= 4,
+            "MAP-Elites should cover multiple family/size niches"
+        );
+
+        let unconstrained_best = archive
+            .best_under_constraints(crate::DeploymentConstraints::UNCONSTRAINED)
+            .expect("unconstrained best");
+        let tight_cap = crate::DeploymentConstraints {
+            max_code_size: Some(700),
+            max_peak_pair_fuel: None,
+            max_train_fuel: None,
+        };
+        let compact_best = archive
+            .best_under_constraints(tight_cap)
+            .expect("compact <=700B best");
+        assert!(compact_best.metrics.code_size <= 700);
+        let mid_cap = crate::DeploymentConstraints {
+            max_code_size: Some(1200),
+            max_peak_pair_fuel: None,
+            max_train_fuel: None,
+        };
+        let mid_best = archive
+            .best_under_constraints(mid_cap)
+            .expect("mid <=1200B best");
+        assert!(mid_best.metrics.code_size <= 1200);
+        assert_ne!(unconstrained_best.id, compact_best.id);
+        assert_ne!(unconstrained_best.id, mid_best.id);
+        assert!(
+            unconstrained_best.metrics.train_fuel < mid_best.metrics.train_fuel
+                && mid_best.metrics.train_fuel < compact_best.metrics.train_fuel,
+            "strictly looser code_size caps must unlock strictly lower train fuel"
+        );
+
+        let primitives = crate::ArchivePrimitiveIndex::from_archive(&archive);
+        let levin_cfg = crate::LevinSearchConfig {
+            target_train_fuel: 2_850,
+            max_code_size: Some(2048),
+            max_phase_k: 34,
+        };
+        let flat = crate::run_levin_search(&train, &primitives, false, levin_cfg)
+            .expect("flat levin search");
+        let adaptive = crate::run_levin_search(&train, &primitives, true, levin_cfg)
+            .expect("adaptive levin search");
+        assert!(flat.found, "flat Levin must find a target candidate");
+        assert!(adaptive.found, "adaptive Levin must find a target candidate");
+        assert!(
+            adaptive.total_search_fuel < flat.total_search_fuel,
+            "archive-adaptive Levin ({}) must use strictly less search fuel than flat Levin ({})",
+            adaptive.total_search_fuel,
+            flat.total_search_fuel
+        );
+        assert!(
+            adaptive.winning_phase_k <= flat.winning_phase_k,
+            "archive-adaptive Levin must solve at <= phase k of flat Levin"
+        );
+    }
+
+    #[test]
+    fn all_mined_candidates_conform_to_lean_narrow_det_wasm() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let metatheory_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../metatheory");
+        let cli = metatheory_dir.join(".lake/build/bin/conformance_cli");
+        if !cli.is_file() {
+            let mut path_env = std::env::var("PATH").unwrap_or_default();
+            if let Ok(home) = std::env::var("HOME") {
+                let elan = format!("{home}/.elan/bin");
+                if !path_env.split(':').any(|p| p == elan) {
+                    path_env = format!("{elan}:{path_env}");
+                }
+            }
+            let out = Command::new("lake")
+                .arg("build")
+                .arg("conformance_cli")
+                .current_dir(&metatheory_dir)
+                .env("PATH", path_env)
+                .output()
+                .expect("build Lean conformance_cli");
+            assert!(out.status.success());
+        }
+
+        let hex = |bytes: &[u8]| -> String {
+            let mut s = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+            }
+            s
+        };
+
+        let train = training_pairs();
+        let held_out = held_out_pairs();
+        let catalog = crate::mine_all_families(&train, &held_out).expect("mine all families");
+        let mut pairs = train;
+        pairs.extend(held_out);
+
+        let mut payload = String::new();
+        let mut expected_lines = Vec::with_capacity(catalog.candidates.len() * pairs.len());
+        for cand in &catalog.candidates {
+            let wasm_hex = hex(&cand.wasm);
+            let module = parse_det_wasm(&cand.wasm).expect("parse mined checker");
+            for pair in &pairs {
+                let inp = pair.packed16().to_le_bytes();
+                let run = eval_module_bytes(&module, &inp, CHECKER_FUEL);
+                let expected_val = u32::from(pair.expected_equiv);
+                assert_eq!(run.outcome, VmOutcome::Ok(Some(Val::I32(expected_val))));
+                expected_lines.push((
+                    cand.id.clone(),
+                    pair.name.clone(),
+                    format!("OK_I32 {expected_val} {}", run.fuel_used),
+                ));
+                use std::fmt::Write as _;
+                let _ = writeln!(payload, "{wasm_hex} {} {CHECKER_FUEL}", hex(&inp));
+            }
+        }
+
+        let mut child = Command::new(&cli)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn conformance_cli");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(payload.as_bytes())
+            .expect("write payload");
+        let output = child.wait_with_output().expect("wait conformance_cli");
+        assert!(
+            output.status.success(),
+            "conformance_cli failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("utf8");
+        let lean_lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lean_lines.len(), expected_lines.len());
+        for ((label, pair_name, rust_line), lean_line) in expected_lines.iter().zip(lean_lines) {
+            assert_eq!(
+                rust_line, lean_line,
+                "Lean vs Rust mismatch for mined checker {label} on {pair_name}"
             );
         }
     }
