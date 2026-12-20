@@ -1,0 +1,117 @@
+# Wrela Staged Roadmap (Post-`v1/holw-mvp`)
+
+Follow-up plan built on top of `v1/holw-mvp` (`a691105`) plus the narrow-lowering and checker-specification fixes. Each phase is scoped as one reviewable PR with explicit verification gates and zero new trusted axioms in `core/`.
+
+## Architectural Principles (Locked In)
+
+1. **Dedicated `.wrela` surface syntax (not `no_std` Rust):** Authors write abstract state-machine specifications (`machine`, `state`, `view`, `on`, `require`, `next`, `reply`, `invariant`, `part`, `contract`, `deploy`). `mini_rust_to_wasm` remains solely as an optional low-level escape hatch for hand-written/mined archive candidates.
+2. **Observational refinement with flexible internal state:** Specs define *observable* inputs, replies, views, and ordered effects — never internal representation or intermediate state. Specs support intentional underspecification (`choose`, `contract` `ε`-error bounds) so refinement means *allowed behavioral subset* rather than bit-identical internal steps. Live hot-swaps require a verified `migrate : Rep_old → Rep_new` preserving the abstraction relation.
+3. **Exocompilation + translation validation:** Keep `core/` tiny and target-agnostic; externalize optimization (equality saturation, DBSP-style Incremental View Maintenance, algorithm–schedule separation, bit-hacks, search) outside the kernel and validate emitted Wasm bytes per run.
+4. **Holistic deterministic Wasm semantics + decoupled `CostModel`:** Grow **one** verified Wasm target family in stages (`wasm.narrow` → `wasm.mem` → `wasm.simd`) while keeping execution **semantics** separate from a pluggable deterministic **`CostModel`** (unit fuel → weighted ALU + memory stride/locality + SIMD `v128` + branch/lane divergence, calibrated against native Wasmtime/Cranelift wall time without invalidating correctness proofs).
+5. **Four-layer separation of "good":** Contract (hard correctness & deployment limits) ≠ Untrusted Search (unconstrained proposers + OOPS-style archive-adaptive Levin dovetailing) ≠ Archive Retention (Pareto frontier + MAP-Elites stepping-stone diversity) ≠ Gödel Switch Gate (scalar expected utility `E[U_D(installNow)] > E[U_D(continueCurrentPolicy)]`).
+6. **Inspectable elaborator boundary:** Expose a canonical core IR (`explain`) to audit `.wrela → Machine IR` lowering until the elaborator itself is verified.
+
+## Dependency Graph
+
+```text
+PR-9  (Deranged Archive Mining Experiment + Pareto/QD Archive + Archive-Backed Levin Search)
+  ├──► PR-10 (Universal Prog2 Checker Proof in Lean)
+  ├──► PR-11 (Wrela `.wrela` Machine IR + Data Refinement + `Seats` Twice + Live Migration)
+  │      └──► PR-12 (`part` Composition + IVM `Store` + Schedule/ε-Contract `Universe` + `wasm.mem`)
+  │             └──► PR-14 (Holistic Wasm CostModel [stride/SIMD/divergence] + E-Graph/OOPS CLI)
+  └──► PR-13 (Bounded Self-Referential Gödel Switch Gate in Lean + Rust)
+         └──► PR-15 (Trust-Gap Closure: `HolCore` Conservativity + HOL Conformance + `wasm.simd`)
+```
+
+## Phase Breakdown
+
+### PR-9: Deranged Archive Mining Experiment & Archive-Backed Search
+- **Goal:** Stress-test `HOL-W` + Lean narrow-DetWasm **before** building the full `Wrela` language: (1) mine wild narrow-DetWasm implementations of `Prog2` equivalence checking into the CAS archive to measure real speedups and feel the boundary friction firsthand, and (2) run **Pareto / MAP-Elites retention** and **OOPS-style archive-adaptive Levin search** on top of the archive.
+- **Concrete families to mine** (exploiting the 157 `Prog2` classes, 100 singletons, and 3-input universal separating sets `(0, 7, 9)`, `(1, 7, 12)`, `(1, 8, 15)`):
+  - 3-input unrolled separating set.
+  - Zero-loop 3-lane SWAR (8 bits/lane in one `i32`, mask `0x000f0f0f`) + precomputed 16-entry `op0(INIT)` constant table.
+  - Singleton-bitmask short-circuit (8 `i32` bitmasks = depth-3 tree) + 6-bit non-singleton class LUT (57 classes -> 5 entries per `i32`).
+  - 64-word bit-packed 8-bit canonical class LUT + syntactic fast-path.
+  - Direct `WasmBuilder::finish_narrow_verified` vs `mini_rust_to_wasm` candidates to identify compiler friction.
+- **Archive-backed search:**
+  - Compute the Pareto frontier `(train_fuel, code_size, peak_pair_fuel)` plus behavioral/family niches (MAP-Elites) across all certified archive entries.
+  - Run flat vs archive-adaptive Levin Universal Search (`slice = floor(2^k · P(p))` in DetVm fuel, where archived primitives become short `log2(|Archive|)` codewords) over compositional recipes `(fastpath, evaluator, basis)`.
+- **Files:**
+  - `archive/policy/src/frontier.rs` (Pareto + MAP-Elites archive + deployment constraint filter)
+  - `archive/policy/src/miner.rs` (mined families, compositional archive building blocks, flat vs adaptive Levin search)
+  - `archive/submit/src/lib.rs` & `archive/submit/src/main.rs` (`archive-submit mine --cas <dir>`)
+- **Verification gates:**
+  - Unit: every candidate passes `finish_narrow_verified()`, 65,536/65,536 canonical pairs (plus nonzero high witness bits), and `certify_and_admit_checker` with zero non-foundational axioms; deterministic Pareto & Levin phase-budget tests.
+  - Live: Lean `conformance_cli` matches Rust `outcome` and exact `fuel_used` on every mined candidate across training + held-out; `holw-core replay` passes from genesis.
+  - Perf: fuel, peak fuel over all 65,536 pairs, code size, and 7-round interleaved release wall-clock speedup vs `eq_checker_v0` (59,236 fuel) and the 5-rule winner (11,798 fuel); total search fuel for flat vs adaptive Levin search.
+  - Review: log concrete friction notes feeding `PR-11`; confirm `core/` untouched (`./scripts/check-core-gate.sh`).
+
+### PR-10: Universal `Prog2` Checker Proof in Lean
+- **Goal:** Prove `Metatheory.EqCheckerSpec.EqCheckerCorrectAll` (all `2^16` `Prog2` pairs / `2^20` `(p, q, x)` words) for the best algebraic and SWAR/separating-set checkers from `PR-9`.
+- **Files:**
+  - `metatheory/Metatheory/EqCheckerSpec.lean` (machine-checked proofs of the 3-input separating set property, SWAR lane independence, and the 5 algebraic rules)
+- **Verification gates:**
+  - Unit + Live: `lake env leanchecker Metatheory` passes with standard axioms `[propext, Classical.choice, Quot.sound]` only (zero `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
+
+### PR-11: `.wrela` Machine IR, Data Refinement & `Seats` Compiled Twice
+- **Goal:** Build the dedicated `.wrela` surface language and canonical `Machine<S, E, O>` IR (including intentional underspecification, `explain` dump, and exocompilation lowering primitives), prove general forward-simulation trace refinement in Lean, and compile `Seats` into two independently validated narrow-DetWasm plans (reference vs bitset) plus a verified live state-migration function `migrate`.
+- **Files:**
+  - `tools/wrela_ir/` (parser, typechecker, canonical `Machine` IR, `explain` printer)
+  - `tools/wrela_lower/` (reference lowering + bitset data-refinement lowering + `migrate` emitter targeting `finish_narrow_verified`)
+  - `metatheory/Metatheory/MachineRefinement.lean` (general trace-refinement induction + live-migration preservation theorem)
+  - `archive/machines/seats.wrela`
+- **Verification gates:**
+  - Unit: exhaustive 128-case `(state, event)` refinement proof for both `Seats` plans; migration proof (`abs_bitset(migrate(ref)) == abs_ref(ref)`); negative controls rejecting double-booking and state-dropping migration.
+  - Live: both plans pass Lean `conformance_cli`, admit refinement + migration proofs in CAS, and replay cleanly.
+  - Perf: bitset plan strictly lower fuel and code size than reference plan on box-office trace.
+  - Review: domain rules stay outside `core/`; canonical IR printed by `explain` is auditable.
+
+### PR-12: `part` Composition, DBSP-Style IVM (`Store`), Physics (`Universe`) & `wasm.mem`
+- **Goal:** Add `part` composition (strict state ownership, atomic multi-machine events, acyclic views), expand the verified target from `wasm.narrow` to `wasm.mem` (bounded linear memory + bulk ops in `DetWasmRefl.lean`), and validate two non-trivial vertical slices:
+  - `Store` (relational views + DBSP-style Incremental View Maintenance / maintained secondary index vs full scan).
+  - `Universe` + `Observatory` (`Q16` physics with algorithm–schedule separation [AoS vs SoA, loop fusion], explicit `ε`-accuracy contract hook, and `History<T>` composition).
+- **Files:**
+  - `metatheory/Metatheory/DetWasmRefl.lean` & `core/tests/metatheory_conformance_tests.rs` (bounded linear memory semantics + bulk fuel monotonicity + differential conformance)
+  - `tools/wrela_ir/src/compose.rs` (flattening, ownership, acyclicity, atomic rollback)
+  - `tools/wrela_lower/src/{ivm_plan.rs,physics_plan.rs}` (maintained index / IVM + AoS/SoA schedule lowering)
+  - `archive/machines/{universe,store,history,observatory}.wrela`
+- **Verification gates:**
+  - Unit: atomicity rollback tests; index maintenance on insert/update/delete/owner-change; `Q16` exact-step and `ε`-error contract negative control (reject approximate plan without explicit `contract`).
+  - Live: differential Lean-vs-Rust conformance on `wasm.mem` modules; randomized trace equivalence between reference and optimized plans.
+  - Perf: IVM/indexed `Store` beats full scan on read-heavy trace; fused SoA `Universe` beats AoS baseline.
+
+### PR-13: Bounded Self-Referential Gödel Switch Gate (Lean + Rust)
+- **Goal:** Formalize the continuation-comparing switch gate `checkSwitch(D, s, p, cert) = accept → Authorize(D, s, p)` in Lean comparing `V_D(s, installNow(p)) > V_D(s, continueCurrentPolicy)` over a metered finite-horizon rollout (including search, proof, check, migration, and install costs), where the search policy itself is an archive-hosted Levin/OOPS strategy whose prior/grammar is upgradable. Unify Rust promotion onto one snapshot-bound `activate` writer.
+- **Files:**
+  - `metatheory/Metatheory/GodelSwitch.lean` (snapshot `s`, deployment `D`, metered rollout semantics, executable `checkSwitch`, soundness theorem `checkSwitch_sound`, positive + negative examples)
+  - `archive/policy/src/activate.rs` (single snapshot-bound `activate` writer rejecting stale snapshot/cursor/horizon or unverified migration)
+  - `archive/experiment/src/search.rs` & `archive/submit/src/lib.rs` (unify both promotion paths onto `activate`)
+- **Verification gates:**
+  - Unit: positive self-modification test (policy upgrades its own enumeration order / Levin prior); negative test rejecting a faster candidate when continued search wins; negative tests for stale snapshot/cursor/horizon and forged cert.
+  - Live: `lake env leanchecker Metatheory` verifies `checkSwitch_sound` with standard axioms only; clean-slate CAS replay verifies every activation from genesis.
+  - Perf: switch check overhead charged inside rollout budget and stays under threshold.
+
+### PR-14: Holistic Deterministic Wasm `CostModel` + E-Graph / OOPS Deployment Optimizer
+- **Goal:** Decouple execution semantics from a pluggable, deterministic **`CostModel`** inside the holistic Wasm scoring engine (weighted ALU, deterministic memory stride/locality, SIMD `v128` lanes, and branch/lane divergence penalties, calibrated against native Wasmtime/Cranelift wall time). Generalize `PR-9`'s search across arbitrary `.wrela` machines with equality saturation (`egg`-style rewrites), MAP-Elites + Pareto archive retention, and scalar deployment selection `U_D`.
+- **Files:**
+  - `archive/policy/src/cost_model.rs` (deterministic weighted ALU, stride/locality, SIMD, and branch/divergence cost models + calibration harness against native Wasmtime runs)
+  - `archive/policy/src/utility.rs` (scalar deployment utility `U_D`, hard-constraint filters, `explain` rationale)
+  - `tools/wrela_opt/` (equality saturation over normalized Machine IR expressions + cost-guided extraction)
+  - `tools/wrela_cli/` (`compile`, `mine`, `search`, `explain`, `deploy`, `replay`)
+- **Verification gates:**
+  - Unit: same archive selects different Pareto champions under different `CostModel` / deployment caps (e.g., `code_size <= 2 KiB` vs throughput vs SIMD-weighted); stepping-stone test showing a MAP-Elites niche unlocks a new frontier winner; cost-model changes never invalidate cached correctness proofs.
+  - Live: end-to-end `wrela compile -> mine -> search -> explain -> replay` on `Seats`, `Store`, and `Universe`; calibration report comparing deterministic Wasm score vs native Wasmtime wall time.
+  - Perf: Pareto/QD archive maintenance stays sub-millisecond at 1,000+ plans.
+
+### PR-15: Trust-Gap Closure (`HolCore` Conservativity + HOL Conformance + `wasm.simd`)
+- **Goal:** Mechanize the remaining high-priority gaps in `docs/trust-gap.md` and extend verified Wasm semantics to `wasm.simd`:
+  - `HolType.ind`, `HolInfinity`, and stateful `DefConst` / `DefType` conservativity in `HolCore.lean`.
+  - HOL proof-step differential conformance (`HolConformanceCli.lean` vs `core/src/hol.rs`).
+  - Verified deterministic `v128` integer SIMD subset in `DetWasmRefl.lean` paired with differential tests, plus explicit documentation of any optional Wasmtime/Cranelift native AOT execution hop in `docs/trust-gap.md`.
+- **Files:**
+  - `metatheory/Metatheory/HolCore.lean`
+  - `metatheory/Metatheory/DetWasmRefl.lean` (`v128` integer SIMD ops)
+  - `metatheory/Metatheory/HolConformanceCli.lean` & `core/tests/hol_conformance_tests.rs`
+  - `docs/trust-gap.md`
+- **Verification gates:**
+  - Unit + Live: `lake env leanchecker Metatheory` passes with standard axioms only; 1,000+ HOL proof-step differential conformance cases and SIMD differential cases match Rust identically; `./scripts/check-core-gate.sh` passes.
