@@ -18,7 +18,7 @@ use holw_core::relation::{Relationship, ScoreRecord};
 use holw_core::sha256::{sha256, to_hex, Hash, Sha256};
 use holw_core::wasm::{
     eval_export, eval_module_bytes, parse_det_wasm, ParseError, Trap, Val, VmOutcome,
-    MAX_MEM_PAGES,
+    DEFAULT_MAX_MEM_PAGES,
 };
 use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 
@@ -778,7 +778,7 @@ pub extern "C" fn strategy_select(seed: u32) -> u32 {
             VmOutcome::Ok(Some(Val::I32(((11u32 ^ 0x5a5a_1234).wrapping_mul(3)).wrapping_add(6))))
         );
         assert!(
-            r0.memory.len() <= (MAX_MEM_PAGES as usize) * 65_536,
+            r0.memory.len() <= (DEFAULT_MAX_MEM_PAGES as usize) * 65_536,
             "compiled strategy memory {} exceeds 4 MiB cap",
             r0.memory.len()
         );

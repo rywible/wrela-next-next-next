@@ -3,7 +3,10 @@ use std::hash::{BuildHasherDefault, Hash as StdHash, Hasher};
 
 use crate::holb::{decode_holb, hash_thm_concl};
 use crate::sha256::{sha256, Hash};
-use crate::wasm::{eval_module_bytes, parse_det_wasm, ParseError, Trap, Val, VmOutcome};
+use crate::wasm::{
+    eval_into_scratch, parse_det_wasm, DetModule, ParseError, Trap, Val, VmMemoryConfig, VmOutcome,
+    VmScratch,
+};
 use crate::wasm_axioms::{instantiate_wasm_axiom, WasmAxiomKind};
 
 pub const MAX_AST_DEPTH: u16 = 1024;
@@ -863,38 +866,48 @@ pub(crate) struct KernelTx {
 
 pub struct Kernel {
     arena: HolArena,
-    modules: FxMap<Hash, Vec<u8>>,
+    modules: FxMap<Hash, Result<DetModule, ParseError>>,
     thms: FxMap<Hash, Thm>,
     type_rep_abs: HashMap<u32, Thm>,
     const_defs: FxMap<u32, TermId>,
     scratch: ProofScratch,
+    vm_scratch: VmScratch,
+    vm_mem_cfg: VmMemoryConfig,
 }
 
 impl Default for Kernel { fn default() -> Self { Self::new() } }
 
 impl Kernel {
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::with_mem_config(VmMemoryConfig::default_4mib()) }
+    pub fn with_mem_config(vm_mem_cfg: VmMemoryConfig) -> Self {
         Self {
             arena: HolArena::new(), modules: FxMap::default(), thms: FxMap::default(),
             type_rep_abs: HashMap::new(), const_defs: FxMap::default(), scratch: ProofScratch::default(),
+            vm_scratch: VmScratch::new(), vm_mem_cfg,
         }
     }
     #[inline] pub fn arena(&self) -> &HolArena { &self.arena }
     #[inline] pub fn get_thm(&self, hash: &Hash) -> Option<&Thm> { self.thms.get(hash) }
     #[inline] pub fn rep_abs_thm(&self, ty_id: u32) -> Option<&Thm> { self.type_rep_abs.get(&ty_id) }
     #[inline] pub fn const_def(&self, id: u32) -> Option<TermId> { self.const_defs.get(&id).copied() }
+    #[inline] pub fn vm_mem_config(&self) -> VmMemoryConfig { self.vm_mem_cfg }
+    #[inline] pub fn vm_scratch_capacity_bytes(&self) -> usize { self.vm_scratch.capacity_bytes() }
     #[inline] pub(crate) fn const_defs(&self) -> &FxMap<u32, TermId> { &self.const_defs }
 
     pub fn register_wasm_module(&mut self, bytes: Vec<u8>) -> Hash {
         let hash = sha256(&bytes);
-        self.modules.insert(hash, bytes);
+        self.modules.entry(hash).or_insert_with(|| parse_det_wasm(&bytes));
         hash
     }
 
-    pub(crate) fn eval_registered(&self, wasm_hash: &Hash, input_bytes: &[u8], fuel: u64) -> Option<VmOutcome> {
-        let wasm_bytes = self.modules.get(wasm_hash)?;
-        let module = parse_det_wasm(wasm_bytes).ok()?;
-        Some(eval_module_bytes(&module, input_bytes, fuel).outcome)
+    pub(crate) fn register_parsed_wasm(&mut self, hash: Hash, module: DetModule) {
+        self.modules.insert(hash, Ok(module));
+    }
+
+    pub(crate) fn eval_registered_bytes_term(&mut self, wasm_hash: &Hash, input_term: TermId, fuel: u64) -> Option<VmOutcome> {
+        let Ok(TermKind::BytesLit(inp)) = self.arena.terms.get(input_term) else { return None };
+        let module = self.modules.get(wasm_hash)?.as_ref().ok()?;
+        Some(eval_into_scratch(&mut self.vm_scratch, module, inp, fuel, self.vm_mem_cfg).outcome)
     }
 
     fn rollback_parts(&mut self, saved_types: usize, saved_terms: usize, consts: &[u32], types: &[u32], added_thms: &[Hash]) {
@@ -1161,9 +1174,9 @@ impl Kernel {
                 Ok(StepThm { hyps: Span::default(), concl: stored.concl, axioms: stored.used_axioms, mods, thms })
             }
             ProofOp::WasmEval { wasm_hash, input_bytes, fuel } => {
-                let wasm_bytes = self.modules.get(wasm_hash).ok_or(HolError::UnknownWasmModule(*wasm_hash))?;
-                let module = parse_det_wasm(wasm_bytes).map_err(HolError::WasmParse)?;
-                let run = eval_module_bytes(&module, input_bytes, *fuel);
+                let module = self.modules.get(wasm_hash).ok_or(HolError::UnknownWasmModule(*wasm_hash))?
+                    .as_ref().map_err(|&e| HolError::WasmParse(e))?;
+                let run = eval_into_scratch(&mut self.vm_scratch, module, input_bytes, *fuel, self.vm_mem_cfg);
                 let h_lit = self.arena.intern_term(TermKind::HashLit(*wasm_hash));
                 let b_lit = self.arena.intern_bytes(input_bytes);
                 let f_lit = self.arena.intern_term(TermKind::U64Lit(*fuel));

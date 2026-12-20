@@ -73,7 +73,10 @@ mod tests {
 
     use holw_core::core::Core;
     use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-    use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
+    use holw_core::wasm::{
+        eval_module_bytes, eval_module_bytes_with_config, parse_det_wasm, Trap, Val,
+        VmMemoryConfig, VmOutcome, PAGE_ALLOC_FUEL,
+    };
     use wrela_ir::{compile_wrela_file, eval_machine_trace, EventCall, Value};
 
     use crate::{
@@ -160,8 +163,28 @@ mod tests {
                 fx.label
             );
             let module = parse_det_wasm(wasm).expect("parse lowered wasm");
-            let run = eval_module_bytes(&module, inp, *fuel);
-            let rust_line = format_rust_run(run.outcome, run.fuel_used);
+            let legacy =
+                eval_module_bytes_with_config(&module, inp, *fuel, VmMemoryConfig::legacy_v1());
+            let pages = (legacy.memory.len() / 65_536) as u64;
+            let page_fuel = pages.saturating_mul(PAGE_ALLOC_FUEL);
+            let metered = eval_module_bytes(&module, inp, fuel.saturating_add(page_fuel));
+            assert_eq!(
+                metered.outcome, legacy.outcome,
+                "metered outcome drifted in {suite} case #{idx} ({})",
+                fx.label
+            );
+            assert_eq!(
+                metered.fuel_used,
+                legacy.fuel_used.saturating_add(page_fuel),
+                "metered fuel delta mismatch in {suite} case #{idx} ({})",
+                fx.label
+            );
+            assert_eq!(
+                metered.memory, legacy.memory,
+                "metered memory drifted in {suite} case #{idx} ({})",
+                fx.label
+            );
+            let rust_line = format_rust_run(legacy.outcome, legacy.fuel_used);
             assert_eq!(
                 rust_line, fx.expected_output,
                 "Rust vs fixture conformance mismatch in {suite} case #{idx} ({})",

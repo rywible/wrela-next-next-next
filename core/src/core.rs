@@ -1,5 +1,5 @@
 use std::{fmt, io::{Error as IoError, ErrorKind}, path::Path};
-use crate::{cas::CasStore, hol::{FxMap, FxSet, HolArena, HolError, Kernel, TermId, TermKind, Thm, TypeId, CONST_EQ, CONST_EVAL_WASM, MAX_AST_DEPTH}, relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS}, sha256::{sha256, to_hex, Hash}, wasm::{parse_det_wasm, ParseError, Trap, Val, VmOutcome}};
+use crate::{cas::CasStore, hol::{FxMap, FxSet, HolArena, HolError, Kernel, TermId, TermKind, Thm, TypeId, CONST_EQ, CONST_EVAL_WASM, MAX_AST_DEPTH}, relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS}, sha256::{sha256, to_hex, Hash}, wasm::{parse_det_wasm, ParseError, Trap, Val, VmMemoryConfig, VmOutcome, DEFAULT_MAX_MEM_PAGES}};
 
 #[derive(Debug)]
 pub enum CoreError {
@@ -110,13 +110,17 @@ pub struct Core {
 }
 
 impl Core {
-    fn from_empty(cas: CasStore) -> Self { Self { cas, kernel: Kernel::new(), known_modules: FxSet::default(), entries: Vec::new(), by_thm: FxMap::default(), by_module: FxMap::default(), by_spec: FxMap::default(), by_dep_thm: FxMap::default() } }
-    pub fn in_memory() -> Self { Self::from_empty(CasStore::in_memory()) }
-    pub fn open(dir: &Path) -> Result<Self, CoreError> { Self::replay_cas(CasStore::open(dir)?) }
-    pub fn replay(dir: &Path) -> Result<Self, CoreError> { if !dir.is_dir() { return Err(CoreError::Io(IoError::new(ErrorKind::NotFound, "cas directory not found"))); } Self::replay_cas(CasStore::open(dir)?) }
-    fn replay_cas(cas: CasStore) -> Result<Self, CoreError> {
-        let mut core = Self::from_empty(cas);
-        for h in core.cas.list_wasm_hashes()? { let b = core.cas.get_wasm(&h)?; parse_det_wasm(&b)?; core.kernel.register_wasm_module(b); core.known_modules.insert(h); }
+    fn from_empty(cas: CasStore, vm_mem_cfg: VmMemoryConfig) -> Self { Self { cas, kernel: Kernel::with_mem_config(vm_mem_cfg), known_modules: FxSet::default(), entries: Vec::new(), by_thm: FxMap::default(), by_module: FxMap::default(), by_spec: FxMap::default(), by_dep_thm: FxMap::default() } }
+    pub fn in_memory() -> Self { Self::from_empty(CasStore::in_memory(), VmMemoryConfig::default_4mib()) }
+    pub fn with_max_mem_pages(max_mem_pages: u32) -> Self { Self::from_empty(CasStore::in_memory(), VmMemoryConfig::with_max_pages(max_mem_pages)) }
+    pub fn open(dir: &Path) -> Result<Self, CoreError> { Self::open_with_max_mem_pages(dir, DEFAULT_MAX_MEM_PAGES) }
+    pub fn open_with_max_mem_pages(dir: &Path, max_mem_pages: u32) -> Result<Self, CoreError> { Self::replay_cas(CasStore::open(dir)?, VmMemoryConfig::with_max_pages(max_mem_pages)) }
+    pub fn replay(dir: &Path) -> Result<Self, CoreError> { Self::replay_with_max_mem_pages(dir, DEFAULT_MAX_MEM_PAGES) }
+    pub fn replay_with_max_mem_pages(dir: &Path, max_mem_pages: u32) -> Result<Self, CoreError> { if !dir.is_dir() { return Err(CoreError::Io(IoError::new(ErrorKind::NotFound, "cas directory not found"))); } Self::replay_cas(CasStore::open(dir)?, VmMemoryConfig::with_max_pages(max_mem_pages)) }
+    pub fn max_mem_pages(&self) -> u32 { self.kernel.vm_mem_config().max_mem_pages }
+    fn replay_cas(cas: CasStore, vm_mem_cfg: VmMemoryConfig) -> Result<Self, CoreError> {
+        let mut core = Self::from_empty(cas, vm_mem_cfg);
+        for h in core.cas.list_wasm_hashes()? { let b = core.cas.get_wasm(&h)?; let m = parse_det_wasm(&b)?; core.kernel.register_parsed_wasm(h, m); core.known_modules.insert(h); }
         for (idx, entry) in core.cas.read_ledger()?.into_iter().enumerate() {
             if entry.entry_id != idx as u64 { return Err(CoreError::ReplayMismatch("entry_id sequence")); }
             check_axioms(entry.used_axioms)?;
@@ -141,34 +145,37 @@ impl Core {
         }
         Ok(())
     }
-    fn check_rel_binding(&self, thm: &Thm, rel: &Relationship) -> Result<(), CoreError> {
-        let (a, defs) = (self.kernel.arena(), self.kernel.const_defs());
-        let ok = match rel {
-            Relationship::Theorem => true,
-            Relationship::Implements { spec_hash: s, module_hash: m } => thm.used_thms.contains(s) && self.kernel.get_thm(s).is_some_and(|st| spec_matches_module(a, defs, st.concl, thm.concl, *m, false)),
-            Relationship::SoundChecker { checker_hash: c, spec_hash: s } => thm.used_thms.contains(s) && self.kernel.get_thm(s).is_some_and(|st| spec_matches_module(a, defs, st.concl, thm.concl, *c, true)),
-            Relationship::Refines { old_module_hash: o, new_module_hash: n, spec_hash: s } => thm.used_thms.contains(s)
-                && self.kernel.get_thm(s).zip(dest_conj(a, defs, thm.concl)).is_some_and(|(st, (po, pn))| spec_matches_module(a, defs, st.concl, po, *o, true) && spec_matches_module(a, defs, st.concl, pn, *n, true)),
-            Relationship::ResourceBound { module_hash: m, max_fuel } => {
-                let mut saw_ok = false;
-                visit_conjuncts(a, defs, thm.concl, |c| {
-                    let Some((h, _, f, out)) = dest_eval_eq(a, c) else { return false };
-                    if h != *m || f > *max_fuel || (f == *max_fuel && out == VmOutcome::Trap(Trap::OutOfFuel)) { return false; }
-                    if f == *max_fuel && matches!(out, VmOutcome::Ok(_)) { saw_ok = true; }
-                    true
-                }) && saw_ok
-            }
-            Relationship::Equivalent { lhs_hash: lh, rhs_hash: rh } => visit_conjuncts(a, defs, thm.concl, |c| {
-                let Ok((_, l, r)) = a.dest_eq(c) else { return false };
-                l != r && match (dest_eval_wasm(a, l), dest_eval_wasm(a, r)) {
-                    (Some((hl, il, fl)), Some((hr, ir, fr))) if hl == *lh && hr == *rh && il == ir && fl == fr && fl > 0 => match a.terms.get(il) {
-                        Ok(TermKind::BytesLit(inp)) => self.kernel.eval_registered(&hl, inp, fl).is_some_and(|out| out != VmOutcome::Trap(Trap::OutOfFuel)),
-                        _ => true,
-                    },
-                    _ => self.kernel.get_thm(lh).zip(self.kernel.get_thm(rh)).is_some_and(|(t1, t2)| l == t1.concl && r == t2.concl),
+    fn check_rel_binding(&mut self, thm: &Thm, rel: &Relationship) -> Result<(), CoreError> {
+        let mut eval_checks = Vec::new();
+        let ok = {
+            let (a, defs) = (self.kernel.arena(), self.kernel.const_defs());
+            match rel {
+                Relationship::Theorem => true,
+                Relationship::Implements { spec_hash: s, module_hash: m } => thm.used_thms.contains(s) && self.kernel.get_thm(s).is_some_and(|st| spec_matches_module(a, defs, st.concl, thm.concl, *m, false)),
+                Relationship::SoundChecker { checker_hash: c, spec_hash: s } => thm.used_thms.contains(s) && self.kernel.get_thm(s).is_some_and(|st| spec_matches_module(a, defs, st.concl, thm.concl, *c, true)),
+                Relationship::Refines { old_module_hash: o, new_module_hash: n, spec_hash: s } => thm.used_thms.contains(s)
+                    && self.kernel.get_thm(s).zip(dest_conj(a, defs, thm.concl)).is_some_and(|(st, (po, pn))| spec_matches_module(a, defs, st.concl, po, *o, true) && spec_matches_module(a, defs, st.concl, pn, *n, true)),
+                Relationship::ResourceBound { module_hash: m, max_fuel } => {
+                    let mut saw_ok = false;
+                    visit_conjuncts(a, defs, thm.concl, |c| {
+                        let Some((h, _, f, out)) = dest_eval_eq(a, c) else { return false };
+                        if h != *m || f > *max_fuel || (f == *max_fuel && out == VmOutcome::Trap(Trap::OutOfFuel)) { return false; }
+                        if f == *max_fuel && matches!(out, VmOutcome::Ok(_)) { saw_ok = true; }
+                        true
+                    }) && saw_ok
                 }
-            }),
-        };
+                Relationship::Equivalent { lhs_hash: lh, rhs_hash: rh } => visit_conjuncts(a, defs, thm.concl, |c| {
+                    let Ok((_, l, r)) = a.dest_eq(c) else { return false };
+                    l != r && match (dest_eval_wasm(a, l), dest_eval_wasm(a, r)) {
+                        (Some((hl, il, fl)), Some((hr, ir, fr))) if hl == *lh && hr == *rh && il == ir && fl == fr && fl > 0 => {
+                            if matches!(a.terms.get(il), Ok(TermKind::BytesLit(_))) { eval_checks.push((hl, il, fl)); }
+                            true
+                        }
+                        _ => self.kernel.get_thm(lh).zip(self.kernel.get_thm(rh)).is_some_and(|(t1, t2)| l == t1.concl && r == t2.concl),
+                    }
+                }),
+            }
+        } && eval_checks.into_iter().all(|(hl, il, fl)| self.kernel.eval_registered_bytes_term(&hl, il, fl).is_some_and(|out| out != VmOutcome::Trap(Trap::OutOfFuel)));
         if ok { Ok(()) } else { Err(CoreError::UnboundRelationship("theorem conclusion does not structurally satisfy relationship")) }
     }
     fn index_entry(&mut self, entry: AdmitEntry) {

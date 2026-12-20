@@ -5,7 +5,10 @@ mod fixture_reader;
 use std::fs;
 
 use fixture_reader::{to_hex, DetWasmFixtureCase, FixtureStore};
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, RunResult, Trap, Val, VmOutcome};
+use holw_core::wasm::{
+    eval_module_bytes, eval_module_bytes_with_config, parse_det_wasm, RunResult, Trap, Val,
+    VmMemoryConfig, VmOutcome, PAGE_ALLOC_FUEL,
+};
 use holw_core::wasm_axioms::SymbolicAluOp;
 
 fn to_hex_lower(bytes: &[u8]) -> String {
@@ -47,7 +50,36 @@ fn format_rust_run(res: &RunResult) -> String {
 fn compare_fixture_batch(cases: &[DetWasmFixtureCase]) -> Result<(), String> {
     for (idx, case) in cases.iter().enumerate() {
         let rust_line = match parse_det_wasm(&case.wasm) {
-            Ok(module) => format_rust_run(&eval_module_bytes(&module, &case.input, case.fuel)),
+            Ok(module) => {
+                let legacy = eval_module_bytes_with_config(
+                    &module,
+                    &case.input,
+                    case.fuel,
+                    VmMemoryConfig::legacy_v1(),
+                );
+                let pages = (legacy.memory.len() / 65_536) as u64;
+                let page_fuel = pages.saturating_mul(PAGE_ALLOC_FUEL);
+                let metered = eval_module_bytes(
+                    &module,
+                    &case.input,
+                    case.fuel.saturating_add(page_fuel),
+                );
+                if metered.outcome != legacy.outcome
+                    || metered.fuel_used != legacy.fuel_used.saturating_add(page_fuel)
+                    || metered.memory != legacy.memory
+                {
+                    return Err(format!(
+                        "metered vs legacy_v1 delta mismatch at case #{idx} ({}): metered=({:?}, {}) vs legacy=({:?}, {}) + {pages}*{}",
+                        case.label,
+                        metered.outcome,
+                        metered.fuel_used,
+                        legacy.outcome,
+                        legacy.fuel_used,
+                        PAGE_ALLOC_FUEL
+                    ));
+                }
+                format_rust_run(&legacy)
+            }
             Err(err) => format!("ERR {err:?}"),
         };
         if rust_line != case.expected_output {
