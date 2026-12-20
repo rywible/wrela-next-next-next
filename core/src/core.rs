@@ -1,7 +1,5 @@
-use std::{collections::HashSet, fmt, hash::BuildHasherDefault, io::{Error as IoError, ErrorKind}, path::Path};
-use crate::{cas::CasStore, hol::{FxHasher, FxMap, HolArena, HolError, Kernel, TermId, TermKind, Thm, TypeId, CONST_EQ, CONST_EVAL_WASM}, relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS}, sha256::{sha256, to_hex, Hash}, wasm::{parse_det_wasm, ParseError, Trap, Val, VmOutcome}};
-
-type FxSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+use std::{fmt, io::{Error as IoError, ErrorKind}, path::Path};
+use crate::{cas::CasStore, hol::{FxMap, FxSet, HolArena, HolError, Kernel, TermId, TermKind, Thm, TypeId, CONST_EQ, CONST_EVAL_WASM, MAX_AST_DEPTH}, relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS}, sha256::{sha256, to_hex, Hash}, wasm::{parse_det_wasm, ParseError, Trap, Val, VmOutcome}};
 
 #[derive(Debug)]
 pub enum CoreError {
@@ -25,7 +23,6 @@ impl From<HolError> for CoreError { fn from(e: HolError) -> Self { Self::Hol(e) 
 impl From<ParseError> for CoreError { fn from(e: ParseError) -> Self { Self::Wasm(e) } }
 
 fn check_axioms(mask: u32) -> Result<(), CoreError> { let bad = mask & !ALLOWED_FOUNDATIONAL_AXIOMS; if bad == 0 { Ok(()) } else { Err(CoreError::ForbiddenAxiomMask(bad)) } }
-fn record_def(a: &HolArena, defs: &mut FxMap<u32, TermId>, concl: TermId) { if let Ok((_, l, r)) = a.dest_eq(concl) { if l != r { if let Ok(TermKind::Const(c, args)) = a.terms.get(l) { if args.is_empty() && *c != CONST_EQ { defs.entry(*c).or_insert(r); } } } } }
 fn is_bvar(a: &HolArena, t: TermId, idx: u32, ty: TypeId) -> bool { matches!(a.terms.get(t), Ok(TermKind::BVar(i, bt)) if *i == idx && *bt == ty) }
 fn is_prim_true(a: &HolArena, t: TermId) -> bool { let b = a.ty_bool(); matches!(a.dest_eq(t), Ok((ty, l, r)) if l == r && a.dest_fun(ty) == Ok((b, b)) && matches!(a.terms.get(l), Ok(TermKind::Abs(at, bd)) if *at == b && is_bvar(a, *bd, 0, b))) }
 fn is_true_term(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> bool { is_prim_true(a, t) || matches!(a.terms.get(t), Ok(TermKind::Const(c, args)) if args.is_empty() && defs.get(c).is_some_and(|&r| is_prim_true(a, r))) }
@@ -74,13 +71,15 @@ fn app_head_arg0(a: &HolArena, mut t: TermId) -> Option<(u32, TermId)> {
     let mut a0 = None; while let Ok(&TermKind::App(f, x)) = a.terms.get(t) { a0 = Some(x); t = f; }
     match (a.terms.get(t), a0) { (Ok(TermKind::Const(c, args)), Some(x)) if args.is_empty() => Some((*c, x)), _ => None }
 }
-fn match_template(a: &HolArena, tmpl: TermId, conc: TermId, env: &mut Vec<(u32, TypeId, TermId)>) -> bool {
+fn match_template(a: &HolArena, tmpl: TermId, conc: TermId, depth: u16, budget: &mut usize, env: &mut Vec<(u32, TypeId, TermId)>) -> bool {
+    if depth > MAX_AST_DEPTH || *budget == 0 { return false; }
+    *budget -= 1;
     if !a.terms.has_fvar(tmpl) { return tmpl == conc; }
     match a.terms.get(tmpl) {
         Ok(&TermKind::FVar(id, ty)) => a.terms.bvar_depth(conc) == 0 && !a.terms.has_fvar(conc) && a.type_of(conc) == Ok(ty)
             && if let Some(&(_, _, prev)) = env.iter().find(|&&(k, t, _)| k == id && t == ty) { prev == conc } else { env.push((id, ty, conc)); true },
-        Ok(&TermKind::App(tf, ta)) => matches!(a.terms.get(conc), Ok(&TermKind::App(cf, ca)) if match_template(a, tf, cf, env) && match_template(a, ta, ca, env)),
-        Ok(&TermKind::Abs(tty, tb)) => matches!(a.terms.get(conc), Ok(&TermKind::Abs(cty, cb)) if tty == cty && match_template(a, tb, cb, env)),
+        Ok(&TermKind::App(tf, ta)) => matches!(a.terms.get(conc), Ok(&TermKind::App(cf, ca)) if match_template(a, tf, cf, depth + 1, budget, env) && match_template(a, ta, ca, depth + 1, budget, env)),
+        Ok(&TermKind::Abs(tty, tb)) => matches!(a.terms.get(conc), Ok(&TermKind::Abs(cty, cb)) if tty == cty && match_template(a, tb, cb, depth + 1, budget, env)),
         _ => false,
     }
 }
@@ -98,20 +97,20 @@ fn spec_matches_module(a: &HolArena, defs: &FxMap<u32, TermId>, spec_concl: Term
     }
     if let Some((ic, tt, tmpl)) = dest_app2_const(a, sl) {
         if tmpl == sr && is_imp_const(a, defs, ic) && is_true_term(a, defs, tt) && a.contains_fvar(tmpl, 0, a.ty_hash()) && !matches!(a.dest_eq(tmpl), Ok((_, l, r)) if l == r) {
-            let mut env = Vec::new();
-            return match_template(a, tmpl, conc, &mut env) && env.iter().any(|&(id, ty, t)| id == 0 && ty == a.ty_hash() && matches!(a.terms.get(t), Ok(TermKind::HashLit(h)) if *h == m));
+            let (mut env, mut budget) = (Vec::new(), 100_000usize);
+            return match_template(a, tmpl, conc, 0, &mut budget, &mut env) && env.iter().any(|&(id, ty, t)| id == 0 && ty == a.ty_hash() && matches!(a.terms.get(t), Ok(TermKind::HashLit(h)) if *h == m));
         }
     }
     false
 }
 
 pub struct Core {
-    cas: CasStore, kernel: Kernel, def_rhs: FxMap<u32, TermId>, known_modules: FxSet<Hash>, entries: Vec<AdmitEntry>,
-    by_thm: FxMap<Hash, usize>, by_module: FxMap<Hash, Vec<usize>>, by_spec: FxMap<Hash, Vec<usize>>, by_dep_thm: FxMap<Hash, Vec<usize>>,
+    cas: CasStore, kernel: Kernel, known_modules: FxSet<Hash>, entries: Vec<AdmitEntry>,
+    by_thm: FxMap<Hash, Vec<usize>>, by_module: FxMap<Hash, Vec<usize>>, by_spec: FxMap<Hash, Vec<usize>>, by_dep_thm: FxMap<Hash, Vec<usize>>,
 }
 
 impl Core {
-    fn from_empty(cas: CasStore) -> Self { Self { cas, kernel: Kernel::new(), def_rhs: FxMap::default(), known_modules: FxSet::default(), entries: Vec::new(), by_thm: FxMap::default(), by_module: FxMap::default(), by_spec: FxMap::default(), by_dep_thm: FxMap::default() } }
+    fn from_empty(cas: CasStore) -> Self { Self { cas, kernel: Kernel::new(), known_modules: FxSet::default(), entries: Vec::new(), by_thm: FxMap::default(), by_module: FxMap::default(), by_spec: FxMap::default(), by_dep_thm: FxMap::default() } }
     pub fn in_memory() -> Self { Self::from_empty(CasStore::in_memory()) }
     pub fn open(dir: &Path) -> Result<Self, CoreError> { Self::replay_cas(CasStore::open(dir)?) }
     pub fn replay(dir: &Path) -> Result<Self, CoreError> { if !dir.is_dir() { return Err(CoreError::Io(IoError::new(ErrorKind::NotFound, "cas directory not found"))); } Self::replay_cas(CasStore::open(dir)?) }
@@ -126,17 +125,13 @@ impl Core {
             let (thm_hash, thm) = core.kernel.verify_holb(&core.cas.get_holb(&entry.proof_hash)?)?;
             check_axioms(thm.used_axioms.0)?; core.check_rel_binding(&thm, &entry.relationship)?;
             if (thm_hash, thm.used_axioms.0, &thm.used_modules, &thm.used_thms) != (entry.thm_hash, entry.used_axioms, &entry.used_modules, &entry.used_thms) { return Err(CoreError::ReplayMismatch("derived theorem metadata mismatch")); }
-            record_def(core.kernel.arena(), &mut core.def_rhs, thm.concl); core.index_entry(entry);
+            core.index_entry(entry);
         }
         Ok(core)
     }
-    fn rebuild_kernel(&mut self) -> Result<(), CoreError> {
-        let (mut k, mut defs) = (Kernel::new(), FxMap::default());
-        for h in self.cas.list_wasm_hashes()? { k.register_wasm_module(self.cas.get_wasm(&h)?); }
-        for e in &self.entries { let (_, t) = k.verify_holb(&self.cas.get_holb(&e.proof_hash)?)?; record_def(k.arena(), &mut defs, t.concl); }
-        self.kernel = k; self.def_rhs = defs; Ok(())
+    fn find_entry(&self, thm_hash: &Hash, rel: &Relationship) -> Option<&AdmitEntry> {
+        self.by_thm.get(thm_hash)?.iter().map(|&i| &self.entries[i]).find(|e| &e.relationship == rel)
     }
-    fn find_entry(&self, thm_hash: &Hash, rel: &Relationship) -> Option<&AdmitEntry> { self.by_thm.contains_key(thm_hash).then(|| self.entries.iter().find(|e| &e.thm_hash == thm_hash && &e.relationship == rel)).flatten() }
     fn check_rel_targets(&self, rel: &Relationship) -> Result<(), CoreError> {
         if let Some(s) = rel.spec_hash() { if self.kernel.get_thm(&s).is_none() { return Err(CoreError::UnknownSpec(s)); } }
         let (arr, n) = rel.module_arr();
@@ -147,7 +142,7 @@ impl Core {
         Ok(())
     }
     fn check_rel_binding(&self, thm: &Thm, rel: &Relationship) -> Result<(), CoreError> {
-        let (a, defs) = (self.kernel.arena(), &self.def_rhs);
+        let (a, defs) = (self.kernel.arena(), self.kernel.const_defs());
         let ok = match rel {
             Relationship::Theorem => true,
             Relationship::Implements { spec_hash: s, module_hash: m } => thm.used_thms.contains(s) && self.kernel.get_thm(s).is_some_and(|st| spec_matches_module(a, defs, st.concl, thm.concl, *m, false)),
@@ -166,7 +161,10 @@ impl Core {
             Relationship::Equivalent { lhs_hash: lh, rhs_hash: rh } => visit_conjuncts(a, defs, thm.concl, |c| {
                 let Ok((_, l, r)) = a.dest_eq(c) else { return false };
                 l != r && match (dest_eval_wasm(a, l), dest_eval_wasm(a, r)) {
-                    (Some((hl, il, fl)), Some((hr, ir, fr))) if hl == *lh && hr == *rh && il == ir && fl == fr && fl > 0 => true,
+                    (Some((hl, il, fl)), Some((hr, ir, fr))) if hl == *lh && hr == *rh && il == ir && fl == fr && fl > 0 => match a.terms.get(il) {
+                        Ok(TermKind::BytesLit(inp)) => self.kernel.eval_registered(&hl, inp, fl).is_some_and(|out| out != VmOutcome::Trap(Trap::OutOfFuel)),
+                        _ => true,
+                    },
                     _ => self.kernel.get_thm(lh).zip(self.kernel.get_thm(rh)).is_some_and(|(t1, t2)| l == t1.concl && r == t2.concl),
                 }
             }),
@@ -175,7 +173,7 @@ impl Core {
     }
     fn index_entry(&mut self, entry: AdmitEntry) {
         let (idx, (arr, n)) = (self.entries.len(), entry.relationship.module_arr());
-        self.by_thm.entry(entry.thm_hash).or_insert(idx);
+        self.by_thm.entry(entry.thm_hash).or_default().push(idx);
         for &m in &entry.used_modules { self.by_module.entry(m).or_default().push(idx); }
         for &m in &arr[..n] { if self.known_modules.contains(&m) && !entry.used_modules.contains(&m) { self.by_module.entry(m).or_default().push(idx); } }
         if let Some(s) = entry.relationship.spec_hash() { self.by_spec.entry(s).or_default().push(idx); }
@@ -185,28 +183,29 @@ impl Core {
     pub fn put_wasm(&mut self, bytes: &[u8]) -> Result<Hash, CoreError> { let h = self.cas.put_wasm(bytes)?; self.kernel.register_wasm_module(bytes.to_vec()); self.known_modules.insert(h); Ok(h) }
     pub fn admit(&mut self, holb_bytes: &[u8], rel: Relationship) -> Result<AdmitEntry, CoreError> {
         self.check_rel_targets(&rel)?;
-        let (thm_hash, thm) = self.kernel.verify_holb(holb_bytes)?;
-        let res = self.finish_admit(holb_bytes, rel, thm_hash, thm);
-        if res.is_err() { self.rebuild_kernel()?; }
-        res
+        let (thm_hash, thm, tx) = self.kernel.verify_holb_tx(holb_bytes)?;
+        match self.finish_admit(holb_bytes, rel, thm_hash, thm) {
+            Ok((entry, reused)) => { if reused { self.kernel.rollback_tx(tx); } Ok(entry) }
+            Err(e) => { self.kernel.rollback_tx(tx); Err(e) }
+        }
     }
-    fn finish_admit(&mut self, holb_bytes: &[u8], rel: Relationship, thm_hash: Hash, thm: Thm) -> Result<AdmitEntry, CoreError> {
+    fn finish_admit(&mut self, holb_bytes: &[u8], rel: Relationship, thm_hash: Hash, thm: Thm) -> Result<(AdmitEntry, bool), CoreError> {
         check_axioms(thm.used_axioms.0)?; self.check_rel_binding(&thm, &rel)?;
         let proof_hash = sha256(holb_bytes);
-        if let Some(e) = self.find_entry(&thm_hash, &rel) { return if e.proof_hash == proof_hash { Ok(e.clone()) } else { Err(CoreError::DuplicateEntry(thm_hash)) }; }
+        if let Some(e) = self.find_entry(&thm_hash, &rel) { return if e.proof_hash == proof_hash { Ok((e.clone(), true)) } else { Err(CoreError::DuplicateEntry(thm_hash)) }; }
         let was_new = self.cas.put_holb_hashed(proof_hash, holb_bytes)?;
         let entry = AdmitEntry { entry_id: self.entries.len() as u64, proof_hash, thm_hash, relationship: rel, used_axioms: thm.used_axioms.0, used_modules: thm.used_modules, used_thms: thm.used_thms };
         if let Err(e) = self.cas.append_ledger_entry(&entry) { let _ = self.cas.remove_holb_if_new(&proof_hash, was_new); return Err(e); }
-        record_def(self.kernel.arena(), &mut self.def_rhs, thm.concl); self.index_entry(entry.clone()); Ok(entry)
+        self.index_entry(entry.clone()); Ok((entry, false))
     }
     pub fn record_score(&mut self, score: ScoreRecord) -> Result<(), CoreError> { self.cas.append_score(&score) }
     pub fn kernel(&self) -> &Kernel { &self.kernel }
-    pub fn kernel_mut(&mut self) -> &mut Kernel { &mut self.kernel }
     pub fn entries(&self) -> &[AdmitEntry] { &self.entries }
     pub fn wasm_count(&self) -> usize { self.known_modules.len() }
     pub fn scores(&self) -> Result<Vec<ScoreRecord>, CoreError> { self.cas.read_scores() }
     pub fn get_wasm(&self, h: &Hash) -> Result<Vec<u8>, CoreError> { self.cas.get_wasm(h) }
-    pub fn by_thm(&self, h: &Hash) -> Option<&AdmitEntry> { self.by_thm.get(h).map(|&i| &self.entries[i]) }
+    pub fn by_thm(&self, h: &Hash) -> Option<&AdmitEntry> { self.by_thm.get(h).and_then(|v| v.first()).map(|&i| &self.entries[i]) }
+    pub fn entries_by_thm(&self, h: &Hash) -> Vec<&AdmitEntry> { self.lookup(&self.by_thm, h) }
     pub fn by_module(&self, h: &Hash) -> Vec<&AdmitEntry> { self.lookup(&self.by_module, h) }
     pub fn by_spec(&self, h: &Hash) -> Vec<&AdmitEntry> { self.lookup(&self.by_spec, h) }
     pub fn dependents_of(&self, h: &Hash) -> Vec<&AdmitEntry> { self.lookup(&self.by_dep_thm, h) }

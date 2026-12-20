@@ -49,29 +49,70 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     }
 }
 
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self { Self::new() }
+}
+
+impl Sha256 {
+    pub const fn new() -> Self {
+        Self { state: H0, buf: [0u8; 64], buf_len: 0, total_len: 0 }
+    }
+
+    #[inline]
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                compress(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let (blocks, rem) = data.as_chunks::<64>();
+        for block in blocks {
+            compress(&mut self.state, block);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> Hash {
+        let mut tail = [0u8; 128];
+        tail[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        tail[self.buf_len] = 0x80;
+        let total_pad = if self.buf_len < 56 { 64 } else { 128 };
+        // FIPS 180-4 defines SHA-256 for message lengths < 2^64 bits (< 2 EiB).
+        let bit_len = self.total_len.wrapping_mul(8);
+        tail[total_pad - 8..total_pad].copy_from_slice(&bit_len.to_be_bytes());
+        let (tail_blocks, _) = tail.as_chunks::<64>();
+        compress(&mut self.state, &tail_blocks[0]);
+        if total_pad == 128 {
+            compress(&mut self.state, &tail_blocks[1]);
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
 pub fn sha256(data: &[u8]) -> Hash {
-    let mut state = H0;
-    let (blocks, rem) = data.as_chunks::<64>();
-    for block in blocks {
-        compress(&mut state, block);
-    }
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let total_len = if rem.len() < 56 { 64 } else { 128 };
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    tail[total_len - 8..total_len].copy_from_slice(&bit_len.to_be_bytes());
-    let first: &[u8; 64] = tail[..64].try_into().expect("first tail block");
-    compress(&mut state, first);
-    if total_len == 128 {
-        let second: &[u8; 64] = tail[64..128].try_into().expect("second tail block");
-        compress(&mut state, second);
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
 }
 
 pub fn to_hex(h: &Hash) -> String {

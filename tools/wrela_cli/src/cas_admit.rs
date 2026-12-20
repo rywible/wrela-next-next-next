@@ -46,7 +46,7 @@ fn admit_or_reuse_trace_spec(
     input_bytes: &[u8],
     expected_digest: u32,
 ) -> Result<Hash, String> {
-    if core.kernel().arena().consts.contains_key(&const_id) {
+    if core.kernel().arena().has_const(const_id) {
         let expected = expected_trace_spec_thm_hash(const_id, input_bytes, expected_digest)
             .map_err(|e| format!("hash spec: {e:?}"))?;
         if core.kernel().get_thm(&expected).is_some() {

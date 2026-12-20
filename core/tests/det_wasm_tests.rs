@@ -1299,8 +1299,7 @@ fn wat2wasm_live_v128_simd_integer_subset_and_float_rejection() {
         .verify_ops(std::slice::from_ref(&op_i32))
         .expect("WasmEval on v128->i32 module");
     let holb1 = holw_core::holb::encode_holb(k.arena(), &[op_i32]).expect("encode_holb i32");
-    let dec1 = holw_core::holb::decode_holb(k.arena_mut(), &holb1).expect("decode_holb i32");
-    let (h1_rt, thm1_rt) = k.verify_ops(&dec1).expect("re-verify i32");
+    let (h1_rt, thm1_rt) = k.verify_holb(&holb1).expect("re-verify i32");
     assert_eq!((h1, thm1.concl), (h1_rt, thm1_rt.concl));
 
     let op_v128 = holw_core::hol::ProofOp::WasmEval {
@@ -1311,10 +1310,10 @@ fn wat2wasm_live_v128_simd_integer_subset_and_float_rejection() {
     let (h2, thm2) = k
         .verify_ops(std::slice::from_ref(&op_v128))
         .expect("WasmEval on v128->v128 module");
-    let refl_op = holw_core::hol::ProofOp::Refl(thm2.concl);
-    let holb2 = holw_core::holb::encode_holb(k.arena(), &[op_v128, refl_op]).expect("encode_holb v128");
-    let dec2 = holw_core::holb::decode_holb(k.arena_mut(), &holb2).expect("decode_holb v128");
-    let (h2_rt, _) = k.verify_ops(&dec2[..1]).expect("re-verify v128");
+    let holb2 = holw_core::holb::encode_holb(k.arena(), &[op_v128]).expect("encode_holb v128");
+    let (h2_rt, _) = k.verify_holb(&holb2).expect("re-verify v128");
     assert_eq!(h2, h2_rt);
-    let _ = k.verify_ops(&dec2[1..]).expect("verify Refl over V128 OutcomeLit");
+    let refl_op = holw_core::hol::ProofOp::Refl(thm2.concl);
+    let refl_holb = holw_core::holb::encode_holb(k.arena(), &[refl_op]).expect("encode_holb refl");
+    let _ = k.verify_holb(&refl_holb).expect("verify Refl over V128 OutcomeLit");
 }

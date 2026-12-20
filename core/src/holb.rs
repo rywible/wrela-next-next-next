@@ -1,13 +1,21 @@
 use crate::hol::{
     trap_from_u8, trap_to_u8, FoundationalAxiomKind, FxMap, HolArena, HolError, ProofOp, TermId,
-    TermKind, TypeId, TypeKind,
+    TermKind, TypeId, TypeKind, MAX_AST_DEPTH,
 };
-use crate::sha256::{sha256, Hash};
+use crate::sha256::{Hash, Sha256};
 use crate::wasm::{Val, VmOutcome};
 use crate::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 
 pub const HOLB_MAGIC: &[u8; 4] = b"HOLW";
 pub const HOLB_VERSION: u8 = 1;
+pub const MAX_HOLB_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CANON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HOLB_TYPES: usize = 65_536;
+const MAX_HOLB_TERMS: usize = 262_144;
+const MAX_HOLB_OPS: usize = 262_144;
+const MAX_TY_ARGS: usize = 256;
+const MAX_SUBST_LEN: usize = 4096;
+const MAX_BYTES_LIT: usize = 4 * 1024 * 1024;
 
 struct Reader<'a> { bytes: &'a [u8], pos: usize }
 
@@ -57,8 +65,9 @@ impl<'a> Reader<'a> {
         u16::try_from(self.read_u32()?).map_err(|_| HolError::InvalidHolb("u16 overflow"))
     }
     #[inline]
-    fn read_count(&mut self) -> Result<usize, HolError> {
+    fn read_count(&mut self, max: usize) -> Result<usize, HolError> {
         let n = self.read_u32()? as usize;
+        if n > max { return Err(HolError::InvalidHolb("count exceeds limit")); }
         if n > self.remaining() { return Err(HolError::UnexpectedEof); }
         Ok(n)
     }
@@ -75,43 +84,100 @@ fn write_var64(out: &mut Vec<u8>, mut v: u64) {
 }
 #[inline] fn write_var32(out: &mut Vec<u8>, v: u32) { write_var64(out, u64::from(v)); }
 
-fn encode_type_canon(arena: &HolArena, ty: TypeId, out: &mut Vec<u8>) -> Result<(), HolError> {
+trait CanonSink {
+    fn write(&mut self, b: &[u8]) -> Result<(), HolError>;
+    #[inline] fn push(&mut self, b: u8) -> Result<(), HolError> { self.write(&[b]) }
+}
+
+struct VecSink { buf: Vec<u8>, rem: usize }
+impl CanonSink for VecSink {
+    #[inline] fn write(&mut self, b: &[u8]) -> Result<(), HolError> {
+        if b.len() > self.rem { return Err(HolError::InvalidHolb("canonical size limit exceeded")); }
+        self.rem -= b.len();
+        self.buf.extend_from_slice(b);
+        Ok(())
+    }
+}
+
+struct HashSink { hasher: Sha256, buf: [u8; 512], len: usize, rem: usize }
+impl HashSink {
+    #[inline] fn new() -> Self {
+        let mut s = Self { hasher: Sha256::new(), buf: [0u8; 512], len: 12, rem: MAX_CANON_BYTES };
+        s.buf[..12].copy_from_slice(b"HOLW-THM-V1\0");
+        s
+    }
+    #[inline] fn finish(mut self) -> Hash {
+        if self.len > 0 { self.hasher.update(&self.buf[..self.len]); }
+        self.hasher.finalize()
+    }
+}
+impl CanonSink for HashSink {
+    #[inline(always)] fn push(&mut self, b: u8) -> Result<(), HolError> {
+        if self.rem == 0 { return Err(HolError::InvalidHolb("canonical size limit exceeded")); }
+        self.rem -= 1;
+        if self.len == self.buf.len() { self.hasher.update(&self.buf); self.len = 0; }
+        self.buf[self.len] = b;
+        self.len += 1;
+        Ok(())
+    }
+    #[inline(always)] fn write(&mut self, b: &[u8]) -> Result<(), HolError> {
+        if b.len() > self.rem { return Err(HolError::InvalidHolb("canonical size limit exceeded")); }
+        self.rem -= b.len();
+        if self.len + b.len() <= self.buf.len() {
+            self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+            self.len += b.len();
+        } else {
+            if self.len > 0 { self.hasher.update(&self.buf[..self.len]); self.len = 0; }
+            if b.len() >= self.buf.len() { self.hasher.update(b); }
+            else { self.buf[..b.len()].copy_from_slice(b); self.len = b.len(); }
+        }
+        Ok(())
+    }
+}
+
+fn len_u32(len: usize) -> Result<u32, HolError> {
+    u32::try_from(len).map_err(|_| HolError::InvalidHolb("length overflow"))
+}
+
+fn encode_type_canon<S: CanonSink>(arena: &HolArena, ty: TypeId, depth: u16, out: &mut S) -> Result<(), HolError> {
+    if depth > MAX_AST_DEPTH { return Err(HolError::InvalidHolb("canonical depth limit exceeded")); }
     match arena.types.get(ty)? {
-        TypeKind::Var(v) => { out.push(0); out.extend_from_slice(&v.to_le_bytes()); }
+        TypeKind::Var(v) => { out.push(0)?; out.write(&v.to_le_bytes())?; }
         TypeKind::App(ctor, args) => {
-            out.push(1);
-            out.extend_from_slice(&ctor.to_le_bytes());
-            out.extend_from_slice(&(args.len() as u32).to_le_bytes());
-            for &a in args { encode_type_canon(arena, a, out)?; }
+            out.push(1)?;
+            out.write(&ctor.to_le_bytes())?;
+            out.write(&len_u32(args.len())?.to_le_bytes())?;
+            for &a in args { encode_type_canon(arena, a, depth + 1, out)?; }
         }
     }
     Ok(())
 }
 
-fn encode_term_canon(arena: &HolArena, t: TermId, out: &mut Vec<u8>) -> Result<(), HolError> {
+fn encode_term_canon<S: CanonSink>(arena: &HolArena, t: TermId, depth: u16, out: &mut S) -> Result<(), HolError> {
+    if depth > MAX_AST_DEPTH { return Err(HolError::InvalidHolb("canonical depth limit exceeded")); }
     match arena.terms.get(t)? {
-        TermKind::BVar(i, ty) => { out.push(0); out.extend_from_slice(&i.to_le_bytes()); encode_type_canon(arena, *ty, out)?; }
-        TermKind::FVar(id, ty) => { out.push(1); out.extend_from_slice(&id.to_le_bytes()); encode_type_canon(arena, *ty, out)?; }
+        TermKind::BVar(i, ty) => { out.push(0)?; out.write(&i.to_le_bytes())?; encode_type_canon(arena, *ty, depth + 1, out)?; }
+        TermKind::FVar(id, ty) => { out.push(1)?; out.write(&id.to_le_bytes())?; encode_type_canon(arena, *ty, depth + 1, out)?; }
         TermKind::Const(id, args) => {
-            out.push(2);
-            out.extend_from_slice(&id.to_le_bytes());
-            out.extend_from_slice(&(args.len() as u32).to_le_bytes());
-            for &a in args { encode_type_canon(arena, a, out)?; }
+            out.push(2)?;
+            out.write(&id.to_le_bytes())?;
+            out.write(&len_u32(args.len())?.to_le_bytes())?;
+            for &a in args { encode_type_canon(arena, a, depth + 1, out)?; }
         }
-        TermKind::App(f, a) => { out.push(3); encode_term_canon(arena, *f, out)?; encode_term_canon(arena, *a, out)?; }
-        TermKind::Abs(ty, b) => { out.push(4); encode_type_canon(arena, *ty, out)?; encode_term_canon(arena, *b, out)?; }
-        TermKind::HashLit(h) => { out.push(5); out.extend_from_slice(h); }
-        TermKind::BytesLit(b) => { out.push(6); out.extend_from_slice(&(b.len() as u32).to_le_bytes()); out.extend_from_slice(b); }
-        TermKind::U32Lit(v) => { out.push(7); out.extend_from_slice(&v.to_le_bytes()); }
-        TermKind::U64Lit(v) => { out.push(8); out.extend_from_slice(&v.to_le_bytes()); }
+        TermKind::App(f, a) => { out.push(3)?; encode_term_canon(arena, *f, depth + 1, out)?; encode_term_canon(arena, *a, depth + 1, out)?; }
+        TermKind::Abs(ty, b) => { out.push(4)?; encode_type_canon(arena, *ty, depth + 1, out)?; encode_term_canon(arena, *b, depth + 1, out)?; }
+        TermKind::HashLit(h) => { out.push(5)?; out.write(h)?; }
+        TermKind::BytesLit(b) => { out.push(6)?; out.write(&len_u32(b.len())?.to_le_bytes())?; out.write(b)?; }
+        TermKind::U32Lit(v) => { out.push(7)?; out.write(&v.to_le_bytes())?; }
+        TermKind::U64Lit(v) => { out.push(8)?; out.write(&v.to_le_bytes())?; }
         TermKind::OutcomeLit(o) => {
-            out.push(9);
+            out.push(9)?;
             match o {
-                VmOutcome::Ok(None) => out.push(0),
-                VmOutcome::Ok(Some(Val::I32(v))) => { out.push(1); out.extend_from_slice(&v.to_le_bytes()); }
-                VmOutcome::Ok(Some(Val::I64(v))) => { out.push(2); out.extend_from_slice(&v.to_le_bytes()); }
-                VmOutcome::Ok(Some(Val::V128(v))) => { out.push(4); out.extend_from_slice(v); }
-                VmOutcome::Trap(tr) => { out.push(3); out.push(trap_to_u8(*tr)); }
+                VmOutcome::Ok(None) => out.push(0)?,
+                VmOutcome::Ok(Some(Val::I32(v))) => { out.push(1)?; out.write(&v.to_le_bytes())?; }
+                VmOutcome::Ok(Some(Val::I64(v))) => { out.push(2)?; out.write(&v.to_le_bytes())?; }
+                VmOutcome::Ok(Some(Val::V128(v))) => { out.push(4)?; out.write(v)?; }
+                VmOutcome::Trap(tr) => { out.push(3)?; out.push(trap_to_u8(*tr))?; }
             }
         }
     }
@@ -119,16 +185,15 @@ fn encode_term_canon(arena: &HolArena, t: TermId, out: &mut Vec<u8>) -> Result<(
 }
 
 pub fn encode_term_canonical(arena: &HolArena, term: TermId) -> Result<Vec<u8>, HolError> {
-    let mut out = Vec::with_capacity(64);
-    encode_term_canon(arena, term, &mut out)?;
-    Ok(out)
+    let mut sink = VecSink { buf: Vec::with_capacity(64), rem: MAX_CANON_BYTES };
+    encode_term_canon(arena, term, 0, &mut sink)?;
+    Ok(sink.buf)
 }
 
 pub fn hash_thm_concl(arena: &HolArena, concl: TermId) -> Result<Hash, HolError> {
-    let mut buf = Vec::with_capacity(256);
-    buf.extend_from_slice(b"HOLW-THM-V1\0");
-    encode_term_canon(arena, concl, &mut buf)?;
-    Ok(sha256(&buf))
+    let mut sink = HashSink::new();
+    encode_term_canon(arena, concl, 0, &mut sink)?;
+    Ok(sink.finish())
 }
 
 #[derive(Default)]
@@ -140,28 +205,30 @@ struct Pool {
 }
 
 impl Pool {
-    fn collect_ty(&mut self, arena: &HolArena, ty: TypeId) -> Result<u32, HolError> {
+    fn collect_ty(&mut self, arena: &HolArena, ty: TypeId, depth: u16) -> Result<u32, HolError> {
         if let Some(&idx) = self.type_map.get(&ty) { return Ok(idx); }
+        if depth > MAX_AST_DEPTH { return Err(HolError::InvalidHolb("ast depth limit exceeded")); }
         if let TypeKind::App(_, args) = arena.types.get(ty)? {
-            for &a in args { self.collect_ty(arena, a)?; }
+            for &a in args { self.collect_ty(arena, a, depth + 1)?; }
         }
-        let idx = self.types.len() as u32;
+        let idx = len_u32(self.types.len())?;
         self.types.push(ty);
         self.type_map.insert(ty, idx);
         Ok(idx)
     }
 
-    fn collect_tm(&mut self, arena: &HolArena, t: TermId) -> Result<u32, HolError> {
+    fn collect_tm(&mut self, arena: &HolArena, t: TermId, depth: u16) -> Result<u32, HolError> {
         if let Some(&idx) = self.term_map.get(&t) { return Ok(idx); }
+        if depth > MAX_AST_DEPTH { return Err(HolError::InvalidHolb("ast depth limit exceeded")); }
         match arena.terms.get(t)? {
-            TermKind::BVar(_, ty) | TermKind::FVar(_, ty) => { self.collect_ty(arena, *ty)?; }
-            TermKind::Const(_, args) => { for &a in args { self.collect_ty(arena, a)?; } }
-            TermKind::App(f, a) => { self.collect_tm(arena, *f)?; self.collect_tm(arena, *a)?; }
-            TermKind::Abs(ty, b) => { self.collect_ty(arena, *ty)?; self.collect_tm(arena, *b)?; }
+            TermKind::BVar(_, ty) | TermKind::FVar(_, ty) => { self.collect_ty(arena, *ty, depth + 1)?; }
+            TermKind::Const(_, args) => { for &a in args { self.collect_ty(arena, a, depth + 1)?; } }
+            TermKind::App(f, a) => { self.collect_tm(arena, *f, depth + 1)?; self.collect_tm(arena, *a, depth + 1)?; }
+            TermKind::Abs(ty, b) => { self.collect_ty(arena, *ty, depth + 1)?; self.collect_tm(arena, *b, depth + 1)?; }
             TermKind::HashLit(_) | TermKind::BytesLit(_) | TermKind::U32Lit(_)
             | TermKind::U64Lit(_) | TermKind::OutcomeLit(_) => {}
         }
-        let idx = self.terms.len() as u32;
+        let idx = len_u32(self.terms.len())?;
         self.terms.push(t);
         self.term_map.insert(t, idx);
         Ok(idx)
@@ -172,11 +239,11 @@ pub fn encode_holb(arena: &HolArena, ops: &[ProofOp]) -> Result<Vec<u8>, HolErro
     let mut pool = Pool::default();
     for op in ops {
         match op {
-            ProofOp::Refl(t) | ProofOp::Assume(t) | ProofOp::DefConst { rhs: t, .. } => { pool.collect_tm(arena, *t)?; }
-            ProofOp::Abs { ty, .. } => { pool.collect_ty(arena, *ty)?; }
-            ProofOp::Beta { abs, arg } => { pool.collect_tm(arena, *abs)?; pool.collect_tm(arena, *arg)?; }
-            ProofOp::InstType { subst, .. } => { for &(_, ty) in subst { pool.collect_ty(arena, ty)?; } }
-            ProofOp::InstTerm { subst, .. } => { for &(_, ty, r) in subst { pool.collect_ty(arena, ty)?; pool.collect_tm(arena, r)?; } }
+            ProofOp::Refl(t) | ProofOp::Assume(t) | ProofOp::DefConst { rhs: t, .. } => { pool.collect_tm(arena, *t, 0)?; }
+            ProofOp::Abs { ty, .. } => { pool.collect_ty(arena, *ty, 0)?; }
+            ProofOp::Beta { abs, arg } => { pool.collect_tm(arena, *abs, 0)?; pool.collect_tm(arena, *arg, 0)?; }
+            ProofOp::InstType { subst, .. } => { for &(_, ty) in subst { pool.collect_ty(arena, ty, 0)?; } }
+            ProofOp::InstTerm { subst, .. } => { for &(_, ty, r) in subst { pool.collect_ty(arena, ty, 0)?; pool.collect_tm(arena, r, 0)?; } }
             _ => {}
         }
     }
@@ -289,47 +356,49 @@ pub fn encode_holb(arena: &HolArena, ops: &[ProofOp]) -> Result<Vec<u8>, HolErro
 }
 
 pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, HolError> {
+    if bytes.len() > MAX_HOLB_BYTES { return Err(HolError::InvalidHolb("holb too large")); }
     let mut r = Reader::new(bytes);
     if r.read_slice(4)? != HOLB_MAGIC { return Err(HolError::InvalidHolb("bad magic")); }
     if r.read_u8()? != HOLB_VERSION { return Err(HolError::InvalidHolb("unsupported version")); }
 
-    let ty_n = r.read_count()?;
-    let mut tys = Vec::with_capacity(ty_n);
+    let ty_n = r.read_count(MAX_HOLB_TYPES)?;
+    let mut tys = Vec::with_capacity(ty_n.min(4096));
     for _ in 0..ty_n {
         let ty = match r.read_u8()? {
             0 => arena.ty_var(r.read_u16()?),
             1 => {
-                let (ctor, n) = (r.read_u32()?, r.read_count()?);
+                let (ctor, n) = (r.read_u32()?, r.read_count(MAX_TY_ARGS)?);
                 if ctor == crate::hol::TY_FUN && n == 2 {
                     let a = *tys.get(r.read_u32()? as usize).ok_or(HolError::PoolIndexOutOfRange)?;
                     let b = *tys.get(r.read_u32()? as usize).ok_or(HolError::PoolIndexOutOfRange)?;
                     arena.ty_fun(a, b)
                 } else {
-                    let mut args = Vec::with_capacity(n);
+                    let mut args = Vec::with_capacity(n.min(256));
                     for _ in 0..n { args.push(*tys.get(r.read_u32()? as usize).ok_or(HolError::PoolIndexOutOfRange)?); }
                     arena.ty_app(ctor, args)
                 }
             }
             tag => return Err(HolError::UnknownTag(tag)),
         };
+        if arena.types.depth(ty) > MAX_AST_DEPTH { return Err(HolError::InvalidHolb("type depth limit exceeded")); }
         tys.push(ty);
     }
 
     let get_ty = |idx: u32| tys.get(idx as usize).copied().ok_or(HolError::PoolIndexOutOfRange);
-    let tm_n = r.read_count()?;
-    let mut tms = Vec::with_capacity(tm_n);
+    let tm_n = r.read_count(MAX_HOLB_TERMS)?;
+    let mut tms = Vec::with_capacity(tm_n.min(4096));
     for _ in 0..tm_n {
         let tid = match r.read_u8()? {
             0 => arena.mk_bvar(r.read_u32()?, get_ty(r.read_u32()?)?),
             1 => arena.mk_fvar(r.read_u32()?, get_ty(r.read_u32()?)?),
             2 => {
-                let (id, n) = (r.read_u32()?, r.read_count()?);
+                let (id, n) = (r.read_u32()?, r.read_count(MAX_TY_ARGS)?);
                 if n == 0 {
                     arena.mk_const0(id)
                 } else if id == crate::hol::CONST_EQ && n == 1 {
                     arena.mk_eq_const(get_ty(r.read_u32()?)?)
                 } else {
-                    let mut args = Vec::with_capacity(n);
+                    let mut args = Vec::with_capacity(n.min(256));
                     for _ in 0..n { args.push(get_ty(r.read_u32()?)?); }
                     arena.mk_const(id, args)
                 }
@@ -345,7 +414,7 @@ pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, H
                 arena.mk_abs(ty, b)
             }
             5 => arena.intern_term(TermKind::HashLit(r.read_hash()?)),
-            6 => { let n = r.read_count()?; arena.intern_bytes(r.read_slice(n)?) }
+            6 => { let n = r.read_count(MAX_BYTES_LIT)?; arena.intern_bytes(r.read_slice(n)?) }
             7 => arena.intern_term(TermKind::U32Lit(r.read_u32()?)),
             8 => arena.intern_term(TermKind::U64Lit(r.read_u64()?)),
             9 => arena.intern_term(TermKind::OutcomeLit(match r.read_u8()? {
@@ -362,12 +431,13 @@ pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, H
             })),
             tag => return Err(HolError::UnknownTag(tag)),
         };
+        if arena.terms.depth(tid) > MAX_AST_DEPTH { return Err(HolError::InvalidHolb("term depth limit exceeded")); }
         tms.push(tid);
     }
 
     let get_tm = |idx: u32| tms.get(idx as usize).copied().ok_or(HolError::PoolIndexOutOfRange);
-    let op_n = r.read_count()?;
-    let mut ops = Vec::with_capacity(op_n);
+    let op_n = r.read_count(MAX_HOLB_OPS)?;
+    let mut ops = Vec::with_capacity(op_n.min(4096));
     for _ in 0..op_n {
         let op = match r.read_u8()? {
             0 => ProofOp::Refl(get_tm(r.read_u32()?)?),
@@ -379,14 +449,14 @@ pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, H
             6 => ProofOp::EqMp { eq_thm: r.read_u32()?, p_thm: r.read_u32()? },
             7 => ProofOp::DeductAntisym(r.read_u32()?, r.read_u32()?),
             8 => {
-                let n = r.read_count()?;
-                let mut subst = Vec::with_capacity(n);
+                let n = r.read_count(MAX_SUBST_LEN)?;
+                let mut subst = Vec::with_capacity(n.min(256));
                 for _ in 0..n { subst.push((r.read_u16()?, get_ty(r.read_u32()?)?)); }
                 ProofOp::InstType { subst, thm: r.read_u32()? }
             }
             9 => {
-                let n = r.read_count()?;
-                let mut subst = Vec::with_capacity(n);
+                let n = r.read_count(MAX_SUBST_LEN)?;
+                let mut subst = Vec::with_capacity(n.min(256));
                 for _ in 0..n { subst.push((r.read_u32()?, get_ty(r.read_u32()?)?, get_tm(r.read_u32()?)?)); }
                 ProofOp::InstTerm { subst, thm: r.read_u32()? }
             }
@@ -419,7 +489,7 @@ pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, H
             13 => ProofOp::RefThm(r.read_hash()?),
             14 => {
                 let wasm_hash = r.read_hash()?;
-                let n = r.read_count()?;
+                let n = r.read_count(MAX_BYTES_LIT)?;
                 let input_bytes = r.read_slice(n)?.to_vec();
                 ProofOp::WasmEval { wasm_hash, input_bytes, fuel: r.read_u64()? }
             }

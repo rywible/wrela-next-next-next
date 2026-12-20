@@ -581,7 +581,7 @@ fn admit_or_reuse_io_spec(
     spec_const_id: u32,
     cases: &[(u32, u32)],
 ) -> Result<Hash, LowerError> {
-    if core.kernel().arena().consts.contains_key(&spec_const_id) {
+    if core.kernel().arena().has_const(spec_const_id) {
         let expected = expected_io_table_spec_thm_hash(spec_const_id, cases)
             .map_err(|e| LowerError::new(format!("hash io spec: {e:?}")))?;
         if core.kernel().get_thm(&expected).is_some() {

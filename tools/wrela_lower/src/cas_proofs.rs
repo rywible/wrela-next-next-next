@@ -110,7 +110,7 @@ fn admit_or_reuse_const_def(
     expected_hash: impl FnOnce() -> Result<Hash, HolError>,
     build_proof: impl FnOnce() -> Result<ConstDefProof, HolError>,
 ) -> Result<Hash, AdmitError> {
-    if core.kernel().arena().consts.contains_key(&const_id) {
+    if core.kernel().arena().has_const(const_id) {
         let expected = expected_hash()?;
         if core.kernel().get_thm(&expected).is_some() {
             return Ok(expected);

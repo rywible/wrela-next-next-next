@@ -120,7 +120,8 @@ impl Lowerer {
         let mut id = spec_const_id(&name);
         while let Some(ex) = self.const_names.get(&id) { if ex == &name { return Err(te(format!("duplicate {name}"))); } id = SPEC_CONST_BASE | (id.wrapping_add(1) & 0x6FFF_FFFF); }
         let ty = self.arena.type_of_mut(rhs).map_err(|e| E::Kernel(format!("{e:?}")))?;
-        self.const_names.insert(id, name.clone()); self.arena.consts.insert(id, ConstSig { ty_arity: 0, ty });
+        self.const_names.insert(id, name.clone());
+        self.arena.declare_scratch_const(id, ConstSig { ty_arity: 0, ty }).map_err(|e| E::Kernel(format!("{e:?}")))?;
         self.ops.push(ProofOp::DefConst { id, ty_arity: 0, rhs }); self.defs.push(LoweredDef { name, is_intent, const_id: id, rhs });
         Ok(id)
     }
