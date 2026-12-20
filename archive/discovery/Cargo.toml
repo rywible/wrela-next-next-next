@@ -9,10 +9,10 @@ path = "src/main.rs"
 
 [dependencies]
 holw-core = { path = "../../core" }
+holw_sdk = { path = "../sdk/holw_sdk" }
 archive-prelude = { path = "../prelude" }
 archive-policy = { path = "../policy" }
 archive-theories = { path = "../theories" }
 archive-provers = { path = "../provers" }
-
-[dev-dependencies]
-holw_sdk = { path = "../sdk/holw_sdk" }
+archive-optimizers = { path = "../optimizers" }
+wrela-lower = { path = "../../tools/wrela_lower" }

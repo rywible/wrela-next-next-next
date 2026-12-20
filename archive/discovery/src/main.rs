@@ -5,10 +5,11 @@ use std::time::Instant;
 use std::{env, fs, process};
 
 use archive_discovery::{
-    benchmark_certified_vs_brute_force, ensure_outside_cas_ledger, run_autonomous_lemma_mining,
-    run_certified_decider_discovery, run_discovery, run_full_definition_invention,
+    benchmark_certified_vs_brute_force, benchmark_recursive_policy_perf,
+    ensure_outside_cas_ledger, run_autonomous_lemma_mining, run_certified_decider_discovery,
+    run_discovery, run_full_definition_invention, run_recursive_policy_evolution,
     seed_fresh_store_with_theories, write_conjectures_jsonl, DefConstInventionConfig,
-    ExplorationBudget, MiningConfig,
+    ExplorationBudget, MiningConfig, RecursiveEvolutionConfig,
 };
 use archive_prelude::admit_prelude;
 use archive_theories::rewrites::admit_rewrite_theory_package;
@@ -24,6 +25,8 @@ struct CliArgs {
     mine_mode: bool,
     invent_mode: bool,
     decide_mode: bool,
+    evolve_mode: bool,
+    generations: u32,
     bench_runs: Option<usize>,
     max_round1_attempts: usize,
     max_round2_attempts: usize,
@@ -31,7 +34,7 @@ struct CliArgs {
 }
 
 fn usage() -> &'static str {
-    "usage:\n  wrela-discover --cas <dir> --out <conjectures.jsonl> --seed <u64> --budget <usize> [--seed-theories] [--max-depth <usize>] [--max-expressions <usize>] [--fuel <u64>] [--max-emitted <usize>] [--random-probes <usize>]\n  wrela-discover [mine | --mine] --cas <dir> [--out <conjectures.jsonl>] [--seed <u64>] [--budget <usize>] [--seed-theories] [--max-round1 <usize>] [--max-round2 <usize>] [--no-downstream-bench]\n  wrela-discover [invent | --invent] --cas <dir>\n  wrela-discover [decide | --decide] --cas <dir> [--bench-runs <usize>]"
+    "usage:\n  wrela-discover --cas <dir> --out <conjectures.jsonl> --seed <u64> --budget <usize> [--seed-theories] [--max-depth <usize>] [--max-expressions <usize>] [--fuel <u64>] [--max-emitted <usize>] [--random-probes <usize>]\n  wrela-discover [mine | --mine] --cas <dir> [--out <conjectures.jsonl>] [--seed <u64>] [--budget <usize>] [--seed-theories] [--max-round1 <usize>] [--max-round2 <usize>] [--no-downstream-bench]\n  wrela-discover [invent | --invent] --cas <dir>\n  wrela-discover [decide | --decide] --cas <dir> [--bench-runs <usize>]\n  wrela-discover [evolve | --evolve] --cas <dir> [--generations <1|2>] [--bench-runs <usize>]"
 }
 
 fn parse_args(args: &[String]) -> Result<CliArgs, String> {
@@ -43,6 +46,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut mine_mode = false;
     let mut invent_mode = false;
     let mut decide_mode = false;
+    let mut evolve_mode = false;
+    let mut generations: u32 = 2;
     let mut bench_runs: Option<usize> = None;
     let mut max_depth: Option<usize> = None;
     let mut max_expressions: Option<usize> = None;
@@ -63,6 +68,9 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     } else if args.get(1).map(String::as_str) == Some("decide") {
         decide_mode = true;
         i = 2;
+    } else if args.get(1).map(String::as_str) == Some("evolve") {
+        evolve_mode = true;
+        i = 2;
     }
 
     while i < args.len() {
@@ -82,6 +90,17 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--decide" => {
                 decide_mode = true;
                 i += 1;
+            }
+            "--evolve" => {
+                evolve_mode = true;
+                i += 1;
+            }
+            "--generations" => {
+                let v = args.get(i + 1).ok_or("missing value for --generations")?;
+                generations = v
+                    .parse()
+                    .map_err(|_| format!("invalid u32 for --generations: `{v}`"))?;
+                i += 2;
             }
             "--bench-runs" => {
                 let v = args.get(i + 1).ok_or("missing value for --bench-runs")?;
@@ -184,7 +203,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     }
 
     let cas_dir = cas_dir.ok_or_else(|| format!("missing required --cas\n{}", usage()))?;
-    if !mine_mode && !invent_mode && !decide_mode && out_path.is_none() {
+    if !mine_mode && !invent_mode && !decide_mode && !evolve_mode && out_path.is_none() {
         return Err(format!("missing required --out\n{}", usage()));
     }
 
@@ -214,6 +233,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         mine_mode,
         invent_mode,
         decide_mode,
+        evolve_mode,
+        generations,
         bench_runs,
         max_round1_attempts,
         max_round2_attempts,
@@ -521,8 +542,121 @@ fn run_decide(cfg: CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn run_evolve(cfg: CliArgs) -> Result<(), String> {
+    let ev_cfg = RecursiveEvolutionConfig {
+        generations: cfg.generations,
+        ..RecursiveEvolutionConfig::default()
+    };
+    let report = run_recursive_policy_evolution(&cfg.cas_dir, ev_cfg)?;
+    let inc = &report.held_out_incumbent_horizon;
+    let g1 = &report.held_out_gen1_horizon;
+    let fin = &report.held_out_final_horizon;
+    println!(
+        "EVOLVE_OK cas={} generations={} initial_policy={} final_policy={} util_anchor={} wasm_modules={} ledger_entries={} activations_verified={} non_foundational_axioms={} elapsed_ms={:.3}",
+        cfg.cas_dir.display(),
+        report.upgrades.len(),
+        &to_hex(&report.initial_policy_hash)[..16],
+        &to_hex(&report.final_policy_hash)[..16],
+        &to_hex(&report.pinned_anchor.anchor_digest)[..16],
+        report.cas_wasm_modules,
+        report.cas_ledger_entries,
+        report.replayed_activations,
+        report.non_foundational_axioms,
+        report.elapsed_ms,
+    );
+    for up in &report.upgrades {
+        println!(
+            "POLICY_UPGRADE gen={} label={} from={} to={} install_now={} > continue={} switch_thm={} upfront_fuel={} (train={} sw_chk={} proof_chk={} install={})",
+            up.generation,
+            up.label,
+            &to_hex(&up.from_policy_hash)[..16],
+            &to_hex(&up.to_policy_hash)[..16],
+            up.rollout_outcome.install_now,
+            up.rollout_outcome.continue_current,
+            &to_hex(&up.switch_thm_hash)[..16],
+            up.overhead.total(),
+            up.overhead.training_discovery_fuel,
+            up.overhead.switch_check_fuel,
+            up.overhead.switch_proof_check_fuel,
+            up.overhead.install_fuel,
+        );
+    }
+    println!(
+        "HELD_OUT_HORIZON horizon={} | incumbent_v0: sweeps={} jobs={} ob={} utility={} eff={:.3}/1M sweep_fuel={} (search={} cert_prod={} check={}) | gen1_v1: sweeps={} jobs={} ob={} utility={} eff={:.3}/1M upfront={} sweep_fuel={} | final: sweeps={} jobs={} ob={} utility={} eff={:.3}/1M upfront={} sweep_fuel={} (search={} cert_prod={} check={}) | utility_gain={:.2}x",
+        inc.horizon_fuel,
+        inc.completed_sweeps,
+        inc.total_certified_jobs,
+        inc.total_obligations_discharged,
+        inc.total_horizon_utility,
+        inc.certified_plus_obligations_per_million_fuel,
+        report.held_out_incumbent_sweep.total_sweep_fuel,
+        report.held_out_incumbent_sweep.search_fuel,
+        report.held_out_incumbent_sweep.cert_prod_fuel,
+        report.held_out_incumbent_sweep.check_fuel,
+        g1.completed_sweeps,
+        g1.total_certified_jobs,
+        g1.total_obligations_discharged,
+        g1.total_horizon_utility,
+        g1.certified_plus_obligations_per_million_fuel,
+        g1.upfront_overhead.total(),
+        report.held_out_gen1_sweep.total_sweep_fuel,
+        fin.completed_sweeps,
+        fin.total_certified_jobs,
+        fin.total_obligations_discharged,
+        fin.total_horizon_utility,
+        fin.certified_plus_obligations_per_million_fuel,
+        fin.upfront_overhead.total(),
+        report.held_out_final_sweep.total_sweep_fuel,
+        report.held_out_final_sweep.search_fuel,
+        report.held_out_final_sweep.cert_prod_fuel,
+        report.held_out_final_sweep.check_fuel,
+        fin.total_horizon_utility as f64 / inc.total_horizon_utility.max(1) as f64,
+    );
+
+    if let Some(runs) = cfg.bench_runs {
+        let perf_root = std::env::temp_dir().join(format!("wrela_pr31_perf_{}", process::id()));
+        let _ = fs::remove_dir_all(&perf_root);
+        fs::create_dir_all(&perf_root)
+            .map_err(|e| format!("create perf temp dir {}: {e}", perf_root.display()))?;
+        let perf = benchmark_recursive_policy_perf(&perf_root, runs, ev_cfg)?;
+        let _ = fs::remove_dir_all(&perf_root);
+
+        let range = |v: &[f64]| -> (f64, f64) {
+            let min = v.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            (min, max)
+        };
+        let (i_lo, i_hi) = range(&perf.incumbent_wall_ms);
+        let (g1_lo, g1_hi) = range(&perf.gen1_wall_ms);
+        let (g2_lo, g2_hi) = range(&perf.gen2_wall_ms);
+        let (e_lo, e_hi) = range(&perf.evolve_e2e_wall_ms);
+        println!(
+            "PERF_EVOLVE runs={} incumbent_ms={:.3}[{:.3}..{:.3}] gen1_ms={:.3}[{:.3}..{:.3}] gen2_ms={:.3}[{:.3}..{:.3}] e2e_ms={:.3}[{:.3}..{:.3}] wall_speedup={:.2}x",
+            perf.runs,
+            perf.incumbent_median_ms,
+            i_lo,
+            i_hi,
+            perf.gen1_median_ms,
+            g1_lo,
+            g1_hi,
+            perf.gen2_median_ms,
+            g2_lo,
+            g2_hi,
+            perf.evolve_e2e_median_ms,
+            e_lo,
+            e_hi,
+            perf.incumbent_median_ms / perf.gen2_median_ms.max(0.001),
+        );
+    }
+
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let cfg = parse_args(args)?;
+    if cfg.evolve_mode {
+        return run_evolve(cfg);
+    }
     if cfg.decide_mode {
         return run_decide(cfg);
     }
