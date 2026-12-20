@@ -1060,6 +1060,7 @@ int main(int argc, char **argv) {
                 }
                 uint32_t na = noop_arity_for_case(cs);
                 double floor_ns = nh.timer_floor_ns;
+                const size_t cold_scalar_reps = 16u;
                 for (size_t b = 0; b < m.cold_batches; b++) {
                     if (single_mem) {
                         restore_single_mem_dirty(cs);
@@ -1067,11 +1068,11 @@ int main(int argc, char **argv) {
                     uint8_t salt = (uint8_t)((r * 31u + idx * 7u + b + 1u) & 0xffu);
                     sink ^= flush_l2_l3(cold_scratch, m.cold_scratch_bytes, salt);
                     prewarm_noop_for_case(&nh, na, (int32_t)b, &sink);
-                    volatile uint64_t warm_t = monotonic_ns();
-                    (void)warm_t;
                     uint64_t t0 = monotonic_ns();
+                    double div = 1.0;
                     if (cs->has_batch_func && cs->batch_kind == BATCH_SCALAR) {
-                        sink ^= invoke_scalar_batch(cs, 1);
+                        sink ^= invoke_scalar_batch(cs, cold_scalar_reps);
+                        div = (double)cold_scalar_reps;
                     } else if (single_mem) {
                         sink ^= invoke_single_mem_prepared(cs, &cs->inputs[0]);
                     } else {
@@ -1079,7 +1080,7 @@ int main(int argc, char **argv) {
                     }
                     uint64_t t1 = monotonic_ns();
                     uint64_t raw_dt = (t1 >= t0) ? (t1 - t0) : 0u;
-                    double v = (double)raw_dt - floor_ns;
+                    double v = ((double)raw_dt - floor_ns) / div;
                     batch_ns[b] = v > 1.0 ? v : 1.0;
                 }
                 double iqm_ns = cold_trimmed_mean(batch_ns, m.cold_batches);

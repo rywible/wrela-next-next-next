@@ -27,7 +27,8 @@ pub const DEFAULT_IQR_CUTOFF_BPS: u32 = 500;
 pub const DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS: u32 = 5_000;
 pub const DEFAULT_DRIFT_THRESHOLD_BPS: u32 = 250;
 pub const COLD_SCRATCH_FLUSH_BYTES: usize = 32 * 1024 * 1024;
-pub const DEFAULT_COLD_BATCHES_PER_ROUND: usize = 128;
+pub const DEFAULT_COLD_BATCHES_PER_ROUND: usize = 64;
+pub const COLD_SCALAR_BATCH_REPS: u64 = 16;
 pub const DEFAULT_BAND_MANIFEST_JSON: &str = include_str!("../calibration/default_band.json");
 
 static CALIB_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -3169,16 +3170,21 @@ fn eval_trace_module_with_state(
     }
 }
 
-fn apply_cold_fill_penalty(breakdown: &mut CostScoreBreakdown, model: &CostModel) {
+fn apply_cold_fill_penalty(
+    breakdown: &mut CostScoreBreakdown,
+    model: &CostModel,
+    cold_burst_reps: u64,
+) {
     if model.cache_mode == CacheMode::ColdFlush
         && (model.cold_flush_entry_penalty > 0 || model.cold_flush_line_fill_weight > 0)
     {
         let cold_bytes =
             (breakdown.code_size_bytes as u64).saturating_add(breakdown.working_set_bytes);
         let cold_lines = cold_bytes.div_ceil(model.cache_line_bytes.max(1));
-        breakdown.cold_fill_penalty = model
+        let burst_penalty = model
             .cold_flush_entry_penalty
             .saturating_add(cold_lines.saturating_mul(model.cold_flush_line_fill_weight));
+        breakdown.cold_fill_penalty = burst_penalty.div_ceil(cold_burst_reps.max(1));
         breakdown.recompute_total();
     }
 }
@@ -3198,7 +3204,7 @@ pub fn score_module_bytes(
     let mut state = TraceScoringState::new();
     let mut scored =
         eval_trace_module_with_state(&trace_module, input_bytes, fuel, model, &mut state, true);
-    apply_cold_fill_penalty(&mut scored.breakdown, model);
+    apply_cold_fill_penalty(&mut scored.breakdown, model, 1);
 
     if det_run.outcome != scored.outcome || det_run.fuel_used != scored.fuel_used {
         return Err(CostEvalError::SemanticParityMismatch {
@@ -3247,7 +3253,12 @@ pub fn score_module_trace(
         outcomes.push(det_run.outcome);
     }
     total.recompute_total();
-    apply_cold_fill_penalty(&mut total, model);
+    let cold_burst_reps = if !trace_module.has_memory && inputs.len() > 1 {
+        COLD_SCALAR_BATCH_REPS
+    } else {
+        1
+    };
+    apply_cold_fill_penalty(&mut total, model, cold_burst_reps);
     Ok((total, peak_input_cost, outcomes))
 }
 
@@ -5806,6 +5817,7 @@ const coldMode = manifest.cache_mode === 'cold_flush';
 const coldScratch = coldMode ? new Uint8Array(manifest.cold_scratch_bytes || (32 * 1024 * 1024)) : null;
 const coldScratch32 = coldScratch ? new Int32Array(coldScratch.buffer) : null;
 const coldBatches = manifest.cold_batches_per_round || 64;
+const coldScalarReps = 16;
 const batchNsBuf = coldMode ? new Float64Array(coldBatches) : null;
 const floorBuf = new Float64Array(256);
 if (coldScratch32) {
@@ -6077,12 +6089,10 @@ function measureColdScalar(p, r, idx, count) {
   for (let b = 0; b < count; b++) {
     sink ^= flushL2L3((r * 31 + idx * 7 + b + 1) & 0xff);
     sink ^= noop4(0, 1, 1, b);
-    const _wt = process.hrtime.bigint();
     const t0 = process.hrtime.bigint();
-    sink ^= fn(0, n, 1, scratchPtr);
+    sink ^= fn(0, n, coldScalarReps, scratchPtr);
     const t1 = process.hrtime.bigint();
-    if (_wt === 0n) sink ^= 1;
-    const v = Number(t1 - t0) - floor;
+    const v = (Number(t1 - t0) - floor) / coldScalarReps;
     batchNsBuf[b] = v > 1 ? v : 1;
   }
   return coldTrimmedMean(batchNsBuf, count);
@@ -6100,13 +6110,11 @@ function measureColdSingleMem(p, r, idx, count) {
     if (arity === 0) sink ^= noop0();
     else if (arity === 2) sink ^= noop2(0, b);
     else sink ^= noop1(b);
-    const _wt = process.hrtime.bigint();
     const t0 = process.hrtime.bigint();
     if (arity === 0) sink ^= fn();
     else if (arity === 2) sink ^= fn(0, inLen);
     else sink ^= fn(inLen);
     const t1 = process.hrtime.bigint();
-    if (_wt === 0n) sink ^= 1;
     const v = Number(t1 - t0) - floor;
     batchNsBuf[b] = v > 1 ? v : 1;
   }
@@ -6118,11 +6126,9 @@ function measureColdGeneric(p, r, idx, count) {
   for (let b = 0; b < count; b++) {
     sink ^= flushL2L3((r * 31 + idx * 7 + b + 1) & 0xff);
     prewarmNoopForCase(p, b);
-    const _wt = process.hrtime.bigint();
     const t0 = process.hrtime.bigint();
     sink ^= runOnce(p, false);
     const t1 = process.hrtime.bigint();
-    if (_wt === 0n) sink ^= 1;
     const v = Number(t1 - t0) - floor;
     batchNsBuf[b] = v > 1 ? v : 1;
   }
@@ -6159,7 +6165,7 @@ for (const p of prepared) {
 }
 
 if (coldMode) {
-  const preCount = Math.min(4, coldBatches);
+  const preCount = Math.min(24, coldBatches);
   for (let i = 0; i < prepared.length; i++) {
     const p = prepared[i];
     const singleMem = p.c.has_memory && p.memU8 && p.inputs.length === 1;
