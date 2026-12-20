@@ -10,7 +10,7 @@ This standalone plan extends [wrela-archive-evolution-plan.md](wrela-archive-evo
 Companion documents:
 
 - Prior execution plan (PR-16 to PR-31): [wrela-archive-evolution-plan.md](wrela-archive-evolution-plan.md)
-- Next execution plan (PR-42 to PR-51): [wrela-stage4-trust-architecture-plan.md](wrela-stage4-trust-architecture-plan.md)
+- Next execution plan (PR-42 to PR-52): [wrela-stage4-trust-architecture-plan.md](wrela-stage4-trust-architecture-plan.md)
 - Target system model and Gödel-machine boundary: [wrela-self-improving-architecture.md](wrela-self-improving-architecture.md)
 - Trusted computing base specification: [tcb.md](tcb.md)
 

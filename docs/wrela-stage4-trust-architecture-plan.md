@@ -1,11 +1,11 @@
-# Wrela Stage 4 trust architecture, archive catalog, and `K_seed` plan (PR-42 to PR-51)
+# Wrela Stage 4 trust architecture, archive catalog, crypto agility, and `K_seed` plan (PR-42 to PR-52)
 
 This standalone plan extends [wrela-stage3-godel-machine-plan.md](wrela-stage3-godel-machine-plan.md) (PR-32 to PR-41) into Stage 4. It merges four tightly connected upgrades into one sequenced execution plan:
 
 1. **Epistemic repository separation and write-zone isolation (PR-42 to PR-43).** Moves every human-audited specification out of `archive/` into top-level `specs/` (`targets/`, `bridges/`, `policy/`, `contracts/`) so `archive/` stays 100% untrusted with zero exceptions, and enforces disjoint write zones mechanically in CI so no PR or agent can mix `core/`, `specs/`, `archive/`, and curated catalog names.
-2. **Machine-readable archive catalog with blind semantic curation (PR-44 to PR-46).** Splits catalog data into a kernel-derived mechanical index (`archive/catalog/mechanical.jsonl`) and domain-sharded curated cards (`archive/catalog/curated/*.jsonl`) authored from blinded `holw-core` dossiers, then wires deterministic JSON search (`wrela catalog query --json`) into `archive/provers/` and `archive/discovery/` for `ProofOp::RefThm` reuse.
-3. **Zero-glue Aeneas core hardening and kernel shrinkage (PR-47 to PR-49).** Audits the Stage 3 Aeneas statements, proves the pinned canonical `C_PROV_HOLW` encoding sound in Lean 4, extracts the remaining unextracted Rust glue inside `core/src/` (`holb.rs`, `relation.rs`, FIPS 180-4 `sha256.rs`, and the replay state machine), and moves `DetVm` block lifting plus derived algebraic laws out of `core/` into `archive/theories/`.
-4. **Two-tier `K_seed` verified bootstrap surpassing seL4, CompCert, and Candle (PR-50 to PR-51).** Demotes `DetWasm` from foundational axioms to a conservative `DefConst` specification in `specs/targets/wasm/`, builds a ~300-line pure HOL-W seed checker `K_seed` (`0x07` axioms only) compiled via CompCert C or CakeML (removing `rustc` and LLVM from Layer 0), verifies `K_seed` independently in two proof assistants, and cross-checks release checkpoints across two clean-room implementations and two CPU architectures (x86_64 and ARM64) while keeping daily execution fast on `holw-core` (`K_fast`) plus `K_1.wasm` and `K_2.wasm`.
+2. **Machine-readable archive catalog with blind semantic curation (PR-44 to PR-46).** Splits catalog data into a kernel-derived mechanical index (`archive/catalog/mechanical.jsonl`) and domain-sharded curated cards (`archive/catalog/curated/*.jsonl`) authored from blinded `holw-core` dossiers, uses versioned digest tags from day one, and wires deterministic JSON search (`wrela catalog query --json`) into `archive/provers/` and `archive/discovery/` for `ProofOp::RefThm` reuse.
+3. **Zero-glue Aeneas core hardening, kernel shrinkage, and crypto-agile dual-family hashing (PR-47 to PR-50).** Audits the Stage 3 Aeneas statements, proves the pinned canonical `C_PROV_HOLW` encoding sound in Lean 4, extracts the remaining unextracted Rust glue inside `core/src/` (`holb.rs`, `relation.rs`, FIPS 180-4 `sha256.rs`, and the replay state machine), moves `DetVm` block lifting plus derived algebraic laws out of `core/` into `archive/theories/`, and adds versioned dual-family digests (`v2:sha512+sha3_512`) with exact byte and AST collision guards so no single hash break can compromise `core/`.
+4. **Two-tier `K_seed` verified bootstrap surpassing seL4, CompCert, and Candle (PR-51 to PR-52).** Demotes `DetWasm` from foundational axioms to a conservative `DefConst` specification in `specs/targets/wasm/`, builds a ~300-line pure HOL-W seed checker `K_seed` (`0x07` axioms only, using `v2:sha512+sha3_512`) compiled via CompCert C or CakeML (removing `rustc` and LLVM from Layer 0), verifies `K_seed` independently in two proof assistants, and cross-checks release checkpoints across two clean-room implementations and two CPU architectures (x86_64 and ARM64) while keeping daily execution fast on `holw-core` (`K_fast`) plus `K_1.wasm` and `K_2.wasm`.
 
 Preserving the Gödel machine. Shrinking the immutable anchor toward a ~300-line `K_seed` expands the self-modifiable archive (checkers, provers, optimizers, discovery policies, and compilers) while removing wireheading paths. Wrela remains a bounded finite-horizon, model-relative Gödel machine with fast daily execution.
 
@@ -19,12 +19,13 @@ Companion documents:
 
 ## Assurance target vs. seL4, CompCert, and Candle
 
-| Assurance dimension | seL4 | CompCert | Candle | Wrela after Stage 4 (PR-51) |
+| Assurance dimension | seL4 | CompCert | Candle | Wrela after Stage 4 (PR-52) |
 | --- | --- | --- | --- | --- |
 | Logic and core kernel size | ~10k LOC C OS kernel | ~100k LOC Coq compiler | ~400 LOC CakeML HOL kernel | ~300 LOC pure HOL-W `K_seed` (Layer 0) plus Aeneas-verified `holw-core` (`K_fast`, Layer 1) |
 | Compiler TCB for seed binary | GCC plus binary translation validation | Trusts OCaml runtime and unverified parser | Verified CakeML to x86_64 and ARM64 | Verified CompCert C or CakeML to x86_64 and ARM64 (zero LLVM in Layer 0) |
 | Proof-assistant diversity | Single prover (Isabelle) | Single prover (Coq) | Single prover (HOL4) | Dual provers (Lean 4 plus Coq or HOL4) over `K_seed` |
 | Implementation and CPU diversity | Single C kernel | Single compiler | Single binary | Two clean-room checkers replayed on x86_64 and ARM64 |
+| Cryptographic hash resilience | Not a content-addressed CAS | Not a content-addressed CAS | Not a content-addressed CAS | Crypto-agile versioned dual-family combiner (`v2:sha512+sha3_512`, 256-bit collision resistance per unrelated family) plus exact byte and AST collision checks |
 | Specification-fidelity defenses | Manual audit | Manual audit | Manual audit | Isolated `specs/` folder, write-zone CI gate, blind catalog curation, and distinguishing traces |
 | Practical daily speed and self-improvement | OS microkernel only | C compiler only | Interactive prover only | Fast Rust `K_fast`, O(1) `K_1` and `K_2` checkers, `.wrela` machines, calibrated multi-silicon `CostModel`, autonomous search |
 
@@ -40,12 +41,12 @@ Every file in Wrela belongs to one epistemic category with one clear failure mod
 
 ```text
 core/                 # Category 1: Immutable logic & replay kernel (docs/tcb.lock)
-                      # Layer 0 (PR-50..51): pure HOL-W K_seed (~300 LOC, 0x07 axioms only)
+                      # Layer 0 (PR-51..52): pure HOL-W K_seed (~300 LOC, 0x07 axioms, v2 dual-family digest)
                       # Layer 1: Aeneas-verified holw-core (K_fast) for daily speed
 
 specs/                # Category 2: Human-audited specifications (CODEOWNERS-locked, never axioms)
   ├── targets/        # Pay-per-target ISA & runtime specs + thin launchers (absorbs tcb-targets/)
-  │   ├── wasm/       # Audited DetWasm spec (conservative DefConst in PR-50) + V8/Wasmtime host boundary
+  │   ├── wasm/       # Audited DetWasm spec (conservative DefConst in PR-51) + V8/Wasmtime host boundary
   │   ├── arm64/      # Opt-in ARM64 ISA spec + native launcher
   │   ├── x86_64/     # Opt-in x86_64 ISA spec + native launcher
   │   └── webgpu/     # Opt-in WebGPU/WGSL spec + launcher
@@ -63,7 +64,7 @@ archive/              # Category 3: 100% untrusted producers & derived facts (ze
 
 verification/         # Offline formal audit proofs (never in Cargo workspace, runtime, or CI tests)
   ├── core_aeneas/    # Charon + Aeneas + Lean 4 proofs over core/src/
-  └── seed_proofs/    # Dual-prover (Lean 4 + Coq or HOL4) proofs over K_seed (PR-51)
+  └── seed_proofs/    # Dual-prover (Lean 4 + Coq or HOL4) proofs over K_seed (PR-52)
 ```
 
 ### Disjoint write zones
@@ -90,17 +91,18 @@ Separate machine-extracted facts from curator-authored prose so builders and cur
 ```json
 {
 	"schema_version": 1,
+	"digest_alg": "v1:sha256",
 	"entry_id": 42,
-	"thm_hash": "<64-hex>",
-	"proof_hash": "<64-hex>",
+	"thm_hash": "<hex-digest>",
+	"proof_hash": "<hex-digest>",
 	"checker_id": 0,
 	"relationship": {"kind": "theorem"},
 	"used_axioms": 7,
 	"proof_scope": "deductive",
-	"used_thms": ["<64-hex>"],
+	"used_thms": ["<hex-digest>"],
 	"used_modules": [],
 	"canonical_statement": "forall x:u32. (x ^ x) = 0",
-	"statement_sha256": "<64-hex>",
+	"statement_digest": "<hex-digest>",
 	"type_signature": "u32 -> bool",
 	"head_symbols": ["eq", "xor"],
 	"binder_arity": 1,
@@ -115,8 +117,9 @@ Separate machine-extracted facts from curator-authored prose so builders and cur
 ```json
 {
 	"schema_version": 1,
-	"thm_hash": "<64-hex>",
-	"statement_sha256": "<64-hex>",
+	"digest_alg": "v1:sha256",
+	"thm_hash": "<hex-digest>",
+	"statement_digest": "<hex-digest>",
 	"canonical_name": "arith.bv32.xor_self_zero",
 	"aliases": ["xor_self_cancel"],
 	"meaning": "Bitwise XOR of any 32-bit word with itself equals zero.",
@@ -142,8 +145,9 @@ Separate machine-extracted facts from curator-authored prose so builders and cur
 | L. Zero-glue Aeneas core hardening | PR-47 | Audit Aeneas statements, prove canonical `C_PROV_HOLW` sound, and bound core DoS inputs | `kernel` | Yes |
 | L. Zero-glue Aeneas core hardening | PR-48 | Extract remaining unextracted `core/src/` glue and FIPS 180-4 SHA-256 via Aeneas | `kernel` | Yes |
 | L. Zero-glue Aeneas core hardening | PR-49 | Shrink `core/` by moving `DetVm` block lifting and derived laws into `archive/theories/` | Two-step (`archive-proofs` then `kernel`) | Yes |
-| M. Two-tier `K_seed` bootstrap | PR-50 | Express `DetWasm` as a conservative `DefConst` spec and build pure HOL-W `K_seed` | Sequenced (`specs`, `kernel`, `archive-proofs`) | Yes |
-| M. Two-tier `K_seed` bootstrap | PR-51 | Compile `K_seed` with CompCert C or CakeML, verify in two provers, and cross-check on x86_64 and ARM64 | `kernel` | Yes |
+| L. Zero-glue Aeneas core hardening | PR-50 | Add crypto-agile dual-family digests (`SHA-512 \|\| SHA3-512`) and exact-equality collision guards | Two-step (`kernel` then `archive-proofs`) | Yes |
+| M. Two-tier `K_seed` bootstrap | PR-51 | Express `DetWasm` as a conservative `DefConst` spec and build pure HOL-W `K_seed` | Sequenced (`specs`, `kernel`, `archive-proofs`) | Yes |
+| M. Two-tier `K_seed` bootstrap | PR-52 | Compile `K_seed` with CompCert C or CakeML, verify in two provers, and cross-check on x86_64 and ARM64 | `kernel` | Yes |
 
 One real `catalog-curation` PR lands between PR-45 and PR-46 to seed curated cards over existing `mechanical.jsonl` entries and prove the two-scope handoff in CI.
 
@@ -160,8 +164,9 @@ Stage 3 + Aeneas baseline
                 └──► PR-47 (Statement audit, C_PROV_HOLW soundness, DoS bounds)
                        └──► PR-48 (Zero-glue Aeneas extraction + FIPS 180-4 SHA-256)
                               └──► PR-49 (Shrink core/: move block lifting to archive/)
-                                     └──► PR-50 (DefConst DetWasm spec + ~300 LOC K_seed)
-                                            └──► PR-51 (CompCert/CakeML K_seed + dual-prover + dual-CPU replay)
+                                     └──► PR-50 (Crypto-agile SHA-512 || SHA3-512 + collision guards)
+                                            └──► PR-51 (DefConst DetWasm spec + ~300 LOC K_seed)
+                                                   └──► PR-52 (CompCert/CakeML K_seed + dual-prover + dual-CPU replay)
 ```
 
 ### File ownership summary
@@ -176,8 +181,9 @@ Stage 3 + Aeneas baseline
 | PR-47 | `verification/core_aeneas/`, `core/src/{hol.rs,holb.rs,relation.rs}`, `docs/tcb.md`, `docs/tcb.lock` |
 | PR-48 | `core/src/{holb.rs,relation.rs,sha256.rs,core.rs}`, `verification/core_aeneas/`, `docs/tcb.md`, `docs/tcb.lock` |
 | PR-49 | Step 1 (`archive-proofs`): `archive/theories/src/{detvm_sem.rs,detvm_k1.rs,detvm_k2.rs}`. Step 2 (`kernel`): `core/src/{wasm.rs,hol.rs,wasm_axioms.rs}`, `verification/core_aeneas/`, `docs/tcb.md`, `docs/tcb.lock` |
-| PR-50 | Step 1 (`specs`): `specs/targets/wasm/detwasm_spec.hol`. Step 2 (`kernel`): `core/seed/`, `docs/tcb.md`, `docs/tcb.lock`. Step 3 (`archive-proofs`): `tools/wrela_cli/src/` pure HOL-W proof export |
-| PR-51 | `core/seed/`, `verification/seed_proofs/`, `scripts/verify-kseed-release.sh`, `.github/workflows/`, `docs/tcb.md`, `docs/tcb.lock` |
+| PR-50 | Step 1 (`kernel`): `core/src/{digest.rs,sha256.rs,sha512.rs,sha3.rs,cas.rs,hol.rs,holb.rs,core.rs}`, `verification/core_aeneas/`, `scripts/check-core-gate.sh`, `docs/tcb.md`, `docs/tcb.lock`. Step 2 (`archive-proofs`): `archive/discovery/src/catalog.rs`, `tools/wrela_cli/src/` |
+| PR-51 | Step 1 (`specs`): `specs/targets/wasm/detwasm_spec.hol`. Step 2 (`kernel`): `core/seed/`, `docs/tcb.md`, `docs/tcb.lock`. Step 3 (`archive-proofs`): `tools/wrela_cli/src/` pure HOL-W proof export |
+| PR-52 | `core/seed/`, `verification/seed_proofs/`, `scripts/verify-kseed-release.sh`, `.github/workflows/`, `docs/tcb.md`, `docs/tcb.lock` |
 
 ### Trust-boundary placement
 
@@ -185,9 +191,10 @@ Stage 3 + Aeneas baseline
 | --- | --- | --- | --- | --- |
 | Epistemic separation (`PR-42`) | Zero edits to `core/src/*.rs` | Owns `targets/`, `bridges/`, `policy/`, and `contracts/` | Pure untrusted builders, provers, optimizers, discovery, checkers | `.github/CODEOWNERS` and `check-core-gate.sh` guard `/specs/` |
 | Write-zone isolation (`PR-43`) | Zero edits to `core/src/*.rs` | Isolated `specs` zone | Isolated `archive-proofs` and `catalog-curation` zones | Rejects multi-zone diffs and same-scope admission plus naming |
-| Archive catalog (`PR-44` to `PR-46`) | Read-only `Core` replay only | Zero changes | `mechanical.jsonl`, blind dossiers, curated cards, `RefThm` query | Enforces `thm_hash` pre-existence and `statement_sha256` match |
+| Archive catalog (`PR-44` to `PR-46`) | Read-only `Core` replay only | Zero changes | `mechanical.jsonl`, blind dossiers, curated cards, `RefThm` query | Enforces `thm_hash` pre-existence and `statement_digest` match |
 | Zero-glue Aeneas (`PR-47` to `PR-49`) | Pure extractable Rust for `holb`, `relation`, `sha256`, and replay, plus removal of block lifting | `C_PROV_HOLW` proved sound in Lean 4 | Absorbs block-lifting tactics and derived algebraic lemmas | Proves extraction coverage and zero drift on every `kernel` PR |
-| `K_seed` bootstrap (`PR-50` to `PR-51`) | ~300 LOC pure HOL-W `K_seed` (`0x07` axioms) compiled via CompCert C or CakeML | Conservative `DefConst` `DetWasm` spec in `specs/targets/wasm/` | Exports pure HOL-W release certificates from `K_fast` | Dual-prover proofs (Lean 4 plus Coq or HOL4) and x86_64 plus ARM64 release replay |
+| Crypto-agile dual hashing (`PR-50`) | Versioned `v1:sha256` and `v2:sha512+sha3_512` combiner plus exact byte and AST collision checks | Zero changes | Emits `v2` digests in catalog and CLI tools | Proves `SHA-512` (FIPS 180-4) and `SHA3-512` (FIPS 202) in Lean 4 and locks dual hashes in `docs/tcb.lock` |
+| `K_seed` bootstrap (`PR-51` to `PR-52`) | ~300 LOC pure HOL-W `K_seed` (`0x07` axioms, `v2` dual digest) compiled via CompCert C or CakeML | Conservative `DefConst` `DetWasm` spec in `specs/targets/wasm/` | Exports pure HOL-W release certificates from `K_fast` | Dual-prover proofs (Lean 4 plus Coq or HOL4) and x86_64 plus ARM64 release replay |
 
 ---
 
@@ -220,7 +227,7 @@ Stage 3 + Aeneas baseline
 - [ ] **Depends on.** PR-27, PR-39, PR-43.
 - [ ] **Write zone.** `archive-proofs`.
 - [ ] **Files.** `archive/discovery/src/catalog.rs`, `archive/discovery/src/lib.rs`, `tools/wrela_cli/src/`, `archive/catalog/mechanical.jsonl`.
-- [ ] **Change.** Add a read-only mechanical catalog builder in `archive/discovery/src/catalog.rs` that takes `&Core`, iterates `Core::entries()`, reads each theorem via `Core::kernel().get_thm(&entry.thm_hash)` and `Core::kernel().arena()`, formats a deterministic canonical HOL-W term string and type signature, computes `statement_sha256`, extracts `head_symbols`, `binder_arity`, `term_nodes`, `used_axioms`, `proof_scope`, and `reuse_count` via `Core::dependents_of(&entry.thm_hash).len()`, and writes sorted lines to `archive/catalog/mechanical.jsonl`. Add `wrela catalog sync --cas <dir> --out <path>` and `--check` in `tools/wrela_cli/src/`. Make zero edits to `core/`, `specs/`, and `archive/catalog/curated/`.
+- [ ] **Change.** Add a read-only mechanical catalog builder in `archive/discovery/src/catalog.rs` that takes `&Core`, iterates `Core::entries()`, reads each theorem via `Core::kernel().get_thm(&entry.thm_hash)` and `Core::kernel().arena()`, formats a deterministic canonical HOL-W term string and type signature, computes `statement_digest` with an explicit `digest_alg` tag, extracts `head_symbols`, `binder_arity`, `term_nodes`, `used_axioms`, `proof_scope`, and `reuse_count` via `Core::dependents_of(&entry.thm_hash).len()`, and writes sorted lines to `archive/catalog/mechanical.jsonl`. Add `wrela catalog sync --cas <dir> --out <path>` and `--check` in `tools/wrela_cli/src/`. Make zero edits to `core/`, `specs/`, and `archive/catalog/curated/`.
 - [ ] **Result you see.** Every admitted theorem gets a bit-reproducible mechanical catalog row backed by `Core::replay` with zero manual prose.
 - [ ] **Unit.** Verify deterministic byte-identical output across repeated runs on the same CAS, verify `reuse_count` matches `RefThm` dependents, verify `ProbabilisticBound` theorems carry `proof_scope: "probabilistic"`, and verify `--check` fails on single-character drift.
 - [ ] **Live.** Run `wrela catalog sync` on a freshly replayed CAS populated with seeded theories and mined lemmas, verify `holw-core replay --cas <dir>` passes, and confirm `./scripts/check-scope-isolation.sh` reports only `archive-proofs`.
@@ -231,9 +238,9 @@ Stage 3 + Aeneas baseline
 - [ ] **Depends on.** PR-43, PR-44.
 - [ ] **Write zone.** `archive-proofs`.
 - [ ] **Files.** `archive/discovery/src/catalog.rs`, `tools/wrela_cli/src/`.
-- [ ] **Change.** Add `wrela catalog queue --cas <dir> --catalog <dir> --limit <n> --json` ranking uncurated `thm_hash` entries by `reuse_count` descending (then `entry_id` ascending) and emitting blinded dossiers containing only kernel-replayed data (`thm_hash`, `statement_sha256`, `canonical_statement`, `type_signature`, `used_axioms`, `proof_scope`, `relationship`, unfolded definitions from `Kernel::const_def` for referenced constants, and canonical statements of direct `used_thms` dependencies). Strip all commit messages, PR notes, source file paths, and Rust helper identifiers from dossiers. Add `wrela catalog validate --catalog <dir> [--cas <dir>]` verifying that every record in `archive/catalog/curated/*.jsonl` matches an existing `thm_hash` and exact `statement_sha256` in `mechanical.jsonl`, uses a unique active dotted `canonical_name`, points non-null `superseded_by` to an admitted `thm_hash`, and stays sorted. Make zero edits to `core/`, `specs/`, `.github/workflows/`, and `archive/catalog/curated/`.
+- [ ] **Change.** Add `wrela catalog queue --cas <dir> --catalog <dir> --limit <n> --json` ranking uncurated `thm_hash` entries by `reuse_count` descending (then `entry_id` ascending) and emitting blinded dossiers containing only kernel-replayed data (`digest_alg`, `thm_hash`, `statement_digest`, `canonical_statement`, `type_signature`, `used_axioms`, `proof_scope`, `relationship`, unfolded definitions from `Kernel::const_def` for referenced constants, and canonical statements of direct `used_thms` dependencies). Strip all commit messages, PR notes, source file paths, and Rust helper identifiers from dossiers. Add `wrela catalog validate --catalog <dir> [--cas <dir>]` verifying that every record in `archive/catalog/curated/*.jsonl` matches an existing `thm_hash`, `digest_alg`, and exact `statement_digest` in `mechanical.jsonl`, uses a unique active dotted `canonical_name`, points non-null `superseded_by` to an admitted `thm_hash`, and stays sorted. Make zero edits to `core/`, `specs/`, `.github/workflows/`, and `archive/catalog/curated/`.
 - [ ] **Result you see.** A curator agent or human receives a prose-free mathematical dossier for high-reuse uncurated lemmas and writes curated cards in a separate `catalog-curation` PR that CI validates against `Core::replay`.
-- [ ] **Unit.** Verify `wrela catalog queue` excludes curated hashes, sorts by `reuse_count`, includes `Kernel::const_def` expansions, and leaks zero source filenames or Rust identifiers. Verify `wrela catalog validate` rejects unknown `thm_hash`, mismatched `statement_sha256`, duplicate active `canonical_name` across domain files, and dangling `superseded_by` hashes.
+- [ ] **Unit.** Verify `wrela catalog queue` excludes curated hashes, sorts by `reuse_count`, includes `Kernel::const_def` expansions, and leaks zero source filenames or Rust identifiers. Verify `wrela catalog validate` rejects unknown `thm_hash`, mismatched `statement_digest` or `digest_alg`, duplicate active `canonical_name` across domain files, and dangling `superseded_by` hashes.
 - [ ] **Live.** Run `wrela catalog queue`, apply curated cards in an isolated temporary branch touching only `archive/catalog/curated/`, confirm `wrela catalog validate` and `scripts/check-scope-isolation.sh` pass, and confirm combining admission plus curation in one commit fails `scripts/check-scope-isolation.sh`.
 - [ ] **Perf.** Measure `wrela catalog queue` and `wrela catalog validate` on 1,000 mechanical entries with 500 curated cards. Fail if either command exceeds 100 ms in release mode.
 - [ ] **Review gate.** Operator audits the blind-dossier field allowlist and curated JSONL schema before opening `archive/catalog/curated/` to curation PRs.
@@ -285,31 +292,43 @@ Stage 3 + Aeneas baseline
 - [ ] **Perf.** Measure `core/src/` LOC, legacy `.holb` replay wall time, and `Poly34` corpus speedup before and after both steps. Fail if `core/src/` LOC does not shrink by at least 1,500 lines, if legacy `.holb` replay regresses by more than 1%, or if `K_1.wasm` fails to beat `K_0` by at least 5x on `Poly34`.
 - [ ] **Review gate.** Operator verifies Step 1 migration completeness before authorizing Step 2 `core/` deletion and updated `docs/tcb.lock`.
 
-## PR-50. Express `DetWasm` as a conservative `DefConst` spec and build pure HOL-W `K_seed`
+## PR-50. Add crypto-agile dual-family digests (`SHA-512 || SHA3-512`) and exact-equality collision guards
 
 - [ ] **Depends on.** PR-49.
-- [ ] **Write zone.** Three sequential single-zone PRs (`specs`, then `kernel`, then `archive-proofs`).
-- [ ] **Files.** Step 1 (`specs`): `specs/targets/wasm/detwasm_spec.hol` and conformance tests. Step 2 (`kernel`): `core/seed/` (`K_seed` source and binary format spec), `docs/tcb.md`, `docs/tcb.lock`. Step 3 (`archive-proofs`): `tools/wrela_cli/src/` (`wrela export-seed-proof`).
-- [ ] **Change.** In Step 1 (`specs`), define `DetWasm` semantics as a conservative `DefConst` and `DefType` mathematical specification under `specs/targets/wasm/` using only pure HOL-W (`0x07` axioms: `HOL_ETA`, `HOL_CHOICE`, `HOL_INFINITY`) and validate it against the existing versioned `DetWasm` conformance fixtures (`tests/fixtures/detwasm_*.tsv`). In Step 2 (`kernel`), implement a minimal ~250 to 400 line pure HOL-W seed checker `K_seed` under `core/seed/` in strict C (ready for CompCert) or CakeML with zero Wasm interpreter, zero SIMD, zero JSON, zero `HashMap`, and zero `WASM_*` axioms. `K_seed` reads a compact binary proof stream on stdin, checks the 10 HOL-W rules plus `DefConst`, `DefType`, `RefThm`, and `0x07` axioms, and prints the canonical SHA-256 of the proved theorem on stdout. In Step 3 (`archive-proofs`), add `wrela export-seed-proof` to emit pure `0x07` HOL-W release proof certificates from `K_fast` (`holw-core`) for high-stakes theorems so release assurance depends zero percent on `K_fast` or LLVM.
-- [ ] **Result you see.** `DetWasm` is a human-audited conservative specification that can never introduce logical inconsistency, and a ~300-line `K_seed` binary independently checks exported pure HOL-W release proofs without trusting `K_fast` or any Wasm runtime.
-- [ ] **Unit.** Verify `K_seed` accepts valid `0x07` proofs, rejects every single-rule violation (bad type, free-variable capture in `Abs`, dropped hypothesis, duplicate `DefConst`, non-Boolean `DefType` predicate, forbidden axiom bit), and matches `holw-core`'s canonical `thm_hash` byte for byte on exported theorems.
-- [ ] **Live.** Export pure HOL-W release certificates for core prelude and rewrite theorems via `wrela export-seed-proof`, check them with `K_seed`, and confirm identical theorem hashes against `holw-core replay`.
-- [ ] **Perf.** Measure `K_seed` source line count and release-certificate verification wall time. Fail if `K_seed` exceeds 450 non-blank, non-comment lines or if checking a 10,000-step exported proof exceeds 2 seconds.
-- [ ] **Review gate.** Operator performs a complete line-by-line human audit of `K_seed` and `specs/targets/wasm/` before proceeding to PR-51.
+- [ ] **Write zone.** Two sequential single-zone PRs (`kernel` first, then `archive-proofs`) obeying PR-43 write-zone isolation and additive-first evolution.
+- [ ] **Files.** Step 1 (`kernel`): `core/src/{digest.rs,sha256.rs,sha512.rs,sha3.rs,cas.rs,hol.rs,holb.rs,core.rs}`, `verification/core_aeneas/`, `scripts/check-core-gate.sh`, `docs/tcb.md`, `docs/tcb.lock`. Step 2 (`archive-proofs`): `archive/discovery/src/catalog.rs`, `tools/wrela_cli/src/`.
+- [ ] **Change.** In Step 1 (`kernel`), add zero-dependency, `#![forbid(unsafe_code)]`, panic-free pure Rust implementations of `SHA-512` (FIPS 180-4) and `SHA3-512` (Keccak-f[1600], FIPS 202, ~110 LOC with zero lookup tables) alongside existing `sha256.rs`, and prove both implementations against their bit-level FIPS specifications in `verification/core_aeneas/`. Introduce a versioned `Digest` type (`v1:sha256` for backward-compatible legacy replay and `v2:sha512+sha3_512` 128-byte dual-family digests for new admissions, `.holb` and `.wchk` v2 headers, `ledger.jsonl`, and `docs/tcb.lock`) so future rotation to `v3` needs no protocol rewrite. Enforce **exact byte and AST equality on every hash match** inside `CasStore::put_blob_hashed`, `Kernel::verify_ops`, and `Core::admit`, returning `CoreError::HashCollisionDetected` if two distinct inputs ever map to the same digest. Update `scripts/check-core-gate.sh` to verify dual-family digests in `docs/tcb.lock`. In Step 2 (`archive-proofs`), switch `tools/wrela_cli/` and `archive/catalog/` writers to emit `v2:sha512+sha3_512` digests by default while still reading legacy `v1:sha256` snapshots.
+- [ ] **Result you see.** Breaking either SHA-2 or SHA-3 completely still leaves 256-bit collision resistance from the unrelated family, exact-equality checks trap any hash collision on existing CAS or theorem entries, and versioned digest tags allow clean future algorithm rotation.
+- [ ] **Unit.** Verify `sha512.rs` and `sha3.rs` against official NIST FIPS 180-4 and FIPS 202 test vectors and system `sha512sum` and `sha3sum`. Add negative tests injecting a simulated digest collision into `CasStore` and `Core` and confirming `CoreError::HashCollisionDetected` rejects silent substitution. Verify `v1:sha256` legacy fixtures replay identically alongside new `v2:sha512+sha3_512` stores. Pass `verification/core_aeneas/verify.sh` with zero `sorry` and zero custom axioms.
+- [ ] **Live.** Run clean-slate genesis `holw-core replay --cas <dir>` on both a legacy `v1:sha256` store and a new `v2:sha512+sha3_512` `K_0 -> K_1 -> K_2` store with `conditional_bridges=0`, verify `./scripts/check-core-gate.sh --base HEAD~1` passes, and run Lean-free `--release` workspace tests.
+- [ ] **Perf.** Measure release replay wall time on the `K_0` benchmark corpus for `v1:sha256` and `v2:sha512+sha3_512`. Fail if legacy `v1:sha256` replay regresses by more than 1% or if `v2:sha512+sha3_512` dual-family hashing adds more than 5% total replay overhead.
+- [ ] **Review gate.** Operator audits `sha512.rs`, `sha3.rs`, versioned `Digest` encoding, exact-equality collision guards, and the Lean 4 FIPS 180-4 and FIPS 202 proofs before merge.
 
-## PR-51. Compile `K_seed` with CompCert C or CakeML, verify in two provers, and cross-check on x86_64 and ARM64
+## PR-51. Express `DetWasm` as a conservative `DefConst` spec and build pure HOL-W `K_seed`
 
 - [ ] **Depends on.** PR-50.
+- [ ] **Write zone.** Three sequential single-zone PRs (`specs`, then `kernel`, then `archive-proofs`).
+- [ ] **Files.** Step 1 (`specs`): `specs/targets/wasm/detwasm_spec.hol` and conformance tests. Step 2 (`kernel`): `core/seed/` (`K_seed` source and binary format spec), `docs/tcb.md`, `docs/tcb.lock`. Step 3 (`archive-proofs`): `tools/wrela_cli/src/` (`wrela export-seed-proof`).
+- [ ] **Change.** In Step 1 (`specs`), define `DetWasm` semantics as a conservative `DefConst` and `DefType` mathematical specification under `specs/targets/wasm/` using only pure HOL-W (`0x07` axioms: `HOL_ETA`, `HOL_CHOICE`, `HOL_INFINITY`) and validate it against the existing versioned `DetWasm` conformance fixtures (`tests/fixtures/detwasm_*.tsv`). In Step 2 (`kernel`), implement a minimal ~300-line pure HOL-W seed checker `K_seed` under `core/seed/` in strict C (ready for CompCert) or CakeML with zero Wasm interpreter, zero SIMD, zero JSON, zero `HashMap`, and zero `WASM_*` axioms. `K_seed` reads a compact binary proof stream on stdin, checks the 10 HOL-W rules plus `DefConst`, `DefType`, `RefThm`, and `0x07` axioms, and prints the versioned `v2:sha512+sha3_512` digest of the proved theorem on stdout. In Step 3 (`archive-proofs`), add `wrela export-seed-proof` to emit pure `0x07` HOL-W release proof certificates from `K_fast` (`holw-core`) for high-stakes theorems so release assurance depends zero percent on `K_fast` or LLVM.
+- [ ] **Result you see.** `DetWasm` is a human-audited conservative specification that can never introduce logical inconsistency, and a ~300-line `K_seed` binary independently checks exported pure HOL-W release proofs with dual-family `v2:sha512+sha3_512` digests without trusting `K_fast` or any Wasm runtime.
+- [ ] **Unit.** Verify `K_seed` accepts valid `0x07` proofs, rejects every single-rule violation (bad type, free-variable capture in `Abs`, dropped hypothesis, duplicate `DefConst`, non-Boolean `DefType` predicate, forbidden axiom bit), and matches `holw-core`'s canonical `v2:sha512+sha3_512` theorem digest byte for byte on exported theorems.
+- [ ] **Live.** Export pure HOL-W release certificates for core prelude and rewrite theorems via `wrela export-seed-proof`, check them with `K_seed`, and confirm identical dual-family theorem digests against `holw-core replay`.
+- [ ] **Perf.** Measure `K_seed` core logic line count (excluding standard FIPS 180-4 and FIPS 202 hash routines) and release-certificate verification wall time. Fail if `K_seed` proof-checking logic exceeds 450 non-blank, non-comment lines or if checking a 10,000-step exported proof exceeds 2 seconds.
+- [ ] **Review gate.** Operator performs a complete line-by-line human audit of `K_seed` and `specs/targets/wasm/` before proceeding to PR-52.
+
+## PR-52. Compile `K_seed` with CompCert C or CakeML, verify in two provers, and cross-check on x86_64 and ARM64
+
+- [ ] **Depends on.** PR-51.
 - [ ] **Write zone.** `kernel`.
 - [ ] **Files.** `core/seed/`, `verification/seed_proofs/`, `scripts/verify-kseed-release.sh`, `.github/workflows/`, `docs/tcb.md`, `docs/tcb.lock`.
 - [ ] **Change.** Eliminate single-compiler, single-prover, and single-CPU trust from Layer 0 (`K_seed`) through three independent checks:
-  1. **Verified compilation (zero LLVM in Layer 0).** Compile `core/seed/` to verified x86_64 and ARM64 binaries using **CompCert** (`ccomp`) or **CakeML** (the Candle pattern), recording exact compiler versions and binary SHA-256 hashes in release manifests.
-  2. **Dual proof-assistant verification.** Verify `K_seed` soundness (`K_seed(proof) = Accept(h)` implies semantic validity in HOL and `¬ K_seed_proves_false`) independently in **two proof assistants** under `verification/seed_proofs/`: Lean 4 AND a second independent prover (Coq or HOL4), both passing zero-`sorry`, standard-axioms-only checks offline.
-  3. **Clean-room dual-implementation and dual-architecture release replay.** Add a second independent ~300-line clean-room checker in a different language (sharing zero code with `core/seed/`) and a release verification workflow (`scripts/verify-kseed-release.sh`) that runs both checkers on both x86_64 and ARM64 (reusing existing multi-silicon GCP Spot runner patterns from PR-33) and requires bit-identical output theorem hashes across all four `(implementation x CPU)` cells.
+  1. **Verified compilation (zero LLVM in Layer 0).** Compile `core/seed/` to verified x86_64 and ARM64 binaries using **CompCert** (`ccomp`) or **CakeML** (the Candle pattern), recording exact compiler versions and dual-family binary digests in release manifests.
+  2. **Dual proof-assistant verification.** Verify `K_seed` soundness (`K_seed(proof) = Accept(h)` implies semantic validity in HOL and `¬ K_seed_proves_false`, plus FIPS 180-4 `SHA-512` and FIPS 202 `SHA3-512` conformance) independently in **two proof assistants** under `verification/seed_proofs/`: Lean 4 AND a second independent prover (Coq or HOL4), both passing zero-`sorry`, standard-axioms-only checks offline.
+  3. **Clean-room dual-implementation and dual-architecture release replay.** Add a second independent clean-room checker in a different language (sharing zero code with `core/seed/`) and a release verification workflow (`scripts/verify-kseed-release.sh`) that runs both checkers on both x86_64 and ARM64 (reusing existing multi-silicon GCP Spot runner patterns from PR-33) and requires bit-identical `v2:sha512+sha3_512` output theorem digests across all four `(implementation x CPU)` cells.
   Keep `holw-core` (`K_fast`), `K_1.wasm`, `K_2.wasm`, `.wrela`, and all daily `cargo test` runs 100% offline with zero dependency on CompCert, CakeML, Lean, Coq, or HOL4.
-- [ ] **Result you see.** Layer 0 removes `rustc` and LLVM, eliminates single-prover kernel trust (going past seL4, CompCert, and Candle individually), and guards release theorems against single-CPU hardware errata, while developers and agents still run at full native speed on `K_fast` plus `K_1` and `K_2`.
-- [ ] **Unit.** Run offline verification scripts in `verification/seed_proofs/` for both proof assistants (confirming zero `sorry`, zero `Admitted`, zero custom axioms), verify the clean-room checker passes the full positive and negative HOL-W conformance corpus (`tests/fixtures/hol_conformance.tsv`), and verify CompCert or CakeML builds reproduce deterministic binary hashes.
-- [ ] **Live.** Run `scripts/verify-kseed-release.sh` on a release proof bundle across x86_64 and ARM64 for both `K_seed` and the clean-room checker, confirming all four cells print the exact same theorem hash and exit 0, while Lean-free and CompCert-free `cargo test --offline --locked --release --workspace` stays green.
+- [ ] **Result you see.** Layer 0 removes `rustc` and LLVM, eliminates single-prover and single-hash trust (going past seL4, CompCert, and Candle individually), and guards release theorems against single-CPU hardware errata, while developers and agents still run at full native speed on `K_fast` plus `K_1` and `K_2`.
+- [ ] **Unit.** Run offline verification scripts in `verification/seed_proofs/` for both proof assistants (confirming zero `sorry`, zero `Admitted`, zero custom axioms), verify the clean-room checker passes the full positive and negative HOL-W conformance corpus (`tests/fixtures/hol_conformance.tsv`), and verify CompCert or CakeML builds reproduce deterministic dual-family binary digests.
+- [ ] **Live.** Run `scripts/verify-kseed-release.sh` on a release proof bundle across x86_64 and ARM64 for both `K_seed` and the clean-room checker, confirming all four cells print the exact same `v2:sha512+sha3_512` theorem digest and exit 0, while Lean-free and CompCert-free `cargo test --offline --locked --release --workspace` stays green.
 - [ ] **Perf.** Measure full dual-architecture release verification wall time. Fail if a complete 4-cell release check exceeds 5 minutes wall time or adds any measurable overhead to daily `holw-core` replay.
 - [ ] **Review gate.** Operator signs off on both proof assistants' top-level theorem statements, the verified compiler toolchain manifest, and the updated Layer 0 through Layer 4 summary in `docs/tcb.md`.
 
@@ -318,6 +337,7 @@ Stage 3 + Aeneas baseline
 ## Intentionally deferred scope
 
 - **Proving LLVM-compiled x86_64 or ARM64 machine code of Rust `K_fast` inside `K_seed`.** Rejected. Rust compiles through unverified LLVM C++, making machine-code verification of `K_fast` a multi-year effort. Exporting pure HOL-W release certificates checked by CompCert-compiled or CakeML-compiled `K_seed` achieves the same zero-LLVM assurance in weeks instead of years.
+- **Lazy memoized Merkle-DAG term hashing (`v3` digest tag).** Deferred until profiling shows flat `hash_thm_concl` exceeds 5% of replay time or hits `MAX_CANON_BYTES` on large shared theorem DAGs. Versioned digest tags from PR-50 leave a clean opt-in migration path without altering proof semantics.
 - **Symbolic names inside `.holb` or `ProofOp::RefThm`.** Rejected. Keeping `core/` strictly hash-addressed guarantees curated catalog names can never become a soundness boundary.
 - **Two-scope naming for private local proof steps.** Deferred and unwanted. Local helper functions inside `archive/theories/src/*.rs` are internal implementation detail, not shared catalog entries.
 - **Dense embedding similarity search over theorems.** Deferred until the curated catalog exceeds several thousand entries and exact tag, symbol, and keyword lookup stops finding relevant lemmas.
@@ -326,5 +346,5 @@ Stage 3 + Aeneas baseline
 
 - Whether blind curators reading only `canonical_statement`, unfolded `Kernel::const_def` terms, and direct `used_thms` statements produce accurate names for complex multi-layer proofs (such as `DetVm` loop invariants) without a canonical proof-sketch summary.
 - Whether `K_1.wasm` and `K_2.wasm` proof generation stays fast enough after PR-49 removes `lift_detvm_block` from `core/src/` without adding an intermediate archive tactic cache.
-- Whether exporting pure `0x07` HOL-W certificates for large `DetVm` proofs in PR-50 stays compact enough for `K_seed` to check within release time budgets, or whether `K_seed` should verify a CompCert-compiled `K_fast` binary directly instead of replaying unfolded `DetVm` derivations.
+- Whether exporting pure `0x07` HOL-W certificates for large `DetVm` proofs in PR-51 stays compact enough for `K_seed` to check within release time budgets, or whether `K_seed` should verify a CompCert-compiled `K_fast` binary directly instead of replaying unfolded `DetVm` derivations.
 - Whether fidelity of `specs/targets/{wasm,arm64,x86_64,webgpu}/` and `specs/contracts/*.wrela` to external silicon and human intent holds without continuous differential conformance testing and human review (mathematically unprovable by any proof assistant).
