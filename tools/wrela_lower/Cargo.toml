@@ -1,0 +1,10 @@
+[package]
+name = "wrela-lower"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+holw-core = { path = "../../core" }
+holw_sdk = { path = "../../archive/sdk/holw_sdk" }
+archive-prelude = { path = "../../archive/prelude" }
+wrela-ir = { path = "../wrela_ir" }
