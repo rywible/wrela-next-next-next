@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "2ae1e7568e72a28bee9938fa162af7be0ed4afee7e273299bc9fce431b5abf4b",
+  "statement_digest": "a9fb3f3b1a6cab392cf862c437064ed705fc6d73d2e5963c10899371dc68ac41",
+  "canonical_name": "logic.prop.true_and_true",
+  "aliases": ["and_true_true"],
+  "meaning": "Proves the ground conjunction true /\\ true.",
+  "tags": ["and", "bool", "ground", "logic", "true"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

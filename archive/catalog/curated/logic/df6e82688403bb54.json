@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "df6e82688403bb54cc09085d211f3c6d5d8c0a9c68d588f322661a17ff9b33e9",
+  "statement_digest": "679bad82a6cdf8580f1824edddbe4e523cc155d99859baad6ded19d12f1a6889",
+  "canonical_name": "logic.bool.true_def",
+  "aliases": ["bool.true_def", "true_def"],
+  "meaning": "Defines the boolean constant true as equality of the identity function on bool with itself.",
+  "tags": ["bool", "definition", "logic", "true"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

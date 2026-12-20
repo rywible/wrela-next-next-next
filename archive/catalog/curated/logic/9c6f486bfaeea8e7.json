@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "9c6f486bfaeea8e7d3064dbb1c3342cba5f3d71554e0479beda978ce04de1a0c",
+  "statement_digest": "f851b96c594a68cbf49e0021150634e0d8d8de47b9ef6613a798f29cbe225b42",
+  "canonical_name": "logic.prop.and_def",
+  "aliases": ["and_def", "conj_def"],
+  "meaning": "Defines boolean conjunction as equality between the binary pairing combinators applied to the two boolean arguments and to (true, true).",
+  "tags": ["and", "bool", "definition", "logic"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

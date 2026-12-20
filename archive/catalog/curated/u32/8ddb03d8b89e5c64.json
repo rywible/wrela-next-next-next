@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "8ddb03d8b89e5c64312bb5f2c1890d614467597f4987c0f806876d2c82a23ed2",
+  "statement_digest": "9e84f9c243b7bba1676f0d2768a52bd0727f9ef06b36bf94ee71a1482b9438d7",
+  "canonical_name": "u32.endomap.abs_rep_fn",
+  "aliases": ["u32_endomap_abs_rep_fn"],
+  "meaning": "Establishes the lambda-level left-inverse identity (\\x0:u32_endomap. abs_u32_endomap (rep_u32_endomap x0)) = (\\x0:u32_endomap. x0).",
+  "tags": ["bijection", "endomap", "left_inverse", "subtype", "u32"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

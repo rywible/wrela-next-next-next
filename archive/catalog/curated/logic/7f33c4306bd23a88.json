@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "7f33c4306bd23a880b54c6be36d54bce59697e75bf6e3b0156f0d73e5136aba3",
+  "statement_digest": "359b3093d899fb9b7d3bb949a6850e833b980423ff9e2b0ab6a1b6ae5cd0d71b",
+  "canonical_name": "logic.prop.imp_def",
+  "aliases": ["imp_def", "implies_def"],
+  "meaning": "Defines boolean implication imp as the lambda mapping x0 and x1 to the equality (x0 /\\ x1) = x0.",
+  "tags": ["bool", "definition", "imp", "logic"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

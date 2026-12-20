@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "6df912806462becc26f4d91693fa4019d6895b6f9977feda7b399ec3becfcb9e",
+  "statement_digest": "45586f5d94b0bc2639681ae03cf4e7148d499c6995cb99d0a289a8873fa2c8ef",
+  "canonical_name": "u32.frag.const_pred_def",
+  "aliases": ["frag_const_u32_def"],
+  "meaning": "Defines frag_const_u32 as the predicate holding on functions u32 -> u32 that output a single constant u32 value for all inputs.",
+  "tags": ["constant_function", "definition", "fragment", "predicate", "u32"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

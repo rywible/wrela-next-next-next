@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "8eb1be1384174bf2a6556a01f9ea9d3f07cd96a3e4a169fb6dfbc29ae4024d9a",
+  "statement_digest": "20118d0eb4ebb40c6ae198bec8d2ab3d5f401318616344c437a6dfc22c7bc526",
+  "canonical_name": "logic.prop.and_elim_left",
+  "aliases": ["and_left", "conj_elim_left"],
+  "meaning": "Proves left conjunction elimination: v0 /\\ v1 implies v0 for free boolean variables v0 and v1.",
+  "tags": ["and", "bool", "elim", "imp", "logic"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

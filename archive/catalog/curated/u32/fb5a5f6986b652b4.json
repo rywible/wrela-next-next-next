@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "fb5a5f6986b652b40d08d24d69a7b249ea34e15a84942e5d027f776d5e46ad25",
+  "statement_digest": "3e5f1747e1b6f96cd8ffe0044910e6b9d84755bccc6dd5c59ffc8dfb3e2d4673",
+  "canonical_name": "u32.endomap.rep_abs_fn",
+  "aliases": ["u32_endomap_rep_abs_fn"],
+  "meaning": "Establishes the lambda-level subtype characterization equating (\\x0:u32 -> u32. u32_fn_pred x0) with (\\x0:u32 -> u32. rep_u32_endomap (abs_u32_endomap x0) = x0) over the trivially universal predicate u32_fn_pred.",
+  "tags": ["bijection", "endomap", "subtype", "trivial_predicate", "u32"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

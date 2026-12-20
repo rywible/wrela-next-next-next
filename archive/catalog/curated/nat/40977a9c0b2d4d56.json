@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "40977a9c0b2d4d56ae13f255734e3a8fb2f030a1cec33edb6f4c5fad876fdd72",
+  "statement_digest": "91240336bb1ad9a62c35c43e4734eb9b30600b1cf7d89e85ae5e1c543a4ec9a0",
+  "canonical_name": "nat.rep.rep_abs_fn",
+  "aliases": ["is_nat_rep_eq_rep_abs_fn", "nat_rep_abs_fn"],
+  "meaning": "Establishes the lambda-level subtype characterization equating (\\x0:ind. is_nat_rep x0) with (\\x0:ind. rep_nat (abs_nat x0) = x0).",
+  "tags": ["bijection", "ind", "nat", "representation", "subtype"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

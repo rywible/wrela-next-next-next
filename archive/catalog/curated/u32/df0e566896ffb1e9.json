@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "df0e566896ffb1e945c92bb4e67943ff3dadcba46ff327383c64a65a29f5d3f5",
+  "statement_digest": "9bfc59905037a78da81667780c84efc2885b94974127127b6eb91481842ff70c",
+  "canonical_name": "u32.endomap.fn_pred_refl_def",
+  "aliases": ["u32_fn_pred_def"],
+  "meaning": "Defines u32_fn_pred as the trivially universal reflexivity predicate (\\x0:u32 -> u32. x0 = x0) satisfied by every u32 -> u32 function.",
+  "tags": ["definition", "endomap", "reflexivity", "trivial_predicate", "u32"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

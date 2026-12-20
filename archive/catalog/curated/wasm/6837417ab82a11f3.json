@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "6837417ab82a11f3c59b7752fe82a60b085ef0f1f9a436fa7e7efb57a82f9dd0",
+  "statement_digest": "56ad04a6a01686bf4db11ef0e68049b87973fdbd6530c9a354feb49ad6857b9d",
+  "canonical_name": "wasm.w32.and_def",
+  "aliases": ["w32_and_def"],
+  "meaning": "Defines w32_and as the binary u32 operation delegating to wasm_step with opcode 113u32 (0x71).",
+  "tags": ["bitwise_and", "definition", "u32", "w32", "wasm_step"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}
