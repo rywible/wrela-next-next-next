@@ -9,6 +9,7 @@
 
 pub mod egraph;
 pub mod joint_search;
+pub mod las_vegas;
 pub mod normalizer;
 pub mod producer;
 pub mod search;
@@ -26,6 +27,14 @@ pub use joint_search::{
     emit_quad_z32_expr_wasm, joint_compile, BudgetSpent, Bv8Candidate, CompileMode, CompileSpec,
     JointCompileArchive, JointCompileError, JointCompileReport, JointVsDecoupledComparison,
     MinedBridgeLemmaRecord, QuadZ32Candidate, TotalCompileBudget, WrappingI32Candidate,
+};
+pub use las_vegas::{
+    emit_isqrt_broken_fallback_wasm, emit_isqrt_fast_only_wasm,
+    emit_isqrt_validator_standalone_wasm, emit_isqrt_verified_fallback_wasm,
+    emit_las_vegas_isqrt_wrapper_wasm, isqrt_exact_rust, isqrt_validator_rust,
+    measure_isqrt_module_fuel, measure_las_vegas_components, FallbackVariant, FastIsqrtCandidate,
+    WorkloadFuelReport, CRAFTED_ADVERSARIAL_INPUTS, DEFAULT_ISQRT_FALLBACK_FUEL_CAP,
+    DEFAULT_ISQRT_WORKLOAD,
 };
 pub use normalizer::{
     prior_lemmas_from_theory_library, run_ref_thm_vs_inline_benchmark, AlgebraicNormalizerProducer,

@@ -56,6 +56,7 @@ pub mod bytecode_reflection;
 pub mod deciders;
 pub mod godel_switch;
 pub mod inventions;
+pub mod las_vegas;
 pub mod logic;
 pub mod nat_list;
 pub mod rewrites;
