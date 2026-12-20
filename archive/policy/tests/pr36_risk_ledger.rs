@@ -80,6 +80,18 @@ fn dummy_wasm(val: i32) -> Vec<u8> {
     wb.finish_narrow_verified().expect("valid narrow wasm")
 }
 
+fn admit_candidate_module_binding(core: &mut Core, cand_hash: Hash, fuel: u64) -> Hash {
+    let bind_holb = {
+        let mut arena = HolArena::new();
+        let mut pb = ProofBuilder::new(&mut arena);
+        let _ = pb.wasm_eval(cand_hash, vec![0u8; 4], fuel);
+        pb.encode_holb().expect("encode candidate binding holb")
+    };
+    core.admit(&bind_holb, Relationship::Theorem)
+        .expect("admit candidate binding theorem")
+        .thm_hash
+}
+
 /// Minimal DetWasm custom checker that always returns `1` for any input (used ONLY for
 /// testing non-PR-35 risk-ledger unit negative controls where the PR-35 prover is mocked).
 fn emit_custom_challenge_checker_wasm() -> Vec<u8> {
@@ -985,6 +997,7 @@ fn pr36_negative_control_1_rejects_precommitted_predictable_and_replayed_challen
     let (inc_hash, _inc_impl) =
         admit_io_table_implements(&mut core, TEST_SPEC_CONST_ID, spec_hash, &inc_wasm, &cases, 64);
     let cand_hash = core.put_wasm(&cand_wasm).expect("put cand");
+    admit_candidate_module_binding(&mut core, cand_hash, 64);
     let pol_hash = core.put_wasm(&dummy_wasm(99)).expect("put policy");
 
     let snap0 = ActivationSnapshot::from_core(&core, inc_hash, pol_hash, 0, 10_000_000);
@@ -1206,6 +1219,9 @@ fn pr36_negative_control_2_enforces_exact_union_bound_with_zero_mutation_on_over
     let c1_hash = core.put_wasm(&emit_inc_worker_wasm(2)).unwrap();
     let c2_hash = core.put_wasm(&emit_inc_worker_wasm(1)).unwrap();
     let c3_hash = core.put_wasm(&emit_inc_worker_wasm(0)).unwrap();
+    admit_candidate_module_binding(&mut core, c1_hash, 64);
+    admit_candidate_module_binding(&mut core, c2_hash, 64);
+    admit_candidate_module_binding(&mut core, c3_hash, 64);
     let pol_hash = core.put_wasm(&dummy_wasm(77)).unwrap();
 
     // Pin exact budget = 2^-128!
@@ -1550,6 +1566,7 @@ fn pr36_negative_control_4_expected_utility_rejection_and_automatic_fallback_esc
         64,
     );
     let cand_hash = core.put_wasm(&emit_inc_worker_wasm(0)).unwrap();
+    admit_candidate_module_binding(&mut core, cand_hash, 64);
     let pol_hash = core.put_wasm(&dummy_wasm(33)).unwrap();
 
     // 4a. High catastrophic loss L_bug with weak eps=2^-10 rejects a faster candidate!
@@ -1752,6 +1769,7 @@ fn pr36_negative_control_5_rejects_forged_true_weaker_eps_and_param_mismatch() {
     let (inc_hash, _) =
         admit_io_table_implements(&mut core, TEST_SPEC_CONST_ID, spec_hash, &inc_wasm, &cases, 64);
     let cand_hash = core.put_wasm(&cand_wasm).expect("put cand");
+    admit_candidate_module_binding(&mut core, cand_hash, 64);
     let pol_hash = core.put_wasm(&dummy_wasm(91)).expect("put pol");
 
     let budget = DyadicRisk::from_neg_log2(128);
@@ -2170,6 +2188,7 @@ fn pr36_live_e2e_promotion_fallback_escalation_repromote_and_cli_replay() {
     let (inc_hash, inc_impl) =
         admit_io_table_implements(&mut core, TEST_SPEC_CONST_ID, spec_hash, &inc_wasm, &cases, 64);
     let cand_hash = core.put_wasm(&cand_wasm).expect("put candidate wasm");
+    admit_candidate_module_binding(&mut core, cand_hash, 64);
     let pol_hash = core.put_wasm(&dummy_wasm(7)).expect("put policy wasm");
 
     let budget = DyadicRisk::from_neg_log2(128);
@@ -2577,6 +2596,7 @@ fn pr36_release_activation_and_audit_perf_gate() {
             let th = admit_probability_theories(&mut core).unwrap();
             let h0 = core.put_wasm(&w0).unwrap();
             let h1 = core.put_wasm(&w1).unwrap();
+            admit_candidate_module_binding(&mut core, h1, 64);
             let hp = core.put_wasm(&p0).unwrap();
             let snap0 = ActivationSnapshot::from_core(&core, h0, hp, 0, 10_000_000);
             let mut act = Activator::new(snap0, vec![1])
@@ -3346,4 +3366,133 @@ fn pr36_negative_control_7_rejects_hostile_noncanonical_hol_definitions() {
         hostile_ob.verify(&core).is_err(),
         "Obligation::verify must reject hostile noncanonical C_NAT_LE=TRUE HOL definitions"
     );
+}
+
+#[test]
+fn pr36_negative_control_8_rejects_trapping_divzero_and_unbound_candidate_with_valid_sz_proof() {
+    let mut core = Core::in_memory();
+    let _ = admit_switch_gate_base(&mut core).expect("admit switch gate base");
+    let prob_th = admit_probability_theories(&mut core).expect("admit PR-35 theories");
+
+    let cases = [(0u32, 1u32), (1u32, 2u32)];
+    let spec_hash = admit_io_table_spec(&mut core, TEST_SPEC_CONST_ID, &cases);
+    let (inc_hash, _) = admit_io_table_implements(
+        &mut core,
+        TEST_SPEC_CONST_ID,
+        spec_hash,
+        &emit_inc_worker_wasm(4),
+        &cases,
+        64,
+    );
+    let pol_hash = core.put_wasm(&dummy_wasm(77)).expect("put policy");
+
+    let divzero_wasm = {
+        let mut wb = WasmBuilder::with_export("check");
+        wb.i32_const(1).i32_const(0).i32_div_s();
+        wb.finish_verified().expect("valid divzero wasm")
+    };
+    let divzero_hash = core.put_wasm(&divzero_wasm).expect("put divzero wasm");
+    let unbound_hash = core
+        .put_wasm(&emit_inc_worker_wasm(0))
+        .expect("put unbound wasm");
+
+    let policy =
+        RiskPolicySpec::new(1_000_000, DyadicRisk::from_neg_log2(128), 10_000, 128).unwrap();
+    let snap0 = ActivationSnapshot::from_core(&core, inc_hash, pol_hash, 0, 20_000_000);
+    let mut act = Activator::new(snap0, vec![1])
+        .with_risk_policy(policy)
+        .unwrap();
+
+    let cold_ob = Obligation::for_io_table(
+        "inc_worker".to_owned(),
+        WasmAbi::Narrow,
+        TEST_SPEC_CONST_ID,
+        &cases,
+        None,
+        None,
+        inc_hash,
+        64,
+        64,
+    )
+    .unwrap();
+    act.cold_install(
+        &mut core,
+        "nc8_cold_inc".to_owned(),
+        inc_hash,
+        MigrationProofStatus::NotRequired,
+        &cold_ob,
+    )
+    .expect("cold install");
+
+    let deploy = default_deploy();
+    let rollout = ContinuationRollout::for_worker_upgrade(1_000, 400, 64, 100, 50, 100);
+    let mut ent = ScriptedHostEntropy::from_host_salt(b"nc8_divzero_binding", 4);
+
+    for (label, cand_hash, expected_substr) in [
+        ("divzero_trap", divzero_hash, "trapped"),
+        ("unbound_cand", unbound_hash, "no admitted"),
+    ] {
+        let commit = act.commit_candidate(&core, cand_hash).expect("commit cand");
+        let receipt = act.draw_host_challenge(&commit, &mut ent).expect("draw chal");
+        let (snd, bnd, eval, chk_wasm) =
+            prove_real_pr35_sz_bound_to_challenge(&mut core, &prob_th, &receipt.challenge_digest, 128);
+        let ob = Obligation::for_probabilistic_bound(
+            "inc_worker".to_owned(),
+            128,
+            WasmAbi::Narrow,
+            cand_hash,
+            64,
+            64,
+            snd,
+            bnd,
+            eval,
+            chk_wasm,
+            receipt.challenge_digest,
+            label.to_owned(),
+        )
+        .unwrap();
+        assert!(
+            ob.verify(&core).is_err(),
+            "{label}: Obligation::verify must reject candidate without valid non-trapping binding"
+        );
+
+        let ev = ProbabilisticPromotionEvidence {
+            checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
+            max_eps_neg_log2: 128,
+            blast_radius: 100,
+            soundness_thm_hash: snd,
+            target_bound_thm_hash: bnd,
+            wasm_eval_thm_hash: eval,
+            checker_wasm_hash: chk_wasm,
+            challenge_receipt: receipt,
+        };
+        act.sync_observation(&core, 0, act.snapshot().remaining_horizon);
+        let snap = act.snapshot().clone();
+        let patch = ActivationPatch {
+            candidate_module_hash: cand_hash,
+            label: format!("nc8_{label}"),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let out = rollout.evaluate(&deploy, &snap);
+        let cert = SwitchCertificate::issue_with_obligation(&snap, &patch, &out, &ob).unwrap();
+
+        let scores_before = core.scores().unwrap().len();
+        let err = act
+            .activate_probabilistic(
+                &mut core, &deploy, &rollout, &patch, &cert, &ob, &ev, None, None,
+            )
+            .expect_err(&format!("{label}: activate_probabilistic must reject"));
+        assert!(
+            matches!(
+                err,
+                ActivationError::RiskLedger(RiskLedgerError::ChallengeBindingMismatch(ref m))
+                    if m.contains(expected_substr)
+            ),
+            "{label}: expected ChallengeBindingMismatch containing `{expected_substr}`, got {err:?}"
+        );
+        assert_eq!(act.active_module_hash(), inc_hash);
+        assert_eq!(core.scores().unwrap().len(), scores_before);
+        assert_eq!(act.risk_ledger().unwrap().cumulative_risk, DyadicRisk::zero());
+    }
 }

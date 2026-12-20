@@ -360,13 +360,18 @@ fn pr31_negative1_rejects_obligation_weakening_replay_bypass_anchor_tamper_and_l
         80_000,
         210,
         5,
-        50_000,
+        1_500_000,
         1_200,
         5_000,
         1_200,
     );
-    let out = rollout.evaluate(&dep, activator.snapshot());
-    assert!(out.install_strictly_better());
+    let band = activator
+        .calibrated_band()
+        .expect("pinned activator enables default calibrated band")
+        .clone();
+    let iv = rollout.evaluate_with_band(&dep, activator.snapshot(), &band);
+    assert!(iv.point.install_strictly_better());
+    assert!(iv.interval_strictly_dominates());
 
     let patch = ActivationPatch {
         candidate_module_hash: cand_h,
@@ -376,10 +381,10 @@ fn pr31_negative1_rejects_obligation_weakening_replay_bypass_anchor_tamper_and_l
         },
         migration_status: MigrationProofStatus::NotRequired,
     };
-    let cert = SwitchCertificate::issue_with_pinned_anchor(
+    let cert = SwitchCertificate::issue_with_pinned_anchor_and_band(
         activator.snapshot(),
         &patch,
-        &out,
+        &iv,
         &anchor,
         None,
     )
@@ -526,10 +531,10 @@ fn pr31_negative1_rejects_obligation_weakening_replay_bypass_anchor_tamper_and_l
             },
             migration_status: MigrationProofStatus::NotRequired,
         };
-        let bad_cert = SwitchCertificate::issue_with_pinned_anchor(
+        let bad_cert = SwitchCertificate::issue_with_pinned_anchor_and_band(
             activator.snapshot(),
             &bad_patch,
-            &out,
+            &iv,
             &anchor,
             None,
         )
@@ -568,10 +573,10 @@ fn pr31_negative1_rejects_obligation_weakening_replay_bypass_anchor_tamper_and_l
             },
             migration_status: MigrationProofStatus::NotRequired,
         };
-        let bad_cert = SwitchCertificate::issue_with_pinned_anchor(
+        let bad_cert = SwitchCertificate::issue_with_pinned_anchor_and_band(
             activator.snapshot(),
             &bad_patch,
-            &out,
+            &iv,
             &anchor,
             None,
         )
@@ -705,6 +710,12 @@ fn pr31_negative2_rejects_candidate_when_continuing_pending_incumbent_discovery_
         out_pending.install_now,
         out_pending.continue_current
     );
+    let band_pending = act_pending
+        .calibrated_band()
+        .expect("pinned activator enables default calibrated band")
+        .clone();
+    let iv_pending = rollout.evaluate_with_band(&dep, act_pending.snapshot(), &band_pending);
+    assert!(!iv_pending.interval_strictly_dominates());
 
     let patch = ActivationPatch {
         candidate_module_hash: cand_h,
@@ -714,10 +725,10 @@ fn pr31_negative2_rejects_candidate_when_continuing_pending_incumbent_discovery_
         },
         migration_status: MigrationProofStatus::NotRequired,
     };
-    let cert = SwitchCertificate::issue_with_pinned_anchor(
+    let cert = SwitchCertificate::issue_with_pinned_anchor_and_band(
         act_pending.snapshot(),
         &patch,
-        &out_pending,
+        &iv_pending,
         &anchor,
         None,
     )
@@ -809,6 +820,12 @@ fn pr31_negative2_rejects_candidate_when_continuing_pending_incumbent_discovery_
         out_b.install_now,
         out_b.continue_current
     );
+    let band_b = act_b
+        .calibrated_band()
+        .expect("pinned activator enables default calibrated band")
+        .clone();
+    let iv_b = rollout_b.evaluate_with_band(&dep_b, act_b.snapshot(), &band_b);
+    assert!(!iv_b.interval_strictly_dominates());
     let patch_b = ActivationPatch {
         candidate_module_hash: cand_h,
         label: "faster_than_frozen_loses_to_pending".to_owned(),
@@ -817,10 +834,10 @@ fn pr31_negative2_rejects_candidate_when_continuing_pending_incumbent_discovery_
         },
         migration_status: MigrationProofStatus::NotRequired,
     };
-    let cert_b = SwitchCertificate::issue_with_pinned_anchor(
+    let cert_b = SwitchCertificate::issue_with_pinned_anchor_and_band(
         act_b.snapshot(),
         &patch_b,
-        &out_b,
+        &iv_b,
         &anchor,
         None,
     )
@@ -839,8 +856,8 @@ fn pr31_negative2_rejects_candidate_when_continuing_pending_incumbent_discovery_
     assert_eq!(
         err_b,
         DiscoveryPolicyUpgradeError::Activation(ActivationError::ContinuationNotBetter {
-            install_now: out_b.install_now,
-            continue_current: out_b.continue_current,
+            install_now: iv_b.install_now_lower_bound,
+            continue_current: iv_b.continue_current_upper_bound,
         })
     );
     assert_eq!(act_b.active_policy_hash(), v0_h);
@@ -893,13 +910,17 @@ fn pr31_negative3_rejects_stale_snapshot_cursor_and_horizon_proofs() {
         80_000,
         210,
         5,
-        50_000,
+        1_500_000,
         1_200,
         6_000,
         1_200,
     );
-    let out0 = rollout.evaluate(&dep, &snap0);
-    assert!(out0.install_strictly_better());
+    let band0 = activator
+        .calibrated_band()
+        .expect("pinned activator enables default calibrated band")
+        .clone();
+    let iv0 = rollout.evaluate_with_band(&dep, &snap0, &band0);
+    assert!(iv0.interval_strictly_dominates());
 
     let patch = ActivationPatch {
         candidate_module_hash: cand_h,
@@ -910,7 +931,7 @@ fn pr31_negative3_rejects_stale_snapshot_cursor_and_horizon_proofs() {
         migration_status: MigrationProofStatus::NotRequired,
     };
     let cert0 =
-        SwitchCertificate::issue_with_pinned_anchor(&snap0, &patch, &out0, &anchor, None)
+        SwitchCertificate::issue_with_pinned_anchor_and_band(&snap0, &patch, &iv0, &anchor, None)
             .expect("cert0");
     let guard = anchor.compliant_guard();
 

@@ -33,8 +33,9 @@ use archive_policy::{
     emit_out_of_range_discovery_policy_wasm, emit_static_discovery_policy_wasm,
     emit_trapping_discovery_policy_wasm, eval_cas_discovery_policy, eval_discovery_policy_wasm,
     verify_activation_audit_log, verify_discovery_policy_wasm_strict, ActivationError,
-    ActivationPatch, ActivationRecord, ActivationSnapshot, Activator, ContinuationRollout,
-    CounterexampleProbeSchedule, DiscoveryPolicyContext, DiscoveryPolicyEvaluation,
+    ActivationPatch, ActivationRecord, ActivationSnapshot, Activator, CalibratedErrorBand,
+    ContinuationRollout, CounterexampleProbeSchedule, DiscoveryPolicyContext,
+    DiscoveryPolicyEvaluation,
     DiscoveryPolicyGuard, DiscoveryPolicyParams, GrammarFamilyPriority, LemmaArchive, LemmaEntry,
     LemmaMetrics, MigrationProofStatus, Obligation, PatchKind, PinnedUtilityAnchor, ProofScope,
     RolloutDeployment, RolloutOutcome, RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker,
@@ -4207,6 +4208,46 @@ fn build_autonomous_policy_upgrade_rollout(
     (deployment, rollout)
 }
 
+fn evaluate_and_issue_policy_cert(
+    activator: &Activator,
+    deployment: &RolloutDeployment,
+    rollout: &ContinuationRollout,
+    patch: &ActivationPatch,
+    anchor: &PinnedUtilityAnchor,
+    stage_label: &str,
+    search_fuel: u64,
+) -> Result<(RolloutOutcome, SwitchCertificate), String> {
+    let snap = activator.snapshot();
+    if let Some(band) = activator.calibrated_band() {
+        let interval = rollout.evaluate_with_band(deployment, snap, band);
+        if !interval.interval_strictly_dominates() {
+            return Err(format!(
+                "{stage_label} switch rollout failed calibrated interval dominance ({} <= {}, alpha_bps={}, search_fuel={})",
+                interval.install_now_lower_bound,
+                interval.continue_current_upper_bound,
+                band.alpha_bps,
+                search_fuel,
+            ));
+        }
+        let cert = SwitchCertificate::issue_with_pinned_anchor_and_band(
+            snap, patch, &interval, anchor, None,
+        )
+        .map_err(|e| format!("issue {stage_label} calibrated cert: {e}"))?;
+        Ok((interval.point, cert))
+    } else {
+        let out = rollout.evaluate(deployment, snap);
+        if !out.install_strictly_better() {
+            return Err(format!(
+                "{stage_label} switch rollout failed strict continuation inequality ({} <= {}, search_fuel={})",
+                out.install_now, out.continue_current, search_fuel
+            ));
+        }
+        let cert = SwitchCertificate::issue_with_pinned_anchor(snap, patch, &out, anchor, None)
+            .map_err(|e| format!("issue {stage_label} cert: {e}"))?;
+        Ok((out, cert))
+    }
+}
+
 fn assert_sweep_matches_isolated(
     cached: &PolicySweepReport,
     isolated: &PolicySweepReport,
@@ -4360,12 +4401,18 @@ pub fn run_recursive_policy_evolution(
         0,
         cfg.rollout_horizon_fuel,
     );
+    // DiscoveryUtilitySpec meters exact deterministic HOL-W proof ops and DetVm fuel (zero
+    // host-silicon timing jitter), so bind an exact 0-bps calibrated band explicitly.
     let mut activator = Activator::with_pinned_utility_anchor(
         init_snap,
         v0_params.tactics.ordered_prior_ids(),
         pinned_anchor.clone(),
     )
-    .map_err(|e| format!("Activator::with_pinned_utility_anchor: {e}"))?;
+    .map_err(|e| format!("Activator::with_pinned_utility_anchor: {e}"))?
+    .with_calibrated_band(CalibratedErrorBand::pinned_synthetic(
+        "deterministic_proof_fuel",
+        0,
+    ));
 
     let mut search_engine = PolicySearchEngine::new()?;
     let mut upgrades = Vec::new();
@@ -4430,7 +4477,6 @@ pub fn run_recursive_policy_evolution(
     let gen1_order = gen1_params.tactics.ordered_prior_ids();
     let v0_order = v0_params.tactics.ordered_prior_ids();
 
-    // Charge ALL Gen-1 search + check + install fuel honestly on the `installNow` arm!
     let (dep1, rollout1) = build_autonomous_policy_upgrade_rollout(
         0,
         v0_order,
@@ -4440,7 +4486,7 @@ pub fn run_recursive_policy_evolution(
         gen1_order.clone(),
         train_gen1_isolated.total_sweep_fuel,
         train_gen1_isolated.sweep_utility_units,
-        5, // CertifiedDecider + joint RefThm strategy ID
+        5,
         train_v0.total_sweep_fuel.max(4_000),
         train_gen1_isolated.total_sweep_fuel.max(4_000),
         gen1_switch_check_fuel,
@@ -4448,13 +4494,6 @@ pub fn run_recursive_policy_evolution(
         gen1_install_fuel.saturating_add(gen1_search_fuel),
         gen1_install_fuel,
     );
-    let out1 = rollout1.evaluate(&dep1, activator.snapshot());
-    if !out1.install_strictly_better() {
-        return Err(format!(
-            "Gen-1 switch rollout failed strict continuation inequality ({} <= {}, search_fuel={})",
-            out1.install_now, out1.continue_current, gen1_search_fuel
-        ));
-    }
 
     let patch1 = ActivationPatch {
         candidate_module_hash: gen1_hash,
@@ -4464,14 +4503,15 @@ pub fn run_recursive_policy_evolution(
         },
         migration_status: MigrationProofStatus::NotRequired,
     };
-    let cert1 = SwitchCertificate::issue_with_pinned_anchor(
-        activator.snapshot(),
+    let (out1, cert1) = evaluate_and_issue_policy_cert(
+        &activator,
+        &dep1,
+        &rollout1,
         &patch1,
-        &out1,
         &pinned_anchor,
-        None,
-    )
-    .map_err(|e| format!("issue gen-1 cert: {e}"))?;
+        "Gen-1",
+        gen1_search_fuel,
+    )?;
     let guard1 = pinned_anchor.compliant_guard();
 
     let sw1_params = SwitchGateInstanceParams {
@@ -4669,14 +4709,6 @@ pub fn run_recursive_policy_evolution(
             gen2_install_fuel.saturating_add(gen2_search_fuel),
             gen2_install_fuel,
         );
-        let out2 = rollout2.evaluate(&dep2, activator.snapshot());
-        if !out2.install_strictly_better() {
-            return Err(format!(
-                "Gen-2 switch rollout failed strict continuation inequality ({} <= {}, search_fuel={}, rem_h2={})",
-                out2.install_now, out2.continue_current, gen2_search_fuel, rem_h2
-            ));
-        }
-
         let patch2 = ActivationPatch {
             candidate_module_hash: gen2_hash,
             label: "pr31_autonomous_policy_gen2".to_owned(),
@@ -4685,14 +4717,15 @@ pub fn run_recursive_policy_evolution(
             },
             migration_status: MigrationProofStatus::NotRequired,
         };
-        let cert2 = SwitchCertificate::issue_with_pinned_anchor(
-            activator.snapshot(),
+        let (out2, cert2) = evaluate_and_issue_policy_cert(
+            &activator,
+            &dep2,
+            &rollout2,
             &patch2,
-            &out2,
             &pinned_anchor,
-            None,
-        )
-        .map_err(|e| format!("issue gen-2 cert: {e}"))?;
+            "Gen-2",
+            gen2_search_fuel,
+        )?;
         let guard2 = pinned_anchor.compliant_guard();
 
         let sw2_params = SwitchGateInstanceParams {
