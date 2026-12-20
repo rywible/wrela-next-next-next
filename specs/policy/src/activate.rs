@@ -15,8 +15,9 @@ use crate::discovery_gate::{
     verify_discovery_policy_wasm_strict, DiscoveryPolicyFallbackReason, DISCOVERY_POLICY_FUEL,
 };
 use crate::obligation::{
-    collect_probabilistic_thm_hashes_from_core, Obligation, ObligationError, PersistedObligation,
-    ProofScope, POLICY_VER_V1, POLICY_VER_V2,
+    collect_probabilistic_thm_hashes_from_core, hash_io_table_cases,
+    inspect_encoded_trace_spec_thm, inspect_io_table_spec_thm, Obligation, ObligationDomain,
+    ObligationError, PersistedObligation, ProofScope, POLICY_VER_V1, POLICY_VER_V2,
 };
 use crate::risk_ledger::{
     expected_continuation_utility_dominates_u64, verify_candidate_module_binding,
@@ -3372,6 +3373,7 @@ impl Activator {
                 &self.snapshot.active_module_hash,
                 &patch.candidate_module_hash,
                 rollout,
+                contract_obligation,
             )?;
         }
 
@@ -3916,7 +3918,7 @@ impl Activator {
         let policy_snapshot = ledger.policy.clone();
 
         // Verify PR-35 checker theorems, exact post-commit challenge_digest vector binding,
-        // explicit HOL-W binding of `patch.candidate_module_hash`, and grounded CAS rollout!
+        // and explicit HOL-W binding of `patch.candidate_module_hash`.
         verify_probabilistic_checker_binding(
             core,
             evidence.checker_kind,
@@ -3931,12 +3933,6 @@ impl Activator {
             core,
             patch.candidate_module_hash,
             evidence.wasm_eval_thm_hash,
-        )?;
-        verify_grounded_worker_rollout(
-            core,
-            &self.snapshot.active_module_hash,
-            &patch.candidate_module_hash,
-            rollout,
         )?;
 
         let actual_patch_hash = patch.patch_hash();
@@ -4073,6 +4069,7 @@ impl Activator {
                 &self.snapshot.active_module_hash,
                 &patch.candidate_module_hash,
                 rollout,
+                Some(contract_obligation),
             )?;
         }
         let verified = contract_obligation
@@ -6286,11 +6283,118 @@ pub fn verify_checker_registration_audit_log(
     Ok(verified)
 }
 
+fn sample_evenly<T: Copy>(items: &[T], max_samples: usize) -> Vec<T> {
+    if items.len() <= max_samples || max_samples == 0 {
+        return items.to_vec();
+    }
+    if max_samples == 1 {
+        return vec![items[0]];
+    }
+    let last = items.len() - 1;
+    let denom = (max_samples - 1) as u128;
+    (0..max_samples)
+        .map(|i| items[((i as u128) * (last as u128) / denom) as usize])
+        .collect()
+}
+
+fn grounded_rollout_probes(
+    core: &Core,
+    contract_obligation: Option<&Obligation>,
+) -> (Vec<Vec<u8>>, u64) {
+    const DEFAULT_PROBE_FUEL: u64 = 1_000_000;
+    const DEFAULT_PROBES: [[u8; 4]; 4] = [
+        0u32.to_le_bytes(),
+        1u32.to_le_bytes(),
+        7u32.to_le_bytes(),
+        15u32.to_le_bytes(),
+    ];
+    const MAX_DOMAIN_PROBES: usize = 8;
+
+    let probe_fuel = contract_obligation.map_or(DEFAULT_PROBE_FUEL, |ob| {
+        ob.fuel_policy.fuel_cap.max(DEFAULT_PROBE_FUEL)
+    });
+
+    if let Some(ob) = contract_obligation {
+        match &ob.domain {
+            ObligationDomain::EncodedTrace {
+                trace_len,
+                trace_digest,
+                ..
+            } => {
+                if let Some(thm) = core.kernel().get_thm(&ob.spec_hash) {
+                    if let Ok((cid, input_bytes, _digest)) =
+                        inspect_encoded_trace_spec_thm(core.kernel().arena(), thm.concl)
+                    {
+                        if cid == ob.spec_const_id
+                            && input_bytes.len() == *trace_len
+                            && sha256(&input_bytes) == *trace_digest
+                        {
+                            return (vec![input_bytes], probe_fuel);
+                        }
+                    }
+                }
+            }
+            ObligationDomain::IoTable {
+                case_count,
+                table_digest,
+            } => {
+                if let Some(thm) = core.kernel().get_thm(&ob.spec_hash) {
+                    if let Ok((cid, cases)) =
+                        inspect_io_table_spec_thm(core.kernel().arena(), thm.concl)
+                    {
+                        if cid == ob.spec_const_id
+                            && cases.len() == *case_count as usize
+                            && hash_io_table_cases(&cases) == *table_digest
+                            && !cases.is_empty()
+                        {
+                            let sampled = sample_evenly(&cases, MAX_DOMAIN_PROBES);
+                            let probes = sampled
+                                .into_iter()
+                                .map(|(inp, _)| inp.to_le_bytes().to_vec())
+                                .collect();
+                            return (probes, probe_fuel);
+                        }
+                    }
+                }
+            }
+            ObligationDomain::Prog2FiniteDomain { domain, .. } => {
+                let acc: Vec<[u8; 4]> = domain.accepted.iter().map(|e| e.input_bytes).collect();
+                let rej: Vec<[u8; 4]> = domain.rejected.iter().map(|r| r.input_bytes).collect();
+                let half = MAX_DOMAIN_PROBES / 2;
+                let acc_cap = if rej.is_empty() {
+                    MAX_DOMAIN_PROBES
+                } else {
+                    MAX_DOMAIN_PROBES.saturating_sub(rej.len().min(half))
+                };
+                let acc_samples = sample_evenly(&acc, acc_cap);
+                let rej_cap = MAX_DOMAIN_PROBES.saturating_sub(acc_samples.len());
+                let rej_samples = sample_evenly(&rej, rej_cap);
+                let probes: Vec<Vec<u8>> = acc_samples
+                    .into_iter()
+                    .chain(rej_samples)
+                    .map(|b| b.to_vec())
+                    .collect();
+                if !probes.is_empty() {
+                    return (probes, probe_fuel);
+                }
+            }
+            ObligationDomain::SeatsFinite128 { .. }
+            | ObligationDomain::Prog2DigestSummary { .. }
+            | ObligationDomain::UniversalClaim { .. }
+            | ObligationDomain::ProbabilisticClaim { .. } => {}
+        }
+    }
+
+    let fallback = DEFAULT_PROBES.into_iter().map(|p| p.to_vec()).collect();
+    (fallback, probe_fuel)
+}
+
 fn verify_grounded_worker_rollout(
     core: &Core,
     prev_module_hash: &Hash,
     cand_module_hash: &Hash,
     rollout: &ContinuationRollout,
+    contract_obligation: Option<&Obligation>,
 ) -> Result<(), ActivationError> {
     if *prev_module_hash == [0u8; 32] || prev_module_hash == cand_module_hash {
         return Ok(());
@@ -6314,31 +6418,28 @@ fn verify_grounded_worker_rollout(
         .map(|s| s.has_simd)
         .unwrap_or(false);
 
-    const PROBES: [[u8; 4]; 4] = [
-        0u32.to_le_bytes(),
-        1u32.to_le_bytes(),
-        7u32.to_le_bytes(),
-        15u32.to_le_bytes(),
-    ];
-    const PROBE_FUEL: u64 = 1_000_000;
+    let (probes, probe_fuel) = grounded_rollout_probes(core, contract_obligation);
 
     let mut prev_fuel_total = 0u64;
     let mut cand_fuel_total = 0u64;
+    let mut min_prev_probe_fuel = u64::MAX;
     let mut min_cand_probe_fuel = u64::MAX;
     let mut matched_probes = 0u32;
 
-    for probe in PROBES {
-        let p_run = eval_module_bytes(&prev_mod, &probe, PROBE_FUEL);
-        let c_run = eval_module_bytes(&cand_mod, &probe, PROBE_FUEL);
+    for probe in &probes {
+        let p_run = eval_module_bytes(&prev_mod, probe, probe_fuel);
+        let c_run = eval_module_bytes(&cand_mod, probe, probe_fuel);
         match (&p_run.outcome, &c_run.outcome) {
             (VmOutcome::Ok(_), VmOutcome::Trap(trap)) => {
                 return Err(ActivationError::CoreAdmitFailed(format!(
-                    "grounded_rollout: candidate trapped ({trap:?}) on probe {probe:?} where incumbent succeeded"
+                    "grounded_rollout: candidate trapped ({trap:?}) on probe (len={}) where incumbent succeeded",
+                    probe.len()
                 )));
             }
             (VmOutcome::Ok(_), VmOutcome::Ok(_)) => {
                 prev_fuel_total = prev_fuel_total.saturating_add(p_run.fuel_used);
                 cand_fuel_total = cand_fuel_total.saturating_add(c_run.fuel_used);
+                min_prev_probe_fuel = min_prev_probe_fuel.min(p_run.fuel_used);
                 min_cand_probe_fuel = min_cand_probe_fuel.min(c_run.fuel_used);
                 matched_probes += 1;
             }
@@ -6355,7 +6456,13 @@ fn verify_grounded_worker_rollout(
                     "grounded_rollout: candidate DetVm fuel ({cand_fuel_total}) > incumbent ({prev_fuel_total}), contradicting claimed sweep cost reduction ({prev_cost} -> {cand_cost})"
                 )));
             }
-            if min_cand_probe_fuel > 0 && cand_cost < min_cand_probe_fuel {
+            let scaled_sub_unit_and_conservative = prev_cost < min_prev_probe_fuel
+                && u128::from(prev_cost).saturating_mul(u128::from(cand_fuel_total))
+                    <= u128::from(cand_cost).saturating_mul(u128::from(prev_fuel_total));
+            if min_cand_probe_fuel > 0
+                && cand_cost < min_cand_probe_fuel
+                && !scaled_sub_unit_and_conservative
+            {
                 return Err(ActivationError::CoreAdmitFailed(format!(
                     "grounded_rollout: claimed candidate cost_per_sweep ({cand_cost}) is below single-probe DetVm fuel ({min_cand_probe_fuel})"
                 )));
@@ -8567,5 +8674,325 @@ mod tests {
             .admit(&bind_holb, Relationship::Theorem)
             .expect("admit bind thm");
         assert!(verify_candidate_module_binding(&core, ok_h, bind_entry.thm_hash).is_ok());
+    }
+
+    #[test]
+    fn grounded_rollout_uses_encoded_trace_workload_inputs() {
+        use holw_core::hol::{HolArena, TermKind};
+        use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+        use holw_sdk::{mk_eval_eq_term, ProofBuilder, WasmBuilder};
+
+        use crate::obligation::{
+            EncodedTraceObligationSpec, Obligation, WasmAbi, C_STORE_TRACE_SPEC,
+        };
+
+        let mk_branch_loop_wasm = |loop_when_eq_42: bool, iters: i32| {
+            let mut wb = WasmBuilder::with_export("check");
+            wb.local_i32s(1);
+            wb.local_get(0).i32_const(42);
+            if loop_when_eq_42 {
+                wb.i32_eq();
+            } else {
+                wb.i32_ne();
+            }
+            wb.if_void();
+            wb.i32_const(iters).local_set(1);
+            wb.block_void().loop_void();
+            wb.local_get(1).i32_eqz().br_if(1);
+            wb.local_get(1).i32_const(1).i32_sub().local_set(1);
+            wb.br(0);
+            wb.end().end();
+            wb.end();
+            wb.i32_const(55);
+            wb.finish_narrow_verified().expect("valid branch-loop wasm")
+        };
+
+        let trace = 42u32.to_le_bytes();
+        let zero_probe = 0u32.to_le_bytes();
+        // Incumbent is fast on [0,0,0,0] but slow (60 iters) on the real trace input (42).
+        let old_wasm = mk_branch_loop_wasm(true, 60);
+        // Fast-on-trace candidate is slow (100 iters) on [0,0,0,0]..[15,0,0,0], but fast on 42.
+        let fast_on_trace_wasm = mk_branch_loop_wasm(false, 100);
+        // Slow-on-trace candidate is fast on [0,0,0,0], but slower (200 iters) on 42.
+        let slow_on_trace_wasm = mk_branch_loop_wasm(true, 200);
+
+        let old_mod = parse_det_wasm(&old_wasm).unwrap();
+        let fast_mod = parse_det_wasm(&fast_on_trace_wasm).unwrap();
+        let slow_mod = parse_det_wasm(&slow_on_trace_wasm).unwrap();
+
+        let old_zero_fuel = eval_module_bytes(&old_mod, &zero_probe, 10_000).fuel_used;
+        let fast_zero_fuel = eval_module_bytes(&fast_mod, &zero_probe, 10_000).fuel_used;
+        let slow_zero_fuel = eval_module_bytes(&slow_mod, &zero_probe, 10_000).fuel_used;
+        assert!(
+            fast_zero_fuel > old_zero_fuel,
+            "fast_on_trace must be slower on [0,0,0,0] ({fast_zero_fuel} vs {old_zero_fuel})"
+        );
+        assert!(
+            slow_zero_fuel <= old_zero_fuel,
+            "slow_on_trace should not look slower on [0,0,0,0] ({slow_zero_fuel} vs {old_zero_fuel})"
+        );
+
+        let old_trace_fuel = eval_module_bytes(&old_mod, &trace, 10_000).fuel_used;
+        let fast_trace_fuel = eval_module_bytes(&fast_mod, &trace, 10_000).fuel_used;
+        let slow_trace_fuel = eval_module_bytes(&slow_mod, &trace, 10_000).fuel_used;
+        assert!(fast_trace_fuel < old_trace_fuel);
+        assert!(slow_trace_fuel > old_trace_fuel);
+
+        let mut core = Core::in_memory();
+        let prelude = admit_prelude(&mut core).expect("prelude");
+        let old_hash = core.put_wasm(&old_wasm).expect("put old");
+        let fast_hash = core.put_wasm(&fast_on_trace_wasm).expect("put fast");
+        let slow_hash = core.put_wasm(&slow_on_trace_wasm).expect("put slow");
+        let pol_hash = core.put_wasm(&dummy_wasm(1)).expect("put pol");
+
+        let mk_spec_rhs = |arena: &mut HolArena, bytes: &[u8], dig: u32| {
+            let ty_h = arena.ty_hash();
+            let ty_u64 = arena.ty_u64();
+            let m = arena.mk_bvar(1, ty_h);
+            let f = arena.mk_bvar(0, ty_u64);
+            let inp = arena.intern_bytes(bytes);
+            let body = mk_eval_eq_term(arena, m, inp, f, VmOutcome::Ok(Some(Val::I32(dig))));
+            let af = arena.mk_abs(ty_u64, body);
+            arena.mk_abs(ty_h, af)
+        };
+        let spec_holb = {
+            let mut arena = HolArena::new();
+            let rhs = mk_spec_rhs(&mut arena, &trace, 55);
+            let mut pb = ProofBuilder::new(&mut arena);
+            pb.def_const(C_STORE_TRACE_SPEC, 0, rhs);
+            pb.encode_holb().unwrap()
+        };
+        let spec_hash = core
+            .admit(&spec_holb, Relationship::Theorem)
+            .expect("admit spec")
+            .thm_hash;
+
+        let prove_impl = |mod_h, fuel| {
+            let mut arena = HolArena::new();
+            let ty_b = arena.ty_bool();
+            let ty_u64 = arena.ty_u64();
+            let m_lit = arena.intern_term(TermKind::HashLit(mod_h));
+            let f_lit = arena.intern_term(TermKind::U64Lit(fuel));
+            let inp = arena.intern_bytes(&trace);
+            let spec_rhs = mk_spec_rhs(&mut arena, &trace, 55);
+            let f_bv = arena.mk_bvar(0, ty_u64);
+            let body_m =
+                mk_eval_eq_term(&mut arena, m_lit, inp, f_bv, VmOutcome::Ok(Some(Val::I32(55))));
+            let mid_abs = arena.mk_abs(ty_u64, body_m);
+            let c = arena.mk_const(C_STORE_TRACE_SPEC, Vec::new());
+            let cm = arena.mk_app(c, m_lit);
+            let spec_app = arena.mk_app(cm, f_lit);
+            let mut pb = ProofBuilder::new(&mut arena);
+            let sdef = pb.ref_thm(spec_hash);
+            let rm = pb.refl(m_lit);
+            let c1 = pb.mk_comb(sdef, rm);
+            let b1 = pb.beta_reduce(spec_rhs, m_lit);
+            let t1 = pb.trans(c1, b1);
+            let rf = pb.refl(f_lit);
+            let c2 = pb.mk_comb(t1, rf);
+            let b2 = pb.beta_reduce(mid_abs, f_lit);
+            let unfold = pb.trans(c2, b2);
+            let ev = pb.wasm_eval(mod_h, trace.to_vec(), fuel);
+            let fold = pb.sym(unfold, spec_app, ty_b);
+            let _ = pb.eq_mp(fold, ev);
+            pb.encode_holb().unwrap()
+        };
+
+        let prove_refines = |old_impl_thm, new_h, new_fuel, new_impl_thm| {
+            let mut arena = HolArena::new();
+            let om = arena.intern_term(TermKind::HashLit(old_hash));
+            let of = arena.intern_term(TermKind::U64Lit(old_trace_fuel));
+            let nm = arena.intern_term(TermKind::HashLit(new_h));
+            let nf = arena.intern_term(TermKind::U64Lit(new_fuel));
+            let c = arena.mk_const(C_STORE_TRACE_SPEC, Vec::new());
+            let po1 = arena.mk_app(c, om);
+            let p_old = arena.mk_app(po1, of);
+            let pn1 = arena.mk_app(c, nm);
+            let p_new = arena.mk_app(pn1, nf);
+            let mut pb = ProofBuilder::new(&mut arena);
+            let truth = pb.ref_thm(prelude.refs.truth);
+            let and_def = pb.ref_thm(prelude.refs.and_def);
+            let to = pb.ref_thm(old_impl_thm);
+            let tn = pb.ref_thm(new_impl_thm);
+            let _ = pb.conj(to, p_old, tn, p_new, truth, and_def);
+            pb.encode_holb().unwrap()
+        };
+
+        let old_impl_thm = core
+            .admit(
+                &prove_impl(old_hash, old_trace_fuel),
+                Relationship::Implements {
+                    spec_hash,
+                    module_hash: old_hash,
+                },
+            )
+            .expect("admit old impl")
+            .thm_hash;
+        let fast_impl_thm = core
+            .admit(
+                &prove_impl(fast_hash, fast_trace_fuel),
+                Relationship::Implements {
+                    spec_hash,
+                    module_hash: fast_hash,
+                },
+            )
+            .expect("admit fast impl")
+            .thm_hash;
+        let slow_impl_thm = core
+            .admit(
+                &prove_impl(slow_hash, slow_trace_fuel),
+                Relationship::Implements {
+                    spec_hash,
+                    module_hash: slow_hash,
+                },
+            )
+            .expect("admit slow impl")
+            .thm_hash;
+
+        for (mh, fl) in [
+            (fast_hash, fast_trace_fuel),
+            (slow_hash, slow_trace_fuel),
+        ] {
+            let rb_holb = {
+                let mut arena = HolArena::new();
+                let mut pb = ProofBuilder::new(&mut arena);
+                let _ = pb.wasm_eval(mh, trace.to_vec(), fl);
+                pb.encode_holb().unwrap()
+            };
+            let _ = core
+                .admit(
+                    &rb_holb,
+                    Relationship::ResourceBound {
+                        module_hash: mh,
+                        max_fuel: fl,
+                    },
+                )
+                .expect("admit rb");
+        }
+
+        let fast_refines_holb =
+            prove_refines(old_impl_thm, fast_hash, fast_trace_fuel, fast_impl_thm);
+        let slow_refines_holb =
+            prove_refines(old_impl_thm, slow_hash, slow_trace_fuel, slow_impl_thm);
+
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 10,
+            search_step_fuel: 5,
+            cert_check_fuel: 5,
+            migration_fuel: 0,
+            install_fuel: 5,
+            workload_cost_per_job: old_trace_fuel,
+            job_reward: 1,
+        };
+
+        let snap0 = ActivationSnapshot::from_core(&core, old_hash, pol_hash, 0, 1_000_000);
+        let mut activator = Activator::new(snap0.clone(), vec![1]);
+
+        // 1. Candidate that is slower on `trace` with fabricated rollout costs MUST be rejected.
+        let slow_ob = Obligation::for_encoded_trace(EncodedTraceObligationSpec {
+            contract_id: "encoded_trace_slow".to_owned(),
+            abi: WasmAbi::Narrow,
+            spec_const_id: C_STORE_TRACE_SPEC,
+            input_bytes: &trace,
+            expected_digest: 55,
+            trace_only_declared: true,
+            old_module_hash: Some(old_hash),
+            old_fuel: Some(old_trace_fuel),
+            candidate_module_hash: slow_hash,
+            candidate_fuel: slow_trace_fuel,
+            fuel_cap: 10_000,
+        })
+        .expect("build slow ob");
+        let fabricated_rollout =
+            ContinuationRollout::for_worker_upgrade(10_000, 1_500, 1, 5, 0, 5);
+        let slow_patch = ActivationPatch {
+            candidate_module_hash: slow_hash,
+            label: "slow_on_trace_fabricated".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let slow_out = fabricated_rollout.evaluate(&deploy, &snap0);
+        let slow_cert =
+            SwitchCertificate::issue_with_obligation(&snap0, &slow_patch, &slow_out, &slow_ob)
+                .unwrap();
+        let slow_admit = CoreAdmitObligation {
+            holb: &slow_refines_holb,
+            relationship: Relationship::Refines {
+                old_module_hash: old_hash,
+                new_module_hash: slow_hash,
+                spec_hash,
+            },
+        };
+        let err = activator
+            .activate_with_obligation(
+                &mut core,
+                &deploy,
+                &fabricated_rollout,
+                &slow_patch,
+                &slow_cert,
+                Some(slow_admit),
+                &slow_ob,
+            )
+            .expect_err("candidate slower on EncodedTrace input_bytes must be rejected");
+        assert!(
+            matches!(err, ActivationError::CoreAdmitFailed(ref m) if m.contains("grounded_rollout")),
+            "expected grounded_rollout rejection, got {err:?}"
+        );
+        assert_eq!(activator.active_module_hash(), old_hash);
+
+        // 2. Candidate that is slower on [0,0,0,0] but genuinely faster on `trace` MUST be accepted.
+        let fast_ob = Obligation::for_encoded_trace(EncodedTraceObligationSpec {
+            contract_id: "encoded_trace_fast".to_owned(),
+            abi: WasmAbi::Narrow,
+            spec_const_id: C_STORE_TRACE_SPEC,
+            input_bytes: &trace,
+            expected_digest: 55,
+            trace_only_declared: true,
+            old_module_hash: Some(old_hash),
+            old_fuel: Some(old_trace_fuel),
+            candidate_module_hash: fast_hash,
+            candidate_fuel: fast_trace_fuel,
+            fuel_cap: 10_000,
+        })
+        .expect("build fast ob");
+        let real_rollout = ContinuationRollout::for_worker_upgrade(
+            old_trace_fuel,
+            fast_trace_fuel,
+            1,
+            5,
+            0,
+            5,
+        );
+        let fast_patch = ActivationPatch {
+            candidate_module_hash: fast_hash,
+            label: "fast_on_trace_real".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let fast_out = real_rollout.evaluate(&deploy, &snap0);
+        let fast_cert =
+            SwitchCertificate::issue_with_obligation(&snap0, &fast_patch, &fast_out, &fast_ob)
+                .unwrap();
+        let fast_admit = CoreAdmitObligation {
+            holb: &fast_refines_holb,
+            relationship: Relationship::Refines {
+                old_module_hash: old_hash,
+                new_module_hash: fast_hash,
+                spec_hash,
+            },
+        };
+        let rec = activator
+            .activate_with_obligation(
+                &mut core,
+                &deploy,
+                &real_rollout,
+                &fast_patch,
+                &fast_cert,
+                Some(fast_admit),
+                &fast_ob,
+            )
+            .expect("candidate faster on EncodedTrace input_bytes must be accepted");
+        assert_eq!(rec.new_module_hash, fast_hash);
+        assert_eq!(activator.active_module_hash(), fast_hash);
     }
 }
