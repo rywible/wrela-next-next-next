@@ -1,0 +1,954 @@
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash as StdHash, Hasher};
+
+use crate::holb::{decode_holb, hash_thm_concl};
+use crate::sha256::{sha256, Hash};
+use crate::wasm::{eval_module_bytes, parse_det_wasm, ParseError, Trap, Val, VmOutcome};
+use crate::wasm_axioms::{instantiate_wasm_axiom, WasmAxiomKind};
+
+pub const TY_BOOL: u32 = 0;
+pub const TY_FUN: u32 = 1;
+pub const TY_BYTES: u32 = 2;
+pub const TY_HASH: u32 = 3;
+pub const TY_U64: u32 = 4;
+pub const TY_OUTCOME: u32 = 5;
+pub const TY_U32: u32 = 6;
+pub const CONST_IND_TYPE_ID: u32 = 7;
+
+pub const CONST_EQ: u32 = 0;
+pub const CONST_EVAL_WASM: u32 = 1;
+pub const CONST_CHOICE: u32 = 2;
+pub const CONST_WASM_DECODE_OK: u32 = 3;
+pub const CONST_WASM_STEP: u32 = 4;
+pub const CONST_WASM_IS_OK: u32 = 5;
+
+const TRAPS: [Trap; 12] = [
+    Trap::Unreachable, Trap::OutOfFuel, Trap::StackUnderflow, Trap::TypeMismatch,
+    Trap::BadLocal, Trap::BadGlobal, Trap::BadFunc, Trap::BadIndirectCall,
+    Trap::OutOfBounds, Trap::DivByZero, Trap::IntOverflow, Trap::CallDepthExceeded,
+];
+
+pub(crate) fn trap_to_u8(t: Trap) -> u8 { TRAPS.iter().position(|&x| x == t).expect("exhaustive trap table") as u8 }
+pub(crate) fn trap_from_u8(b: u8) -> Option<Trap> { TRAPS.get(b as usize).copied() }
+
+#[derive(Default)]
+pub(crate) struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline] fn finish(&self) -> u64 { self.0 }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for c in chunks { h = (h.rotate_left(5) ^ u64::from_ne_bytes(*c)).wrapping_mul(K); }
+        for &b in rem { h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K); }
+        self.0 = h;
+    }
+    #[inline] fn write_u32(&mut self, i: u32) { self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95); }
+    #[inline] fn write_u64(&mut self, i: u64) { self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95); }
+}
+
+pub(crate) type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TypeId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TermId(pub u32);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TypeKind { Var(u16), App(u32, Vec<TypeId>) }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TermKind {
+    BVar(u32, TypeId), FVar(u32, TypeId), Const(u32, Vec<TypeId>),
+    App(TermId, TermId), Abs(TypeId, TermId),
+    HashLit(Hash), BytesLit(Vec<u8>), U32Lit(u32), U64Lit(u64), OutcomeLit(VmOutcome),
+}
+
+impl StdHash for TermKind {
+    fn hash<H: Hasher>(&self, s: &mut H) {
+        match self {
+            TermKind::BVar(i, t) => { 0u8.hash(s); i.hash(s); t.hash(s); }
+            TermKind::FVar(id, t) => { 1u8.hash(s); id.hash(s); t.hash(s); }
+            TermKind::Const(id, a) => { 2u8.hash(s); id.hash(s); a.hash(s); }
+            TermKind::App(f, a) => { 3u8.hash(s); f.hash(s); a.hash(s); }
+            TermKind::Abs(t, b) => { 4u8.hash(s); t.hash(s); b.hash(s); }
+            TermKind::HashLit(h) => { 5u8.hash(s); h.hash(s); }
+            TermKind::BytesLit(b) => { 6u8.hash(s); b.hash(s); }
+            TermKind::U32Lit(v) => { 7u8.hash(s); v.hash(s); }
+            TermKind::U64Lit(v) => { 8u8.hash(s); v.hash(s); }
+            TermKind::OutcomeLit(o) => {
+                9u8.hash(s);
+                match o {
+                    VmOutcome::Ok(None) => 0u8.hash(s),
+                    VmOutcome::Ok(Some(Val::I32(v))) => { 1u8.hash(s); v.hash(s); }
+                    VmOutcome::Ok(Some(Val::I64(v))) => { 2u8.hash(s); v.hash(s); }
+                    VmOutcome::Trap(t) => { 3u8.hash(s); trap_to_u8(*t).hash(s); }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstSig { pub ty_arity: u16, pub ty: TypeId }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AxiomSet(pub u32);
+
+impl AxiomSet {
+    pub const EMPTY: Self = Self(0);
+    pub const HOL_ETA: Self = Self(1 << 0);
+    pub const HOL_CHOICE: Self = Self(1 << 1);
+    pub const HOL_INFINITY: Self = Self(1 << 2);
+    pub const WASM_EVAL_REFL: Self = Self(1 << 3);
+    pub const WASM_SMALL_STEP: Self = Self(1 << 4);
+    #[inline] pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
+    #[inline] pub const fn contains(self, other: Self) -> bool { (self.0 & other.0) == other.0 }
+    #[inline] pub const fn is_empty(self) -> bool { self.0 == 0 }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FoundationalAxiomKind { HolEta, HolChoice, HolInfinity, Wasm(WasmAxiomKind) }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thm {
+    pub hyps: Vec<TermId>,
+    pub concl: TermId,
+    pub used_axioms: AxiomSet,
+    pub used_modules: Vec<Hash>,
+    pub used_thms: Vec<Hash>,
+}
+
+impl Thm {
+    pub(crate) fn pure(concl: TermId, used_axioms: AxiomSet) -> Self {
+        Self { hyps: Vec::new(), concl, used_axioms, used_modules: Vec::new(), used_thms: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProofOp {
+    Refl(TermId), Trans(u32, u32), MkComb(u32, u32),
+    Abs { fvar_id: u32, ty: TypeId, thm: u32 },
+    Beta { abs: TermId, arg: TermId },
+    Assume(TermId),
+    EqMp { eq_thm: u32, p_thm: u32 },
+    DeductAntisym(u32, u32),
+    InstType { subst: Vec<(u16, TypeId)>, thm: u32 },
+    InstTerm { subst: Vec<(u32, TypeId, TermId)>, thm: u32 },
+    DefConst { id: u32, ty_arity: u16, rhs: TermId },
+    DefType { ty_id: u32, ty_arity: u16, abs_id: u32, rep_id: u32, witness_thm: u32 },
+    FoundationalAxiom(FoundationalAxiomKind),
+    RefThm(Hash),
+    WasmEval { wasm_hash: Hash, input_bytes: Vec<u8>, fuel: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HolError {
+    InvalidTypeId(TypeId), InvalidTermId(TermId), UnknownType(u32),
+    TypeArityMismatch { id: u32, expected: u16, got: usize },
+    UnknownConst(u32), ConstTypeArityMismatch { id: u32, expected: u16, got: usize },
+    DuplicateConst(u32), DuplicateType(u32), DanglingBVar(u32),
+    TypeMismatch, NotFunctionType, NotEquality, NotAbstraction, NotApplication, NotBool,
+    TermMismatch, VarFreeInHyps, NonClosedDef, FreeTypeVarInDef, UnclosedHypotheses,
+    EmptyProof, InvalidThmRef(u32), DuplicateSubst, UninternedType,
+    UnknownAxiom(u8), UnknownThm(Hash), UnknownWasmModule(Hash), WasmParse(ParseError),
+    InvalidHolb(&'static str), UnknownTag(u8), UnexpectedEof, TrailingBytes, PoolIndexOutOfRange,
+}
+
+#[derive(Debug, Clone)]
+struct TypeEntry { kind: TypeKind, max_tyvar: i32 }
+
+#[derive(Debug, Default)]
+pub struct TypeArena { nodes: Vec<TypeEntry>, map: FxMap<TypeKind, TypeId>, fun_cache: FxMap<(TypeId, TypeId), TypeId> }
+
+impl TypeArena {
+    pub fn intern(&mut self, kind: TypeKind) -> TypeId {
+        if let Some(&id) = self.map.get(&kind) { return id; }
+        let max_tyvar = match &kind {
+            TypeKind::Var(v) => i32::from(*v),
+            TypeKind::App(_, args) => args.iter().map(|a| self.max_tyvar(*a)).max().unwrap_or(-1),
+        };
+        let id = TypeId(self.nodes.len() as u32);
+        if let TypeKind::App(TY_FUN, ref args) = kind { if args.len() == 2 { self.fun_cache.insert((args[0], args[1]), id); } }
+        self.nodes.push(TypeEntry { kind: kind.clone(), max_tyvar });
+        self.map.insert(kind, id);
+        id
+    }
+    #[inline] pub fn intern_fun(&mut self, dom: TypeId, cod: TypeId) -> TypeId {
+        self.fun_cache.get(&(dom, cod)).copied().unwrap_or_else(|| self.intern(TypeKind::App(TY_FUN, vec![dom, cod])))
+    }
+    #[inline] pub fn get(&self, id: TypeId) -> Result<&TypeKind, HolError> { self.nodes.get(id.0 as usize).map(|e| &e.kind).ok_or(HolError::InvalidTypeId(id)) }
+    #[inline] pub fn lookup(&self, kind: &TypeKind) -> Option<TypeId> { self.map.get(kind).copied() }
+    #[inline] pub fn max_tyvar(&self, id: TypeId) -> i32 { self.nodes.get(id.0 as usize).map_or(-1, |e| e.max_tyvar) }
+    #[inline] pub fn len(&self) -> usize { self.nodes.len() }
+    #[inline] pub fn is_empty(&self) -> bool { self.nodes.is_empty() }
+}
+
+#[derive(Debug, Clone)]
+struct TermEntry { kind: TermKind, cached_ty: Option<TypeId>, has_fvar: bool, max_tyvar: i32, bvar_depth: u32 }
+
+#[derive(Debug, Default)]
+pub struct TermArena {
+    nodes: Vec<TermEntry>,
+    map: FxMap<TermKind, TermId>,
+    app_cache: FxMap<(TermId, TermId), TermId>,
+    bytes_cache: FxMap<Box<[u8]>, TermId>,
+    eq_cache: FxMap<TypeId, TermId>,
+    const0_cache: FxMap<u32, TermId>,
+}
+
+impl TermArena {
+    fn intern_meta(&mut self, kind: TermKind, has_fvar: bool, max_tyvar: i32, bvar_depth: u32) -> (TermId, bool) {
+        if let Some(&id) = self.map.get(&kind) { return (id, false); }
+        let id = TermId(self.nodes.len() as u32);
+        match &kind {
+            TermKind::App(f, a) => { self.app_cache.insert((*f, *a), id); }
+            TermKind::BytesLit(b) => { self.bytes_cache.insert(b.as_slice().into(), id); }
+            TermKind::Const(CONST_EQ, a) if a.len() == 1 => { self.eq_cache.insert(a[0], id); }
+            TermKind::Const(c, a) if a.is_empty() => { self.const0_cache.insert(*c, id); }
+            _ => {}
+        }
+        self.nodes.push(TermEntry { kind: kind.clone(), cached_ty: None, has_fvar, max_tyvar, bvar_depth });
+        self.map.insert(kind, id);
+        (id, true)
+    }
+    #[inline] pub fn get(&self, id: TermId) -> Result<&TermKind, HolError> { self.nodes.get(id.0 as usize).map(|e| &e.kind).ok_or(HolError::InvalidTermId(id)) }
+    #[inline] pub fn cached_ty(&self, id: TermId) -> Option<TypeId> { self.nodes.get(id.0 as usize).and_then(|e| e.cached_ty) }
+    #[inline] pub fn has_fvar(&self, id: TermId) -> bool { self.nodes.get(id.0 as usize).is_some_and(|e| e.has_fvar) }
+    #[inline] pub fn max_tyvar(&self, id: TermId) -> i32 { self.nodes.get(id.0 as usize).map_or(-1, |e| e.max_tyvar) }
+    #[inline] pub fn bvar_depth(&self, id: TermId) -> u32 { self.nodes.get(id.0 as usize).map_or(0, |e| e.bvar_depth) }
+    #[inline] pub fn len(&self) -> usize { self.nodes.len() }
+    #[inline] pub fn is_empty(&self) -> bool { self.nodes.is_empty() }
+    fn set_cached_ty(&mut self, id: TermId, ty: TypeId) { if let Some(e) = self.nodes.get_mut(id.0 as usize) { e.cached_ty = Some(ty); } }
+    fn clear_cached_ty(&mut self) { for e in &mut self.nodes { e.cached_ty = None; } }
+}
+
+pub struct HolArena {
+    pub types: TypeArena,
+    pub terms: TermArena,
+    pub consts: HashMap<u32, ConstSig>,
+    pub type_arities: HashMap<u32, u16>,
+    ty_bool: TypeId, ty_bytes: TypeId, ty_hash: TypeId, ty_u64: TypeId,
+    ty_outcome: TypeId, ty_u32: TypeId, ty_ind: TypeId, eval_wasm_const: TermId,
+}
+
+impl Default for HolArena { fn default() -> Self { Self::new() } }
+
+impl HolArena {
+    pub fn new() -> Self {
+        let mut t = TypeArena::default();
+        let type_arities = [
+            (TY_BOOL, 0), (TY_FUN, 2), (TY_BYTES, 0), (TY_HASH, 0),
+            (TY_U64, 0), (TY_OUTCOME, 0), (TY_U32, 0), (CONST_IND_TYPE_ID, 0),
+        ].into_iter().collect();
+        let mut t0 = |c| t.intern(TypeKind::App(c, Vec::new()));
+        let (ty_bool, ty_bytes, ty_hash, ty_u64, ty_outcome, ty_u32, ty_ind) = (
+            t0(TY_BOOL), t0(TY_BYTES), t0(TY_HASH), t0(TY_U64), t0(TY_OUTCOME), t0(TY_U32), t0(CONST_IND_TYPE_ID),
+        );
+        let tv0 = t.intern(TypeKind::Var(0));
+        let a_b = t.intern_fun(tv0, ty_bool);
+        let (eq_ty, choice_ty) = (t.intern_fun(tv0, a_b), t.intern_fun(a_b, tv0));
+        let u64_o = t.intern_fun(ty_u64, ty_outcome);
+        let b_u64_o = t.intern_fun(ty_bytes, u64_o);
+        let (eval_ty, dec_ty) = (t.intern_fun(ty_hash, b_u64_o), t.intern_fun(ty_hash, ty_bool));
+        let u1 = t.intern_fun(ty_u32, ty_u32);
+        let u2 = t.intern_fun(ty_u32, u1);
+        let step_ty = t.intern_fun(ty_u32, u2);
+        let is_ok_ty = t.intern_fun(ty_outcome, ty_bool);
+        let consts = [
+            (CONST_EQ, ConstSig { ty_arity: 1, ty: eq_ty }),
+            (CONST_EVAL_WASM, ConstSig { ty_arity: 0, ty: eval_ty }),
+            (CONST_CHOICE, ConstSig { ty_arity: 1, ty: choice_ty }),
+            (CONST_WASM_DECODE_OK, ConstSig { ty_arity: 0, ty: dec_ty }),
+            (CONST_WASM_STEP, ConstSig { ty_arity: 0, ty: step_ty }),
+            (CONST_WASM_IS_OK, ConstSig { ty_arity: 0, ty: is_ok_ty }),
+        ].into_iter().collect();
+        let mut a = Self {
+            types: t, terms: TermArena::default(), consts, type_arities,
+            ty_bool, ty_bytes, ty_hash, ty_u64, ty_outcome, ty_u32, ty_ind, eval_wasm_const: TermId(0),
+        };
+        a.eval_wasm_const = a.intern_term(TermKind::Const(CONST_EVAL_WASM, Vec::new()));
+        a
+    }
+
+    #[inline] pub fn ty_bool(&self) -> TypeId { self.ty_bool }
+    #[inline] pub fn ty_bytes(&self) -> TypeId { self.ty_bytes }
+    #[inline] pub fn ty_hash(&self) -> TypeId { self.ty_hash }
+    #[inline] pub fn ty_u64(&self) -> TypeId { self.ty_u64 }
+    #[inline] pub fn ty_outcome(&self) -> TypeId { self.ty_outcome }
+    #[inline] pub fn ty_u32(&self) -> TypeId { self.ty_u32 }
+    #[inline] pub fn ty_ind(&self) -> TypeId { self.ty_ind }
+    #[inline] pub fn intern_type(&mut self, kind: TypeKind) -> TypeId { self.types.intern(kind) }
+    #[inline] pub fn ty_var(&mut self, v: u16) -> TypeId { self.types.intern(TypeKind::Var(v)) }
+    #[inline] pub fn ty_app(&mut self, ctor: u32, args: Vec<TypeId>) -> TypeId { self.types.intern(TypeKind::App(ctor, args)) }
+    #[inline] pub fn ty_fun(&mut self, dom: TypeId, cod: TypeId) -> TypeId { self.types.intern_fun(dom, cod) }
+    #[inline] pub fn mk_bvar(&mut self, idx: u32, ty: TypeId) -> TermId { self.intern_term(TermKind::BVar(idx, ty)) }
+    #[inline] pub fn mk_fvar(&mut self, id: u32, ty: TypeId) -> TermId { self.intern_term(TermKind::FVar(id, ty)) }
+    #[inline] pub fn mk_const(&mut self, id: u32, args: Vec<TypeId>) -> TermId { self.intern_term(TermKind::Const(id, args)) }
+    #[inline] pub fn mk_abs(&mut self, ty: TypeId, body: TermId) -> TermId { self.intern_term(TermKind::Abs(ty, body)) }
+
+    #[inline] pub fn mk_app(&mut self, f: TermId, a: TermId) -> TermId {
+        if let Some(&id) = self.terms.app_cache.get(&(f, a)) { return id; }
+        self.intern_term(TermKind::App(f, a))
+    }
+    #[inline] pub fn intern_bytes(&mut self, b: &[u8]) -> TermId {
+        if let Some(&id) = self.terms.bytes_cache.get(b) { return id; }
+        self.intern_term(TermKind::BytesLit(b.to_vec()))
+    }
+    #[inline] pub fn mk_const0(&mut self, id: u32) -> TermId {
+        if let Some(&tid) = self.terms.const0_cache.get(&id) { return tid; }
+        self.intern_term(TermKind::Const(id, Vec::new()))
+    }
+    #[inline] pub fn mk_eq_const(&mut self, ty: TypeId) -> TermId {
+        if let Some(&tid) = self.terms.eq_cache.get(&ty) { return tid; }
+        self.intern_term(TermKind::Const(CONST_EQ, vec![ty]))
+    }
+
+    pub fn validate_type(&self, ty: TypeId) -> Result<(), HolError> {
+        match self.types.get(ty)? {
+            TypeKind::Var(_) => Ok(()),
+            TypeKind::App(ctor, args) => {
+                let &arity = self.type_arities.get(ctor).ok_or(HolError::UnknownType(*ctor))?;
+                if args.len() != arity as usize {
+                    return Err(HolError::TypeArityMismatch { id: *ctor, expected: arity, got: args.len() });
+                }
+                for &a in args { self.validate_type(a)?; }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn dest_fun(&self, ty: TypeId) -> Result<(TypeId, TypeId), HolError> {
+        match self.types.get(ty)? {
+            TypeKind::App(TY_FUN, args) if args.len() == 2 => Ok((args[0], args[1])),
+            _ => Err(HolError::NotFunctionType),
+        }
+    }
+
+    fn subst_type_lookup(&self, ty: TypeId, args: &[TypeId]) -> Result<TypeId, HolError> {
+        if self.types.max_tyvar(ty) < 0 { return Ok(ty); }
+        match self.types.get(ty)? {
+            TypeKind::Var(v) => args.get(*v as usize).copied().ok_or(HolError::TypeMismatch),
+            TypeKind::App(ctor, ps) => {
+                let np: Result<Vec<_>, _> = ps.iter().map(|&p| self.subst_type_lookup(p, args)).collect();
+                self.types.lookup(&TypeKind::App(*ctor, np?)).ok_or(HolError::UninternedType)
+            }
+        }
+    }
+
+    fn subst_type_intern(&mut self, ty: TypeId, args: &[TypeId]) -> Result<TypeId, HolError> {
+        if self.types.max_tyvar(ty) < 0 { return Ok(ty); }
+        match self.types.get(ty)?.clone() {
+            TypeKind::Var(v) => args.get(v as usize).copied().ok_or(HolError::TypeMismatch),
+            TypeKind::App(ctor, ps) => {
+                let mut np = Vec::with_capacity(ps.len());
+                for p in ps { np.push(self.subst_type_intern(p, args)?); }
+                Ok(self.types.intern(TypeKind::App(ctor, np)))
+            }
+        }
+    }
+
+    pub fn subst_type_map(&mut self, ty: TypeId, subst: &[(u16, TypeId)]) -> Result<TypeId, HolError> {
+        if subst.is_empty() || self.types.max_tyvar(ty) < 0 { return Ok(ty); }
+        match self.types.get(ty)?.clone() {
+            TypeKind::Var(v) => Ok(subst.iter().find(|&&(k, _)| k == v).map_or(ty, |&(_, r)| r)),
+            TypeKind::App(ctor, ps) => {
+                let (mut ch, mut np) = (false, Vec::with_capacity(ps.len()));
+                for p in ps { let q = self.subst_type_map(p, subst)?; ch |= q != p; np.push(q); }
+                Ok(if ch { self.types.intern(TypeKind::App(ctor, np)) } else { ty })
+            }
+        }
+    }
+
+    pub fn intern_term(&mut self, kind: TermKind) -> TermId {
+        if let Some(&id) = self.terms.map.get(&kind) { return id; }
+        let (has_fvar, max_tyvar, bvar_depth) = match &kind {
+            TermKind::BVar(i, ty) => (false, self.types.max_tyvar(*ty), i.saturating_add(1)),
+            TermKind::FVar(_, ty) => (true, self.types.max_tyvar(*ty), 0),
+            TermKind::Const(_, a) => (false, a.iter().map(|&t| self.types.max_tyvar(t)).max().unwrap_or(-1), 0),
+            TermKind::App(f, a) => (
+                self.terms.has_fvar(*f) || self.terms.has_fvar(*a),
+                self.terms.max_tyvar(*f).max(self.terms.max_tyvar(*a)),
+                self.terms.bvar_depth(*f).max(self.terms.bvar_depth(*a)),
+            ),
+            TermKind::Abs(ty, b) => (
+                self.terms.has_fvar(*b),
+                self.types.max_tyvar(*ty).max(self.terms.max_tyvar(*b)),
+                self.terms.bvar_depth(*b).saturating_sub(1),
+            ),
+            TermKind::HashLit(_) | TermKind::BytesLit(_) | TermKind::U32Lit(_)
+            | TermKind::U64Lit(_) | TermKind::OutcomeLit(_) => (false, -1, 0),
+        };
+        let (id, inserted) = self.terms.intern_meta(kind, has_fvar, max_tyvar, bvar_depth);
+        if inserted && bvar_depth == 0 { let _ = self.compute_type_mut(id, &mut Vec::new()); }
+        id
+    }
+
+    fn check_const(&self, id: u32, args: &[TypeId]) -> Result<ConstSig, HolError> {
+        let sig = *self.consts.get(&id).ok_or(HolError::UnknownConst(id))?;
+        if args.len() != sig.ty_arity as usize {
+            return Err(HolError::ConstTypeArityMismatch { id, expected: sig.ty_arity, got: args.len() });
+        }
+        for &a in args { self.validate_type(a)?; }
+        Ok(sig)
+    }
+
+    fn check_bvar(idx: u32, ty: TypeId, bvars: &[TypeId]) -> Result<TypeId, HolError> {
+        let i = idx as usize;
+        if i >= bvars.len() { return Err(HolError::DanglingBVar(idx)); }
+        if bvars[bvars.len() - 1 - i] != ty { return Err(HolError::TypeMismatch); }
+        Ok(ty)
+    }
+
+    fn compute_type_ref(&self, t: TermId, bvars: &mut Vec<TypeId>) -> Result<TypeId, HolError> {
+        if bvars.is_empty() { if let Some(ty) = self.terms.cached_ty(t) { return Ok(ty); } }
+        match self.terms.get(t)? {
+            TermKind::BVar(idx, ty) => Self::check_bvar(*idx, *ty, bvars),
+            TermKind::FVar(_, ty) => { self.validate_type(*ty)?; Ok(*ty) }
+            TermKind::Const(id, args) => self.subst_type_lookup(self.check_const(*id, args)?.ty, args),
+            TermKind::App(f, a) => {
+                let (dom, cod) = self.dest_fun(self.compute_type_ref(*f, bvars)?)?;
+                if dom != self.compute_type_ref(*a, bvars)? { return Err(HolError::TypeMismatch); }
+                Ok(cod)
+            }
+            TermKind::Abs(ty, body) => {
+                self.validate_type(*ty)?; bvars.push(*ty);
+                let cod = self.compute_type_ref(*body, bvars); bvars.pop();
+                self.types.fun_cache.get(&(*ty, cod?)).copied().ok_or(HolError::UninternedType)
+            }
+            TermKind::HashLit(_) => Ok(self.ty_hash),
+            TermKind::BytesLit(_) => Ok(self.ty_bytes),
+            TermKind::U32Lit(_) => Ok(self.ty_u32),
+            TermKind::U64Lit(_) => Ok(self.ty_u64),
+            TermKind::OutcomeLit(_) => Ok(self.ty_outcome),
+        }
+    }
+
+    fn compute_type_mut(&mut self, t: TermId, bvars: &mut Vec<TypeId>) -> Result<TypeId, HolError> {
+        if bvars.is_empty() { if let Some(ty) = self.terms.cached_ty(t) { return Ok(ty); } }
+        let ty = match self.terms.get(t)?.clone() {
+            TermKind::BVar(idx, ty) => Self::check_bvar(idx, ty, bvars)?,
+            TermKind::FVar(_, ty) => { self.validate_type(ty)?; ty }
+            TermKind::Const(id, args) => { let sig = self.check_const(id, &args)?; self.subst_type_intern(sig.ty, &args)? }
+            TermKind::App(f, a) => {
+                let fty = self.compute_type_mut(f, bvars)?;
+                let (dom, cod) = self.dest_fun(fty)?;
+                if dom != self.compute_type_mut(a, bvars)? { return Err(HolError::TypeMismatch); }
+                cod
+            }
+            TermKind::Abs(ty, body) => {
+                self.validate_type(ty)?; bvars.push(ty);
+                let cod = self.compute_type_mut(body, bvars); bvars.pop();
+                self.ty_fun(ty, cod?)
+            }
+            TermKind::HashLit(_) => self.ty_hash,
+            TermKind::BytesLit(_) => self.ty_bytes,
+            TermKind::U32Lit(_) => self.ty_u32,
+            TermKind::U64Lit(_) => self.ty_u64,
+            TermKind::OutcomeLit(_) => self.ty_outcome,
+        };
+        if bvars.is_empty() { self.terms.set_cached_ty(t, ty); }
+        Ok(ty)
+    }
+
+    pub fn type_of(&self, t: TermId) -> Result<TypeId, HolError> {
+        self.terms.cached_ty(t).map_or_else(|| self.compute_type_ref(t, &mut Vec::new()), Ok)
+    }
+    pub fn type_of_mut(&mut self, t: TermId) -> Result<TypeId, HolError> {
+        self.terms.cached_ty(t).map_or_else(|| self.compute_type_mut(t, &mut Vec::new()), Ok)
+    }
+
+    #[inline] pub fn mk_eq_typed(&mut self, ty: TypeId, lhs: TermId, rhs: TermId) -> TermId {
+        let eq = self.mk_eq_const(ty);
+        let eq_l = self.mk_app(eq, lhs);
+        self.mk_app(eq_l, rhs)
+    }
+
+    pub fn mk_eq(&mut self, lhs: TermId, rhs: TermId) -> Result<TermId, HolError> {
+        let (lty, rty) = (self.type_of_mut(lhs)?, self.type_of_mut(rhs)?);
+        if lty != rty { return Err(HolError::TypeMismatch); }
+        Ok(self.mk_eq_typed(lty, lhs, rhs))
+    }
+
+    pub fn dest_eq(&self, t: TermId) -> Result<(TypeId, TermId, TermId), HolError> {
+        let TermKind::App(eq_l, rhs) = *self.terms.get(t)? else { return Err(HolError::NotEquality); };
+        let TermKind::App(eq_c, lhs) = *self.terms.get(eq_l)? else { return Err(HolError::NotEquality); };
+        let TermKind::Const(CONST_EQ, args) = self.terms.get(eq_c)? else { return Err(HolError::NotEquality); };
+        if args.len() != 1 { return Err(HolError::NotEquality); }
+        Ok((args[0], lhs, rhs))
+    }
+
+    pub fn contains_fvar(&self, t: TermId, fvar_id: u32, ty: TypeId) -> bool {
+        if !self.terms.has_fvar(t) { return false; }
+        match self.terms.get(t) {
+            Ok(TermKind::FVar(id, vty)) => *id == fvar_id && *vty == ty,
+            Ok(TermKind::App(f, a)) => self.contains_fvar(*f, fvar_id, ty) || self.contains_fvar(*a, fvar_id, ty),
+            Ok(TermKind::Abs(_, b)) => self.contains_fvar(*b, fvar_id, ty),
+            _ => false,
+        }
+    }
+
+    pub fn abstract_fvar(&mut self, t: TermId, fvar_id: u32, ty: TypeId, depth: u32) -> TermId {
+        if !self.terms.has_fvar(t) { return t; }
+        match self.terms.get(t).ok().cloned() {
+            Some(TermKind::FVar(id, vty)) if id == fvar_id && vty == ty => self.mk_bvar(depth, ty),
+            Some(TermKind::App(f, a)) => {
+                let (nf, na) = (self.abstract_fvar(f, fvar_id, ty, depth), self.abstract_fvar(a, fvar_id, ty, depth));
+                if nf == f && na == a { t } else { self.mk_app(nf, na) }
+            }
+            Some(TermKind::Abs(bty, b)) => {
+                let nb = self.abstract_fvar(b, fvar_id, ty, depth + 1);
+                if nb == b { t } else { self.mk_abs(bty, nb) }
+            }
+            _ => t,
+        }
+    }
+
+    fn instantiate_bvar(&mut self, t: TermId, target: u32, arg: TermId) -> TermId {
+        if self.terms.bvar_depth(t) <= target { return t; }
+        match self.terms.get(t).ok().cloned() {
+            Some(TermKind::BVar(i, ty)) => if i == target { arg } else { self.mk_bvar(i - 1, ty) },
+            Some(TermKind::App(f, a)) => {
+                let (nf, na) = (self.instantiate_bvar(f, target, arg), self.instantiate_bvar(a, target, arg));
+                if nf == f && na == a { t } else { self.mk_app(nf, na) }
+            }
+            Some(TermKind::Abs(bty, b)) => {
+                let nb = self.instantiate_bvar(b, target + 1, arg);
+                if nb == b { t } else { self.mk_abs(bty, nb) }
+            }
+            _ => t,
+        }
+    }
+
+    fn subst_type_in_term(&mut self, t: TermId, subst: &[(u16, TypeId)]) -> Result<TermId, HolError> {
+        if subst.is_empty() || self.terms.max_tyvar(t) < 0 { return Ok(t); }
+        match self.terms.get(t)?.clone() {
+            TermKind::BVar(i, ty) => { let n = self.subst_type_map(ty, subst)?; Ok(if n == ty { t } else { self.mk_bvar(i, n) }) }
+            TermKind::FVar(id, ty) => { let n = self.subst_type_map(ty, subst)?; Ok(if n == ty { t } else { self.mk_fvar(id, n) }) }
+            TermKind::Const(id, args) => {
+                let (mut ch, mut na) = (false, Vec::with_capacity(args.len()));
+                for a in args { let q = self.subst_type_map(a, subst)?; ch |= q != a; na.push(q); }
+                Ok(if ch { self.mk_const(id, na) } else { t })
+            }
+            TermKind::App(f, a) => {
+                let (nf, na) = (self.subst_type_in_term(f, subst)?, self.subst_type_in_term(a, subst)?);
+                Ok(if nf == f && na == a { t } else { self.mk_app(nf, na) })
+            }
+            TermKind::Abs(ty, b) => {
+                let (nty, nb) = (self.subst_type_map(ty, subst)?, self.subst_type_in_term(b, subst)?);
+                Ok(if nty == ty && nb == b { t } else { self.mk_abs(nty, nb) })
+            }
+            _ => Ok(t),
+        }
+    }
+
+    fn subst_fvars_in_term(&mut self, t: TermId, subst: &[(u32, TypeId, TermId)]) -> TermId {
+        if subst.is_empty() || !self.terms.has_fvar(t) { return t; }
+        match self.terms.get(t).ok().cloned() {
+            Some(TermKind::FVar(id, ty)) => subst.iter().find(|&&(k, kt, _)| k == id && kt == ty).map_or(t, |&(_, _, r)| r),
+            Some(TermKind::App(f, a)) => {
+                let (nf, na) = (self.subst_fvars_in_term(f, subst), self.subst_fvars_in_term(a, subst));
+                if nf == f && na == a { t } else { self.mk_app(nf, na) }
+            }
+            Some(TermKind::Abs(ty, b)) => {
+                let nb = self.subst_fvars_in_term(b, subst);
+                if nb == b { t } else { self.mk_abs(ty, nb) }
+            }
+            _ => t,
+        }
+    }
+
+    pub fn mk_true(&mut self) -> TermId {
+        let (b, bv) = (self.ty_bool, self.mk_bvar(0, self.ty_bool));
+        let (id, bb) = (self.mk_abs(b, bv), self.ty_fun(b, b));
+        self.mk_eq_typed(bb, id, id)
+    }
+    pub fn mk_false(&mut self) -> TermId {
+        let (b, tr, bv) = (self.ty_bool, self.mk_true(), self.mk_bvar(0, self.ty_bool));
+        let (lhs, rhs, bb) = (self.mk_abs(b, bv), self.mk_abs(b, tr), self.ty_fun(b, b));
+        self.mk_eq_typed(bb, lhs, rhs)
+    }
+    pub fn mk_and(&mut self, p: TermId, q: TermId) -> TermId {
+        let b = self.ty_bool;
+        let bb = self.ty_fun(b, b);
+        let bbb = self.ty_fun(b, bb);
+        let (f, tr) = (self.mk_bvar(0, bbb), self.mk_true());
+        let (fp, ft) = (self.mk_app(f, p), self.mk_app(f, tr));
+        let (fpq, ftt) = (self.mk_app(fp, q), self.mk_app(ft, tr));
+        let (lhs, rhs, pty) = (self.mk_abs(bbb, fpq), self.mk_abs(bbb, ftt), self.ty_fun(bbb, b));
+        self.mk_eq_typed(pty, lhs, rhs)
+    }
+    pub fn mk_imp(&mut self, p: TermId, q: TermId) -> TermId { let pq = self.mk_and(p, q); self.mk_eq_typed(self.ty_bool, pq, p) }
+    pub fn mk_not(&mut self, p: TermId) -> TermId { let f = self.mk_false(); self.mk_imp(p, f) }
+    pub fn mk_forall(&mut self, var_id: u32, var_ty: TypeId, body: TermId) -> TermId {
+        let ab = self.abstract_fvar(body, var_id, var_ty, 0);
+        let (abs_body, tr) = (self.mk_abs(var_ty, ab), self.mk_true());
+        let (abs_true, pty) = (self.mk_abs(var_ty, tr), self.ty_fun(var_ty, self.ty_bool));
+        self.mk_eq_typed(pty, abs_body, abs_true)
+    }
+    pub fn mk_exists(&mut self, var_id: u32, var_ty: TypeId, body: TermId, fresh_q: u32) -> TermId {
+        let b = self.ty_bool;
+        let q = self.mk_fvar(fresh_q, b);
+        let inner = self.mk_imp(body, q);
+        let all_x = self.mk_forall(var_id, var_ty, inner);
+        let outer = self.mk_imp(all_x, q);
+        self.mk_forall(fresh_q, b, outer)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Span { start: u32, len: u32 }
+
+impl Span {
+    #[inline] fn slice<T>(self, buf: &[T]) -> &[T] { &buf[self.start as usize..(self.start + self.len) as usize] }
+    #[inline] fn is_empty(self) -> bool { self.len == 0 }
+}
+
+fn push_span<T: Copy>(buf: &mut Vec<T>, slice: &[T]) -> Span {
+    if slice.is_empty() { return Span::default(); }
+    let start = buf.len() as u32;
+    buf.extend_from_slice(slice);
+    Span { start, len: slice.len() as u32 }
+}
+
+fn merge_spans<T: Copy + Ord>(buf: &mut Vec<T>, a: Span, b: Span) -> Span {
+    if a.is_empty() { return b; }
+    if b.is_empty() { return a; }
+    if a.start == b.start && a.len == b.len { return a; }
+    let start = buf.len() as u32;
+    let (mut i, a_end) = (a.start as usize, (a.start + a.len) as usize);
+    let (mut j, b_end) = (b.start as usize, (b.start + b.len) as usize);
+    while i < a_end && j < b_end {
+        match buf[i].cmp(&buf[j]) {
+            std::cmp::Ordering::Less => { let v = buf[i]; buf.push(v); i += 1; }
+            std::cmp::Ordering::Greater => { let v = buf[j]; buf.push(v); j += 1; }
+            std::cmp::Ordering::Equal => { let v = buf[i]; buf.push(v); i += 1; j += 1; }
+        }
+    }
+    while i < a_end { let v = buf[i]; buf.push(v); i += 1; }
+    while j < b_end { let v = buf[j]; buf.push(v); j += 1; }
+    Span { start, len: buf.len() as u32 - start }
+}
+
+#[derive(Clone, Copy)]
+struct StepThm { hyps: Span, concl: TermId, axioms: AxiomSet, mods: Span, thms: Span }
+
+#[derive(Default)]
+struct ProofScratch {
+    steps: Vec<StepThm>, hyps: Vec<TermId>, mods: Vec<Hash>, thms: Vec<Hash>,
+    consts: Vec<u32>, types: Vec<u32>, added_thms: Vec<Hash>,
+}
+
+impl ProofScratch {
+    fn clear(&mut self) {
+        self.steps.clear(); self.hyps.clear(); self.mods.clear(); self.thms.clear();
+        self.consts.clear(); self.types.clear(); self.added_thms.clear();
+    }
+    #[inline] fn pure(&self, concl: TermId, axioms: AxiomSet) -> StepThm {
+        StepThm { hyps: Span::default(), concl, axioms, mods: Span::default(), thms: Span::default() }
+    }
+    #[inline] fn combine(&mut self, concl: TermId, hyps: Span, a: StepThm, b: StepThm) -> StepThm {
+        StepThm {
+            hyps, concl, axioms: a.axioms.union(b.axioms),
+            mods: merge_spans(&mut self.mods, a.mods, b.mods),
+            thms: merge_spans(&mut self.thms, a.thms, b.thms),
+        }
+    }
+    fn materialize(&self, st: StepThm) -> Thm {
+        Thm {
+            hyps: st.hyps.slice(&self.hyps).to_vec(), concl: st.concl, used_axioms: st.axioms,
+            used_modules: st.mods.slice(&self.mods).to_vec(), used_thms: st.thms.slice(&self.thms).to_vec(),
+        }
+    }
+}
+
+fn instantiate_foundational_axiom(arena: &mut HolArena, kind: FoundationalAxiomKind) -> Thm {
+    match kind {
+        FoundationalAxiomKind::HolEta => {
+            let (a, b) = (arena.ty_var(0), arena.ty_var(1));
+            let ab = arena.ty_fun(a, b);
+            let (f, x) = (arena.mk_fvar(0, ab), arena.mk_bvar(0, a));
+            let fx = arena.mk_app(f, x);
+            let lhs = arena.mk_abs(a, fx);
+            Thm::pure(arena.mk_eq_typed(ab, lhs, f), AxiomSet::HOL_ETA)
+        }
+        FoundationalAxiomKind::HolChoice => {
+            let a = arena.ty_var(0);
+            let ab = arena.ty_fun(a, arena.ty_bool());
+            let (p, x) = (arena.mk_fvar(0, ab), arena.mk_fvar(1, a));
+            let (px, choice) = (arena.mk_app(p, x), arena.mk_const(CONST_CHOICE, vec![a]));
+            let cp = arena.mk_app(choice, p);
+            let pcp = arena.mk_app(p, cp);
+            Thm::pure(arena.mk_imp(px, pcp), AxiomSet::HOL_CHOICE)
+        }
+        FoundationalAxiomKind::HolInfinity => {
+            let ind = arena.ty_ind();
+            let ind_fn = arena.ty_fun(ind, ind);
+            let (f, x, y) = (arena.mk_fvar(0, ind_fn), arena.mk_fvar(1, ind), arena.mk_fvar(2, ind));
+            let (fx, fy) = (arena.mk_app(f, x), arena.mk_app(f, y));
+            let (fx_fy, x_y) = (arena.mk_eq_typed(ind, fx, fy), arena.mk_eq_typed(ind, x, y));
+            let inj = arena.mk_imp(fx_fy, x_y);
+            let inj = arena.mk_forall(2, ind, inj);
+            let inj = arena.mk_forall(1, ind, inj);
+            let fx_y = arena.mk_eq_typed(ind, fx, y);
+            let ex_x = arena.mk_exists(1, ind, fx_y, 10);
+            let surj = arena.mk_forall(2, ind, ex_x);
+            let not_surj = arena.mk_not(surj);
+            let both = arena.mk_and(inj, not_surj);
+            Thm::pure(arena.mk_exists(0, ind_fn, both, 11), AxiomSet::HOL_INFINITY)
+        }
+        FoundationalAxiomKind::Wasm(wk) => instantiate_wasm_axiom(arena, wk),
+    }
+}
+
+pub struct Kernel {
+    arena: HolArena,
+    modules: FxMap<Hash, Vec<u8>>,
+    thms: FxMap<Hash, Thm>,
+    type_rep_abs: HashMap<u32, Thm>,
+    scratch: ProofScratch,
+}
+
+impl Default for Kernel { fn default() -> Self { Self::new() } }
+
+impl Kernel {
+    pub fn new() -> Self {
+        Self {
+            arena: HolArena::new(), modules: FxMap::default(), thms: FxMap::default(),
+            type_rep_abs: HashMap::new(), scratch: ProofScratch::default(),
+        }
+    }
+    #[inline] pub fn arena(&self) -> &HolArena { &self.arena }
+    #[inline] pub fn arena_mut(&mut self) -> &mut HolArena { &mut self.arena }
+    #[inline] pub fn get_thm(&self, hash: &Hash) -> Option<&Thm> { self.thms.get(hash) }
+    #[inline] pub fn rep_abs_thm(&self, ty_id: u32) -> Option<&Thm> { self.type_rep_abs.get(&ty_id) }
+
+    pub fn register_wasm_module(&mut self, bytes: Vec<u8>) -> Hash {
+        let hash = sha256(&bytes);
+        self.modules.insert(hash, bytes);
+        hash
+    }
+
+    fn rollback(&mut self, sc: &ProofScratch) {
+        if sc.consts.is_empty() && sc.types.is_empty() && sc.added_thms.is_empty() { return; }
+        for id in &sc.consts { self.arena.consts.remove(id); }
+        for id in &sc.types { self.arena.type_arities.remove(id); self.type_rep_abs.remove(id); }
+        for h in &sc.added_thms { self.thms.remove(h); }
+        self.arena.terms.clear_cached_ty();
+    }
+
+    fn run_ops(&mut self, ops: &[ProofOp], sc: &mut ProofScratch) -> Result<(), HolError> {
+        sc.clear();
+        for op in ops {
+            let st = self.step_op(op, sc)?;
+            sc.steps.push(st);
+        }
+        Ok(())
+    }
+
+    pub fn execute_ops(&mut self, ops: &[ProofOp]) -> Result<Vec<Thm>, HolError> {
+        let mut sc = std::mem::take(&mut self.scratch);
+        let res = self.run_ops(ops, &mut sc);
+        if let Err(e) = res { self.rollback(&sc); self.scratch = sc; return Err(e); }
+        let out = sc.steps.iter().map(|&st| sc.materialize(st)).collect();
+        self.scratch = sc;
+        Ok(out)
+    }
+
+    pub fn verify_ops(&mut self, ops: &[ProofOp]) -> Result<(Hash, Thm), HolError> {
+        if ops.is_empty() { return Err(HolError::EmptyProof); }
+        let mut sc = std::mem::take(&mut self.scratch);
+        if let Err(e) = self.run_ops(ops, &mut sc) { self.rollback(&sc); self.scratch = sc; return Err(e); }
+        let last = *sc.steps.last().ok_or(HolError::EmptyProof)?;
+        if !last.hyps.is_empty() { self.rollback(&sc); self.scratch = sc; return Err(HolError::UnclosedHypotheses); }
+        let thm = sc.materialize(last);
+        self.scratch = sc;
+        let hash = hash_thm_concl(&self.arena, thm.concl)?;
+        self.thms.entry(hash).or_insert_with(|| thm.clone());
+        Ok((hash, thm))
+    }
+
+    pub fn verify_holb(&mut self, bytes: &[u8]) -> Result<(Hash, Thm), HolError> {
+        let ops = decode_holb(&mut self.arena, bytes)?;
+        self.verify_ops(&ops)
+    }
+
+    fn step_op(&mut self, op: &ProofOp, sc: &mut ProofScratch) -> Result<StepThm, HolError> {
+        let get = |sc: &ProofScratch, i: u32| sc.steps.get(i as usize).copied().ok_or(HolError::InvalidThmRef(i));
+        match op {
+            ProofOp::Refl(t) => { let ty = self.arena.type_of_mut(*t)?; Ok(sc.pure(self.arena.mk_eq_typed(ty, *t, *t), AxiomSet::EMPTY)) }
+            ProofOp::Trans(i1, i2) => {
+                let (t1, t2) = (get(sc, *i1)?, get(sc, *i2)?);
+                let ((ty1, l1, r1), (ty2, l2, r2)) = (self.arena.dest_eq(t1.concl)?, self.arena.dest_eq(t2.concl)?);
+                if r1 != l2 || ty1 != ty2 { return Err(HolError::TermMismatch); }
+                let hyps = merge_spans(&mut sc.hyps, t1.hyps, t2.hyps);
+                Ok(sc.combine(self.arena.mk_eq_typed(ty1, l1, r2), hyps, t1, t2))
+            }
+            ProofOp::MkComb(i_f, i_a) => {
+                let (tf, ta) = (get(sc, *i_f)?, get(sc, *i_a)?);
+                let ((fty, f, g), (aty, x, y)) = (self.arena.dest_eq(tf.concl)?, self.arena.dest_eq(ta.concl)?);
+                let (dom, cod) = self.arena.dest_fun(fty)?;
+                if dom != aty { return Err(HolError::TypeMismatch); }
+                let (fx, gy) = (self.arena.mk_app(f, x), self.arena.mk_app(g, y));
+                let hyps = merge_spans(&mut sc.hyps, tf.hyps, ta.hyps);
+                Ok(sc.combine(self.arena.mk_eq_typed(cod, fx, gy), hyps, tf, ta))
+            }
+            ProofOp::Abs { fvar_id, ty, thm } => {
+                self.arena.validate_type(*ty)?;
+                let t = get(sc, *thm)?;
+                let (eq_ty, l, r) = self.arena.dest_eq(t.concl)?;
+                if t.hyps.slice(&sc.hyps).iter().any(|&h| self.arena.contains_fvar(h, *fvar_id, *ty)) { return Err(HolError::VarFreeInHyps); }
+                let (lb, rb) = (self.arena.abstract_fvar(l, *fvar_id, *ty, 0), self.arena.abstract_fvar(r, *fvar_id, *ty, 0));
+                let (al, ar, fty) = (self.arena.mk_abs(*ty, lb), self.arena.mk_abs(*ty, rb), self.arena.ty_fun(*ty, eq_ty));
+                Ok(StepThm { concl: self.arena.mk_eq_typed(fty, al, ar), ..t })
+            }
+            ProofOp::Beta { abs, arg } => {
+                let TermKind::Abs(dom_ty, body) = *self.arena.terms.get(*abs)? else { return Err(HolError::NotAbstraction); };
+                let (abs_ty, arg_ty) = (self.arena.type_of_mut(*abs)?, self.arena.type_of_mut(*arg)?);
+                if dom_ty != arg_ty { return Err(HolError::TypeMismatch); }
+                let (_, cod_ty) = self.arena.dest_fun(abs_ty)?;
+                let (lhs, rhs) = (self.arena.mk_app(*abs, *arg), self.arena.instantiate_bvar(body, 0, *arg));
+                Ok(sc.pure(self.arena.mk_eq_typed(cod_ty, lhs, rhs), AxiomSet::EMPTY))
+            }
+            ProofOp::Assume(p) => {
+                if self.arena.type_of_mut(*p)? != self.arena.ty_bool() { return Err(HolError::NotBool); }
+                Ok(StepThm { hyps: push_span(&mut sc.hyps, &[*p]), ..sc.pure(*p, AxiomSet::EMPTY) })
+            }
+            ProofOp::EqMp { eq_thm, p_thm } => {
+                let (teq, tp) = (get(sc, *eq_thm)?, get(sc, *p_thm)?);
+                let (ty, p, q) = self.arena.dest_eq(teq.concl)?;
+                if ty != self.arena.ty_bool() { return Err(HolError::NotBool); }
+                if p != tp.concl { return Err(HolError::TermMismatch); }
+                let hyps = merge_spans(&mut sc.hyps, teq.hyps, tp.hyps);
+                Ok(sc.combine(q, hyps, teq, tp))
+            }
+            ProofOp::DeductAntisym(i1, i2) => {
+                let (t1, t2) = (get(sc, *i1)?, get(sc, *i2)?);
+                let h1: Vec<_> = t1.hyps.slice(&sc.hyps).iter().copied().filter(|&h| h != t2.concl).collect();
+                let h2: Vec<_> = t2.hyps.slice(&sc.hyps).iter().copied().filter(|&h| h != t1.concl).collect();
+                let (s1, s2) = (push_span(&mut sc.hyps, &h1), push_span(&mut sc.hyps, &h2));
+                let hyps = merge_spans(&mut sc.hyps, s1, s2);
+                Ok(sc.combine(self.arena.mk_eq_typed(self.arena.ty_bool(), t1.concl, t2.concl), hyps, t1, t2))
+            }
+            ProofOp::InstType { subst, thm } => {
+                for (i, &(k, ty)) in subst.iter().enumerate() {
+                    self.arena.validate_type(ty)?;
+                    if subst[..i].iter().any(|&(pk, _)| pk == k) { return Err(HolError::DuplicateSubst); }
+                }
+                let t = get(sc, *thm)?;
+                let hyps = if t.hyps.is_empty() { Span::default() } else {
+                    let mut hs = Vec::with_capacity(t.hyps.len as usize);
+                    for &h in t.hyps.slice(&sc.hyps) { hs.push(self.arena.subst_type_in_term(h, subst)?); }
+                    hs.sort_unstable(); hs.dedup();
+                    push_span(&mut sc.hyps, &hs)
+                };
+                Ok(StepThm { hyps, concl: self.arena.subst_type_in_term(t.concl, subst)?, ..t })
+            }
+            ProofOp::InstTerm { subst, thm } => {
+                for (i, &(id, ty, repl)) in subst.iter().enumerate() {
+                    self.arena.validate_type(ty)?;
+                    if self.arena.type_of_mut(repl)? != ty { return Err(HolError::TypeMismatch); }
+                    if subst[..i].iter().any(|&(pid, pty, _)| pid == id && pty == ty) { return Err(HolError::DuplicateSubst); }
+                }
+                let t = get(sc, *thm)?;
+                let hyps = if t.hyps.is_empty() { Span::default() } else {
+                    let mut hs: Vec<_> = t.hyps.slice(&sc.hyps).iter().map(|&h| self.arena.subst_fvars_in_term(h, subst)).collect();
+                    hs.sort_unstable(); hs.dedup();
+                    push_span(&mut sc.hyps, &hs)
+                };
+                Ok(StepThm { hyps, concl: self.arena.subst_fvars_in_term(t.concl, subst), ..t })
+            }
+            ProofOp::DefConst { id, ty_arity, rhs } => {
+                if self.arena.consts.contains_key(id) { return Err(HolError::DuplicateConst(*id)); }
+                let rhs_ty = self.arena.type_of_mut(*rhs)?;
+                if self.arena.terms.has_fvar(*rhs) { return Err(HolError::NonClosedDef); }
+                if self.arena.terms.max_tyvar(*rhs) >= i32::from(*ty_arity) || self.arena.types.max_tyvar(rhs_ty) >= i32::from(*ty_arity) {
+                    return Err(HolError::FreeTypeVarInDef);
+                }
+                self.arena.consts.insert(*id, ConstSig { ty_arity: *ty_arity, ty: rhs_ty });
+                sc.consts.push(*id);
+                let ty_args = (0..*ty_arity).map(|v| self.arena.ty_var(v)).collect();
+                let lhs = self.arena.mk_const(*id, ty_args);
+                Ok(sc.pure(self.arena.mk_eq_typed(rhs_ty, lhs, *rhs), AxiomSet::EMPTY))
+            }
+            ProofOp::DefType { ty_id, ty_arity, abs_id, rep_id, witness_thm } => {
+                if self.arena.type_arities.contains_key(ty_id) { return Err(HolError::DuplicateType(*ty_id)); }
+                if abs_id == rep_id || self.arena.consts.contains_key(abs_id) || self.arena.consts.contains_key(rep_id) {
+                    return Err(HolError::DuplicateConst(if self.arena.consts.contains_key(abs_id) { *abs_id } else { *rep_id }));
+                }
+                let wthm = get(sc, *witness_thm)?;
+                if !wthm.hyps.is_empty() { return Err(HolError::UnclosedHypotheses); }
+                let TermKind::App(pred, _) = *self.arena.terms.get(wthm.concl)? else { return Err(HolError::NotApplication); };
+                if self.arena.terms.has_fvar(pred) { return Err(HolError::NonClosedDef); }
+                let pred_ty = self.arena.type_of_mut(pred)?;
+                let (rep_ty, cod) = self.arena.dest_fun(pred_ty)?;
+                if cod != self.arena.ty_bool() { return Err(HolError::NotBool); }
+                if self.arena.terms.max_tyvar(pred) >= i32::from(*ty_arity) || self.arena.types.max_tyvar(rep_ty) >= i32::from(*ty_arity) {
+                    return Err(HolError::FreeTypeVarInDef);
+                }
+                self.arena.type_arities.insert(*ty_id, *ty_arity);
+                sc.types.push(*ty_id);
+                let ty_args: Vec<_> = (0..*ty_arity).map(|v| self.arena.ty_var(v)).collect();
+                let new_ty = self.arena.ty_app(*ty_id, ty_args.clone());
+                let (abs_ty, rep_fn_ty) = (self.arena.ty_fun(rep_ty, new_ty), self.arena.ty_fun(new_ty, rep_ty));
+                self.arena.consts.insert(*abs_id, ConstSig { ty_arity: *ty_arity, ty: abs_ty });
+                self.arena.consts.insert(*rep_id, ConstSig { ty_arity: *ty_arity, ty: rep_fn_ty });
+                sc.consts.extend_from_slice(&[*abs_id, *rep_id]);
+                let (abs_c, rep_c) = (self.arena.mk_const(*abs_id, ty_args.clone()), self.arena.mk_const(*rep_id, ty_args));
+                let a0 = self.arena.mk_bvar(0, new_ty);
+                let rep_a = self.arena.mk_app(rep_c, a0);
+                let abs_rep_a = self.arena.mk_app(abs_c, rep_a);
+                let (lhs, rhs, id_ty) = (self.arena.mk_abs(new_ty, abs_rep_a), self.arena.mk_abs(new_ty, a0), self.arena.ty_fun(new_ty, new_ty));
+                let abs_rep_concl = self.arena.mk_eq_typed(id_ty, lhs, rhs);
+
+                let r0 = self.arena.mk_bvar(0, rep_ty);
+                let (p_r, abs_r) = (self.arena.mk_app(pred, r0), self.arena.mk_app(abs_c, r0));
+                let rep_abs_r = self.arena.mk_app(rep_c, abs_r);
+                let eq_r = self.arena.mk_eq_typed(rep_ty, rep_abs_r, r0);
+                let (ra_lhs, ra_rhs) = (self.arena.mk_abs(rep_ty, p_r), self.arena.mk_abs(rep_ty, eq_r));
+                let ra_concl = self.arena.mk_eq_typed(pred_ty, ra_lhs, ra_rhs);
+                let rep_abs_thm = sc.materialize(StepThm { concl: ra_concl, ..wthm });
+                let ra_hash = hash_thm_concl(&self.arena, ra_concl)?;
+                self.type_rep_abs.insert(*ty_id, rep_abs_thm.clone());
+                self.thms.insert(ra_hash, rep_abs_thm);
+                sc.added_thms.push(ra_hash);
+                Ok(StepThm { concl: abs_rep_concl, ..wthm })
+            }
+            ProofOp::FoundationalAxiom(kind) => {
+                let ax = instantiate_foundational_axiom(&mut self.arena, *kind);
+                Ok(sc.pure(ax.concl, ax.used_axioms))
+            }
+            ProofOp::RefThm(hash) => {
+                let stored = self.thms.get(hash).ok_or(HolError::UnknownThm(*hash))?;
+                if !stored.hyps.is_empty() { return Err(HolError::UnclosedHypotheses); }
+                let mods = push_span(&mut sc.mods, &stored.used_modules);
+                let thms = if stored.used_thms.is_empty() {
+                    push_span(&mut sc.thms, &[*hash])
+                } else {
+                    let s1 = push_span(&mut sc.thms, &stored.used_thms);
+                    let s2 = push_span(&mut sc.thms, &[*hash]);
+                    merge_spans(&mut sc.thms, s1, s2)
+                };
+                Ok(StepThm { hyps: Span::default(), concl: stored.concl, axioms: stored.used_axioms, mods, thms })
+            }
+            ProofOp::WasmEval { wasm_hash, input_bytes, fuel } => {
+                let wasm_bytes = self.modules.get(wasm_hash).ok_or(HolError::UnknownWasmModule(*wasm_hash))?;
+                let module = parse_det_wasm(wasm_bytes).map_err(HolError::WasmParse)?;
+                let run = eval_module_bytes(&module, input_bytes, *fuel);
+                let h_lit = self.arena.intern_term(TermKind::HashLit(*wasm_hash));
+                let b_lit = self.arena.intern_bytes(input_bytes);
+                let f_lit = self.arena.intern_term(TermKind::U64Lit(*fuel));
+                let o_lit = self.arena.intern_term(TermKind::OutcomeLit(run.outcome));
+                let a1 = self.arena.mk_app(self.arena.eval_wasm_const, h_lit);
+                let a2 = self.arena.mk_app(a1, b_lit);
+                let lhs = self.arena.mk_app(a2, f_lit);
+                let concl = self.arena.mk_eq_typed(self.arena.ty_outcome(), lhs, o_lit);
+                let mods = push_span(&mut sc.mods, &[*wasm_hash]);
+                Ok(StepThm { mods, ..sc.pure(concl, AxiomSet::WASM_EVAL_REFL) })
+            }
+        }
+    }
+}

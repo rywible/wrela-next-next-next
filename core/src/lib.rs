@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
+pub mod hol;
+pub mod holb;
 pub mod isa;
 pub mod sha256;
 pub mod wasm;
+pub mod wasm_axioms;
 
 pub mod kernel {
     pub const KERNEL_ABI_VERSION: u32 = 1;
