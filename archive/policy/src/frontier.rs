@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use holw_core::sha256::Hash;
 
+use crate::proof_cost::ProofCostMetrics;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CandidateFamily {
     BaselineV0,
@@ -258,6 +260,179 @@ impl ParetoArchive {
             }
         }
         grid
+    }
+}
+
+// ============================================================================
+// PR-30: Joint Runtime + Proof-Cost Pareto & MAP-Elites Retention
+// ============================================================================
+
+/// Combined runtime + first-class proof-cost metrics for joint program/proof search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JointPlanMetrics {
+    pub runtime: PlanMetrics,
+    pub proof: ProofCostMetrics,
+}
+
+impl JointPlanMetrics {
+    #[inline]
+    pub const fn dominates(self, other: Self) -> bool {
+        self.runtime.train_fuel <= other.runtime.train_fuel
+            && self.runtime.code_size <= other.runtime.code_size
+            && self.runtime.peak_pair_fuel <= other.runtime.peak_pair_fuel
+            && self.proof.cert_prod_fuel <= other.proof.cert_prod_fuel
+            && self.proof.holb_bytes <= other.proof.holb_bytes
+            && self.proof.check_fuel <= other.proof.check_fuel
+            && self.proof.replay_proof_ops <= other.proof.replay_proof_ops
+            && (self.runtime.train_fuel < other.runtime.train_fuel
+                || self.runtime.code_size < other.runtime.code_size
+                || self.runtime.peak_pair_fuel < other.runtime.peak_pair_fuel
+                || self.proof.cert_prod_fuel < other.proof.cert_prod_fuel
+                || self.proof.holb_bytes < other.proof.holb_bytes
+                || self.proof.check_fuel < other.proof.check_fuel
+                || self.proof.replay_proof_ops < other.proof.replay_proof_ops)
+    }
+
+    #[inline]
+    pub const fn objective_key(self) -> (u64, usize, u64, u64, u64, u64, u64) {
+        (
+            self.runtime.train_fuel,
+            self.runtime.code_size,
+            self.runtime.peak_pair_fuel,
+            self.proof.cert_prod_fuel,
+            self.proof.holb_bytes,
+            self.proof.check_fuel,
+            self.proof.replay_proof_ops,
+        )
+    }
+
+    /// Hard deployment constraint check: lower proof cost never overrides runtime caps.
+    #[inline]
+    pub const fn satisfies_constraints(self, constraints: DeploymentConstraints) -> bool {
+        constraints.satisfies(self.runtime)
+    }
+}
+
+/// Archive plan entry with first-class proof-cost objectives attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JointArchiveEntry {
+    pub plan: ArchivePlanEntry,
+    pub proof_cost: ProofCostMetrics,
+}
+
+impl JointArchiveEntry {
+    #[inline]
+    pub const fn joint_metrics(&self) -> JointPlanMetrics {
+        JointPlanMetrics {
+            runtime: self.plan.metrics,
+            proof: self.proof_cost,
+        }
+    }
+
+    #[inline]
+    pub const fn niche(&self) -> BehavioralNiche {
+        self.plan.niche()
+    }
+}
+
+/// Pareto + MAP-Elites archive tracking both runtime metrics and proof-cost objectives
+/// (`cert_prod_fuel`, `holb_bytes`, `check_fuel`, `replay_proof_ops`).
+#[derive(Debug, Clone, Default)]
+pub struct JointParetoArchive {
+    entries: Vec<JointArchiveEntry>,
+}
+
+impl JointParetoArchive {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, entry: JointArchiveEntry) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.plan.module_hash == entry.plan.module_hash && e.plan.id == entry.plan.id)
+        {
+            *existing = entry;
+            return;
+        }
+        self.entries.push(entry);
+    }
+
+    pub fn entries(&self) -> &[JointArchiveEntry] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn pareto_frontier(&self) -> Vec<&JointArchiveEntry> {
+        self.constrained_frontier(DeploymentConstraints::UNCONSTRAINED)
+    }
+
+    pub fn constrained_frontier(
+        &self,
+        constraints: DeploymentConstraints,
+    ) -> Vec<&JointArchiveEntry> {
+        let mut feasible: Vec<&JointArchiveEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.joint_metrics().satisfies_constraints(constraints))
+            .collect();
+
+        feasible.sort_by(|a, b| {
+            a.joint_metrics()
+                .objective_key()
+                .cmp(&b.joint_metrics().objective_key())
+                .then_with(|| a.plan.id.cmp(&b.plan.id))
+        });
+
+        let mut frontier: Vec<&JointArchiveEntry> = Vec::new();
+        for cand in feasible {
+            let cm = cand.joint_metrics();
+            let dominated = frontier.iter().any(|&other| {
+                let om = other.joint_metrics();
+                om.dominates(cm)
+                    || (om.objective_key() == cm.objective_key() && other.plan.id < cand.plan.id)
+            });
+            if !dominated {
+                frontier.push(cand);
+            }
+        }
+        frontier
+    }
+
+    pub fn map_elites_grid(&self) -> BTreeMap<BehavioralNiche, &JointArchiveEntry> {
+        let mut grid: BTreeMap<BehavioralNiche, &JointArchiveEntry> = BTreeMap::new();
+        for entry in &self.entries {
+            let niche = entry.niche();
+            let replace = match grid.get(&niche) {
+                None => true,
+                Some(cur) => {
+                    entry.joint_metrics().objective_key() < cur.joint_metrics().objective_key()
+                        || (entry.joint_metrics().objective_key()
+                            == cur.joint_metrics().objective_key()
+                            && entry.plan.id < cur.plan.id)
+                }
+            };
+            if replace {
+                grid.insert(niche, entry);
+            }
+        }
+        grid
+    }
+
+    pub fn to_pareto_archive(&self) -> ParetoArchive {
+        let mut out = ParetoArchive::new();
+        for entry in &self.entries {
+            out.insert(entry.plan.clone());
+        }
+        out
     }
 }
 

@@ -8,6 +8,7 @@
 //! in CAS.
 
 pub mod egraph;
+pub mod joint_search;
 pub mod normalizer;
 pub mod producer;
 pub mod search;
@@ -17,6 +18,14 @@ pub mod wrapping_i32;
 pub use egraph::{
     extract_best, EClass, EGraph, ExprCostModel, ExprOp, Id, OptExpr, RewriteConfig,
     SaturationReport,
+};
+pub use joint_search::{
+    compare_joint_vs_decoupled, complex_identity_motif, count_holb_ops, decoupled_compile,
+    default_bv8_fragment_workload, default_demand_mining_wrapping_i32_workload,
+    default_quad_z32_fragment_workload, default_xor_affine_bv8_workload, emit_bv8_expr_wasm,
+    emit_quad_z32_expr_wasm, joint_compile, BudgetSpent, Bv8Candidate, CompileMode, CompileSpec,
+    JointCompileArchive, JointCompileError, JointCompileReport, JointVsDecoupledComparison,
+    MinedBridgeLemmaRecord, QuadZ32Candidate, TotalCompileBudget, WrappingI32Candidate,
 };
 pub use normalizer::{
     prior_lemmas_from_theory_library, run_ref_thm_vs_inline_benchmark, AlgebraicNormalizerProducer,

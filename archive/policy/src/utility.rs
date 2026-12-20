@@ -6,12 +6,14 @@ use holw_core::sha256::{to_hex, Hash};
 use crate::cost_model::{CostModel, CostScoreBreakdown};
 use crate::frontier::{ArchivePlanEntry, ParetoArchive};
 use crate::obligation::{Obligation, ObligationError, ProofScope, VerifiedObligation};
+use crate::proof_cost::{ProofCostMetrics, ProofCostWeights};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeploymentUtility {
     pub name: String,
     pub max_code_size: Option<usize>,
     pub max_peak_cost: Option<u64>,
+    pub max_fuel_cap: Option<u64>,
     pub require_certified_proof: bool,
     pub required_scope: Option<ProofScope>,
     pub allow_trace_only: bool,
@@ -21,6 +23,7 @@ pub struct DeploymentUtility {
     pub cost_weight: i64,
     pub code_size_weight: i64,
     pub peak_latency_weight: i64,
+    pub proof_cost_weights: ProofCostWeights,
 }
 
 impl DeploymentUtility {
@@ -29,6 +32,7 @@ impl DeploymentUtility {
             name: "throughput".to_owned(),
             max_code_size: None,
             max_peak_cost: None,
+            max_fuel_cap: None,
             require_certified_proof: true,
             required_scope: None,
             allow_trace_only: false,
@@ -38,6 +42,7 @@ impl DeploymentUtility {
             cost_weight: 1,
             code_size_weight: 0,
             peak_latency_weight: 1,
+            proof_cost_weights: ProofCostWeights::ZERO,
         }
     }
 
@@ -46,6 +51,7 @@ impl DeploymentUtility {
             name: format!("compact_{max_code_size}B"),
             max_code_size: Some(max_code_size),
             max_peak_cost: None,
+            max_fuel_cap: None,
             require_certified_proof: true,
             required_scope: None,
             allow_trace_only: false,
@@ -55,6 +61,7 @@ impl DeploymentUtility {
             cost_weight: 1,
             code_size_weight: 4,
             peak_latency_weight: 1,
+            proof_cost_weights: ProofCostWeights::ZERO,
         }
     }
 
@@ -63,6 +70,7 @@ impl DeploymentUtility {
             name: format!("low_latency_{max_peak_cost}"),
             max_code_size: None,
             max_peak_cost: Some(max_peak_cost),
+            max_fuel_cap: None,
             require_certified_proof: true,
             required_scope: None,
             allow_trace_only: false,
@@ -72,6 +80,7 @@ impl DeploymentUtility {
             cost_weight: 1,
             code_size_weight: 0,
             peak_latency_weight: 50,
+            proof_cost_weights: ProofCostWeights::ZERO,
         }
     }
 
@@ -89,7 +98,26 @@ impl DeploymentUtility {
         self
     }
 
+    pub fn with_proof_cost_weights(mut self, weights: ProofCostWeights) -> Self {
+        self.proof_cost_weights = weights;
+        self
+    }
+
+    pub fn with_max_fuel_cap(mut self, cap: u64) -> Self {
+        self.max_fuel_cap = Some(cap);
+        self
+    }
+
     pub fn evaluate(&self, breakdown: &CostScoreBreakdown, peak_cost: u64) -> i64 {
+        self.evaluate_with_proof_cost(breakdown, peak_cost, &ProofCostMetrics::ZERO)
+    }
+
+    pub fn evaluate_with_proof_cost(
+        &self,
+        breakdown: &CostScoreBreakdown,
+        peak_cost: u64,
+        proof_cost: &ProofCostMetrics,
+    ) -> i64 {
         let completed_jobs: i128 = if breakdown.total_cost == 0 {
             0
         } else {
@@ -102,10 +130,12 @@ impl DeploymentUtility {
         let size_pen =
             (breakdown.code_size_bytes as i128).saturating_mul(i128::from(self.code_size_weight));
         let peak_pen = (peak_cost as i128).saturating_mul(i128::from(self.peak_latency_weight));
+        let proof_pen = self.proof_cost_weights.penalty(proof_cost);
         let total = reward
             .saturating_sub(cost_pen)
             .saturating_sub(size_pen)
-            .saturating_sub(peak_pen);
+            .saturating_sub(peak_pen)
+            .saturating_sub(proof_pen);
         total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 
@@ -132,11 +162,29 @@ impl DeploymentUtility {
                 reasons.push(format!("peak_cost {peak_cost} > {cap} cap"));
             }
         }
+        if let Some(cap) = self.max_fuel_cap {
+            if breakdown.unit_fuel > cap {
+                reasons.push(format!("unit_fuel {} > {cap} fuel cap", breakdown.unit_fuel));
+            }
+        }
         if reasons.is_empty() {
             Ok(())
         } else {
             Err(reasons.join("; "))
         }
+    }
+
+    /// Hard contract enforcement for joint runtime+proof scoring: lower proof cost
+    /// (even zero proof cost) can NEVER override `max_code_size`, `max_peak_cost`,
+    /// `max_fuel_cap`, or certified soundness requirements.
+    pub fn check_hard_constraints_with_proof(
+        &self,
+        entry: &ArchivePlanEntry,
+        breakdown: &CostScoreBreakdown,
+        peak_cost: u64,
+        _proof_cost: &ProofCostMetrics,
+    ) -> Result<(), String> {
+        self.check_hard_constraints(entry, breakdown, peak_cost)
     }
     pub fn check_obligation(
         &self,
@@ -192,6 +240,7 @@ pub struct DeploymentSelection {
     pub explain_text: String,
     pub champion_breakdown: CostScoreBreakdown,
     pub champion_peak_cost: u64,
+    pub champion_proof_cost: ProofCostMetrics,
     pub sound_thm_hash: Option<Hash>,
     pub resource_bound_thm_hash: Option<Hash>,
     pub verified_scope: Option<ProofScope>,
@@ -203,6 +252,7 @@ struct EvaluatedCandidate<'a> {
     entry: &'a ArchivePlanEntry,
     breakdown: CostScoreBreakdown,
     peak_cost: u64,
+    proof_cost: ProofCostMetrics,
     utility_score: i64,
     verified: Option<VerifiedObligation>,
 }
@@ -211,9 +261,17 @@ fn dominates_cost_metrics(a: &EvaluatedCandidate<'_>, b: &EvaluatedCandidate<'_>
     a.breakdown.total_cost <= b.breakdown.total_cost
         && a.breakdown.code_size_bytes <= b.breakdown.code_size_bytes
         && a.peak_cost <= b.peak_cost
+        && a.proof_cost.cert_prod_fuel <= b.proof_cost.cert_prod_fuel
+        && a.proof_cost.holb_bytes <= b.proof_cost.holb_bytes
+        && a.proof_cost.check_fuel <= b.proof_cost.check_fuel
+        && a.proof_cost.replay_proof_ops <= b.proof_cost.replay_proof_ops
         && (a.breakdown.total_cost < b.breakdown.total_cost
             || a.breakdown.code_size_bytes < b.breakdown.code_size_bytes
-            || a.peak_cost < b.peak_cost)
+            || a.peak_cost < b.peak_cost
+            || a.proof_cost.cert_prod_fuel < b.proof_cost.cert_prod_fuel
+            || a.proof_cost.holb_bytes < b.proof_cost.holb_bytes
+            || a.proof_cost.check_fuel < b.proof_cost.check_fuel
+            || a.proof_cost.replay_proof_ops < b.proof_cost.replay_proof_ops)
 }
 
 fn cost_pareto_frontier<'a>(feasible: &'a [EvaluatedCandidate<'a>]) -> Vec<&'a EvaluatedCandidate<'a>> {
@@ -223,12 +281,14 @@ fn cost_pareto_frontier<'a>(feasible: &'a [EvaluatedCandidate<'a>]) -> Vec<&'a E
             a.breakdown.total_cost,
             a.breakdown.code_size_bytes,
             a.peak_cost,
+            a.proof_cost.objective_key(),
             &a.entry.id,
         )
             .cmp(&(
                 b.breakdown.total_cost,
                 b.breakdown.code_size_bytes,
                 b.peak_cost,
+                b.proof_cost.objective_key(),
                 &b.entry.id,
             ))
     });
@@ -239,6 +299,7 @@ fn cost_pareto_frontier<'a>(feasible: &'a [EvaluatedCandidate<'a>]) -> Vec<&'a E
                 || (other.breakdown.total_cost == cand.breakdown.total_cost
                     && other.breakdown.code_size_bytes == cand.breakdown.code_size_bytes
                     && other.peak_cost == cand.peak_cost
+                    && other.proof_cost == cand.proof_cost
                     && other.entry.id < cand.entry.id)
         });
         if !dominated {
@@ -261,7 +322,31 @@ where
         archive,
         cost_model,
         utility,
-        |entry, cm| score_fn(entry, cm),
+        |entry, cm| {
+            let (bd, peak) = score_fn(entry, cm)?;
+            Ok((bd, peak, ProofCostMetrics::ZERO))
+        },
+        None::<&mut dyn FnMut(&ArchivePlanEntry) -> Result<VerifiedObligation, ObligationError>>,
+    )
+}
+
+pub fn select_for_deployment_with_proof_costs<F>(
+    archive: &ParetoArchive,
+    cost_model: &CostModel,
+    utility: &DeploymentUtility,
+    score_fn: F,
+) -> Result<DeploymentSelection, String>
+where
+    F: FnMut(
+        &ArchivePlanEntry,
+        &CostModel,
+    ) -> Result<(CostScoreBreakdown, u64, ProofCostMetrics), String>,
+{
+    select_for_deployment_inner(
+        archive,
+        cost_model,
+        utility,
+        score_fn,
         None::<&mut dyn FnMut(&ArchivePlanEntry) -> Result<VerifiedObligation, ObligationError>>,
     )
 }
@@ -286,7 +371,38 @@ where
         archive,
         cost_model,
         utility,
-        |entry, cm| score_fn(entry, cm),
+        |entry, cm| {
+            let (bd, peak) = score_fn(entry, cm)?;
+            Ok((bd, peak, ProofCostMetrics::ZERO))
+        },
+        Some(&mut check_fn),
+    )
+}
+
+pub fn select_for_deployment_checked_with_proof_costs<F, O>(
+    archive: &ParetoArchive,
+    core: &Core,
+    cost_model: &CostModel,
+    utility: &DeploymentUtility,
+    mut obligation_for: O,
+    score_fn: F,
+) -> Result<DeploymentSelection, String>
+where
+    F: FnMut(
+        &ArchivePlanEntry,
+        &CostModel,
+    ) -> Result<(CostScoreBreakdown, u64, ProofCostMetrics), String>,
+    O: FnMut(&ArchivePlanEntry) -> Result<Obligation, ObligationError>,
+{
+    let mut check_fn = |entry: &ArchivePlanEntry| -> Result<VerifiedObligation, ObligationError> {
+        let ob = obligation_for(entry)?;
+        utility.check_obligation(core, entry, &ob)
+    };
+    select_for_deployment_inner(
+        archive,
+        cost_model,
+        utility,
+        score_fn,
         Some(&mut check_fn),
     )
 }
@@ -302,7 +418,10 @@ fn select_for_deployment_inner<F>(
     mut obligation_check: Option<ObligationCheckFn<'_>>,
 ) -> Result<DeploymentSelection, String>
 where
-    F: FnMut(&ArchivePlanEntry, &CostModel) -> Result<(CostScoreBreakdown, u64), String>,
+    F: FnMut(
+        &ArchivePlanEntry,
+        &CostModel,
+    ) -> Result<(CostScoreBreakdown, u64, ProofCostMetrics), String>,
 {
     if archive.is_empty() {
         return Err("cannot select deployment champion from empty archive".to_owned());
@@ -312,9 +431,11 @@ where
     let mut ruled_out: Vec<(String, String)> = Vec::new();
 
     for entry in archive.entries() {
-        let (breakdown, peak_cost) = score_fn(entry, cost_model)?;
+        let (breakdown, peak_cost, proof_cost) = score_fn(entry, cost_model)?;
         let mut reasons = Vec::new();
-        if let Err(r) = utility.check_hard_constraints(entry, &breakdown, peak_cost) {
+        if let Err(r) =
+            utility.check_hard_constraints_with_proof(entry, &breakdown, peak_cost, &proof_cost)
+        {
             reasons.push(r);
         }
         let verified = if let Some(ref mut check) = obligation_check {
@@ -334,11 +455,13 @@ where
         };
 
         if reasons.is_empty() {
-            let utility_score = utility.evaluate(&breakdown, peak_cost);
+            let utility_score =
+                utility.evaluate_with_proof_cost(&breakdown, peak_cost, &proof_cost);
             feasible.push(EvaluatedCandidate {
                 entry,
                 breakdown,
                 peak_cost,
+                proof_cost,
                 utility_score,
                 verified,
             });
@@ -370,6 +493,11 @@ where
                 .then_with(|| b.breakdown.total_cost.cmp(&a.breakdown.total_cost))
                 .then_with(|| b.breakdown.code_size_bytes.cmp(&a.breakdown.code_size_bytes))
                 .then_with(|| b.peak_cost.cmp(&a.peak_cost))
+                .then_with(|| {
+                    b.proof_cost
+                        .objective_key()
+                        .cmp(&a.proof_cost.objective_key())
+                })
                 .then_with(|| b.entry.id.cmp(&a.entry.id))
         })
         .expect("feasible is non-empty");
@@ -433,6 +561,14 @@ where
         b.code_size_penalty,
         b.code_size_bytes,
         champion.peak_cost
+    );
+    let _ = writeln!(
+        explain_text,
+        "proof_cost_objectives: cert_prod_fuel={} | holb_bytes={} | check_fuel={} | replay_proof_ops={}",
+        champion.proof_cost.cert_prod_fuel,
+        champion.proof_cost.holb_bytes,
+        champion.proof_cost.check_fuel,
+        champion.proof_cost.replay_proof_ops
     );
     let _ = writeln!(
         explain_text,
@@ -530,6 +666,7 @@ where
         explain_text,
         champion_breakdown: champion.breakdown,
         champion_peak_cost: champion.peak_cost,
+        champion_proof_cost: champion.proof_cost,
         sound_thm_hash: champion.entry.sound_thm_hash,
         resource_bound_thm_hash: champion.entry.resource_bound_thm_hash,
         verified_scope,
@@ -992,5 +1129,91 @@ mod tests {
         )
         .expect_err("FiniteDomain must not satisfy UniversalTraceRefinement");
         assert!(err.contains("proof scope mismatch"));
+    }
+
+    #[test]
+    fn negative_control_lower_proof_cost_never_bypasses_deployment_contract_limits() {
+        use super::select_for_deployment_with_proof_costs;
+        use crate::cost_model::CostScoreBreakdown;
+        use crate::proof_cost::{ProofCostMetrics, ProofCostWeights};
+
+        let mk_entry = |id: &str, size: usize, fuel: u64, peak: u64, certified: bool| {
+            let wasm = vec![0u8; size.max(8)];
+            ArchivePlanEntry {
+                id: id.to_owned(),
+                family: CandidateFamily::AlgebraicRules,
+                emitter: EmitterKind::DirectNarrowWasm,
+                module_hash: sha256(id.as_bytes()),
+                wasm,
+                metrics: PlanMetrics {
+                    train_fuel: fuel,
+                    code_size: size,
+                    peak_pair_fuel: peak,
+                    held_out_fuel: fuel,
+                },
+                sound_thm_hash: certified.then(|| sha256(format!("sound:{id}").as_bytes())),
+                resource_bound_thm_hash: certified.then(|| sha256(format!("rb:{id}").as_bytes())),
+            }
+        };
+
+        let mut archive = ParetoArchive::new();
+        // Candidate 1: ZERO proof cost, ultra-cheap runtime, BUT violates max_code_size (512B > 256B)!
+        archive.insert(mk_entry("zero_proof_oversize", 512, 50, 10, true));
+        // Candidate 2: ZERO proof cost, tiny code size, BUT violates max_peak_cost (400 > 100)!
+        archive.insert(mk_entry("zero_proof_high_peak", 64, 50, 400, true));
+        // Candidate 3: ZERO proof cost, tiny code size, BUT violates max_fuel_cap (500 > 200)!
+        archive.insert(mk_entry("zero_proof_over_fuel_cap", 64, 500, 50, true));
+        // Candidate 4: ZERO proof cost, tiny code size, BUT missing soundness proof!
+        archive.insert(mk_entry("zero_proof_uncertified", 64, 50, 20, false));
+        // Candidate 5: Higher proof cost, yet strictly obeys EVERY contract limit!
+        archive.insert(mk_entry("compliant_certified", 128, 120, 80, true));
+
+        let util = DeploymentUtility::compact(256, 100_000, 10)
+            .with_max_fuel_cap(200)
+            .with_proof_cost_weights(ProofCostWeights::proof_tight());
+        let mut util = util;
+        util.max_peak_cost = Some(100);
+
+        let sel = select_for_deployment_with_proof_costs(
+            &archive,
+            &CostModel::unit_fuel(),
+            &util,
+            |entry, _| {
+                let bd = CostScoreBreakdown {
+                    total_cost: entry.metrics.train_fuel,
+                    unit_fuel: entry.metrics.train_fuel,
+                    code_size_bytes: entry.metrics.code_size,
+                    ..CostScoreBreakdown::default()
+                };
+                let proof_cost = if entry.id == "compliant_certified" {
+                    ProofCostMetrics::new(500, 8_000, 400, 400)
+                } else {
+                    ProofCostMetrics::ZERO
+                };
+                Ok((bd, entry.metrics.peak_pair_fuel, proof_cost))
+            },
+        )
+        .expect("compliant candidate must be selected");
+
+        assert_eq!(sel.champion_id, "compliant_certified");
+        assert_eq!(sel.champion_proof_cost.cert_prod_fuel, 500);
+        assert_eq!(sel.ruled_out.len(), 4);
+        assert!(sel
+            .ruled_out
+            .iter()
+            .any(|(id, r)| id == "zero_proof_oversize" && r.contains("256B cap")));
+        assert!(sel
+            .ruled_out
+            .iter()
+            .any(|(id, r)| id == "zero_proof_high_peak" && r.contains("100 cap")));
+        assert!(sel
+            .ruled_out
+            .iter()
+            .any(|(id, r)| id == "zero_proof_over_fuel_cap" && r.contains("200 fuel cap")));
+        assert!(sel
+            .ruled_out
+            .iter()
+            .any(|(id, r)| id == "zero_proof_uncertified" && r.contains("soundness proof")));
+        assert!(sel.explain_text.contains("proof_cost_objectives:"));
     }
 }

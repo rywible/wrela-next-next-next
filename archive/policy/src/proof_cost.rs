@@ -12,6 +12,247 @@ use holw_core::sha256::Hash;
 /// Split label recorded in `scores.jsonl` for PR-19 proof-vs-execution accounting records.
 pub const PROOF_COST_SPLIT: &str = "pr19_proof_cost";
 
+/// Split label recorded in `scores.jsonl` for PR-30 joint program-and-proof compile records.
+pub const JOINT_COMPILE_COST_SPLIT: &str = "pr30_joint_compile";
+
+/// First-class PR-30 proof-cost objective vector tracked alongside runtime fuel and code size
+/// in `ScoreRecord`, `DeploymentUtility`, and archive Pareto/MAP-Elites retention.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ProofCostMetrics {
+    /// Proof generation fuel / search-and-construction steps (`cert_prod_fuel`).
+    pub cert_prod_fuel: u64,
+    /// Serialized `.holb` proof size in bytes (`holb_bytes`).
+    pub holb_bytes: u64,
+    /// Kernel checking / `Core::replay` fuel (`check_fuel`).
+    pub check_fuel: u64,
+    /// Exact `ProofOp` count verified during `Core::replay` (`replay_proof_ops`).
+    pub replay_proof_ops: u64,
+}
+
+impl ProofCostMetrics {
+    pub const ZERO: Self = Self {
+        cert_prod_fuel: 0,
+        holb_bytes: 0,
+        check_fuel: 0,
+        replay_proof_ops: 0,
+    };
+
+    #[inline]
+    pub const fn new(
+        cert_prod_fuel: u64,
+        holb_bytes: u64,
+        check_fuel: u64,
+        replay_proof_ops: u64,
+    ) -> Self {
+        Self {
+            cert_prod_fuel,
+            holb_bytes,
+            check_fuel,
+            replay_proof_ops,
+        }
+    }
+
+    #[inline]
+    pub const fn from_accounting(acc: &ProofVsExecutionAccounting) -> Self {
+        Self {
+            cert_prod_fuel: acc.proof_gen.cert_prod_ops,
+            holb_bytes: acc.proof_replay.holb_bytes,
+            check_fuel: acc.proof_replay.replay_proof_ops,
+            replay_proof_ops: acc.proof_replay.replay_proof_ops,
+        }
+    }
+
+    #[inline]
+    pub const fn total_proof_fuel(self) -> u64 {
+        self.cert_prod_fuel.saturating_add(self.check_fuel)
+    }
+
+    #[inline]
+    pub const fn is_zero(self) -> bool {
+        self.cert_prod_fuel == 0
+            && self.holb_bytes == 0
+            && self.check_fuel == 0
+            && self.replay_proof_ops == 0
+    }
+
+    /// Returns `true` iff `self` strictly Pareto-dominates `other` across all 4 proof-cost dimensions.
+    #[inline]
+    pub const fn dominates(self, other: Self) -> bool {
+        self.cert_prod_fuel <= other.cert_prod_fuel
+            && self.holb_bytes <= other.holb_bytes
+            && self.check_fuel <= other.check_fuel
+            && self.replay_proof_ops <= other.replay_proof_ops
+            && (self.cert_prod_fuel < other.cert_prod_fuel
+                || self.holb_bytes < other.holb_bytes
+                || self.check_fuel < other.check_fuel
+                || self.replay_proof_ops < other.replay_proof_ops)
+    }
+
+    #[inline]
+    pub const fn objective_key(self) -> (u64, u64, u64, u64) {
+        (
+            self.cert_prod_fuel,
+            self.holb_bytes,
+            self.check_fuel,
+            self.replay_proof_ops,
+        )
+    }
+
+    /// Encodes this proof-cost vector together with search/rollout accounting into a
+    /// `ScoreRecord` without modifying Layer 1's locked `ScoreRecord` schema.
+    #[allow(clippy::too_many_arguments)]
+    pub fn to_score_record(
+        self,
+        module_hash: Hash,
+        split: &str,
+        solved: u64,
+        total: u64,
+        search_fuel: u64,
+        rollout_fuel: u64,
+        wall_ns: u64,
+        label: &str,
+    ) -> ScoreRecord {
+        let note = format!(
+            "pr30_proof_v1|label={}|cert_prod_fuel={}|holb_bytes={}|check_fuel={}|replay_proof_ops={}|search_fuel={}|rollout_fuel={}",
+            label.replace('|', "_"),
+            self.cert_prod_fuel,
+            self.holb_bytes,
+            self.check_fuel,
+            self.replay_proof_ops,
+            search_fuel,
+            rollout_fuel,
+        );
+        ScoreRecord {
+            module_hash,
+            split: split.to_owned(),
+            solved,
+            total,
+            search_fuel,
+            cert_prod_fuel: self.cert_prod_fuel,
+            check_fuel: self.check_fuel,
+            archive_fuel: self.holb_bytes,
+            install_fuel: self.replay_proof_ops,
+            wall_ns,
+            note,
+        }
+    }
+
+    /// Extracts first-class `ProofCostMetrics` from a PR-30 or PR-19 `ScoreRecord`.
+    pub fn from_score_record(score: &ScoreRecord) -> Result<Self, String> {
+        if score.note.starts_with("pr30_proof_v1|") {
+            let mut out = Self::ZERO;
+            let mut seen = 0u8;
+            for field in score.note.split('|').skip(1) {
+                let (k, v) = field
+                    .split_once('=')
+                    .ok_or_else(|| format!("malformed pr30 proof field `{field}`"))?;
+                match k {
+                    "cert_prod_fuel" => {
+                        out.cert_prod_fuel = parse_u64(k, v)?;
+                        seen |= 1 << 0;
+                    }
+                    "holb_bytes" => {
+                        out.holb_bytes = parse_u64(k, v)?;
+                        seen |= 1 << 1;
+                    }
+                    "check_fuel" => {
+                        out.check_fuel = parse_u64(k, v)?;
+                        seen |= 1 << 2;
+                    }
+                    "replay_proof_ops" => {
+                        out.replay_proof_ops = parse_u64(k, v)?;
+                        seen |= 1 << 3;
+                    }
+                    "label" | "search_fuel" | "rollout_fuel" => {}
+                    other => return Err(format!("unknown pr30 proof field `{other}`")),
+                }
+            }
+            if seen != 0x0f {
+                return Err(format!("incomplete pr30 proof metrics (mask 0x{seen:x})"));
+            }
+            if score.cert_prod_fuel != out.cert_prod_fuel
+                || score.check_fuel != out.check_fuel
+                || score.archive_fuel != out.holb_bytes
+                || score.install_fuel != out.replay_proof_ops
+            {
+                return Err(
+                    "pr30 ScoreRecord numeric fields disagree with structured note".to_owned(),
+                );
+            }
+            return Ok(out);
+        }
+        if score.split == PROOF_COST_SPLIT {
+            let acc = ProofVsExecutionAccounting::from_score_record(score)?;
+            return Ok(Self::from_accounting(&acc));
+        }
+        Ok(Self {
+            cert_prod_fuel: score.cert_prod_fuel,
+            holb_bytes: score.archive_fuel,
+            check_fuel: score.check_fuel,
+            replay_proof_ops: score.install_fuel.max(score.check_fuel),
+        })
+    }
+}
+
+/// First-class utility weights penalizing proof generation, `.holb` size, and kernel replay
+/// costs alongside runtime fuel and code size in `DeploymentUtility`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProofCostWeights {
+    pub cert_prod_fuel_weight: i64,
+    pub holb_bytes_weight: i64,
+    pub check_fuel_weight: i64,
+    pub replay_proof_ops_weight: i64,
+}
+
+impl ProofCostWeights {
+    pub const ZERO: Self = Self {
+        cert_prod_fuel_weight: 0,
+        holb_bytes_weight: 0,
+        check_fuel_weight: 0,
+        replay_proof_ops_weight: 0,
+    };
+
+    pub const fn balanced() -> Self {
+        Self {
+            cert_prod_fuel_weight: 2,
+            holb_bytes_weight: 1,
+            check_fuel_weight: 3,
+            replay_proof_ops_weight: 4,
+        }
+    }
+
+    pub const fn proof_tight() -> Self {
+        Self {
+            cert_prod_fuel_weight: 8,
+            holb_bytes_weight: 2,
+            check_fuel_weight: 10,
+            replay_proof_ops_weight: 12,
+        }
+    }
+
+    #[inline]
+    pub const fn is_zero(self) -> bool {
+        self.cert_prod_fuel_weight == 0
+            && self.holb_bytes_weight == 0
+            && self.check_fuel_weight == 0
+            && self.replay_proof_ops_weight == 0
+    }
+
+    #[inline]
+    pub const fn penalty(self, proof: &ProofCostMetrics) -> i128 {
+        let p_gen =
+            (proof.cert_prod_fuel as i128).saturating_mul(self.cert_prod_fuel_weight as i128);
+        let p_bytes = (proof.holb_bytes as i128).saturating_mul(self.holb_bytes_weight as i128);
+        let p_check = (proof.check_fuel as i128).saturating_mul(self.check_fuel_weight as i128);
+        let p_ops =
+            (proof.replay_proof_ops as i128).saturating_mul(self.replay_proof_ops_weight as i128);
+        p_gen
+            .saturating_add(p_bytes)
+            .saturating_add(p_check)
+            .saturating_add(p_ops)
+    }
+}
+
 /// Proof generation cost incurred by an archive producer/prover (distinct from
 /// `DetVm` execution fuel and kernel replay cost).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -296,5 +537,37 @@ mod tests {
         assert!(delta.execution_fuel_unchanged());
         assert_eq!(delta.proof_ops_saved(), 508);
         assert_eq!(delta.holb_bytes_saved(), 15_200);
+    }
+
+    #[test]
+    fn pr30_proof_cost_metrics_score_record_round_trip_and_weights() {
+        use super::{ProofCostMetrics, ProofCostWeights, JOINT_COMPILE_COST_SPLIT};
+
+        let cheap = ProofCostMetrics::new(120, 4_200, 110, 110);
+        let heavy = ProofCostMetrics::new(4_500, 92_000, 4_400, 4_400);
+        assert!(cheap.dominates(heavy));
+        assert!(!heavy.dominates(cheap));
+
+        let score = cheap.to_score_record(
+            [0x22; 32],
+            JOINT_COMPILE_COST_SPLIT,
+            1,
+            1,
+            50,
+            15,
+            12_000,
+            "joint_fragment",
+        );
+        assert_eq!(score.cert_prod_fuel, 120);
+        assert_eq!(score.archive_fuel, 4_200);
+        assert_eq!(score.check_fuel, 110);
+        assert_eq!(score.install_fuel, 110);
+
+        let decoded = ProofCostMetrics::from_score_record(&score).expect("decode pr30 score");
+        assert_eq!(decoded, cheap);
+
+        let w = ProofCostWeights::balanced();
+        assert!(w.penalty(&cheap) < w.penalty(&heavy));
+        assert_eq!(ProofCostWeights::ZERO.penalty(&heavy), 0);
     }
 }

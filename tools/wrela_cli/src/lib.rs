@@ -16,22 +16,25 @@ use archive_policy::{
     CalibrationCase, CalibrationReport, CandidateFamily, CertContext, ContinuationRollout,
     CoreAdmitObligation, CostModel, DeploymentSelection, DeploymentUtility, EmitterKind,
     ExecutionFuelCost, LevinSearchConfig, MigrationObligation, MigrationProofStatus, Obligation,
-    ParetoArchive, PatchKind, PlanMetrics, ProofScope, RolloutDeployment, SeatsObligationSpec,
-    SwitchCertificate, VerifiedObligation, WasmAbi,
+    ParetoArchive, PatchKind, PlanMetrics, ProofCostWeights, ProofScope, RolloutDeployment,
+    SeatsObligationSpec, SwitchCertificate, VerifiedObligation, WasmAbi,
 };
 use archive_optimizers::{
-    build_seats_trace_inputs, emit_baseline_only_strategy_wasm, emit_default_egraph_strategy_wasm,
-    evaluate_cas_strategy, optimize_wrapping_i32, prior_lemmas_from_theory_library,
+    build_seats_trace_inputs, decoupled_compile, default_bv8_fragment_workload,
+    default_demand_mining_wrapping_i32_workload, default_quad_z32_fragment_workload,
+    emit_baseline_only_strategy_wasm, emit_default_egraph_strategy_wasm, evaluate_cas_strategy,
+    joint_compile, optimize_wrapping_i32, prior_lemmas_from_theory_library,
     run_ref_thm_vs_inline_benchmark, search_machine_plans,
     search_machine_plans_with_cas_strategy, search_machine_plans_with_optimizer,
-    AlgebraicNormalizerProducer, CandidateRecipeRecord, NoOpProducer, RecipeId, RecipeVersion,
-    StrategyInput, WrappingI32CostModel, DEFAULT_STRATEGY_FUEL,
+    AlgebraicNormalizerProducer, CandidateRecipeRecord, CompileSpec, JointCompileArchive,
+    NoOpProducer, RecipeId, RecipeVersion, StrategyInput, TotalCompileBudget, WrappingI32CostModel,
+    DEFAULT_STRATEGY_FUEL,
 };
 use archive_prelude::admit_prelude;
 use archive_provers::{
-    admit_wrapping_i32_theory_library, benchmark_composite_wrapping_i32_expr,
+    admit_wrapping_i32_theory_library, benchmark_composite_wrapping_i32_expr, compress_cas_corpus,
     discover_admitted_theory_library, pr10_lean_only_inventory,
-    prove_and_admit_rewrite_with_reuse, prove_seats_refines,
+    prove_and_admit_rewrite_with_reuse, prove_seats_refines, CompressionContext,
 };
 use holw_core::core::Core;
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
@@ -125,12 +128,38 @@ pub enum TheoryAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JointWorkloadKind {
+    Machine,
+    Bv8,
+    Quad32,
+    DemandMine,
+}
+
+impl JointWorkloadKind {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "machine" => Ok(Self::Machine),
+            "bv8" => Ok(Self::Bv8),
+            "quad32" => Ok(Self::Quad32),
+            "demand-mine" | "demand_mine" => Ok(Self::DemandMine),
+            other => Err(format!(
+                "unknown --workload `{other}` (expected machine|bv8|quad32|demand-mine)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum CliCommand {
     Compile {
         machine_path: PathBuf,
         plan: PlanSelection,
         out_dir: Option<PathBuf>,
+        joint: bool,
+        budget: Option<u64>,
+        cas_dir: Option<PathBuf>,
+        workload: JointWorkloadKind,
     },
     Mine {
         machine: String,
@@ -175,13 +204,20 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
 
     match sub {
         "compile" => {
-            let machine_path = PathBuf::from(
-                args.get(2)
-                    .ok_or("usage: wrela compile <machine.wrela> [--plan <ref|opt|all>] [--out <dir>]")?,
-            );
+            let mut machine_path: Option<PathBuf> = None;
             let mut plan = PlanSelection::All;
             let mut out_dir = None;
-            let mut i = 3;
+            let mut joint = false;
+            let mut budget = None;
+            let mut cas_dir = None;
+            let mut workload = JointWorkloadKind::Machine;
+            let mut i = 2;
+            if let Some(first) = args.get(2) {
+                if !first.starts_with("--") {
+                    machine_path = Some(PathBuf::from(first));
+                    i = 3;
+                }
+            }
             while i < args.len() {
                 match args[i].as_str() {
                     "--plan" => {
@@ -194,13 +230,49 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         out_dir = Some(PathBuf::from(v));
                         i += 2;
                     }
+                    "--joint" => {
+                        joint = true;
+                        i += 1;
+                    }
+                    "--budget" => {
+                        let v = args.get(i + 1).ok_or("missing value for --budget")?;
+                        budget = Some(
+                            v.parse::<u64>()
+                                .map_err(|_| format!("invalid --budget `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    "--cas" => {
+                        let v = args.get(i + 1).ok_or("missing value for --cas")?;
+                        cas_dir = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--workload" => {
+                        let v = args.get(i + 1).ok_or("missing value for --workload")?;
+                        workload = JointWorkloadKind::parse(v)?;
+                        i += 2;
+                    }
                     other => return Err(format!("unexpected argument `{other}` for compile")),
                 }
             }
+            let machine_path = match machine_path {
+                Some(p) => p,
+                None if joint && workload != JointWorkloadKind::Machine => PathBuf::new(),
+                None => {
+                    return Err(
+                        "usage: wrela compile <machine.wrela> [--plan <ref|opt|all>] [--out <dir>] [--joint] [--budget <fuel>] [--cas <dir>] [--workload <machine|bv8|quad32|demand-mine>]"
+                            .to_owned(),
+                    );
+                }
+            };
             Ok(CliCommand::Compile {
                 machine_path,
                 plan,
                 out_dir,
+                joint,
+                budget,
+                cas_dir,
+                workload,
             })
         }
         "mine" => {
@@ -573,7 +645,23 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             machine_path,
             plan,
             out_dir,
-        } => cmd_compile(machine_path, *plan, out_dir.as_deref()),
+            joint,
+            budget,
+            cas_dir,
+            workload,
+        } => {
+            if *joint {
+                cmd_compile_joint(
+                    machine_path,
+                    *workload,
+                    *budget,
+                    cas_dir.as_deref(),
+                    out_dir.as_deref(),
+                )
+            } else {
+                cmd_compile(machine_path, *plan, out_dir.as_deref())
+            }
+        }
         CliCommand::Mine { machine, cas_dir } => cmd_mine(machine, cas_dir.as_deref()),
         CliCommand::Search {
             machine_path,
@@ -862,6 +950,221 @@ fn cmd_compile(
     if let Some(dir) = out_dir {
         let _ = writeln!(out, "wrote artifacts to {}", dir.display());
     }
+    Ok(out)
+}
+
+fn cmd_compile_joint(
+    machine_path: &Path,
+    workload: JointWorkloadKind,
+    budget_opt: Option<u64>,
+    cas_dir: Option<&Path>,
+    out_dir: Option<&Path>,
+) -> Result<String, String> {
+    let (spec, deployment, init_deciders, default_budget) = match workload {
+        JointWorkloadKind::Machine => {
+            let prog = compile_wrela_file(machine_path).map_err(|e| e.to_string())?;
+            let (machine, deploy) = primary_machine(&prog)?;
+            let w32_spec = extract_wrapping_i32_machine_spec(machine).map_err(|e| {
+                format!(
+                    "--joint machine mode currently supports pure wrapping-i32 machines (`{}`): {e}",
+                    machine.name
+                )
+            })?;
+            let util = utility_from_deploy(machine, deploy, None)
+                .with_proof_cost_weights(ProofCostWeights::balanced());
+            (
+                CompileSpec::from_wrapping_i32_machine(
+                    machine.name.clone(),
+                    w32_spec.expr,
+                    w32_spec.binders,
+                ),
+                util,
+                false,
+                20_000u64,
+            )
+        }
+        JointWorkloadKind::Bv8 => (
+            default_bv8_fragment_workload()?,
+            DeploymentUtility::throughput(1_000_000, 10)
+                .with_required_scope(ProofScope::UniversalFunction)
+                .with_proof_cost_weights(ProofCostWeights::balanced()),
+            true,
+            10_000u64,
+        ),
+        JointWorkloadKind::Quad32 => (
+            default_quad_z32_fragment_workload()?,
+            DeploymentUtility::throughput(1_000_000, 6)
+                .with_required_scope(ProofScope::UniversalFunction)
+                .with_proof_cost_weights(ProofCostWeights::balanced()),
+            true,
+            6_000u64,
+        ),
+        JointWorkloadKind::DemandMine => (
+            default_demand_mining_wrapping_i32_workload(),
+            DeploymentUtility::throughput(1_000_000, 8)
+                .with_required_scope(ProofScope::UniversalFunction)
+                .with_proof_cost_weights(ProofCostWeights::balanced()),
+            false,
+            1_500u64,
+        ),
+    };
+
+    let total_budget = budget_opt.unwrap_or(default_budget);
+    let budget = TotalCompileBudget::from_total(total_budget);
+
+    let mut core_joint = match cas_dir {
+        Some(dir) => Core::open(dir).map_err(|e| format!("open cas: {e}"))?,
+        None => Core::in_memory(),
+    };
+    let mut arch_joint = if init_deciders {
+        JointCompileArchive::with_deciders(&mut core_joint)?
+    } else {
+        JointCompileArchive::new()
+    };
+
+    let joint_res = joint_compile(&mut core_joint, &spec, &deployment, &mut arch_joint, budget);
+
+    let mut core_dec = Core::in_memory();
+    let mut arch_dec = if init_deciders {
+        JointCompileArchive::with_deciders(&mut core_dec)?
+    } else {
+        JointCompileArchive::new()
+    };
+    let dec_res = decoupled_compile(&mut core_dec, &spec, &deployment, &mut arch_dec, budget);
+
+    let joint_rep = joint_res.map_err(|e| format!("joint compile failed: {e}"))?;
+
+    if let Some(dir) = out_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("create out dir: {e}"))?;
+        let p = dir.join(format!("{}.wasm", joint_rep.champion_id));
+        fs::write(&p, &joint_rep.champion_wasm)
+            .map_err(|e| format!("write {}: {e}", p.display()))?;
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "JOINT_COMPILE spec={} budget={} mode=joint_vs_decoupled",
+        spec.name(),
+        total_budget
+    );
+    let _ = writeln!(
+        out,
+        "  joint:     status=OK champion={} runtime_fuel={} peak={} size={}B U_D={} strategy={} fragment={} mined_lemmas={} scope={}",
+        joint_rep.champion_id,
+        joint_rep.runtime_fuel,
+        joint_rep.peak_cost,
+        joint_rep.code_size,
+        joint_rep.utility_score,
+        joint_rep.proof_strategy,
+        joint_rep
+            .used_certified_fragment
+            .map_or("none", |f| f.as_str()),
+        joint_rep.mined_lemmas.len(),
+        joint_rep.verified_scope,
+    );
+    let _ = writeln!(
+        out,
+        "             budget_spent: compile_total={} (search={} cert_prod={} check={} rollout={}) holb_bytes={} replay_proof_ops={}",
+        joint_rep.spent.compile_total(),
+        joint_rep.spent.search_fuel,
+        joint_rep.spent.cert_prod_fuel,
+        joint_rep.spent.check_fuel,
+        joint_rep.spent.rollout_fuel,
+        joint_rep.proof_cost.holb_bytes,
+        joint_rep.proof_cost.replay_proof_ops,
+    );
+    let _ = writeln!(
+        out,
+        "             primary_thm={} implements_thm={} resource_bound_thm={}",
+        &to_hex(&joint_rep.primary_thm_hash)[..16],
+        joint_rep
+            .implements_thm_hash
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned()),
+        joint_rep
+            .resource_bound_thm_hash
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned()),
+    );
+
+    match dec_res {
+        Ok(dec_rep) => {
+            let _ = writeln!(
+                out,
+                "  decoupled: status=OK champion={} runtime_fuel={} size={}B strategy={} compile_total={} (search={} cert_prod={} check={} rollout={}) holb_bytes={} replay_proof_ops={}",
+                dec_rep.champion_id,
+                dec_rep.runtime_fuel,
+                dec_rep.code_size,
+                dec_rep.proof_strategy,
+                dec_rep.spent.compile_total(),
+                dec_rep.spent.search_fuel,
+                dec_rep.spent.cert_prod_fuel,
+                dec_rep.spent.check_fuel,
+                dec_rep.spent.rollout_fuel,
+                dec_rep.proof_cost.holb_bytes,
+                dec_rep.proof_cost.replay_proof_ops,
+            );
+            let saved = dec_rep
+                .spent
+                .compile_total()
+                .saturating_sub(joint_rep.spent.compile_total());
+            let _ = writeln!(
+                out,
+                "  comparison: joint_compile_total={} vs decoupled_compile_total={} (saved={} budget units, {:.2}x)",
+                joint_rep.spent.compile_total(),
+                dec_rep.spent.compile_total(),
+                saved,
+                dec_rep.spent.compile_total() as f64 / joint_rep.spent.compile_total().max(1) as f64,
+            );
+        }
+        Err(err) => {
+            let _ = writeln!(out, "  decoupled: status=STALLED reason={err}");
+            let _ = writeln!(
+                out,
+                "  comparison: joint SUCCEEDED within budget={total_budget} (compile_total={}) where decoupled STALLED",
+                joint_rep.spent.compile_total()
+            );
+        }
+    }
+
+    if let Some(dir) = cas_dir {
+        let ctx = CompressionContext {
+            lemma_library: arch_joint.lemma_library.clone(),
+            decider_hashes: arch_joint.decider_hashes,
+            decider_procs: arch_joint.decider_procs.clone(),
+            ..CompressionContext::default()
+        };
+        let comp = compress_cas_corpus(dir, &ctx)
+            .map_err(|e| format!("post-hoc proof compression failed: {e}"))?;
+        let replayed = Core::replay(dir).map_err(|e| format!("CAS replay after compression failed: {e}"))?;
+        let _ = writeln!(
+            out,
+            "  post_hoc_compress: compressed={}/{} proof_ops={}->{} (-{}) holb_bytes={}B->{}B (-{}B) thm_hashes_identical={} ledger_unchanged={}",
+            comp.compressed_entries,
+            comp.total_entries,
+            comp.original_total_proof_ops,
+            comp.compressed_total_proof_ops,
+            comp.proof_ops_saved(),
+            comp.original_total_holb_bytes,
+            comp.compressed_total_holb_bytes,
+            comp.holb_bytes_saved(),
+            comp.all_thm_hashes_bit_identical,
+            comp.ledger_unchanged,
+        );
+        let _ = writeln!(
+            out,
+            "  cas_replay: OK entries={} wasm_modules={} non_foundational_axioms={}",
+            replayed.entries().len(),
+            replayed.wasm_count(),
+            replayed
+                .entries()
+                .iter()
+                .filter(|e| (e.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS) != 0)
+                .count(),
+        );
+    }
+
     Ok(out)
 }
 
@@ -4236,5 +4539,75 @@ mod tests {
         assert!(out3.contains("non_foundational_axioms=0"));
 
         let _ = fs::remove_dir_all(&cas_dir);
+    }
+
+    #[test]
+    fn pr30_cli_joint_compile_wrapping_i32_algebraic_compress_and_replay() {
+        let cas_w32 = temp_dir("pr30_cli_w32");
+        let cas_bv8 = temp_dir("pr30_cli_bv8");
+        let cas_dm = temp_dir("pr30_cli_dm");
+        let w32_path = super::resolve_repo_machine("wrapping_i32").expect("wrapping_i32.wrela");
+
+        // 1. Live CLI `wrela compile archive/machines/wrapping_i32.wrela --joint --budget 1450 --cas <tmp>`
+        //    Joint (~1333) succeeds while decoupled (~1501) stalls under budget=1450!
+        let cmd_w32 = parse_cli_args(&[
+            "wrela".to_owned(),
+            "compile".to_owned(),
+            w32_path.to_string_lossy().into_owned(),
+            "--joint".to_owned(),
+            "--budget".to_owned(),
+            "1450".to_owned(),
+            "--cas".to_owned(),
+            cas_w32.to_string_lossy().into_owned(),
+        ])
+        .expect("parse joint w32");
+        let out_w32 = execute_command(&cmd_w32).expect("exec joint w32");
+        assert!(out_w32.contains("JOINT_COMPILE spec=WrappingI32"));
+        assert!(out_w32.contains("joint:     status=OK"));
+        assert!(out_w32.contains("decoupled: status=STALLED"));
+        assert!(out_w32.contains("thm_hashes_identical=true"));
+        assert!(out_w32.contains("ledger_unchanged=true"));
+        assert!(out_w32.contains("cas_replay: OK"));
+
+        // 2. Live CLI algebraic BV8 workload under tight budget=10000 (joint succeeds, decoupled stalls)
+        let cmd_bv8 = parse_cli_args(&[
+            "wrela".to_owned(),
+            "compile".to_owned(),
+            "--joint".to_owned(),
+            "--workload".to_owned(),
+            "bv8".to_owned(),
+            "--budget".to_owned(),
+            "10000".to_owned(),
+            "--cas".to_owned(),
+            cas_bv8.to_string_lossy().into_owned(),
+        ])
+        .expect("parse joint bv8");
+        let out_bv8 = execute_command(&cmd_bv8).expect("exec joint bv8");
+        assert!(out_bv8.contains("fragment=mask_xor_bv8"));
+        assert!(out_bv8.contains("decoupled: status=STALLED"));
+        assert!(out_bv8.contains("ledger_unchanged=true"));
+        assert!(out_bv8.contains("cas_replay: OK"));
+
+        // 3. Live CLI demand-driven lemma mining workload
+        let cmd_dm = parse_cli_args(&[
+            "wrela".to_owned(),
+            "compile".to_owned(),
+            "--joint".to_owned(),
+            "--workload".to_owned(),
+            "demand-mine".to_owned(),
+            "--budget".to_owned(),
+            "1500".to_owned(),
+            "--cas".to_owned(),
+            cas_dm.to_string_lossy().into_owned(),
+        ])
+        .expect("parse joint demand-mine");
+        let out_dm = execute_command(&cmd_dm).expect("exec joint demand-mine");
+        assert!(out_dm.contains("mined_lemmas=1"));
+        assert!(out_dm.contains("decoupled: status=STALLED"));
+        assert!(out_dm.contains("cas_replay: OK"));
+
+        let _ = fs::remove_dir_all(&cas_w32);
+        let _ = fs::remove_dir_all(&cas_bv8);
+        let _ = fs::remove_dir_all(&cas_dm);
     }
 }

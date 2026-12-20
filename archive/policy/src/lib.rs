@@ -38,11 +38,13 @@ pub use obligation::{
     C_STORE_TRACE_SPEC, C_UNIVERSE_TRACE_SPEC, C_WRELA_OR, POLICY_VER_V1, POLICY_VER_V2,
 };
 pub use proof_cost::{
-    ExecutionFuelCost, ProofGenCost, ProofReplayCost, ProofReuseDelta, ProofVsExecutionAccounting,
-    PROOF_COST_SPLIT,
+    ExecutionFuelCost, ProofCostMetrics, ProofCostWeights, ProofGenCost, ProofReplayCost,
+    ProofReuseDelta, ProofVsExecutionAccounting, JOINT_COMPILE_COST_SPLIT, PROOF_COST_SPLIT,
 };
 pub use utility::{
-    select_for_deployment, select_for_deployment_checked, DeploymentSelection, DeploymentUtility,
+    select_for_deployment, select_for_deployment_checked,
+    select_for_deployment_checked_with_proof_costs, select_for_deployment_with_proof_costs,
+    DeploymentSelection, DeploymentUtility,
 };
 
 pub use domain::{
@@ -50,8 +52,9 @@ pub use domain::{
 };
 pub use frontier::{
     ArchivePlanEntry, BehavioralNiche, CandidateFamily, DeploymentConstraints, EmitterKind,
-    LemmaArchive, LemmaEntry, LemmaFrontier, LemmaMetrics, LemmaNiche, LemmaStructuralClass,
-    ParetoArchive, PlanMetrics, SizeTier,
+    JointArchiveEntry, JointParetoArchive, JointPlanMetrics, LemmaArchive, LemmaEntry,
+    LemmaFrontier, LemmaMetrics, LemmaNiche, LemmaStructuralClass, ParetoArchive, PlanMetrics,
+    SizeTier,
 };
 pub use horizon::{
     certify_and_admit_checker, decide_switch_from_rollout, decide_switch_from_training,
