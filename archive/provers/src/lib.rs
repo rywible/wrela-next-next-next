@@ -7,6 +7,7 @@
 
 pub mod seats;
 pub mod trace;
+pub mod wasm_rewrite;
 
 use holw_core::hol::{HolArena, HolError, TermId, TypeId};
 use holw_core::holb::hash_thm_concl;
@@ -23,6 +24,12 @@ pub use seats::{
 pub use trace::{
     expected_trace_spec_thm_hash, prove_trace_implements, prove_trace_refines,
     prove_trace_resource_bound, prove_trace_spec_def, C_STORE_TRACE_SPEC, C_UNIVERSE_TRACE_SPEC,
+};
+pub use wasm_rewrite::{
+    expected_symbolic_rewrite_thm_hash, mk_wasm_step_term, prove_extracted_rewrite,
+    prove_io_table_refines, ArithDomain, ExprChild, ExtractedRewrite, ProverBudget, ProverOutcome,
+    RewriteDirection, RewriteProofArtifact, RewriteRule, RewriteStep, WrappingI32Expr,
+    C_WRAPPING_I32_IO_SPEC,
 };
 
 /// A read-only `.holb` constant-definition proof artifact plus its expected conclusion hash.

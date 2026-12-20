@@ -21,9 +21,10 @@ use archive_policy::{
 };
 use archive_optimizers::{
     build_seats_trace_inputs, emit_baseline_only_strategy_wasm, emit_default_egraph_strategy_wasm,
-    evaluate_cas_strategy, search_machine_plans, search_machine_plans_with_cas_strategy,
-    search_machine_plans_with_optimizer, CandidateRecipeRecord, NoOpProducer, RecipeId,
-    RecipeVersion, StrategyInput, DEFAULT_STRATEGY_FUEL,
+    evaluate_cas_strategy, optimize_wrapping_i32, search_machine_plans,
+    search_machine_plans_with_cas_strategy, search_machine_plans_with_optimizer,
+    CandidateRecipeRecord, NoOpProducer, RecipeId, RecipeVersion, StrategyInput,
+    WrappingI32CostModel, DEFAULT_STRATEGY_FUEL,
 };
 use archive_prelude::admit_prelude;
 use archive_provers::prove_seats_refines;
@@ -34,12 +35,16 @@ use mini_rust_to_wasm::{admit_eq_checker_spec, load_eq_checker_spec};
 use wrela_ir::{compile_wrela_file, explain_program, DeploySpec, DeployTarget, MachineIr, ProgramIr};
 use wrela_lower::cas_proofs::admit_seats_reference_baseline;
 use wrela_lower::{
-    admit_seats_refinement_and_migration, all_128_cases, all_16_migration_cases, box_office_trace,
-    encode_store_trace, encode_universe_trace, eval_universe_reference, lower_seats_bitset,
-    lower_seats_reference, lower_store_full_scan, lower_store_ivm_indexed, lower_universe_aos,
-    lower_universe_fused_soa, particle_batch_trace, read_heavy_store_trace, run_store_plan_wasm,
-    run_universe_plan_wasm, validate_universe_plan, verify_seats_plan_exhaustive, SeatsPlanKind,
-    StoreRefModel, DEFAULT_STEP_FUEL,
+    admit_seats_refinement_and_migration, admit_wrapping_i32_rewrite, all_128_cases,
+    all_16_migration_cases, box_office_trace, encode_store_trace, encode_universe_trace,
+    eval_universe_reference, extract_wrapping_i32_machine_spec, is_pure_wrapping_i32_machine,
+    lower_seats_bitset, lower_seats_reference, lower_store_full_scan, lower_store_ivm_indexed,
+    lower_universe_aos, lower_universe_fused_soa, lower_wrapping_i32_expr, particle_batch_trace,
+    prove_extracted_rewrite, read_heavy_store_trace, run_store_plan_wasm, run_universe_plan_wasm,
+    validate_emitted_wrapping_i32_bytes, validate_universe_plan, verify_seats_plan_exhaustive,
+    ArithDomain, ExtractedRewrite, ProverBudget, ProverOutcome, SeatsPlanKind, StoreRefModel,
+    SymbolicProofOutcome, C_WRAPPING_I32_IO_SPEC, DEFAULT_STEP_FUEL, DEFAULT_WRAPPING_I32_FUEL,
+    DEFAULT_WRAPPING_I32_PROBES,
 };
 
 use crate::cas_admit::{
@@ -407,6 +412,7 @@ fn utility_from_deploy(
             let t = particle_batch_trace();
             (t.init_x.len() * t.ticks.len()) as u64
         }
+        _ if is_pure_wrapping_i32_machine(machine) => DEFAULT_WRAPPING_I32_PROBES.len() as u64,
         _ => 1,
     };
     let mut u = match max_code_size {
@@ -417,6 +423,9 @@ fn utility_from_deploy(
     match machine.name.as_str() {
         "Seats" => u.with_required_scope(ProofScope::FiniteDomain),
         "Store" | "Universe" => u.with_trace_only_scope(),
+        _ if is_pure_wrapping_i32_machine(machine) => {
+            u.with_required_scope(ProofScope::FiniteDomain)
+        }
         _ => u,
     }
 }
@@ -612,9 +621,102 @@ fn cmd_compile(
             }
         }
         other => {
-            return Err(format!(
-                "elaborated `{other}` IR successfully, but no Wasm lowering backend is registered for `{other}`"
-            ));
+            if let Ok(spec) = extract_wrapping_i32_machine_spec(machine) {
+                let base_name = format!("{}_baseline", machine.name.to_lowercase());
+                let base_plan = lower_wrapping_i32_expr(&base_name, &spec.expr, &spec.binders)
+                    .map_err(|e| e.to_string())?;
+                if matches!(plan, PlanSelection::Ref | PlanSelection::All) {
+                    let rep = validate_emitted_wrapping_i32_bytes(
+                        &base_plan.wasm,
+                        &base_plan.wasm,
+                        &spec.expr,
+                        &spec.expr,
+                        &DEFAULT_WRAPPING_I32_PROBES,
+                        DEFAULT_WRAPPING_I32_FUEL,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    artifacts.push((
+                        base_name,
+                        base_plan.wasm.clone(),
+                        format!(
+                            "validated {} probes, max_fuel={}, instrs={}, asm=[{}]",
+                            rep.probe_cases.len(),
+                            rep.baseline_max_fuel,
+                            base_plan.instructions.len(),
+                            base_plan.disassembly()
+                        ),
+                    ));
+                }
+                if matches!(plan, PlanSelection::Opt | PlanSelection::All) {
+                    let ext_name = format!("{}_extracted", machine.name.to_lowercase());
+                    let rw = optimize_wrapping_i32(
+                        &spec.expr,
+                        &spec.binders,
+                        ArithDomain::ExactWrappingI32,
+                        &[],
+                        &WrappingI32CostModel::default(),
+                        16,
+                        2000,
+                    )?;
+                    match prove_extracted_rewrite(&rw, ProverBudget::default()) {
+                        ProverOutcome::Proved(art) => {
+                            let ext_plan =
+                                lower_wrapping_i32_expr(&ext_name, &rw.extracted, &rw.binders)
+                                    .map_err(|e| e.to_string())?;
+                            let rep = validate_emitted_wrapping_i32_bytes(
+                                &base_plan.wasm,
+                                &ext_plan.wasm,
+                                &rw.original,
+                                &rw.extracted,
+                                &DEFAULT_WRAPPING_I32_PROBES,
+                                DEFAULT_WRAPPING_I32_FUEL,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            artifacts.push((
+                                ext_name,
+                                ext_plan.wasm.clone(),
+                                format!(
+                                    "rewrite={} => {}, symbolic_thm={} ({} ops), validated {} probes, max_fuel={} (was {}), instrs={} (was {}), asm=[{}]",
+                                    rw.original,
+                                    rw.extracted,
+                                    &to_hex(&art.expected_thm_hash)[..16],
+                                    art.proof_op_count,
+                                    rep.probe_cases.len(),
+                                    rep.extracted_max_fuel,
+                                    rep.baseline_max_fuel,
+                                    ext_plan.instructions.len(),
+                                    base_plan.instructions.len(),
+                                    ext_plan.disassembly()
+                                ),
+                            ));
+                        }
+                        ProverOutcome::Unknown(reason) => {
+                            artifacts.push((
+                                format!("{ext_name}_fallback_baseline"),
+                                base_plan.wasm.clone(),
+                                format!(
+                                    "fallback_baseline (prover unknown: {reason}), asm=[{}]",
+                                    base_plan.disassembly()
+                                ),
+                            ));
+                        }
+                        ProverOutcome::Timeout => {
+                            artifacts.push((
+                                format!("{ext_name}_fallback_baseline"),
+                                base_plan.wasm.clone(),
+                                format!(
+                                    "fallback_baseline (prover timeout), asm=[{}]",
+                                    base_plan.disassembly()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                return Err(format!(
+                    "elaborated `{other}` IR successfully, but no Wasm lowering backend is registered for `{other}`"
+                ));
+            }
         }
     }
 
@@ -956,6 +1058,7 @@ struct PreparedMachineDeployment {
     opt_obligation: Option<Obligation>,
     upgrade_obligation: Option<Obligation>,
     candidate_records: Vec<CandidateRecipeRecord>,
+    symbolic_expr_summary: Option<String>,
 }
 
 impl PreparedMachineDeployment {
@@ -1207,9 +1310,106 @@ fn prepare_verified_baseline_deployment(
             (adm.module_hash, aos_bd.total_cost.max(1), ref_ob)
         }
         other => {
-            return Err(format!(
-                "deploy currently supports Seats, Store, and Universe (got `{other}`)"
-            ));
+            if let Ok(spec) = extract_wrapping_i32_machine_spec(ir) {
+                let abi = abi_from_deploy(deploy, WasmAbi::Narrow)?;
+                if abi != WasmAbi::Narrow {
+                    return Err(format!(
+                        "pure wrapping-i32 machine `{}` requires wasm.narrow ABI, got {abi}",
+                        ir.name
+                    ));
+                }
+                let identity_rw = ExtractedRewrite {
+                    domain: ArithDomain::ExactWrappingI32,
+                    binders: spec.binders.clone(),
+                    original: spec.expr.clone(),
+                    extracted: spec.expr.clone(),
+                    steps: Vec::new(),
+                };
+                // Baseline-only mode skips symbolic extraction and validates/admits baseline .wasm bytes only.
+                let adm = admit_wrapping_i32_rewrite(
+                    core,
+                    &identity_rw,
+                    ProverBudget {
+                        max_proof_ops: 0,
+                        max_rewrite_steps: 0,
+                    },
+                    &DEFAULT_WRAPPING_I32_PROBES,
+                    DEFAULT_WRAPPING_I32_FUEL,
+                    false,
+                )
+                .map_err(|e| format!("admit wrapping_i32 baseline: {e}"))?;
+
+                let mut ref_ob = Obligation::for_io_table(
+                    ir.name.to_lowercase(),
+                    abi,
+                    C_WRAPPING_I32_IO_SPEC,
+                    &adm.emitted_bytes_check.probe_cases,
+                    None,
+                    None,
+                    adm.emitted_bytes_check.baseline_hash,
+                    adm.emitted_bytes_check.baseline_max_fuel,
+                    DEFAULT_WRAPPING_I32_FUEL,
+                )
+                .map_err(|e| format!("build wrapping_i32 baseline obligation: {e}"))?;
+                ref_ob.fuel_policy.require_resource_bound = true;
+
+                let inputs: Vec<Vec<u8>> = DEFAULT_WRAPPING_I32_PROBES
+                    .iter()
+                    .map(|x| x.to_le_bytes().to_vec())
+                    .collect();
+                let (base_bd, base_peak, _) = score_module_trace(
+                    &adm.baseline_plan.wasm,
+                    &inputs,
+                    DEFAULT_WRAPPING_I32_FUEL,
+                    cost_model,
+                )
+                .map_err(|e| e.to_string())?;
+                let base_id = format!("{}_baseline", ir.name.to_lowercase());
+                archive.insert(ArchivePlanEntry {
+                    id: base_id.clone(),
+                    family: CandidateFamily::BaselineV0,
+                    emitter: EmitterKind::DirectNarrowWasm,
+                    module_hash: adm.emitted_bytes_check.baseline_hash,
+                    wasm: adm.baseline_plan.wasm.clone(),
+                    metrics: PlanMetrics {
+                        train_fuel: base_bd.unit_fuel,
+                        code_size: adm.baseline_plan.code_size,
+                        peak_pair_fuel: base_peak,
+                        held_out_fuel: base_bd.unit_fuel,
+                    },
+                    sound_thm_hash: Some(adm.emitted_bytes_check.baseline_implements_thm),
+                    resource_bound_thm_hash: Some(
+                        adm.emitted_bytes_check.baseline_resource_bound_thm,
+                    ),
+                });
+                scores_by_id.insert(base_id.clone(), (base_bd, base_peak));
+                obligations_by_id.insert(base_id.clone(), ref_ob.clone());
+                candidate_records.push(CandidateRecipeRecord {
+                    machine_name: ir.name.clone(),
+                    candidate_id: base_id,
+                    module_hash: adm.emitted_bytes_check.baseline_hash,
+                    recipe: baseline_recipe,
+                    cost_model_name: cost_model.name.clone(),
+                    total_cost: base_bd.total_cost,
+                    unit_fuel: base_bd.unit_fuel,
+                    code_size: adm.baseline_plan.code_size,
+                    strategy_fuel_used,
+                    implements_thm_hash: Some(adm.emitted_bytes_check.baseline_implements_thm),
+                    resource_bound_thm_hash: Some(
+                        adm.emitted_bytes_check.baseline_resource_bound_thm,
+                    ),
+                    refines_thm_hash: None,
+                });
+                (
+                    adm.emitted_bytes_check.baseline_hash,
+                    base_bd.total_cost.max(1),
+                    ref_ob,
+                )
+            } else {
+                return Err(format!(
+                    "deploy currently supports Seats, Store, Universe, and pure wrapping-i32 machines (got `{other}`)"
+                ));
+            }
         }
     };
 
@@ -1250,6 +1450,7 @@ fn prepare_verified_baseline_deployment(
         opt_obligation: None,
         upgrade_obligation: None,
         candidate_records,
+        symbolic_expr_summary: None,
     })
 }
 
@@ -1702,8 +1903,289 @@ fn prepare_verified_machine_deployment(
             )
         }
         other => {
+            if let Ok(spec) = extract_wrapping_i32_machine_spec(ir) {
+                let abi = abi_from_deploy(deploy, WasmAbi::Narrow)?;
+                if abi != WasmAbi::Narrow {
+                    return Err(format!(
+                        "pure wrapping-i32 machine `{}` requires wasm.narrow ABI, got {abi}",
+                        ir.name
+                    ));
+                }
+                let rw = optimize_wrapping_i32(
+                    &spec.expr,
+                    &spec.binders,
+                    ArithDomain::ExactWrappingI32,
+                    &[],
+                    &WrappingI32CostModel::default(),
+                    16,
+                    2000,
+                )?;
+                let adm = admit_wrapping_i32_rewrite(
+                    core,
+                    &rw,
+                    ProverBudget::default(),
+                    &DEFAULT_WRAPPING_I32_PROBES,
+                    DEFAULT_WRAPPING_I32_FUEL,
+                    false,
+                )
+                .map_err(|e| format!("admit wrapping_i32 rewrite: {e}"))?;
+
+                let mut ref_ob = Obligation::for_io_table(
+                    ir.name.to_lowercase(),
+                    abi,
+                    C_WRAPPING_I32_IO_SPEC,
+                    &adm.emitted_bytes_check.probe_cases,
+                    None,
+                    None,
+                    adm.emitted_bytes_check.baseline_hash,
+                    adm.emitted_bytes_check.baseline_max_fuel,
+                    DEFAULT_WRAPPING_I32_FUEL,
+                )
+                .map_err(|e| format!("build wrapping_i32 baseline obligation: {e}"))?;
+                ref_ob.fuel_policy.require_resource_bound = true;
+
+                let inputs: Vec<Vec<u8>> = DEFAULT_WRAPPING_I32_PROBES
+                    .iter()
+                    .map(|x| x.to_le_bytes().to_vec())
+                    .collect();
+                let (base_bd, base_peak, _) = score_module_trace(
+                    &adm.baseline_plan.wasm,
+                    &inputs,
+                    DEFAULT_WRAPPING_I32_FUEL,
+                    cost_model,
+                )
+                .map_err(|e| e.to_string())?;
+                let base_id = format!("{}_baseline", ir.name.to_lowercase());
+                archive.insert(ArchivePlanEntry {
+                    id: base_id.clone(),
+                    family: CandidateFamily::BaselineV0,
+                    emitter: EmitterKind::DirectNarrowWasm,
+                    module_hash: adm.emitted_bytes_check.baseline_hash,
+                    wasm: adm.baseline_plan.wasm.clone(),
+                    metrics: PlanMetrics {
+                        train_fuel: base_bd.unit_fuel,
+                        code_size: adm.baseline_plan.code_size,
+                        peak_pair_fuel: base_peak,
+                        held_out_fuel: base_bd.unit_fuel,
+                    },
+                    sound_thm_hash: Some(adm.emitted_bytes_check.baseline_implements_thm),
+                    resource_bound_thm_hash: Some(
+                        adm.emitted_bytes_check.baseline_resource_bound_thm,
+                    ),
+                });
+                scores_by_id.insert(base_id.clone(), (base_bd, base_peak));
+                obligations_by_id.insert(base_id.clone(), ref_ob.clone());
+                candidate_records.push(CandidateRecipeRecord {
+                    machine_name: ir.name.clone(),
+                    candidate_id: base_id,
+                    module_hash: adm.emitted_bytes_check.baseline_hash,
+                    recipe: baseline_recipe,
+                    cost_model_name: cost_model.name.clone(),
+                    total_cost: base_bd.total_cost,
+                    unit_fuel: base_bd.unit_fuel,
+                    code_size: adm.baseline_plan.code_size,
+                    strategy_fuel_used,
+                    implements_thm_hash: Some(adm.emitted_bytes_check.baseline_implements_thm),
+                    resource_bound_thm_hash: Some(
+                        adm.emitted_bytes_check.baseline_resource_bound_thm,
+                    ),
+                    refines_thm_hash: None,
+                });
+
+                let mut summary = String::new();
+                let _ = writeln!(summary, "rewrite: {} => {}", rw.original, rw.extracted);
+                match &adm.symbolic_proof {
+                    SymbolicProofOutcome::Proved(s) => {
+                        let _ = writeln!(
+                            summary,
+                            "symbolic_expr_thm: {} | scope={} | proof_ops={} | steps={} | used_modules={}",
+                            to_hex(&s.thm_hash),
+                            s.scope,
+                            s.proof_op_count,
+                            s.rewrite_step_count,
+                            s.used_modules.len()
+                        );
+                    }
+                    SymbolicProofOutcome::FallbackUnknown(reason) => {
+                        let _ = writeln!(summary, "symbolic_expr_thm: none (fallback_unknown: {reason})");
+                    }
+                    SymbolicProofOutcome::FallbackTimeout => {
+                        let _ = writeln!(summary, "symbolic_expr_thm: none (fallback_timeout)");
+                    }
+                }
+                let _ = writeln!(
+                    summary,
+                    "baseline_wasm: {}B | {} instrs | max_fuel={} | asm=[{}]",
+                    adm.baseline_plan.code_size,
+                    adm.baseline_plan.instructions.len(),
+                    adm.validation.baseline_max_fuel,
+                    adm.baseline_plan.disassembly()
+                );
+                let _ = writeln!(
+                    summary,
+                    "extracted_wasm: {}B | {} instrs | max_fuel={} | asm=[{}]",
+                    adm.active_plan.code_size,
+                    adm.active_plan.instructions.len(),
+                    adm.validation.extracted_max_fuel,
+                    adm.active_plan.disassembly()
+                );
+                let _ = write!(
+                    summary,
+                    "emitted_bytes_check: {} | probes={} | baseline_impl={} | candidate_impl={}",
+                    adm.emitted_bytes_check.scope,
+                    adm.emitted_bytes_check.probe_cases.len(),
+                    &to_hex(&adm.emitted_bytes_check.baseline_implements_thm)[..16],
+                    &to_hex(&adm.emitted_bytes_check.candidate_implements_thm)[..16]
+                );
+
+                if adm.used_extracted_candidate && adm.active_plan.wasm != adm.baseline_plan.wasm {
+                    let ext_id = format!("{}_extracted", ir.name.to_lowercase());
+                    let mut opt_ob = Obligation::for_io_table(
+                        ir.name.to_lowercase(),
+                        abi,
+                        C_WRAPPING_I32_IO_SPEC,
+                        &adm.emitted_bytes_check.probe_cases,
+                        None,
+                        None,
+                        adm.emitted_bytes_check.candidate_hash,
+                        adm.emitted_bytes_check.candidate_max_fuel,
+                        DEFAULT_WRAPPING_I32_FUEL,
+                    )
+                    .map_err(|e| format!("build wrapping_i32 extracted obligation: {e}"))?;
+                    opt_ob.fuel_policy.require_resource_bound = true;
+
+                    let mut upgrade_ob = Obligation::for_io_table(
+                        ir.name.to_lowercase(),
+                        abi,
+                        C_WRAPPING_I32_IO_SPEC,
+                        &adm.emitted_bytes_check.probe_cases,
+                        Some(adm.emitted_bytes_check.baseline_hash),
+                        Some(adm.emitted_bytes_check.baseline_max_fuel),
+                        adm.emitted_bytes_check.candidate_hash,
+                        adm.emitted_bytes_check.candidate_max_fuel,
+                        DEFAULT_WRAPPING_I32_FUEL,
+                    )
+                    .map_err(|e| format!("build wrapping_i32 upgrade obligation: {e}"))?;
+                    upgrade_ob.fuel_policy.require_resource_bound = true;
+
+                    let (ext_bd, ext_peak, _) = score_module_trace(
+                        &adm.active_plan.wasm,
+                        &inputs,
+                        DEFAULT_WRAPPING_I32_FUEL,
+                        cost_model,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    archive.insert(ArchivePlanEntry {
+                        id: ext_id.clone(),
+                        family: CandidateFamily::AlgebraicRules,
+                        emitter: EmitterKind::DirectNarrowWasm,
+                        module_hash: adm.emitted_bytes_check.candidate_hash,
+                        wasm: adm.active_plan.wasm.clone(),
+                        metrics: PlanMetrics {
+                            train_fuel: ext_bd.unit_fuel,
+                            code_size: adm.active_plan.code_size,
+                            peak_pair_fuel: ext_peak,
+                            held_out_fuel: ext_bd.unit_fuel,
+                        },
+                        sound_thm_hash: Some(adm.emitted_bytes_check.candidate_implements_thm),
+                        resource_bound_thm_hash: Some(
+                            adm.emitted_bytes_check.candidate_resource_bound_thm,
+                        ),
+                    });
+                    scores_by_id.insert(ext_id.clone(), (ext_bd, ext_peak));
+                    obligations_by_id.insert(ext_id.clone(), opt_ob.clone());
+                    candidate_records.push(CandidateRecipeRecord {
+                        machine_name: ir.name.clone(),
+                        candidate_id: ext_id.clone(),
+                        module_hash: adm.emitted_bytes_check.candidate_hash,
+                        recipe: egraph_recipe,
+                        cost_model_name: cost_model.name.clone(),
+                        total_cost: ext_bd.total_cost,
+                        unit_fuel: ext_bd.unit_fuel,
+                        code_size: adm.active_plan.code_size,
+                        strategy_fuel_used,
+                        implements_thm_hash: Some(adm.emitted_bytes_check.candidate_implements_thm),
+                        resource_bound_thm_hash: Some(
+                            adm.emitted_bytes_check.candidate_resource_bound_thm,
+                        ),
+                        refines_thm_hash: None,
+                    });
+
+                    let selection = select_for_deployment_checked(
+                        &archive,
+                        core,
+                        cost_model,
+                        util,
+                        |entry| {
+                            obligations_by_id.get(&entry.id).cloned().ok_or_else(|| {
+                                archive_policy::ObligationError::SpecMismatch(format!(
+                                    "missing obligation for candidate `{}`",
+                                    entry.id
+                                ))
+                            })
+                        },
+                        |e, _| {
+                            scores_by_id
+                                .get(&e.id)
+                                .copied()
+                                .ok_or_else(|| format!("missing score for {}", e.id))
+                        },
+                    )?;
+                    return Ok(PreparedMachineDeployment {
+                        selection,
+                        baseline_hash: adm.emitted_bytes_check.baseline_hash,
+                        baseline_cost: base_bd.total_cost.max(1),
+                        opt_id: Some(ext_id),
+                        opt_hash: Some(adm.emitted_bytes_check.candidate_hash),
+                        opt_cost: Some(ext_bd.total_cost.max(1)),
+                        refines_holb: adm.emitted_bytes_check.refines_holb,
+                        migration_status: MigrationProofStatus::NotRequired,
+                        baseline_obligation: ref_ob,
+                        opt_obligation: Some(opt_ob),
+                        upgrade_obligation: Some(upgrade_ob),
+                        candidate_records,
+                        symbolic_expr_summary: Some(summary),
+                    });
+                } else {
+                    let selection = select_for_deployment_checked(
+                        &archive,
+                        core,
+                        cost_model,
+                        util,
+                        |entry| {
+                            obligations_by_id.get(&entry.id).cloned().ok_or_else(|| {
+                                archive_policy::ObligationError::SpecMismatch(format!(
+                                    "missing obligation for candidate `{}`",
+                                    entry.id
+                                ))
+                            })
+                        },
+                        |e, _| {
+                            scores_by_id
+                                .get(&e.id)
+                                .copied()
+                                .ok_or_else(|| format!("missing score for {}", e.id))
+                        },
+                    )?;
+                    return Ok(PreparedMachineDeployment {
+                        selection,
+                        baseline_hash: adm.emitted_bytes_check.baseline_hash,
+                        baseline_cost: base_bd.total_cost.max(1),
+                        opt_id: None,
+                        opt_hash: None,
+                        opt_cost: None,
+                        refines_holb: None,
+                        migration_status: MigrationProofStatus::NotRequired,
+                        baseline_obligation: ref_ob,
+                        opt_obligation: None,
+                        upgrade_obligation: None,
+                        candidate_records,
+                        symbolic_expr_summary: Some(summary),
+                    });
+                }
+            }
             return Err(format!(
-                "deploy currently supports Seats, Store, and Universe (got `{other}`)"
+                "deploy currently supports Seats, Store, Universe, and pure wrapping-i32 machines (got `{other}`)"
             ));
         }
     };
@@ -1745,6 +2227,7 @@ fn prepare_verified_machine_deployment(
         opt_obligation: Some(opt_obligation),
         upgrade_obligation: Some(upgrade_obligation),
         candidate_records,
+        symbolic_expr_summary: None,
     })
 }
 
@@ -1920,7 +2403,8 @@ fn cmd_explain(
         }
     }
 
-    if matches!(ir.name.as_str(), "Seats" | "Store" | "Universe") {
+    if matches!(ir.name.as_str(), "Seats" | "Store" | "Universe") || is_pure_wrapping_i32_machine(ir)
+    {
         let mut mem_core = Core::in_memory();
         let prep = match optimizer {
             OptimizerMode::EGraph => prepare_verified_machine_deployment(
@@ -1955,6 +2439,10 @@ fn cmd_explain(
         let verified = active_ob
             .verify(&mem_core)
             .map_err(|e| format!("verify explain obligation: {e}"))?;
+        if let Some(ref sym_summary) = prep.symbolic_expr_summary {
+            let _ = writeln!(out, "=== Symbolic WASM_STEP Proof & Emitted-Byte Reduction ===");
+            let _ = writeln!(out, "{sym_summary}\n");
+        }
         if cas_dir.is_none() {
             format_verified_obligation_section(&mut out, &verified, active_ob.trace_only_declared);
             out.push('\n');
@@ -2135,6 +2623,11 @@ fn cmd_deploy(
         strategy_sel.fuel_used,
         strategy_sel.fell_back_to_baseline
     );
+    if let Some(ref sym_summary) = prep.symbolic_expr_summary {
+        for line in sym_summary.lines() {
+            let _ = writeln!(out, "{line}");
+        }
+    }
     if let Some(ref persisted) = act_rec.obligation {
         let _ = writeln!(
             out,
@@ -2963,5 +3456,399 @@ mod tests {
             let _ = fs::remove_dir_all(&cas_egraph);
             let _ = fs::remove_dir_all(&cas_noop);
         }
+    }
+
+    #[test]
+    fn pr18_wrapping_i32_cli_e2e_negative_controls_and_release_perf_gate() {
+        use std::time::Instant;
+
+        use archive_optimizers::{
+            optimize_wrapping_i32, wrapping_i32_from_opt_expr, OptExpr, PriorLemmaSpec,
+            WrappingI32CostModel,
+        };
+        use archive_provers::prove_io_table_implements;
+        use holw_core::core::Core;
+        use holw_core::hol::{FoundationalAxiomKind, HolArena};
+        use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+        use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+        use holw_sdk::ProofBuilder;
+        use wrela_lower::{
+            admit_wrapping_i32_rewrite, expected_symbolic_rewrite_thm_hash,
+            lower_wrapping_i32_expr, prove_extracted_rewrite, validate_emitted_wrapping_i32_bytes,
+            ArithDomain, DecodedWasmInstr, ExtractedRewrite, ProverBudget, ProverOutcome,
+            RewriteDirection, RewriteRule, RewriteStep, SymbolicProofOutcome, WrappingI32Expr,
+            C_WRAPPING_I32_IO_SPEC, DEFAULT_WRAPPING_I32_FUEL, DEFAULT_WRAPPING_I32_PROBES,
+        };
+
+        let file = machine_file("wrapping_i32");
+        let cas_dir = temp_dir("pr18_wrapping_i32_cli");
+        let cas_noop = temp_dir("pr18_wrapping_i32_noop");
+        let cas_s = cas_dir.to_string_lossy().into_owned();
+        let cas_noop_s = cas_noop.to_string_lossy().into_owned();
+
+        // 1. CLI compile, search, explain, deploy, replay on wrapping_i32.wrela
+        let compiled = run_args(&["wrela", "compile", &file, "--plan", "all"]);
+        assert!(compiled.contains("COMPILED machine=WrappingI32"));
+        assert!(compiled.contains("asm=[local.get 0; i32.const 0; i32.add; i32.const 1; i32.mul; end]"));
+        assert!(compiled.contains("asm=[local.get 0; end]"));
+        assert!(compiled.contains("max_fuel=2 (was 6)"));
+
+        let searched = run_args(&["wrela", "search", &file, "--cost-model", "throughput"]);
+        assert!(searched.contains("SEARCH machine=WrappingI32"));
+        assert!(searched.contains("champion=wrappingi32_extracted"));
+
+        let explained = run_args(&["wrela", "explain", &file, "--cost-model", "throughput"]);
+        assert!(explained.contains("=== Symbolic WASM_STEP Proof & Emitted-Byte Reduction ==="));
+        assert!(explained.contains("rewrite: ((x + 0) * 1) => x"));
+        assert!(explained.contains("used_modules=0"));
+        assert!(explained.contains("scope: FiniteDomain"));
+
+        let deployed = run_args(&[
+            "wrela",
+            "deploy",
+            &file,
+            "--cas",
+            &cas_s,
+            "--cost-model",
+            "throughput",
+        ]);
+        assert!(deployed.contains("DEPLOYED machine=WrappingI32 champion=wrappingi32_extracted"));
+        assert!(deployed.contains("symbolic_expr_thm:"));
+        assert!(deployed.contains("baseline_wasm:"));
+        assert!(deployed.contains("extracted_wasm:"));
+        assert!(deployed.contains("scope=FiniteDomain"));
+
+        let replayed_cli = run_args(&["wrela", "replay", "--cas", &cas_s]);
+        assert!(replayed_cli.contains("REPLAY_OK"));
+        assert!(replayed_cli.contains("activations_verified=1"));
+        assert!(replayed_cli.contains("scope=FiniteDomain"));
+
+        // Baseline-only (--optimizer noop) also compiles, deploys, and replays cleanly.
+        let deployed_noop = run_args(&[
+            "wrela",
+            "deploy",
+            &file,
+            "--cas",
+            &cas_noop_s,
+            "--cost-model",
+            "throughput",
+            "--optimizer",
+            "noop",
+        ]);
+        assert!(deployed_noop.contains("DEPLOYED machine=WrappingI32 champion=wrappingi32_baseline"));
+        let replayed_noop = run_args(&["wrela", "replay", "--cas", &cas_noop_s]);
+        assert!(replayed_noop.contains("REPLAY_OK"));
+
+        // Verify clean-slate Core::replay sees symbolic Theorem (used_modules=[]) SEPARATELY from WasmEval entries.
+        let replayed_core = Core::replay(&cas_dir).expect("clean-slate Core::replay");
+        let sym_entries: Vec<_> = replayed_core
+            .entries()
+            .iter()
+            .filter(|e| {
+                e.relationship == Relationship::Theorem
+                    && e.used_modules.is_empty()
+                    && (e.used_axioms & holw_core::hol::AxiomSet::WASM_SMALL_STEP.0) != 0
+            })
+            .collect();
+        assert_eq!(sym_entries.len(), 1);
+        assert!(replayed_core.entries().iter().any(|e| matches!(
+            e.relationship,
+            Relationship::Refines { .. }
+        )));
+        assert!(replayed_core.entries().iter().any(|e| matches!(
+            e.relationship,
+            Relationship::ResourceBound { max_fuel: 2, .. }
+        )));
+
+        // 2. Multi-step nested wrapping-i32 rewrite + PriorLemma RefThm reuse + Replay
+        let cm = WrappingI32CostModel::default();
+        let x = WrappingI32Expr::var(0);
+        let add0_mul1 = WrappingI32Expr::i32_mul(
+            WrappingI32Expr::i32_add(x.clone(), WrappingI32Expr::constant(0)),
+            WrappingI32Expr::constant(1),
+        );
+        let deep_orig = WrappingI32Expr::i32_add(
+            WrappingI32Expr::i32_or(
+                add0_mul1.clone(),
+                WrappingI32Expr::i32_shr_u(
+                    WrappingI32Expr::i32_shl(x.clone(), WrappingI32Expr::constant(0)),
+                    WrappingI32Expr::constant(0),
+                ),
+            ),
+            WrappingI32Expr::i32_xor(
+                WrappingI32Expr::i32_sub(x.clone(), x.clone()),
+                WrappingI32Expr::i32_lt_u(x.clone(), x.clone()),
+            ),
+        );
+        let rw_deep = optimize_wrapping_i32(
+            &deep_orig,
+            &[0],
+            ArithDomain::ExactWrappingI32,
+            &[],
+            &cm,
+            16,
+            4000,
+        )
+        .expect("extract deep rewrite");
+        assert_eq!(rw_deep.extracted, x);
+
+        let cas_deep = temp_dir("pr18_deep_nested");
+        let mut core_deep = Core::open(&cas_deep).expect("open deep cas");
+        let rep_deep = admit_wrapping_i32_rewrite(
+            &mut core_deep,
+            &rw_deep,
+            ProverBudget::default(),
+            &DEFAULT_WRAPPING_I32_PROBES,
+            DEFAULT_WRAPPING_I32_FUEL,
+            true,
+        )
+        .expect("admit deep nested");
+        assert!(rep_deep.used_extracted_candidate);
+        assert!(rep_deep.active_plan.instructions.len() < rep_deep.baseline_plan.instructions.len());
+        assert_eq!(
+            rep_deep.active_plan.instructions,
+            vec![DecodedWasmInstr::LocalGet(0), DecodedWasmInstr::End]
+        );
+        assert!(rep_deep.validation.extracted_max_fuel < rep_deep.validation.baseline_max_fuel);
+        let deep_replayed = Core::replay(&cas_deep).expect("clean-slate replay deep");
+        assert_eq!(deep_replayed.entries().len(), core_deep.entries().len());
+
+        // 3. All 6 required negative controls end-to-end
+        // Neg 1: false rewrite rule (`x + 1 = x`, `x * 2 = x`) rejected by prover & Core::admit
+        let false_rw = ExtractedRewrite {
+            domain: ArithDomain::ExactWrappingI32,
+            binders: vec![0],
+            original: WrappingI32Expr::i32_add(x.clone(), WrappingI32Expr::constant(1)),
+            extracted: x.clone(),
+            steps: vec![RewriteStep {
+                path: vec![],
+                rule: RewriteRule::AluIdentity {
+                    op: SymbolicAluOp::I32Add,
+                    direction: RewriteDirection::Forward,
+                },
+                after: x.clone(),
+            }],
+        };
+        assert!(matches!(
+            prove_extracted_rewrite(&false_rw, ProverBudget::default()),
+            ProverOutcome::Unknown(_)
+        ));
+        {
+            let mut arena = HolArena::new();
+            let tu32 = arena.ty_u32();
+            let xv = arena.mk_fvar(0, tu32);
+            let two = arena.intern_term(holw_core::hol::TermKind::U32Lit(2));
+            let mul2 = wrela_lower::mk_wasm_step_term(
+                &mut arena,
+                SymbolicAluOp::I32Mul.opcode_byte(),
+                xv,
+                two,
+            );
+            let mut pb = ProofBuilder::new(&mut arena);
+            let ax = pb.foundational_axiom(FoundationalAxiomKind::Wasm(
+                WasmAxiomKind::AluIdentity(SymbolicAluOp::I32Mul),
+            ));
+            let r = pb.refl(mul2);
+            let _ = pb.trans(ax, r);
+            let bad_holb = pb.encode_holb().expect("encode bad");
+            assert!(Core::in_memory().admit(&bad_holb, Relationship::Theorem).is_err());
+        }
+
+        // Neg 2: swap emitted .wasm bytes (x + 1 bytes while claiming (x + 0) * 1 = x)
+        let swapped = lower_wrapping_i32_expr(
+            "swapped",
+            &WrappingI32Expr::i32_add(x.clone(), WrappingI32Expr::constant(1)),
+            &[0],
+        )
+        .expect("lower swapped");
+        assert!(validate_emitted_wrapping_i32_bytes(
+            &rep_deep.baseline_plan.wasm,
+            &swapped.wasm,
+            &rw_deep.original,
+            &rw_deep.extracted,
+            &DEFAULT_WRAPPING_I32_PROBES,
+            DEFAULT_WRAPPING_I32_FUEL,
+        )
+        .is_err());
+        let swapped_hash = core_deep.put_wasm(&swapped.wasm).expect("put swapped");
+        let forged_eval = prove_io_table_implements(
+            &rep_deep.prelude.refs,
+            C_WRAPPING_I32_IO_SPEC,
+            rep_deep.emitted_bytes_check.spec_hash,
+            swapped_hash,
+            &rep_deep.emitted_bytes_check.probe_cases,
+            DEFAULT_WRAPPING_I32_FUEL,
+        )
+        .expect("forged eval");
+        assert!(core_deep
+            .admit(
+                &forged_eval,
+                Relationship::Implements {
+                    spec_hash: rep_deep.emitted_bytes_check.spec_hash,
+                    module_hash: swapped_hash,
+                },
+            )
+            .is_err());
+
+        // Neg 3: alter variable binder (y vs x / swapped binder order)
+        let y = WrappingI32Expr::var(1);
+        let bad_binder = ExtractedRewrite {
+            domain: ArithDomain::ExactWrappingI32,
+            binders: vec![0],
+            original: WrappingI32Expr::i32_add(x.clone(), WrappingI32Expr::constant(0)),
+            extracted: y.clone(),
+            steps: vec![RewriteStep {
+                path: vec![],
+                rule: RewriteRule::AluIdentity {
+                    op: SymbolicAluOp::I32Add,
+                    direction: RewriteDirection::Forward,
+                },
+                after: y.clone(),
+            }],
+        };
+        assert!(matches!(
+            prove_extracted_rewrite(&bad_binder, ProverBudget::default()),
+            ProverOutcome::Unknown(_)
+        ));
+        let two_var =
+            WrappingI32Expr::i32_add(x.clone(), WrappingI32Expr::i32_sub(y.clone(), y.clone()));
+        assert_ne!(
+            expected_symbolic_rewrite_thm_hash(&two_var, &x, &[0, 1]).unwrap(),
+            expected_symbolic_rewrite_thm_hash(&two_var, &x, &[1, 0]).unwrap()
+        );
+
+        // Neg 4: omit required prior RefThm lemma from Core -> Core::admit fails
+        let rw_simple = optimize_wrapping_i32(
+            &add0_mul1,
+            &[0],
+            ArithDomain::ExactWrappingI32,
+            &[],
+            &cm,
+            16,
+            2000,
+        )
+        .expect("extract simple");
+        let lemma_hash = expected_symbolic_rewrite_thm_hash(&add0_mul1, &x, &[0]).unwrap();
+        let rw_with_lemma = optimize_wrapping_i32(
+            &WrappingI32Expr::i32_mul(
+                WrappingI32Expr::i32_add(
+                    WrappingI32Expr::i32_and(x.clone(), x.clone()),
+                    WrappingI32Expr::constant(0),
+                ),
+                WrappingI32Expr::constant(1),
+            ),
+            &[0],
+            ArithDomain::ExactWrappingI32,
+            &[PriorLemmaSpec {
+                thm_hash: lemma_hash,
+                lhs_pattern: add0_mul1.clone(),
+                rhs_pattern: x.clone(),
+                binders: vec![0],
+            }],
+            &cm,
+            16,
+            2000,
+        )
+        .expect("extract with lemma");
+        let ProverOutcome::Proved(art_with_lemma) =
+            prove_extracted_rewrite(&rw_with_lemma, ProverBudget::default())
+        else {
+            panic!("expected lemma proof to construct");
+        };
+        assert!(art_with_lemma.used_prior_lemmas.contains(&lemma_hash));
+        assert!(
+            Core::in_memory()
+                .admit(&art_with_lemma.holb, Relationship::Theorem)
+                .is_err(),
+            "omitting prior RefThm lemma from Core must fail Core::admit"
+        );
+
+        // Neg 5: timeout (budget = 0) or Unknown rule falls back cleanly to checked baseline
+        let mut core_fb = Core::in_memory();
+        let rep_timeout = admit_wrapping_i32_rewrite(
+            &mut core_fb,
+            &rw_simple,
+            ProverBudget {
+                max_proof_ops: 0,
+                max_rewrite_steps: 10,
+            },
+            &DEFAULT_WRAPPING_I32_PROBES,
+            DEFAULT_WRAPPING_I32_FUEL,
+            true,
+        )
+        .expect("timeout fallback");
+        assert!(!rep_timeout.used_extracted_candidate);
+        assert_eq!(rep_timeout.symbolic_proof, SymbolicProofOutcome::FallbackTimeout);
+        assert_eq!(rep_timeout.active_plan.wasm, rep_timeout.baseline_plan.wasm);
+
+        // Neg 6: Q16 / epsilon-approx expression rejected by exact wrapping-i32 pipeline
+        let q16_rw = ExtractedRewrite {
+            domain: ArithDomain::Q16Approx { max_abs_error: 256 },
+            ..rw_simple.clone()
+        };
+        assert!(matches!(
+            prove_extracted_rewrite(&q16_rw, ProverBudget::default()),
+            ProverOutcome::Unknown(_)
+        ));
+        let q16_opt = OptExpr::Q16Mul(
+            Box::new(OptExpr::Var("x".to_owned())),
+            Box::new(OptExpr::Const(65_536)),
+        );
+        assert!(wrapping_i32_from_opt_expr(&q16_opt, &["x".to_owned()]).is_err());
+
+        // 4. Perf measurement over 7 runs (release fail gate: proof gen + replay <= 50 ms!)
+        const RUNS: usize = 7;
+        for (label, rw) in [("add0_mul1", &rw_simple), ("deep_nested", &rw_deep)] {
+            let mut gen_ms = Vec::with_capacity(RUNS);
+            let mut replay_ms = Vec::with_capacity(RUNS);
+            let mut total_ms = Vec::with_capacity(RUNS);
+            let mut op_count = 0usize;
+
+            for _ in 0..RUNS {
+                let t0 = Instant::now();
+                let ProverOutcome::Proved(art) =
+                    prove_extracted_rewrite(rw, ProverBudget::default())
+                else {
+                    panic!("perf rewrite must prove");
+                };
+                let t1 = Instant::now();
+                op_count = art.proof_op_count;
+
+                let mut c = Core::in_memory();
+                let e = c.admit(&art.holb, Relationship::Theorem).expect("admit");
+                assert_eq!(e.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS, 0);
+                let t2 = Instant::now();
+
+                gen_ms.push((t1 - t0).as_nanos() as f64 / 1e6);
+                replay_ms.push((t2 - t1).as_nanos() as f64 / 1e6);
+                total_ms.push((t2 - t0).as_nanos() as f64 / 1e6);
+            }
+            gen_ms.sort_by(|a, b| a.total_cmp(b));
+            replay_ms.sort_by(|a, b| a.total_cmp(b));
+            total_ms.sort_by(|a, b| a.total_cmp(b));
+            let med_total = total_ms[RUNS / 2];
+            println!(
+                "PR18_PERF[{label}] ops={op_count} gen_med={:.4}ms [{:.4}..{:.4}]ms | replay_med={:.4}ms [{:.4}..{:.4}]ms | total_med={:.4}ms [{:.4}..{:.4}]ms",
+                gen_ms[RUNS / 2],
+                gen_ms[0],
+                gen_ms[RUNS - 1],
+                replay_ms[RUNS / 2],
+                replay_ms[0],
+                replay_ms[RUNS - 1],
+                med_total,
+                total_ms[0],
+                total_ms[RUNS - 1],
+            );
+            if !cfg!(debug_assertions) {
+                assert!(
+                    med_total <= 50.0,
+                    "PR-18 perf gate failed for {label}: {med_total:.3}ms > 50 ms"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&cas_dir);
+        let _ = fs::remove_dir_all(&cas_noop);
+        let _ = fs::remove_dir_all(&cas_deep);
     }
 }

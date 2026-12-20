@@ -2,6 +2,7 @@
 
 pub mod abi;
 pub mod cas_proofs;
+pub mod expr_wasm;
 pub mod ivm_plan;
 pub mod physics_plan;
 pub mod seats_wasm;
@@ -20,6 +21,19 @@ pub use cas_proofs::{
     prove_io_table_resource_bound, prove_seats_refines, prove_shared_seats_spec, AdmitError,
     SeatsAdmissionReport, SeatsSpecHashes, C_SEATS_BITSET_SPEC, C_SEATS_MIGRATE_BACK_SPEC,
     C_SEATS_MIGRATE_SPEC, C_SEATS_REF_SPEC, C_SEATS_SPEC, C_WRELA_OR,
+};
+pub use expr_wasm::{
+    admit_wrapping_i32_rewrite, decode_narrow_wasm_instructions,
+    expected_instructions_for_expr, expected_symbolic_rewrite_thm_hash,
+    extract_wrapping_i32_machine_spec, format_wasm_disassembly, is_pure_wrapping_i32_machine,
+    lower_wrapping_i32_expr, mk_wasm_step_term, prove_extracted_rewrite, prove_io_table_refines,
+    validate_emitted_wrapping_i32_bytes, wrapping_i32_from_ir_expr, ArithDomain,
+    CompiledWrappingI32Plan, DecodedWasmInstr, EmittedBytesProofRecord,
+    EmittedBytesValidationReport, ExprChild, ExtractedRewrite, ProverBudget, ProverOutcome,
+    RewriteDirection, RewriteProofArtifact, RewriteRule, RewriteStep, SymbolicProofOutcome,
+    SymbolicRewriteProofRecord, WrappingI32AdmissionReport, WrappingI32Expr,
+    WrappingI32MachineSpec, C_WRAPPING_I32_IO_SPEC, DEFAULT_WRAPPING_I32_FUEL,
+    DEFAULT_WRAPPING_I32_PROBES, EMITTED_BYTES_SCOPE_DESC, SYMBOLIC_SCOPE_DESC,
 };
 pub use ivm_plan::{
     encode_store_trace, lower_store_full_scan, lower_store_ivm_indexed, read_heavy_store_trace,

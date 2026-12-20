@@ -3,17 +3,20 @@ use std::collections::BTreeMap;
 use archive_policy::{CandidateFamily, CostModel};
 use wrela_ir::{IrExpr, MachineIr, TransitionUpdate};
 use wrela_lower::{
-    encode_store_trace, encode_universe_trace, lower_seats_bitset, lower_seats_reference,
-    lower_store_full_scan, lower_store_ivm_indexed, lower_universe_aos,
-    lower_universe_approx_symplectic, lower_universe_fused_soa, particle_batch_trace,
-    read_heavy_store_trace, run_store_plan_wasm, validate_universe_plan,
-    verify_seats_plan_exhaustive, SeatsPlanKind, StoreRefModel, UniverseAccuracyContract,
-    DEFAULT_STEP_FUEL,
+    encode_store_trace, encode_universe_trace, extract_wrapping_i32_machine_spec,
+    lower_seats_bitset, lower_seats_reference, lower_store_full_scan, lower_store_ivm_indexed,
+    lower_universe_aos, lower_universe_approx_symplectic, lower_universe_fused_soa,
+    lower_wrapping_i32_expr, particle_batch_trace, prove_extracted_rewrite,
+    read_heavy_store_trace, run_store_plan_wasm, validate_emitted_wrapping_i32_bytes,
+    validate_universe_plan, verify_seats_plan_exhaustive, ArithDomain, ProverBudget,
+    ProverOutcome, SeatsPlanKind, StoreRefModel, UniverseAccuracyContract, DEFAULT_STEP_FUEL,
+    DEFAULT_WRAPPING_I32_FUEL, DEFAULT_WRAPPING_I32_PROBES,
 };
 
 use crate::egraph::{extract_best, EGraph, ExprCostModel, OptExpr, RewriteConfig};
 use crate::search::{build_seats_trace_inputs, EGraphRewriteSummary};
 use crate::strategy::RecipeVersion;
+use crate::wrapping_i32::{optimize_wrapping_i32, WrappingI32CostModel};
 
 /// Read-only context supplied to each archive optimizer or baseline lowerer producer.
 #[derive(Debug, Clone, Copy)]
@@ -140,9 +143,42 @@ impl OptimizerProducer for ReferenceLowererProducer {
                     rejected: Vec::new(),
                 })
             }
-            other => Err(format!(
-                "generalized lowering currently supports Seats, Store, and Universe (got `{other}`)"
-            )),
+            other => {
+                if let Ok(spec) = extract_wrapping_i32_machine_spec(machine) {
+                    let plan_name = format!("{}_baseline", machine.name.to_lowercase());
+                    let base_plan = lower_wrapping_i32_expr(&plan_name, &spec.expr, &spec.binders)
+                        .map_err(|e| e.to_string())?;
+                    validate_emitted_wrapping_i32_bytes(
+                        &base_plan.wasm,
+                        &base_plan.wasm,
+                        &spec.expr,
+                        &spec.expr,
+                        &DEFAULT_WRAPPING_I32_PROBES,
+                        DEFAULT_WRAPPING_I32_FUEL,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let inputs: Vec<Vec<u8>> = DEFAULT_WRAPPING_I32_PROBES
+                        .iter()
+                        .map(|x| x.to_le_bytes().to_vec())
+                        .collect();
+                    Ok(ProducerOutput {
+                        fuel_cap: DEFAULT_WRAPPING_I32_FUEL,
+                        plans: vec![ProducedPlan {
+                            id: plan_name,
+                            family: CandidateFamily::BaselineV0,
+                            recipe,
+                            wasm: base_plan.wasm,
+                            inputs,
+                        }],
+                        rewrites: Vec::new(),
+                        rejected: Vec::new(),
+                    })
+                } else {
+                    Err(format!(
+                        "generalized lowering currently supports Seats, Store, Universe, and pure wrapping-i32 machines (got `{other}`)"
+                    ))
+                }
+            }
         }
     }
 }
@@ -419,9 +455,75 @@ impl OptimizerProducer for EGraphProducer {
                     rejected,
                 })
             }
-            other => Err(format!(
-                "generalized lowering currently supports Seats, Store, and Universe (got `{other}`)"
-            )),
+            other => {
+                if let Ok(spec) = extract_wrapping_i32_machine_spec(machine) {
+                    let base_plan = lower_wrapping_i32_expr(
+                        format!("{}_baseline", machine.name.to_lowercase()),
+                        &spec.expr,
+                        &spec.binders,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let ext_name = format!("{}_extracted", machine.name.to_lowercase());
+                    let rw = optimize_wrapping_i32(
+                        &spec.expr,
+                        &spec.binders,
+                        ArithDomain::ExactWrappingI32,
+                        &[],
+                        &WrappingI32CostModel::default(),
+                        self.max_iters,
+                        self.max_nodes,
+                    )?;
+                    let mut plans = Vec::new();
+                    match prove_extracted_rewrite(&rw, ProverBudget::default()) {
+                        ProverOutcome::Proved(_) => {
+                            let ext_plan =
+                                lower_wrapping_i32_expr(&ext_name, &rw.extracted, &rw.binders)
+                                    .map_err(|e| e.to_string())?;
+                            match validate_emitted_wrapping_i32_bytes(
+                                &base_plan.wasm,
+                                &ext_plan.wasm,
+                                &rw.original,
+                                &rw.extracted,
+                                &DEFAULT_WRAPPING_I32_PROBES,
+                                DEFAULT_WRAPPING_I32_FUEL,
+                            ) {
+                                Ok(_) => {
+                                    let inputs: Vec<Vec<u8>> = DEFAULT_WRAPPING_I32_PROBES
+                                        .iter()
+                                        .map(|x| x.to_le_bytes().to_vec())
+                                        .collect();
+                                    plans.push(ProducedPlan {
+                                        id: ext_name,
+                                        family: CandidateFamily::AlgebraicRules,
+                                        recipe,
+                                        wasm: ext_plan.wasm,
+                                        inputs,
+                                    });
+                                }
+                                Err(err) => {
+                                    rejected.push((ext_name, err.to_string()));
+                                }
+                            }
+                        }
+                        ProverOutcome::Unknown(reason) => {
+                            rejected.push((ext_name, format!("symbolic prover unknown: {reason}")));
+                        }
+                        ProverOutcome::Timeout => {
+                            rejected.push((ext_name, "symbolic prover timeout".to_owned()));
+                        }
+                    }
+                    Ok(ProducerOutput {
+                        fuel_cap: DEFAULT_WRAPPING_I32_FUEL,
+                        plans,
+                        rewrites,
+                        rejected,
+                    })
+                } else {
+                    Err(format!(
+                        "generalized lowering currently supports Seats, Store, Universe, and pure wrapping-i32 machines (got `{other}`)"
+                    ))
+                }
+            }
         }
     }
 }

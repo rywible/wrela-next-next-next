@@ -11,6 +11,7 @@ pub mod egraph;
 pub mod producer;
 pub mod search;
 pub mod strategy;
+pub mod wrapping_i32;
 
 pub use egraph::{
     extract_best, EClass, EGraph, ExprCostModel, ExprOp, Id, OptExpr, RewriteConfig,
@@ -34,4 +35,10 @@ pub use strategy::{
     read_candidate_recipe_records, CandidateRecipeRecord, RecipeId, RecipeVersion,
     StrategyFallbackReason, StrategyInput, StrategySelection, CANDIDATE_RECIPE_SPLIT,
     DEFAULT_STRATEGY_FUEL, RECIPE_SEMVER,
+};
+pub use wrapping_i32::{
+    expected_symbolic_rewrite_thm_hash, optimize_wrapping_i32, prove_extracted_rewrite,
+    wrapping_i32_from_opt_expr, ArithDomain, ExprChild, ExtractedRewrite, PriorLemmaSpec,
+    ProverBudget, ProverOutcome, RewriteDirection, RewriteProofArtifact, RewriteRule, RewriteStep,
+    WrappingI32CostModel, WrappingI32EGraph, WrappingI32Expr,
 };
