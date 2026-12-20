@@ -1,0 +1,1078 @@
+use crate::isa::{decode_alu, eval_alu, AluOp};
+
+pub const MAX_MEM_PAGES: u32 = 64;
+const PAGE_SIZE: usize = 65_536;
+const MAX_CALL_DEPTH: usize = 256;
+const MAX_TABLE_ELEMS: u32 = 16_384;
+const MAX_LOCALS: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ValType { I32, I64 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Val { I32(u32), I64(u64) }
+
+impl Val {
+    #[inline(always)]
+    pub fn val_type(self) -> ValType {
+        match self { Val::I32(_) => ValType::I32, Val::I64(_) => ValType::I64 }
+    }
+
+    #[inline(always)]
+    pub fn zero(ty: ValType) -> Val {
+        match ty { ValType::I32 => Val::I32(0), ValType::I64 => Val::I64(0) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseError {
+    BadHeader,
+    UnexpectedEof,
+    ForbiddenFloat,
+    ForbiddenImport,
+    ForbiddenExtension(u8),
+    UnsupportedOpcode(u8),
+    UnsupportedSection(u8),
+    BadModule(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trap {
+    Unreachable,
+    OutOfFuel,
+    StackUnderflow,
+    TypeMismatch,
+    BadLocal,
+    BadGlobal,
+    BadFunc,
+    BadIndirectCall,
+    OutOfBounds,
+    DivByZero,
+    IntOverflow,
+    CallDepthExceeded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmOutcome { Ok(Option<Val>), Trap(Trap) }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunResult {
+    pub outcome: VmOutcome,
+    pub fuel_used: u64,
+    pub memory: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FuncType { params_start: u32, params_len: u16, result: Option<ValType> }
+
+#[derive(Debug, Clone, Copy)]
+struct GlobalDef { mutable: bool, init: Val }
+
+#[derive(Debug, Clone)]
+struct DataSegment { offset: usize, bytes: Vec<u8> }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportKind { Func, Table, Memory, Global }
+
+#[derive(Debug, Clone)]
+struct Export { name: String, kind: ExportKind, index: u32 }
+
+#[derive(Debug, Clone, Copy)]
+enum LoadKind {
+    I32, I64, I32S8, I32U8, I32S16, I32U16, I64S8, I64U8, I64S16, I64U16, I64S32, I64U32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StoreKind { I32, I64, I32_8, I32_16, I64_8, I64_16, I64_32 }
+
+#[derive(Debug, Clone, Copy)]
+enum Op {
+    Unreachable,
+    Nop,
+    Block { end_pc: u32, result: Option<ValType> },
+    Loop { result: Option<ValType> },
+    If { else_pc: u32, end_pc: u32, result: Option<ValType> },
+    Else { end_pc: u32 },
+    End,
+    Br(u32),
+    BrIf(u32),
+    BrTable { start: u32, len: u32, default: u32 },
+    Return,
+    Call(u32),
+    CallIndirect(u32),
+    Drop,
+    Select,
+    LocalGet(u32),
+    LocalSet(u32),
+    LocalTee(u32),
+    GlobalGet(u32),
+    GlobalSet(u32),
+    Load(LoadKind, u32),
+    Store(StoreKind, u32),
+    MemSize,
+    MemGrow,
+    MemCopy,
+    MemFill,
+    I32Const(u32),
+    I64Const(u64),
+    Alu(AluOp),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompiledFunc {
+    type_idx: u32,
+    ops_start: u32,
+    ops_len: u32,
+    locals_start: u32,
+    locals_len: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct DetModule {
+    types: Vec<FuncType>,
+    type_params: Vec<ValType>,
+    funcs: Vec<CompiledFunc>,
+    func_locals: Vec<ValType>,
+    ops: Vec<Op>,
+    br_tables: Vec<u32>,
+    globals: Vec<GlobalDef>,
+    exports: Vec<Export>,
+    table: Vec<Option<u32>>,
+    has_memory: bool,
+    mem_min: u32,
+    mem_max: u32,
+    data_segments: Vec<DataSegment>,
+}
+
+impl DetModule {
+    #[inline(always)]
+    fn params_of(&self, ft: FuncType) -> &[ValType] {
+        let s = ft.params_start as usize;
+        &self.type_params[s..s + ft.params_len as usize]
+    }
+
+    #[inline(always)]
+    fn ops_of(&self, f: CompiledFunc) -> &[Op] {
+        let s = f.ops_start as usize;
+        &self.ops[s..s + f.ops_len as usize]
+    }
+
+    #[inline(always)]
+    fn locals_of(&self, f: CompiledFunc) -> &[ValType] {
+        let s = f.locals_start as usize;
+        &self.func_locals[s..s + f.locals_len as usize]
+    }
+
+    #[inline]
+    fn types_equal(&self, a: usize, b: usize) -> bool {
+        let (ta, tb) = (self.types[a], self.types[b]);
+        ta.result == tb.result && self.params_of(ta) == self.params_of(tb)
+    }
+}
+
+#[inline(always)]
+fn ensure(cond: bool, msg: &'static str) -> Result<(), ParseError> {
+    if cond { Ok(()) } else { Err(ParseError::BadModule(msg)) }
+}
+
+#[inline(always)]
+fn ensure_trap(cond: bool, trap: Trap) -> Result<(), Trap> {
+    if cond { Ok(()) } else { Err(trap) }
+}
+
+struct Reader<'a> { bytes: &'a [u8], pos: usize }
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self { Self { bytes, pos: 0 } }
+    #[inline(always)] fn remaining(&self) -> usize { self.bytes.len() - self.pos }
+    #[inline(always)] fn is_eof(&self) -> bool { self.pos >= self.bytes.len() }
+
+    #[inline(always)]
+    fn read_u8(&mut self) -> Result<u8, ParseError> {
+        let b = *self.bytes.get(self.pos).ok_or(ParseError::UnexpectedEof)?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    #[inline(always)]
+    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], ParseError> {
+        let end = self.pos.checked_add(len).ok_or(ParseError::UnexpectedEof)?;
+        if end > self.bytes.len() { return Err(ParseError::UnexpectedEof); }
+        let s = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    #[inline]
+    fn read_u32(&mut self) -> Result<u32, ParseError> {
+        let b0 = self.read_u8()?;
+        if b0 & 0x80 == 0 { return Ok(u32::from(b0)); }
+        let (mut res, mut shift) = (u32::from(b0 & 0x7f), 7u32);
+        for _ in 1..5 {
+            let b = self.read_u8()?;
+            ensure(!(shift == 28 && b > 0x0f), "u32 leb128 overflow")?;
+            res |= u32::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 { return Ok(res); }
+            shift += 7;
+        }
+        Err(ParseError::BadModule("u32 leb128 too long"))
+    }
+
+    #[inline]
+    fn read_signed(&mut self, bits: u32) -> Result<i64, ParseError> {
+        let b0 = self.read_u8()?;
+        if b0 & 0x80 == 0 {
+            let mut v = u64::from(b0 & 0x7f);
+            if b0 & 0x40 != 0 { v |= !0u64 << 7; }
+            return Ok(v as i64);
+        }
+        let max_bytes = bits.div_ceil(7);
+        let (mut res, mut shift) = (u64::from(b0 & 0x7f), 7u32);
+        for idx in 1..max_bytes {
+            let b = self.read_u8()?;
+            if idx + 1 == max_bytes {
+                let rem = bits - shift;
+                let sign_mask = 1u8 << (rem - 1);
+                let unused = 0x7fu8 & !((1u8 << rem) - 1);
+                let (sign, upper) = (b & sign_mask, b & unused);
+                ensure((b & 0x80) == 0 && ((sign == 0 && upper == 0) || (sign != 0 && upper == unused)), "signed leb128 overflow")?;
+            }
+            res |= u64::from(b & 0x7f) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                if shift < 64 && (b & 0x40) != 0 { res |= !0u64 << shift; }
+                return Ok(res as i64);
+            }
+        }
+        Err(ParseError::BadModule("signed leb128 too long"))
+    }
+
+    fn read_val_type(&mut self) -> Result<ValType, ParseError> {
+        match self.read_u8()? {
+            0x7f => Ok(ValType::I32),
+            0x7e => Ok(ValType::I64),
+            0x7d | 0x7c => Err(ParseError::ForbiddenFloat),
+            0x7b => Err(ParseError::ForbiddenExtension(0xfd)),
+            _ => Err(ParseError::BadModule("unsupported value type")),
+        }
+    }
+
+    fn read_limits(&mut self) -> Result<(u32, Option<u32>), ParseError> {
+        match self.read_u8()? {
+            0x00 => Ok((self.read_u32()?, None)),
+            0x01 => {
+                let (min, max) = (self.read_u32()?, self.read_u32()?);
+                ensure(max >= min, "limits max < min")?;
+                Ok((min, Some(max)))
+            }
+            0x02 | 0x03 => Err(ParseError::ForbiddenExtension(0xfe)),
+            _ => Err(ParseError::BadModule("invalid limits flags")),
+        }
+    }
+
+    fn read_memarg(&mut self, max_align: u32) -> Result<u32, ParseError> {
+        let (align, offset) = (self.read_u32()?, self.read_u32()?);
+        ensure(align <= max_align, "memarg alignment exceeds width")?;
+        Ok(offset)
+    }
+
+    fn read_name(&mut self) -> Result<String, ParseError> {
+        let len = self.read_u32()? as usize;
+        std::str::from_utf8(self.read_slice(len)?)
+            .map(str::to_owned)
+            .map_err(|_| ParseError::BadModule("invalid utf8 name"))
+    }
+}
+
+fn eval_const_expr(r: &mut Reader<'_>, globals: &[GlobalDef], expected: ValType) -> Result<Val, ParseError> {
+    let val = match r.read_u8()? {
+        0x41 => Val::I32(r.read_signed(32)? as u32),
+        0x42 => Val::I64(r.read_signed(64)? as u64),
+        0x23 => {
+            let g = globals.get(r.read_u32()? as usize).ok_or(ParseError::BadModule("const global out of range"))?;
+            ensure(!g.mutable, "const expr references mutable global")?;
+            g.init
+        }
+        0x43 | 0x44 => return Err(ParseError::ForbiddenFloat),
+        _ => return Err(ParseError::BadModule("unsupported const expr opcode")),
+    };
+    ensure(r.read_u8()? == 0x0b, "const expr missing end")?;
+    ensure(val.val_type() == expected, "const expr type mismatch")?;
+    Ok(val)
+}
+
+#[inline(always)]
+fn is_forbidden_float_op(op: u8) -> bool {
+    matches!(op, 0x2a | 0x2b | 0x38 | 0x39 | 0x43 | 0x44 | 0x5b..=0x66 | 0x8b..=0xa6 | 0xa8..=0xab | 0xae..=0xbf)
+}
+
+#[derive(Clone, Copy)]
+enum CtrlKind { Func, Block, Loop, If }
+
+#[derive(Clone, Copy)]
+struct CtrlFrame { kind: CtrlKind, op_idx: usize, else_idx: Option<usize>, result: Option<ValType> }
+
+fn read_block_type(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Option<ValType>, ParseError> {
+    match r.read_u8()? {
+        0x40 => Ok(None),
+        0x7f => Ok(Some(ValType::I32)),
+        0x7e => Ok(Some(ValType::I64)),
+        0x7d | 0x7c => Err(ParseError::ForbiddenFloat),
+        0x7b => Err(ParseError::ForbiddenExtension(0xfd)),
+        _ => {
+            r.pos -= 1;
+            let idx = r.read_signed(33)?;
+            ensure(idx >= 0, "invalid block type")?;
+            let ft = types.get(idx as usize).ok_or(ParseError::BadModule("block type out of range"))?;
+            ensure(ft.params_len == 0, "block parameters unsupported")?;
+            Ok(ft.result)
+        }
+    }
+}
+
+struct ParsePools {
+    ops: Vec<Op>,
+    func_locals: Vec<ValType>,
+    br_tables: Vec<u32>,
+    ctrl: Vec<CtrlFrame>,
+}
+
+struct ParseCtx<'a> {
+    types: &'a [FuncType],
+    func_count: usize,
+    globals: &'a [GlobalDef],
+    has_table: bool,
+    has_memory: bool,
+}
+
+fn parse_func_body(
+    body: &[u8],
+    type_idx: u32,
+    ctx: &ParseCtx<'_>,
+    pools: &mut ParsePools,
+) -> Result<CompiledFunc, ParseError> {
+    let mut r = Reader::new(body);
+    let func_type = ctx.types[type_idx as usize];
+    let locals_start = pools.func_locals.len() as u32;
+    let mut local_cnt = 0usize;
+    for _ in 0..r.read_u32()? {
+        let repeat = r.read_u32()? as usize;
+        let ty = r.read_val_type()?;
+        ensure((func_type.params_len as usize).saturating_add(local_cnt).saturating_add(repeat) <= MAX_LOCALS, "too many locals")?;
+        pools.func_locals.resize(pools.func_locals.len() + repeat, ty);
+        local_cnt += repeat;
+    }
+    let total_locals = func_type.params_len as u32 + local_cnt as u32;
+    let ops_start = pools.ops.len();
+    pools.ctrl.clear();
+    pools.ctrl.push(CtrlFrame { kind: CtrlKind::Func, op_idx: 0, else_idx: None, result: func_type.result });
+
+    while !pools.ctrl.is_empty() {
+        let byte = r.read_u8()?;
+        if is_forbidden_float_op(byte) { return Err(ParseError::ForbiddenFloat); }
+        match byte {
+            0x00 => pools.ops.push(Op::Unreachable),
+            0x01 => pools.ops.push(Op::Nop),
+            0x02..=0x04 => {
+                let result = read_block_type(&mut r, ctx.types)?;
+                let op_idx = pools.ops.len() - ops_start;
+                let (kind, op) = match byte {
+                    0x02 => (CtrlKind::Block, Op::Block { end_pc: 0, result }),
+                    0x03 => (CtrlKind::Loop, Op::Loop { result }),
+                    _ => (CtrlKind::If, Op::If { else_pc: 0, end_pc: 0, result }),
+                };
+                pools.ops.push(op);
+                pools.ctrl.push(CtrlFrame { kind, op_idx, else_idx: None, result });
+            }
+            0x05 => {
+                let top = pools.ctrl.last_mut().ok_or(ParseError::BadModule("unexpected else"))?;
+                ensure(matches!(top.kind, CtrlKind::If) && top.else_idx.is_none(), "unexpected else")?;
+                top.else_idx = Some(pools.ops.len() - ops_start);
+                pools.ops.push(Op::Else { end_pc: 0 });
+            }
+            0x0b => {
+                let frame = pools.ctrl.pop().ok_or(ParseError::BadModule("unexpected end"))?;
+                let end_pc = (pools.ops.len() - ops_start) as u32;
+                match frame.kind {
+                    CtrlKind::Block => pools.ops[ops_start + frame.op_idx] = Op::Block { end_pc, result: frame.result },
+                    CtrlKind::If => {
+                        ensure(frame.else_idx.is_some() || frame.result.is_none(), "if without else cannot return value")?;
+                        pools.ops[ops_start + frame.op_idx] = Op::If { else_pc: frame.else_idx.unwrap_or(0) as u32, end_pc, result: frame.result };
+                        if let Some(ep) = frame.else_idx { pools.ops[ops_start + ep] = Op::Else { end_pc }; }
+                    }
+                    CtrlKind::Loop | CtrlKind::Func => {}
+                }
+                pools.ops.push(Op::End);
+            }
+            0x0c | 0x0d => {
+                let depth = r.read_u32()?;
+                ensure((depth as usize) < pools.ctrl.len(), "invalid branch depth")?;
+                pools.ops.push(if byte == 0x0c { Op::Br(depth) } else { Op::BrIf(depth) });
+            }
+            0x0e => {
+                let count = r.read_u32()? as usize;
+                if count > r.remaining() { return Err(ParseError::UnexpectedEof); }
+                let start = pools.br_tables.len() as u32;
+                for _ in 0..count {
+                    let d = r.read_u32()?;
+                    ensure((d as usize) < pools.ctrl.len(), "invalid br_table depth")?;
+                    pools.br_tables.push(d);
+                }
+                let default = r.read_u32()?;
+                ensure((default as usize) < pools.ctrl.len(), "invalid br_table default depth")?;
+                pools.ops.push(Op::BrTable { start, len: count as u32, default });
+            }
+            0x0f => pools.ops.push(Op::Return),
+            0x10 => {
+                let idx = r.read_u32()?;
+                ensure((idx as usize) < ctx.func_count, "call index out of range")?;
+                pools.ops.push(Op::Call(idx));
+            }
+            0x11 => {
+                let (tidx, table_idx) = (r.read_u32()?, r.read_u8()?);
+                ensure(ctx.has_table && table_idx == 0 && (tidx as usize) < ctx.types.len(), "invalid call_indirect")?;
+                pools.ops.push(Op::CallIndirect(tidx));
+            }
+            0x1a => pools.ops.push(Op::Drop),
+            0x1b => pools.ops.push(Op::Select),
+            0x20..=0x22 => {
+                let idx = r.read_u32()?;
+                ensure(idx < total_locals, "local index out of range")?;
+                pools.ops.push(match byte { 0x20 => Op::LocalGet(idx), 0x21 => Op::LocalSet(idx), _ => Op::LocalTee(idx) });
+            }
+            0x23 | 0x24 => {
+                let idx = r.read_u32()?;
+                let g = ctx.globals.get(idx as usize).ok_or(ParseError::BadModule("global index out of range"))?;
+                ensure(byte == 0x23 || g.mutable, "cannot set immutable global")?;
+                pools.ops.push(if byte == 0x23 { Op::GlobalGet(idx) } else { Op::GlobalSet(idx) });
+            }
+            0x28 | 0x29 | 0x2c..=0x35 => {
+                ensure(ctx.has_memory, "memory load without memory")?;
+                let (kind, align) = match byte {
+                    0x28 => (LoadKind::I32, 2), 0x29 => (LoadKind::I64, 3),
+                    0x2c => (LoadKind::I32S8, 0), 0x2d => (LoadKind::I32U8, 0),
+                    0x2e => (LoadKind::I32S16, 1), 0x2f => (LoadKind::I32U16, 1),
+                    0x30 => (LoadKind::I64S8, 0), 0x31 => (LoadKind::I64U8, 0),
+                    0x32 => (LoadKind::I64S16, 1), 0x33 => (LoadKind::I64U16, 1),
+                    0x34 => (LoadKind::I64S32, 2), _ => (LoadKind::I64U32, 2),
+                };
+                pools.ops.push(Op::Load(kind, r.read_memarg(align)?));
+            }
+            0x36 | 0x37 | 0x3a..=0x3e => {
+                ensure(ctx.has_memory, "memory store without memory")?;
+                let (kind, align) = match byte {
+                    0x36 => (StoreKind::I32, 2), 0x37 => (StoreKind::I64, 3),
+                    0x3a => (StoreKind::I32_8, 0), 0x3b => (StoreKind::I32_16, 1),
+                    0x3c => (StoreKind::I64_8, 0), 0x3d => (StoreKind::I64_16, 1),
+                    _ => (StoreKind::I64_32, 2),
+                };
+                pools.ops.push(Op::Store(kind, r.read_memarg(align)?));
+            }
+            0x3f | 0x40 => {
+                ensure(ctx.has_memory && r.read_u8()? == 0x00, "invalid memory.size/grow")?;
+                pools.ops.push(if byte == 0x3f { Op::MemSize } else { Op::MemGrow });
+            }
+            0x41 => pools.ops.push(Op::I32Const(r.read_signed(32)? as u32)),
+            0x42 => pools.ops.push(Op::I64Const(r.read_signed(64)? as u64)),
+            0xfc => match r.read_u32()? {
+                0x00..=0x07 => return Err(ParseError::ForbiddenFloat),
+                0x0a => {
+                    ensure(ctx.has_memory && r.read_u8()? == 0x00 && r.read_u8()? == 0x00, "invalid memory.copy")?;
+                    pools.ops.push(Op::MemCopy);
+                }
+                0x0b => {
+                    ensure(ctx.has_memory && r.read_u8()? == 0x00, "invalid memory.fill")?;
+                    pools.ops.push(Op::MemFill);
+                }
+                _ => return Err(ParseError::ForbiddenExtension(0xfc)),
+            },
+            0xfd => return Err(ParseError::ForbiddenExtension(0xfd)),
+            0xfe => return Err(ParseError::ForbiddenExtension(0xfe)),
+            other => pools.ops.push(Op::Alu(decode_alu(other).ok_or(ParseError::UnsupportedOpcode(other))?)),
+        }
+    }
+
+    ensure(r.is_eof(), "trailing bytes in function body")?;
+    Ok(CompiledFunc {
+        type_idx,
+        ops_start: ops_start as u32,
+        ops_len: (pools.ops.len() - ops_start) as u32,
+        locals_start,
+        locals_len: local_cnt as u16,
+    })
+}
+
+pub fn parse_det_wasm(bytes: &[u8]) -> Result<DetModule, ParseError> {
+    if bytes.len() < 8 || &bytes[..8] != b"\0asm\x01\0\0\0" {
+        return Err(ParseError::BadHeader);
+    }
+    let mut r = Reader::new(&bytes[8..]);
+    let (mut types, mut type_params, mut func_types, mut funcs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut globals, mut exports, mut table, mut data_segments) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut pools = ParsePools { ops: Vec::new(), func_locals: Vec::new(), br_tables: Vec::new(), ctrl: Vec::new() };
+    let (mut has_table, mut has_memory, mut mem_min, mut mem_max, mut last_section) = (false, false, 0u32, 0u32, 0u8);
+
+    while !r.is_eof() {
+        let sec_id = r.read_u8()?;
+        let sec_len = r.read_u32()? as usize;
+        let payload = r.read_slice(sec_len)?;
+        if sec_id == 0 { continue; }
+        if sec_id == 2 { return Err(ParseError::ForbiddenImport); }
+        ensure(sec_id > last_section, "out-of-order or duplicate section")?;
+        last_section = sec_id;
+        let mut sr = Reader::new(payload);
+
+        match sec_id {
+            1 => {
+                let count = sr.read_u32()? as usize;
+                types.reserve(count.min(sr.remaining()));
+                for _ in 0..count {
+                    ensure(sr.read_u8()? == 0x60, "expected func type 0x60")?;
+                    let p_cnt = sr.read_u32()? as usize;
+                    ensure(p_cnt <= MAX_LOCALS, "too many params")?;
+                    let params_start = type_params.len() as u32;
+                    for _ in 0..p_cnt { type_params.push(sr.read_val_type()?); }
+                    let r_cnt = sr.read_u32()? as usize;
+                    ensure(r_cnt <= 1, "multi-value return unsupported")?;
+                    let result = if r_cnt == 1 { Some(sr.read_val_type()?) } else { None };
+                    types.push(FuncType { params_start, params_len: p_cnt as u16, result });
+                }
+            }
+            3 => {
+                let count = sr.read_u32()? as usize;
+                func_types.reserve(count.min(sr.remaining()));
+                for _ in 0..count {
+                    let tidx = sr.read_u32()?;
+                    ensure((tidx as usize) < types.len(), "function type index out of range")?;
+                    func_types.push(tidx);
+                }
+            }
+            4 => {
+                let count = sr.read_u32()?;
+                ensure(count <= 1, "multiple tables unsupported")?;
+                if count == 1 {
+                    ensure(sr.read_u8()? == 0x70, "table elemtype must be funcref")?;
+                    let (min, _) = sr.read_limits()?;
+                    ensure(min <= MAX_TABLE_ELEMS, "table exceeds limit")?;
+                    table = vec![None; min as usize];
+                    has_table = true;
+                }
+            }
+            5 => {
+                let count = sr.read_u32()?;
+                ensure(count <= 1, "multiple memories unsupported")?;
+                if count == 1 {
+                    let (min, max) = sr.read_limits()?;
+                    ensure(min <= MAX_MEM_PAGES, "memory min exceeds MAX_MEM_PAGES")?;
+                    has_memory = true;
+                    mem_min = min;
+                    mem_max = max.map_or(MAX_MEM_PAGES, |m| m.min(MAX_MEM_PAGES));
+                }
+            }
+            6 => {
+                let count = sr.read_u32()? as usize;
+                globals.reserve(count.min(sr.remaining()));
+                for _ in 0..count {
+                    let ty = sr.read_val_type()?;
+                    let mutable = match sr.read_u8()? {
+                        0x00 => false, 0x01 => true,
+                        _ => return Err(ParseError::BadModule("invalid global mutability")),
+                    };
+                    let init = eval_const_expr(&mut sr, &globals, ty)?;
+                    globals.push(GlobalDef { mutable, init });
+                }
+            }
+            7 => {
+                let count = sr.read_u32()? as usize;
+                exports.reserve(count.min(sr.remaining()));
+                for _ in 0..count {
+                    let name = sr.read_name()?;
+                    let kind = match sr.read_u8()? {
+                        0x00 => ExportKind::Func, 0x01 => ExportKind::Table,
+                        0x02 => ExportKind::Memory, 0x03 => ExportKind::Global,
+                        _ => return Err(ParseError::BadModule("invalid export kind")),
+                    };
+                    exports.push(Export { name, kind, index: sr.read_u32()? });
+                }
+            }
+            9 => {
+                for _ in 0..sr.read_u32()? {
+                    ensure(has_table && sr.read_u32()? == 0, "invalid element segment")?;
+                    let Val::I32(off) = eval_const_expr(&mut sr, &globals, ValType::I32)? else {
+                        return Err(ParseError::BadModule("element offset must be i32"));
+                    };
+                    let n = sr.read_u32()? as usize;
+                    let end = (off as usize).checked_add(n).ok_or(ParseError::BadModule("element overflow"))?;
+                    ensure(end <= table.len(), "element segment out of bounds")?;
+                    for i in 0..n {
+                        let fidx = sr.read_u32()?;
+                        ensure((fidx as usize) < func_types.len(), "element func index out of range")?;
+                        table[off as usize + i] = Some(fidx);
+                    }
+                }
+            }
+            10 => {
+                let count = sr.read_u32()? as usize;
+                ensure(count == func_types.len(), "code count mismatch")?;
+                funcs.reserve(count);
+                pools.ops.reserve(sr.remaining());
+                pools.ctrl.reserve(8);
+                let ctx = ParseCtx { types: &types, func_count: func_types.len(), globals: &globals, has_table, has_memory };
+                for &tidx in &func_types {
+                    let body_len = sr.read_u32()? as usize;
+                    let body = sr.read_slice(body_len)?;
+                    funcs.push(parse_func_body(body, tidx, &ctx, &mut pools)?);
+                }
+            }
+            11 => {
+                let count = sr.read_u32()? as usize;
+                data_segments.reserve(count.min(sr.remaining()));
+                let mem_bytes = (mem_min as usize) * PAGE_SIZE;
+                for _ in 0..count {
+                    ensure(has_memory && sr.read_u32()? == 0, "invalid data segment")?;
+                    let Val::I32(off) = eval_const_expr(&mut sr, &globals, ValType::I32)? else {
+                        return Err(ParseError::BadModule("data offset must be i32"));
+                    };
+                    let len = sr.read_u32()? as usize;
+                    let raw = sr.read_slice(len)?;
+                    let end = (off as usize).checked_add(len).ok_or(ParseError::BadModule("data overflow"))?;
+                    ensure(end <= mem_bytes, "data segment out of bounds")?;
+                    data_segments.push(DataSegment { offset: off as usize, bytes: raw.to_vec() });
+                }
+            }
+            other => return Err(ParseError::UnsupportedSection(other)),
+        }
+        ensure(sr.is_eof(), "trailing bytes in section")?;
+    }
+
+    ensure(funcs.len() == func_types.len(), "missing code section")?;
+    for exp in &exports {
+        let valid = match exp.kind {
+            ExportKind::Func => (exp.index as usize) < funcs.len(),
+            ExportKind::Table => has_table && exp.index == 0,
+            ExportKind::Memory => has_memory && exp.index == 0,
+            ExportKind::Global => (exp.index as usize) < globals.len(),
+        };
+        ensure(valid, "export index out of range")?;
+    }
+    Ok(DetModule {
+        types,
+        type_params,
+        funcs,
+        func_locals: pools.func_locals,
+        ops: pools.ops,
+        br_tables: pools.br_tables,
+        globals,
+        exports,
+        table,
+        has_memory,
+        mem_min,
+        mem_max,
+        data_segments,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Label {
+    target_pc: u32,
+    stack_height: u32,
+    br_type: Option<ValType>,
+    result_type: Option<ValType>,
+    is_loop: bool,
+}
+
+impl Label {
+    #[inline(always)]
+    fn block(target_pc: u32, stack_height: usize, result: Option<ValType>) -> Self {
+        Self { target_pc, stack_height: stack_height as u32, br_type: result, result_type: result, is_loop: false }
+    }
+
+    #[inline(always)]
+    fn loop_label(target_pc: u32, stack_height: usize, result: Option<ValType>) -> Self {
+        Self { target_pc, stack_height: stack_height as u32, br_type: None, result_type: result, is_loop: true }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Frame { func_idx: u32, pc: u32, locals_base: u32, label_base: u32, stack_base: u32 }
+
+#[inline(always)]
+pub(crate) fn pop_i32(stack: &mut Vec<Val>) -> Result<u32, Trap> {
+    match stack.pop() {
+        Some(Val::I32(v)) => Ok(v),
+        Some(_) => Err(Trap::TypeMismatch),
+        None => Err(Trap::StackUnderflow),
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pop_i64(stack: &mut Vec<Val>) -> Result<u64, Trap> {
+    match stack.pop() {
+        Some(Val::I64(v)) => Ok(v),
+        Some(_) => Err(Trap::TypeMismatch),
+        None => Err(Trap::StackUnderflow),
+    }
+}
+
+#[inline(always)]
+fn read_bytes<const N: usize>(mem: &[u8], base: u32, offset: u32) -> Result<[u8; N], Trap> {
+    let ea = u64::from(base) + u64::from(offset);
+    ensure_trap(ea + (N as u64) <= mem.len() as u64, Trap::OutOfBounds)?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(&mem[ea as usize..ea as usize + N]);
+    Ok(out)
+}
+
+#[inline(always)]
+fn write_bytes<const N: usize>(mem: &mut [u8], base: u32, offset: u32, bytes: [u8; N]) -> Result<(), Trap> {
+    let ea = u64::from(base) + u64::from(offset);
+    ensure_trap(ea + (N as u64) <= mem.len() as u64, Trap::OutOfBounds)?;
+    mem[ea as usize..ea as usize + N].copy_from_slice(&bytes);
+    Ok(())
+}
+
+#[inline]
+fn exec_load(kind: LoadKind, offset: u32, stack: &mut Vec<Val>, mem: &[u8]) -> Result<(), Trap> {
+    let b = pop_i32(stack)?;
+    let val = match kind {
+        LoadKind::I32 => Val::I32(u32::from_le_bytes(read_bytes(mem, b, offset)?)),
+        LoadKind::I64 => Val::I64(u64::from_le_bytes(read_bytes(mem, b, offset)?)),
+        LoadKind::I32S8 => Val::I32((read_bytes::<1>(mem, b, offset)?[0] as i8 as i32) as u32),
+        LoadKind::I32U8 => Val::I32(u32::from(read_bytes::<1>(mem, b, offset)?[0])),
+        LoadKind::I32S16 => Val::I32((i16::from_le_bytes(read_bytes(mem, b, offset)?) as i32) as u32),
+        LoadKind::I32U16 => Val::I32(u32::from(u16::from_le_bytes(read_bytes(mem, b, offset)?))),
+        LoadKind::I64S8 => Val::I64((read_bytes::<1>(mem, b, offset)?[0] as i8 as i64) as u64),
+        LoadKind::I64U8 => Val::I64(u64::from(read_bytes::<1>(mem, b, offset)?[0])),
+        LoadKind::I64S16 => Val::I64((i16::from_le_bytes(read_bytes(mem, b, offset)?) as i64) as u64),
+        LoadKind::I64U16 => Val::I64(u64::from(u16::from_le_bytes(read_bytes(mem, b, offset)?))),
+        LoadKind::I64S32 => Val::I64((i32::from_le_bytes(read_bytes(mem, b, offset)?) as i64) as u64),
+        LoadKind::I64U32 => Val::I64(u64::from(u32::from_le_bytes(read_bytes(mem, b, offset)?))),
+    };
+    stack.push(val);
+    Ok(())
+}
+
+#[inline]
+fn exec_store(kind: StoreKind, offset: u32, stack: &mut Vec<Val>, mem: &mut [u8]) -> Result<(), Trap> {
+    match kind {
+        StoreKind::I32 => { let v = pop_i32(stack)?; write_bytes(mem, pop_i32(stack)?, offset, v.to_le_bytes()) }
+        StoreKind::I64 => { let v = pop_i64(stack)?; write_bytes(mem, pop_i32(stack)?, offset, v.to_le_bytes()) }
+        StoreKind::I32_8 => { let v = pop_i32(stack)?; write_bytes(mem, pop_i32(stack)?, offset, [v as u8]) }
+        StoreKind::I32_16 => { let v = pop_i32(stack)?; write_bytes(mem, pop_i32(stack)?, offset, (v as u16).to_le_bytes()) }
+        StoreKind::I64_8 => { let v = pop_i64(stack)?; write_bytes(mem, pop_i32(stack)?, offset, [v as u8]) }
+        StoreKind::I64_16 => { let v = pop_i64(stack)?; write_bytes(mem, pop_i32(stack)?, offset, (v as u16).to_le_bytes()) }
+        StoreKind::I64_32 => { let v = pop_i64(stack)?; write_bytes(mem, pop_i32(stack)?, offset, (v as u32).to_le_bytes()) }
+    }
+}
+
+#[inline(always)]
+fn check_block_end(stack: &[Val], label: Label) -> Result<(), Trap> {
+    let base = label.stack_height as usize;
+    match label.result_type {
+        Some(_) if stack.len() < base + 1 => Err(Trap::StackUnderflow),
+        Some(ty) if stack.len() != base + 1 || stack[base].val_type() != ty => Err(Trap::TypeMismatch),
+        None if stack.len() != base => Err(Trap::TypeMismatch),
+        _ => Ok(()),
+    }
+}
+
+#[inline(always)]
+fn write_slot(slots: &mut [Val], idx: usize, v: Val, missing: Trap) -> Result<(), Trap> {
+    let slot = slots.get_mut(idx).ok_or(missing)?;
+    ensure_trap(v.val_type() == slot.val_type(), Trap::TypeMismatch)?;
+    *slot = v;
+    Ok(())
+}
+
+#[inline]
+fn charge_bulk_fuel(used: &mut u64, fuel: u64, n: u32) -> Result<u64, Trap> {
+    let n64 = u64::from(n);
+    if used.saturating_add(n64) > fuel {
+        *used = fuel;
+        return Err(Trap::OutOfFuel);
+    }
+    *used += n64;
+    Ok(n64)
+}
+
+fn run_vm(
+    module: &DetModule,
+    entry_func: usize,
+    args: &[Val],
+    init_mem: Option<&[u8]>,
+    memory: &mut Vec<u8>,
+    fuel_used: &mut u64,
+    fuel: u64,
+) -> Result<Option<Val>, Trap> {
+    for seg in &module.data_segments {
+        let end = seg.offset.checked_add(seg.bytes.len()).ok_or(Trap::OutOfBounds)?;
+        ensure_trap(end <= memory.len(), Trap::OutOfBounds)?;
+        memory[seg.offset..end].copy_from_slice(&seg.bytes);
+    }
+    if let Some(input) = init_mem {
+        if !input.is_empty() {
+            ensure_trap(module.has_memory && input.len() <= memory.len(), Trap::OutOfBounds)?;
+            memory[..input.len()].copy_from_slice(input);
+        }
+    }
+
+    let func = *module.funcs.get(entry_func).ok_or(Trap::BadFunc)?;
+    let entry_type = module.types[func.type_idx as usize];
+    let entry_params = module.params_of(entry_type);
+    ensure_trap(
+        args.len() == entry_params.len()
+            && args.iter().zip(entry_params).all(|(v, &ty)| v.val_type() == ty),
+        Trap::TypeMismatch,
+    )?;
+
+    let mut globals: Vec<Val> = if module.globals.is_empty() {
+        Vec::new()
+    } else {
+        module.globals.iter().map(|g| g.init).collect()
+    };
+    let mut stack = Vec::with_capacity(32);
+    let mut locals = Vec::with_capacity(args.len() + func.locals_len as usize + 8);
+    locals.extend_from_slice(args);
+    for &ty in module.locals_of(func) {
+        locals.push(Val::zero(ty));
+    }
+
+    let mut frames: Vec<Frame> = Vec::with_capacity(8);
+    let mut labels: Vec<Label> = Vec::with_capacity(16);
+    let (mut cur_func, mut pc, mut locals_base, mut label_base, mut stack_base) = (entry_func, 0, 0, 0, 0);
+    let mut ops = module.ops_of(func);
+    labels.push(Label::block(ops.len() as u32, 0, entry_type.result));
+    let mut used = 0u64;
+
+    macro_rules! finish_frame {
+        () => {
+            locals.truncate(locals_base);
+            labels.truncate(label_base);
+            if let Some(c) = frames.pop() {
+                cur_func = c.func_idx as usize;
+                ops = module.ops_of(module.funcs[cur_func]);
+                pc = c.pc as usize;
+                locals_base = c.locals_base as usize;
+                label_base = c.label_base as usize;
+                stack_base = c.stack_base as usize;
+            } else {
+                *fuel_used = used;
+                return Ok(if entry_type.result.is_some() { stack.pop() } else { None });
+            }
+        };
+    }
+
+    macro_rules! do_branch {
+        ($depth:expr) => {{
+            let label_idx = labels.len().checked_sub(1 + $depth as usize).ok_or(Trap::Unreachable)?;
+            ensure_trap(label_idx >= label_base, Trap::Unreachable)?;
+            let target = labels[label_idx];
+            let sh = target.stack_height as usize;
+            if let Some(ty) = target.br_type {
+                ensure_trap(stack.len() > sh, Trap::StackUnderflow)?;
+                let val = stack.pop().ok_or(Trap::StackUnderflow)?;
+                ensure_trap(val.val_type() == ty, Trap::TypeMismatch)?;
+                stack.truncate(sh);
+                stack.push(val);
+            } else {
+                stack.truncate(sh);
+            }
+            if target.is_loop {
+                labels.truncate(label_idx + 1);
+                pc = target.target_pc as usize;
+            } else {
+                labels.truncate(label_idx);
+                if label_idx == label_base { finish_frame!(); } else { pc = target.target_pc as usize; }
+            }
+        }};
+    }
+
+    macro_rules! do_call {
+        ($callee_idx:expr) => {{
+            ensure_trap(frames.len() + 1 < MAX_CALL_DEPTH, Trap::CallDepthExceeded)?;
+            let callee = *module.funcs.get($callee_idx).ok_or(Trap::BadFunc)?;
+            let ct = module.types[callee.type_idx as usize];
+            let cparams = module.params_of(ct);
+            let p_cnt = cparams.len();
+            ensure_trap(stack.len() >= stack_base + p_cnt, Trap::StackUnderflow)?;
+            let arg_start = stack.len() - p_cnt;
+            ensure_trap(stack[arg_start..].iter().zip(cparams).all(|(v, &ty)| v.val_type() == ty), Trap::TypeMismatch)?;
+            let new_locals_base = locals.len();
+            locals.extend_from_slice(&stack[arg_start..]);
+            stack.truncate(arg_start);
+            for &ty in module.locals_of(callee) {
+                locals.push(Val::zero(ty));
+            }
+            frames.push(Frame {
+                func_idx: cur_func as u32,
+                pc: pc as u32,
+                locals_base: locals_base as u32,
+                label_base: label_base as u32,
+                stack_base: stack_base as u32,
+            });
+            cur_func = $callee_idx;
+            ops = module.ops_of(callee);
+            pc = 0;
+            locals_base = new_locals_base;
+            label_base = labels.len();
+            stack_base = stack.len();
+            labels.push(Label::block(ops.len() as u32, stack_base, ct.result));
+        }};
+    }
+
+    let res: Result<Option<Val>, Trap> = (|| loop {
+        ensure_trap(used < fuel, Trap::OutOfFuel)?;
+        used += 1;
+        let op = ops[pc];
+        pc += 1;
+
+        match op {
+            Op::Unreachable => return Err(Trap::Unreachable),
+            Op::Nop => {}
+            Op::Block { end_pc, result } => labels.push(Label::block(end_pc + 1, stack.len(), result)),
+            Op::Loop { result } => labels.push(Label::loop_label(pc as u32, stack.len(), result)),
+            Op::If { else_pc, end_pc, result } => {
+                let cond = pop_i32(&mut stack)?;
+                if cond != 0 || else_pc != 0 {
+                    labels.push(Label::block(end_pc + 1, stack.len(), result));
+                    if cond == 0 { pc = (else_pc as usize) + 1; }
+                } else {
+                    pc = (end_pc as usize) + 1;
+                }
+            }
+            Op::Else { end_pc } => {
+                let label = labels.pop().ok_or(Trap::Unreachable)?;
+                check_block_end(&stack, label)?;
+                pc = (end_pc as usize) + 1;
+            }
+            Op::End => {
+                let label = labels.pop().ok_or(Trap::Unreachable)?;
+                check_block_end(&stack, label)?;
+                if labels.len() == label_base { finish_frame!(); }
+            }
+            Op::Br(depth) => do_branch!(depth),
+            Op::BrIf(depth) => if pop_i32(&mut stack)? != 0 { do_branch!(depth); },
+            Op::BrTable { start, len, default } => {
+                let idx = pop_i32(&mut stack)?;
+                let depth = if idx < len { module.br_tables[(start + idx) as usize] } else { default };
+                do_branch!(depth);
+            }
+            Op::Return => do_branch!((labels.len() - 1 - label_base) as u32),
+            Op::Call(idx) => do_call!(idx as usize),
+            Op::CallIndirect(type_idx) => {
+                let elem_idx = pop_i32(&mut stack)? as usize;
+                let fidx = module.table.get(elem_idx).copied().flatten().ok_or(Trap::BadIndirectCall)?;
+                ensure_trap(module.types_equal(module.funcs[fidx as usize].type_idx as usize, type_idx as usize), Trap::BadIndirectCall)?;
+                do_call!(fidx as usize);
+            }
+            Op::Drop => { stack.pop().ok_or(Trap::StackUnderflow)?; }
+            Op::Select => {
+                let cond = pop_i32(&mut stack)?;
+                let (v2, v1) = (stack.pop().ok_or(Trap::StackUnderflow)?, stack.pop().ok_or(Trap::StackUnderflow)?);
+                ensure_trap(v1.val_type() == v2.val_type(), Trap::TypeMismatch)?;
+                stack.push(if cond != 0 { v1 } else { v2 });
+            }
+            Op::LocalGet(idx) => stack.push(*locals.get(locals_base + idx as usize).ok_or(Trap::BadLocal)?),
+            Op::LocalSet(idx) => {
+                let v = stack.pop().ok_or(Trap::StackUnderflow)?;
+                write_slot(&mut locals, locals_base + idx as usize, v, Trap::BadLocal)?;
+            }
+            Op::LocalTee(idx) => {
+                let &v = stack.last().ok_or(Trap::StackUnderflow)?;
+                write_slot(&mut locals, locals_base + idx as usize, v, Trap::BadLocal)?;
+            }
+            Op::GlobalGet(idx) => stack.push(*globals.get(idx as usize).ok_or(Trap::BadGlobal)?),
+            Op::GlobalSet(idx) => {
+                let v = stack.pop().ok_or(Trap::StackUnderflow)?;
+                ensure_trap(module.globals.get(idx as usize).is_some_and(|g| g.mutable), Trap::BadGlobal)?;
+                write_slot(&mut globals, idx as usize, v, Trap::BadGlobal)?;
+            }
+            Op::Load(kind, offset) => exec_load(kind, offset, &mut stack, memory)?,
+            Op::Store(kind, offset) => exec_store(kind, offset, &mut stack, memory)?,
+            Op::MemSize => stack.push(Val::I32((memory.len() / PAGE_SIZE) as u32)),
+            Op::MemGrow => {
+                let delta = pop_i32(&mut stack)?;
+                let cur = (memory.len() / PAGE_SIZE) as u32;
+                match cur.checked_add(delta) {
+                    Some(new_p) if new_p <= module.mem_max => {
+                        memory.resize((new_p as usize) * PAGE_SIZE, 0);
+                        stack.push(Val::I32(cur));
+                    }
+                    _ => stack.push(Val::I32(u32::MAX)),
+                }
+            }
+            Op::MemCopy => {
+                let (n, src, dst) = (pop_i32(&mut stack)?, pop_i32(&mut stack)?, pop_i32(&mut stack)?);
+                let n64 = charge_bulk_fuel(&mut used, fuel, n)?;
+                let ml = memory.len() as u64;
+                ensure_trap(u64::from(src) + n64 <= ml && u64::from(dst) + n64 <= ml, Trap::OutOfBounds)?;
+                memory.copy_within(src as usize..(src as usize + n as usize), dst as usize);
+            }
+            Op::MemFill => {
+                let (n, val, dst) = (pop_i32(&mut stack)?, pop_i32(&mut stack)?, pop_i32(&mut stack)?);
+                let n64 = charge_bulk_fuel(&mut used, fuel, n)?;
+                ensure_trap(u64::from(dst) + n64 <= memory.len() as u64, Trap::OutOfBounds)?;
+                memory[dst as usize..(dst as usize + n as usize)].fill(val as u8);
+            }
+            Op::I32Const(v) => stack.push(Val::I32(v)),
+            Op::I64Const(v) => stack.push(Val::I64(v)),
+            Op::Alu(alu) => eval_alu(alu, &mut stack)?,
+        }
+    })();
+    *fuel_used = used;
+    res
+}
+
+fn eval_func(module: &DetModule, entry_func: usize, args: &[Val], init_mem: Option<&[u8]>, fuel: u64) -> RunResult {
+    let mut memory = if module.has_memory && module.mem_min > 0 {
+        vec![0u8; (module.mem_min as usize) * PAGE_SIZE]
+    } else {
+        Vec::new()
+    };
+    let mut fuel_used = 0u64;
+    let outcome = match run_vm(module, entry_func, args, init_mem, &mut memory, &mut fuel_used, fuel) {
+        Ok(v) => VmOutcome::Ok(v),
+        Err(t) => VmOutcome::Trap(t),
+    };
+    RunResult { outcome, fuel_used, memory }
+}
+
+pub fn eval_export(
+    module: &DetModule,
+    export_name: &str,
+    args: &[Val],
+    init_mem: Option<&[u8]>,
+    fuel: u64,
+) -> RunResult {
+    let Some(exp) = module.exports.iter().find(|e| e.kind == ExportKind::Func && e.name == export_name) else {
+        return RunResult { outcome: VmOutcome::Trap(Trap::BadFunc), fuel_used: 0, memory: Vec::new() };
+    };
+    eval_func(module, exp.index as usize, args, init_mem, fuel)
+}
+
+pub fn eval_module_bytes(module: &DetModule, input_bytes: &[u8], fuel: u64) -> RunResult {
+    let find = |n: &str| module.exports.iter().find(|e| e.kind == ExportKind::Func && e.name == n);
+    let target = find("check")
+        .or_else(|| find("run"))
+        .or_else(|| find("search"))
+        .or_else(|| module.exports.iter().find(|e| e.kind == ExportKind::Func));
+    let Some(exp) = target else {
+        return RunResult { outcome: VmOutcome::Trap(Trap::BadFunc), fuel_used: 0, memory: Vec::new() };
+    };
+    let fidx = exp.index as usize;
+    let params = module.params_of(module.types[module.funcs[fidx].type_idx as usize]);
+
+    if module.has_memory {
+        let len = Val::I32(input_bytes.len() as u32);
+        match params {
+            [] => eval_func(module, fidx, &[], Some(input_bytes), fuel),
+            [ValType::I32, ValType::I32] => eval_func(module, fidx, &[Val::I32(0), len], Some(input_bytes), fuel),
+            _ => eval_func(module, fidx, &[len], Some(input_bytes), fuel),
+        }
+    } else if input_bytes.len() == 4 {
+        let v = u32::from_le_bytes([input_bytes[0], input_bytes[1], input_bytes[2], input_bytes[3]]);
+        eval_func(module, fidx, &[Val::I32(v)], None, fuel)
+    } else {
+        eval_func(module, fidx, &[], None, fuel)
+    }
+}
