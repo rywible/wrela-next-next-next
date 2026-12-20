@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cas_admit;
+pub mod catalog_cli;
 pub mod effects_host;
 pub mod explain_json;
 
@@ -240,6 +241,7 @@ pub enum CliCommand {
         write_only_on_drift: bool,
     },
     Theory(TheoryAction),
+    Catalog(catalog_cli::CatalogAction),
     Evolve {
         cas_dir: PathBuf,
         generations: u32,
@@ -249,7 +251,7 @@ pub enum CliCommand {
 
 pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let sub = args.get(1).map(String::as_str).ok_or_else(|| {
-        "usage: wrela <check|compile|mine|search|explain|deploy|replay|run-effects|calibrate|calibrate-band|theory|evolve> [options]"
+        "usage: wrela <check|compile|mine|search|explain|deploy|replay|run-effects|calibrate|calibrate-band|theory|catalog|evolve> [options]"
             .to_owned()
     })?;
 
@@ -875,6 +877,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 )),
             }
         }
+        "catalog" => Ok(CliCommand::Catalog(catalog_cli::parse_catalog_args(
+            &args[2..],
+        )?)),
         "evolve" => {
             let mut cas_dir = None;
             let mut generations = 2u32;
@@ -1246,6 +1251,7 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             *write_only_on_drift,
         ),
         CliCommand::Theory(action) => cmd_theory(action),
+        CliCommand::Catalog(action) => catalog_cli::execute_catalog_action(action),
         CliCommand::Evolve {
             cas_dir,
             generations,
