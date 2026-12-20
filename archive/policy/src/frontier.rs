@@ -198,33 +198,30 @@ impl ParetoArchive {
     }
 
     pub fn constrained_frontier(&self, constraints: DeploymentConstraints) -> Vec<&ArchivePlanEntry> {
-        let feasible: Vec<&ArchivePlanEntry> = self
+        let mut feasible: Vec<&ArchivePlanEntry> = self
             .entries
             .iter()
             .filter(|e| constraints.satisfies(e.metrics))
             .collect();
 
-        let mut frontier: Vec<&ArchivePlanEntry> = Vec::new();
-        for (i, &cand) in feasible.iter().enumerate() {
-            let dominated = feasible.iter().enumerate().any(|(j, &other)| {
-                if i == j {
-                    return false;
-                }
-                if other.metrics.dominates(cand.metrics) {
-                    return true;
-                }
-                other.metrics.objective_key() == cand.metrics.objective_key() && other.id < cand.id
-            });
-            if !dominated {
-                frontier.push(cand);
-            }
-        }
-        frontier.sort_by(|a, b| {
+        feasible.sort_by(|a, b| {
             a.metrics
                 .objective_key()
                 .cmp(&b.metrics.objective_key())
                 .then_with(|| a.id.cmp(&b.id))
         });
+
+        let mut frontier: Vec<&ArchivePlanEntry> = Vec::new();
+        for cand in feasible {
+            let dominated = frontier.iter().any(|&other| {
+                other.metrics.dominates(cand.metrics)
+                    || (other.metrics.objective_key() == cand.metrics.objective_key()
+                        && other.id < cand.id)
+            });
+            if !dominated {
+                frontier.push(cand);
+            }
+        }
         frontier
     }
 

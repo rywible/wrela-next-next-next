@@ -5,6 +5,8 @@ members = [
     "tools/spec_compiler",
     "tools/wrela_ir",
     "tools/wrela_lower",
+    "tools/wrela_opt",
+    "tools/wrela_cli",
     "archive/sdk/holw_sdk",
     "archive/prelude",
     "archive/experiment",

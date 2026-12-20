@@ -1,0 +1,10 @@
+[package]
+name = "wrela-opt"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+holw-core = { path = "../../core" }
+wrela-ir = { path = "../wrela_ir" }
+wrela-lower = { path = "../wrela_lower" }
+archive-policy = { path = "../../archive/policy" }
