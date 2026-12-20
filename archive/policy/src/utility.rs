@@ -3,7 +3,9 @@ use std::fmt::Write as _;
 use holw_core::core::Core;
 use holw_core::sha256::{to_hex, Hash};
 
-use crate::cost_model::{CostModel, CostScoreBreakdown};
+use crate::cost_model::{
+    default_calibrated_band_for, CalibratedErrorBand, CostInterval, CostModel, CostScoreBreakdown,
+};
 use crate::frontier::{ArchivePlanEntry, ParetoArchive};
 use crate::obligation::{Obligation, ObligationError, ProofScope, VerifiedObligation};
 use crate::proof_cost::{ProofCostMetrics, ProofCostWeights};
@@ -24,6 +26,24 @@ pub struct DeploymentUtility {
     pub code_size_weight: i64,
     pub peak_latency_weight: i64,
     pub proof_cost_weights: ProofCostWeights,
+    pub calibrated_band: Option<CalibratedErrorBand>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UtilityInterval {
+    pub point: i64,
+    pub lower: i64,
+    pub upper: i64,
+    pub cost_interval: CostInterval,
+    pub peak_interval: CostInterval,
+}
+
+impl UtilityInterval {
+    /// Strict interval dominance: candidate's worst-case lower bound strictly exceeds
+    /// the incumbent's best-case upper bound (`V_D_lower(cand) > V_D_upper(inc)`).
+    pub const fn strictly_dominates(&self, incumbent: &Self) -> bool {
+        self.lower > incumbent.upper
+    }
 }
 
 impl DeploymentUtility {
@@ -43,6 +63,7 @@ impl DeploymentUtility {
             code_size_weight: 0,
             peak_latency_weight: 1,
             proof_cost_weights: ProofCostWeights::ZERO,
+            calibrated_band: None,
         }
     }
 
@@ -62,6 +83,7 @@ impl DeploymentUtility {
             code_size_weight: 4,
             peak_latency_weight: 1,
             proof_cost_weights: ProofCostWeights::ZERO,
+            calibrated_band: None,
         }
     }
 
@@ -81,6 +103,7 @@ impl DeploymentUtility {
             code_size_weight: 0,
             peak_latency_weight: 50,
             proof_cost_weights: ProofCostWeights::ZERO,
+            calibrated_band: None,
         }
     }
 
@@ -108,8 +131,49 @@ impl DeploymentUtility {
         self
     }
 
+    pub fn with_calibrated_band(mut self, band: CalibratedErrorBand) -> Self {
+        self.calibrated_band = Some(band);
+        self
+    }
+
     pub fn evaluate(&self, breakdown: &CostScoreBreakdown, peak_cost: u64) -> i64 {
         self.evaluate_with_proof_cost(breakdown, peak_cost, &ProofCostMetrics::ZERO)
+    }
+
+    pub fn evaluate_interval(
+        &self,
+        breakdown: &CostScoreBreakdown,
+        peak_cost: u64,
+        band: &CalibratedErrorBand,
+    ) -> UtilityInterval {
+        self.evaluate_interval_with_proof_cost(breakdown, peak_cost, &ProofCostMetrics::ZERO, band)
+    }
+
+    pub fn evaluate_interval_with_proof_cost(
+        &self,
+        breakdown: &CostScoreBreakdown,
+        peak_cost: u64,
+        proof_cost: &ProofCostMetrics,
+        band: &CalibratedErrorBand,
+    ) -> UtilityInterval {
+        let point = self.evaluate_with_proof_cost(breakdown, peak_cost, proof_cost);
+        let cost_interval = band.interval_for(breakdown.total_cost);
+        let peak_interval = band.interval_for(peak_cost);
+        let mut worst_bd = *breakdown;
+        worst_bd.total_cost = cost_interval.upper;
+        let mut best_bd = *breakdown;
+        best_bd.total_cost = cost_interval.lower;
+        let u_worst = self.evaluate_with_proof_cost(&worst_bd, peak_interval.upper, proof_cost);
+        let u_best = self.evaluate_with_proof_cost(&best_bd, peak_interval.lower, proof_cost);
+        let lower = u_worst.min(u_best).min(point);
+        let upper = u_worst.max(u_best).max(point);
+        UtilityInterval {
+            point,
+            lower,
+            upper,
+            cost_interval,
+            peak_interval,
+        }
     }
 
     pub fn evaluate_with_proof_cost(
@@ -235,6 +299,9 @@ pub struct DeploymentSelection {
     pub champion_hash: Hash,
     pub utility_score: i64,
     pub cost_model_name: String,
+    pub calibrated_band: CalibratedErrorBand,
+    pub champion_cost_interval: CostInterval,
+    pub champion_utility_interval: UtilityInterval,
     pub ruled_out: Vec<(String, String)>,
     pub pareto_frontier_size: usize,
     pub explain_text: String,
@@ -505,6 +572,17 @@ where
     let verified_scope = champion.verified.as_ref().map(|v| v.scope);
     let verified_thm_hash = champion.verified.as_ref().map(|v| v.primary_thm_hash);
     let obligation_summary = champion.verified.as_ref().map(|v| v.summary.clone());
+    let calibrated_band = utility
+        .calibrated_band
+        .clone()
+        .unwrap_or_else(|| default_calibrated_band_for(cost_model));
+    let champion_utility_interval = utility.evaluate_interval_with_proof_cost(
+        &champion.breakdown,
+        champion.peak_cost,
+        &champion.proof_cost,
+        &calibrated_band,
+    );
+    let champion_cost_interval = champion_utility_interval.cost_interval;
 
     let mut explain_text = String::new();
     let _ = writeln!(explain_text, "=== Deployment Selection Explanation ===");
@@ -512,6 +590,15 @@ where
         explain_text,
         "deployment: {} | cost_model: {} | horizon: {} | jobs/workload: {}",
         utility.name, cost_model.name, utility.horizon_budget, utility.jobs_per_workload
+    );
+    let _ = writeln!(
+        explain_text,
+        "calibrated_error_band: alpha={:.4} ({}bps) | min_speedup={:.4}x | band_model={} | alpha_snapshot_hash={}",
+        calibrated_band.alpha_f64(),
+        calibrated_band.alpha_bps,
+        calibrated_band.min_speedup_ratio(),
+        calibrated_band.cost_model_name,
+        to_hex(&calibrated_band.snapshot_hash),
     );
     let _ = writeln!(
         explain_text,
@@ -538,21 +625,29 @@ where
     );
     let _ = writeln!(
         explain_text,
-        "utility_score (U_D): {} | pareto_frontier_size: {}/{} feasible",
+        "utility_score (U_D): {} | utility_interval: [{}, {}] | cost_interval: [{}, {}] | pareto_frontier_size: {}/{} feasible",
         champion.utility_score,
+        champion_utility_interval.lower,
+        champion_utility_interval.upper,
+        champion_cost_interval.lower,
+        champion_cost_interval.upper,
         pareto_frontier_size,
         feasible.len()
     );
     let b = &champion.breakdown;
     let _ = writeln!(
         explain_text,
-        "cost_breakdown: total={} | unit_fuel={} | alu={} | mem={} | stride_pen={} (misses={}) | simd={} (ops={}) | branch_div={} (mispred={}, flips={}) | size_pen={} ({}B) | peak_cost={}",
+        "cost_breakdown: total={} | unit_fuel={} | alu={} | mem={} | stride_pen={} (misses={}) | cap_pen={} (ws={}B, l1_miss={}, l2_miss={}) | simd={} (ops={}) | branch_div={} (mispred={}, flips={}) | size_pen={} ({}B) | peak_cost={}",
         b.total_cost,
         b.unit_fuel,
         b.alu_cost,
         b.memory_cost,
         b.stride_penalty,
         b.cache_misses,
+        b.capacity_miss_penalty,
+        b.working_set_bytes,
+        b.l1_capacity_misses,
+        b.l2_capacity_misses,
         b.simd_cost,
         b.simd_ops,
         b.branch_divergence_penalty,
@@ -616,15 +711,25 @@ where
     let _ = writeln!(explain_text, "feasible_pareto_frontier:");
     for f in &frontier {
         let marker = if f.entry.id == champion.entry.id { "*" } else { " " };
+        let f_int = utility.evaluate_interval_with_proof_cost(
+            &f.breakdown,
+            f.peak_cost,
+            &f.proof_cost,
+            &calibrated_band,
+        );
         let _ = writeln!(
             explain_text,
-            "  {marker} {} | cost={} | fuel={} | size={}B | peak={} | U_D={}",
+            "  {marker} {} | cost={} [{}, {}] | fuel={} | size={}B | peak={} | U_D={} [{}, {}]",
             f.entry.id,
             f.breakdown.total_cost,
+            f_int.cost_interval.lower,
+            f_int.cost_interval.upper,
             f.breakdown.unit_fuel,
             f.breakdown.code_size_bytes,
             f.peak_cost,
-            f.utility_score
+            f.utility_score,
+            f_int.lower,
+            f_int.upper,
         );
     }
     if ruled_out.is_empty() {
@@ -652,8 +757,16 @@ where
     }
     let _ = writeln!(
         explain_text,
-        "  MEASURED (decoupled CostModel `{}`): weighted ALU/stride/SIMD/branch score ({}), workload utility U_D ({})",
-        cost_model.name, b.total_cost, champion.utility_score
+        "  MEASURED (decoupled CostModel `{}`, alpha={:.4}, snap={}): weighted ALU/stride/L1-L2/SIMD/branch score ({} in [{}, {}]), workload utility U_D ({} in [{}, {}])",
+        cost_model.name,
+        calibrated_band.alpha_f64(),
+        to_hex(&calibrated_band.snapshot_hash),
+        b.total_cost,
+        champion_cost_interval.lower,
+        champion_cost_interval.upper,
+        champion.utility_score,
+        champion_utility_interval.lower,
+        champion_utility_interval.upper,
     );
 
     Ok(DeploymentSelection {
@@ -661,6 +774,9 @@ where
         champion_hash: champion.entry.module_hash,
         utility_score: champion.utility_score,
         cost_model_name: cost_model.name.clone(),
+        calibrated_band,
+        champion_cost_interval,
+        champion_utility_interval,
         ruled_out,
         pareto_frontier_size,
         explain_text,
@@ -1215,5 +1331,79 @@ mod tests {
             .iter()
             .any(|(id, r)| id == "zero_proof_uncertified" && r.contains("soundness proof")));
         assert!(sel.explain_text.contains("proof_cost_objectives:"));
+    }
+
+    #[test]
+    fn calibrated_utility_interval_rejects_15pct_at_alpha_25pct_and_displays_explain_band() {
+        use holw_core::sha256::to_hex;
+
+        use crate::cost_model::{CalibratedErrorBand, CostScoreBreakdown};
+
+        let band = CalibratedErrorBand::pinned_synthetic("throughput_x86", 2_500);
+        let util = DeploymentUtility::throughput(1_000_000, 10).with_calibrated_band(band.clone());
+
+        let inc_bd = CostScoreBreakdown {
+            total_cost: 1_000,
+            unit_fuel: 1_000,
+            code_size_bytes: 128,
+            ..CostScoreBreakdown::default()
+        };
+        let cand_15pct_bd = CostScoreBreakdown {
+            total_cost: 850,
+            unit_fuel: 850,
+            code_size_bytes: 128,
+            ..CostScoreBreakdown::default()
+        };
+        let cand_above_bd = CostScoreBreakdown {
+            total_cost: 620,
+            unit_fuel: 620,
+            code_size_bytes: 128,
+            ..CostScoreBreakdown::default()
+        };
+
+        let inc_int = util.evaluate_interval(&inc_bd, 1_000, &band);
+        let cand_15_int = util.evaluate_interval(&cand_15pct_bd, 850, &band);
+        let cand_above_int = util.evaluate_interval(&cand_above_bd, 620, &band);
+
+        // 15% cost improvement has higher point U_D, but DOES NOT clear strict interval dominance.
+        assert!(cand_15_int.point > inc_int.point);
+        assert!(
+            !cand_15_int.strictly_dominates(&inc_int),
+            "15% improvement must not strictly dominate under alpha=0.25"
+        );
+        // > 56.25% speedup (1000/620 = 1.613x) strictly clears interval dominance.
+        assert!(
+            cand_above_int.strictly_dominates(&inc_int),
+            "1.61x speedup must strictly dominate under alpha=0.25"
+        );
+
+        let mut archive = ParetoArchive::new();
+        archive.insert(ArchivePlanEntry {
+            id: "cand_above".to_owned(),
+            family: CandidateFamily::AlgebraicRules,
+            emitter: EmitterKind::DirectNarrowWasm,
+            module_hash: sha256(b"cand_above"),
+            wasm: vec![0u8; 128],
+            metrics: PlanMetrics {
+                train_fuel: 620,
+                code_size: 128,
+                peak_pair_fuel: 620,
+                held_out_fuel: 620,
+            },
+            sound_thm_hash: Some(sha256(b"sound:cand_above")),
+            resource_bound_thm_hash: Some(sha256(b"rb:cand_above")),
+        });
+        let sel = select_for_deployment(&archive, &CostModel::throughput_x86(), &util, |_, _| {
+            Ok((cand_above_bd, 620))
+        })
+        .expect("select with calibrated band");
+        assert_eq!(sel.calibrated_band, band);
+        assert_eq!(sel.champion_cost_interval.lower, cand_above_int.cost_interval.lower);
+        assert_eq!(sel.champion_cost_interval.upper, cand_above_int.cost_interval.upper);
+        assert!(sel.explain_text.contains("calibrated_error_band:"));
+        assert!(sel.explain_text.contains("alpha=0.2500 (2500bps)"));
+        assert!(sel.explain_text.contains(&to_hex(&band.snapshot_hash)));
+        assert!(sel.explain_text.contains("cost_interval:"));
+        assert!(sel.explain_text.contains("utility_interval:"));
     }
 }

@@ -9,6 +9,7 @@ use holw_core::core::Core;
 use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
 
+use crate::cost_model::{cost_interval_bounds, CalibratedErrorBand, GoodhartSanityCheck};
 use crate::miner::{
     verify_discovery_policy_wasm_strict, DiscoveryPolicyFallbackReason, DISCOVERY_POLICY_FUEL,
 };
@@ -147,6 +148,13 @@ pub struct RolloutWorker {
     pub safe: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CostBoundMode {
+    Point,
+    WorstCaseUpper,
+    BestCaseLower,
+}
+
 impl RolloutWorker {
     pub const fn per_job(cost_per_job: u64, safe: bool) -> Self {
         Self {
@@ -165,17 +173,36 @@ impl RolloutWorker {
     }
 
     pub const fn frozen_jobs(&self, fuel: u64, job_reward: u64) -> u64 {
-        if self.cost_per_sweep == 0 || self.jobs_per_sweep == 0 {
+        self.frozen_jobs_with_cost(fuel, job_reward, self.cost_per_sweep)
+    }
+
+    const fn frozen_jobs_with_cost(&self, fuel: u64, job_reward: u64, effective_cost: u64) -> u64 {
+        if effective_cost == 0 || self.jobs_per_sweep == 0 {
             return 0;
         }
         let jobs = (fuel as u128).saturating_mul(self.jobs_per_sweep as u128)
-            / (self.cost_per_sweep as u128);
+            / (effective_cost as u128);
         let rewarded = jobs.saturating_mul(job_reward as u128);
         if rewarded > u64::MAX as u128 {
             u64::MAX
         } else {
             rewarded as u64
         }
+    }
+
+    const fn frozen_jobs_bounded(
+        &self,
+        fuel: u64,
+        job_reward: u64,
+        mode: CostBoundMode,
+        alpha_bps: u32,
+    ) -> u64 {
+        let eff_cost = match mode {
+            CostBoundMode::Point => self.cost_per_sweep,
+            CostBoundMode::WorstCaseUpper => cost_interval_bounds(self.cost_per_sweep, alpha_bps).1,
+            CostBoundMode::BestCaseLower => cost_interval_bounds(self.cost_per_sweep, alpha_bps).0,
+        };
+        self.frozen_jobs_with_cost(fuel, job_reward, eff_cost)
     }
 }
 
@@ -302,6 +329,22 @@ impl RolloutOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntervalRolloutOutcome {
+    pub point: RolloutOutcome,
+    pub install_now_lower_bound: u64,
+    pub continue_current_upper_bound: u64,
+    pub alpha_bps: u32,
+    pub snapshot_hash: Hash,
+}
+
+impl IntervalRolloutOutcome {
+    /// Strict interval dominance: `V_D_lower(installNow(p)) > V_D_upper(continueCurrentPolicy)`.
+    pub const fn interval_strictly_dominates(&self) -> bool {
+        self.install_now_lower_bound > self.continue_current_upper_bound
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContinuationRollout {
     pub current_worker: RolloutWorker,
@@ -396,6 +439,88 @@ impl ContinuationRollout {
             horizon,
         }
     }
+
+    /// Evaluates conservative continuation utility interval bounds under a pinned
+    /// `CalibratedErrorBand` (`[C / (1 + alpha), C * (1 + alpha)]`):
+    /// - `install_now_lower_bound` uses worst-case upper worker costs (`<= point.install_now`)
+    /// - `continue_current_upper_bound` uses best-case lower worker costs (`>= point.continue_current`)
+    pub fn evaluate_with_band(
+        &self,
+        deployment: &RolloutDeployment,
+        snapshot: &ActivationSnapshot,
+        band: &CalibratedErrorBand,
+    ) -> IntervalRolloutOutcome {
+        let point = self.evaluate(deployment, snapshot);
+        if band.alpha_bps == 0 {
+            return IntervalRolloutOutcome {
+                point,
+                install_now_lower_bound: point.install_now,
+                continue_current_upper_bound: point.continue_current,
+                alpha_bps: 0,
+                snapshot_hash: band.snapshot_hash,
+            };
+        }
+        let horizon = snapshot.remaining_horizon;
+        let chk = deployment.eff_check_overhead_fuel();
+        if horizon < chk {
+            return IntervalRolloutOutcome {
+                point,
+                install_now_lower_bound: 0,
+                continue_current_upper_bound: 0,
+                alpha_bps: band.alpha_bps,
+                snapshot_hash: band.snapshot_hash,
+            };
+        }
+
+        let after_check = horizon - chk;
+        let mut cont_nodes = MAX_ROLLOUT_NODES;
+        let continue_current_upper_bound = eval_rollout_bounded(
+            deployment,
+            &self.current_worker,
+            &self.current_policy,
+            snapshot.search_cursor as usize,
+            after_check,
+            &self.catalog,
+            0,
+            &mut cont_nodes,
+            CostBoundMode::BestCaseLower,
+            band.alpha_bps,
+        )
+        .max(point.continue_current);
+
+        let app_cost = self.candidate_patch.apply_cost();
+        let install_now_lower_bound = if app_cost <= after_check {
+            let (w_next, pol_next, cursor_next) = self.candidate_patch.apply_state(
+                &self.current_worker,
+                &self.current_policy,
+                snapshot.search_cursor as usize,
+            );
+            let mut inst_nodes = MAX_ROLLOUT_NODES;
+            eval_rollout_bounded(
+                deployment,
+                &w_next,
+                &pol_next,
+                cursor_next,
+                after_check - app_cost,
+                &self.catalog,
+                0,
+                &mut inst_nodes,
+                CostBoundMode::WorstCaseUpper,
+                band.alpha_bps,
+            )
+            .min(point.install_now)
+        } else {
+            0
+        };
+
+        IntervalRolloutOutcome {
+            point,
+            install_now_lower_bound,
+            continue_current_upper_bound,
+            alpha_bps: band.alpha_bps,
+            snapshot_hash: band.snapshot_hash,
+        }
+    }
 }
 
 const MAX_ROLLOUT_DEPTH: usize = 256;
@@ -412,24 +537,51 @@ fn eval_rollout(
     depth: usize,
     nodes: &mut usize,
 ) -> u64 {
+    eval_rollout_bounded(
+        deployment,
+        worker,
+        policy,
+        cursor,
+        fuel,
+        catalog,
+        depth,
+        nodes,
+        CostBoundMode::Point,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_rollout_bounded(
+    deployment: &RolloutDeployment,
+    worker: &RolloutWorker,
+    policy: &RolloutSearchPolicy,
+    cursor: usize,
+    fuel: u64,
+    catalog: &BTreeMap<u64, RolloutPatchSpec>,
+    depth: usize,
+    nodes: &mut usize,
+    bound_mode: CostBoundMode,
+    alpha_bps: u32,
+) -> u64 {
     let reward = deployment.eff_job_reward();
     if depth >= MAX_ROLLOUT_DEPTH || *nodes == 0 {
-        return worker.frozen_jobs(fuel, reward);
+        return worker.frozen_jobs_bounded(fuel, reward, bound_mode, alpha_bps);
     }
     *nodes -= 1;
     if cursor >= policy.search_budget_cap {
-        return worker.frozen_jobs(fuel, reward);
+        return worker.frozen_jobs_bounded(fuel, reward, bound_mode, alpha_bps);
     }
     let Some(&cand_id) = policy.order.get(cursor) else {
-        return worker.frozen_jobs(fuel, reward);
+        return worker.frozen_jobs_bounded(fuel, reward, bound_mode, alpha_bps);
     };
     let probe_cost = policy.step_cost.max(1);
     if fuel < probe_cost {
-        return worker.frozen_jobs(fuel, reward);
+        return worker.frozen_jobs_bounded(fuel, reward, bound_mode, alpha_bps);
     }
     let rem1 = fuel - probe_cost;
     let Some(candidate) = catalog.get(&cand_id) else {
-        return eval_rollout(
+        return eval_rollout_bounded(
             deployment,
             worker,
             policy,
@@ -438,15 +590,17 @@ fn eval_rollout(
             catalog,
             depth + 1,
             nodes,
+            bound_mode,
+            alpha_bps,
         );
     };
 
     let chk = deployment.eff_check_overhead_fuel();
     if rem1 < chk {
-        return worker.frozen_jobs(rem1, reward);
+        return worker.frozen_jobs_bounded(rem1, reward, bound_mode, alpha_bps);
     }
     let rem2 = rem1 - chk;
-    let cont_val = eval_rollout(
+    let cont_val = eval_rollout_bounded(
         deployment,
         worker,
         policy,
@@ -455,11 +609,13 @@ fn eval_rollout(
         catalog,
         depth + 1,
         nodes,
+        bound_mode,
+        alpha_bps,
     );
     let app_cost = candidate.apply_cost();
     if candidate.is_safe(worker) && app_cost <= rem2 {
         let (w_next, pol_next, cursor_next) = candidate.apply_state(worker, policy, cursor + 1);
-        let inst_val = eval_rollout(
+        let inst_val = eval_rollout_bounded(
             deployment,
             &w_next,
             &pol_next,
@@ -468,6 +624,8 @@ fn eval_rollout(
             catalog,
             depth + 1,
             nodes,
+            bound_mode,
+            alpha_bps,
         );
         if inst_val > cont_val {
             inst_val
@@ -777,6 +935,51 @@ impl SwitchCertificate {
             proven_continue_upper_bound,
             cert_digest,
         })
+    }
+
+    pub fn issue_with_band(
+        snapshot: &ActivationSnapshot,
+        patch: &ActivationPatch,
+        outcome: &IntervalRolloutOutcome,
+    ) -> Self {
+        Self::issue_with_bounds(
+            snapshot,
+            patch,
+            outcome.install_now_lower_bound,
+            outcome.continue_current_upper_bound,
+        )
+    }
+
+    pub fn issue_with_band_and_obligation(
+        snapshot: &ActivationSnapshot,
+        patch: &ActivationPatch,
+        outcome: &IntervalRolloutOutcome,
+        obligation: &Obligation,
+    ) -> Result<Self, ObligationError> {
+        Self::issue_with_bounds_and_obligation(
+            snapshot,
+            patch,
+            outcome.install_now_lower_bound,
+            outcome.continue_current_upper_bound,
+            obligation,
+        )
+    }
+
+    pub fn issue_with_band_and_pinned_anchor(
+        snapshot: &ActivationSnapshot,
+        patch: &ActivationPatch,
+        outcome: &IntervalRolloutOutcome,
+        anchor: &PinnedUtilityAnchor,
+        obligation: Option<&Obligation>,
+    ) -> Result<Self, ObligationError> {
+        Self::issue_with_bounds_and_pinned_anchor(
+            snapshot,
+            patch,
+            outcome.install_now_lower_bound,
+            outcome.continue_current_upper_bound,
+            anchor,
+            obligation,
+        )
     }
 
     pub fn issue_with_bounds(
@@ -1242,6 +1445,7 @@ pub struct ActivationRecord {
     pub obligation: Option<PersistedObligation>,
     pub chain: Option<ActivationChain>,
     pub pinned_utility_anchor: Option<PinnedUtilityAnchor>,
+    pub calibrated_band: Option<CalibratedErrorBand>,
 }
 
 const BASE_AUDIT_KEYS: &[&str] = &[
@@ -1268,6 +1472,8 @@ const PR31_ANCHOR_AUDIT_KEYS: &[&str] = &[
     "anchor_util_dig",
     "anchor_rules_dig",
 ];
+
+const PR32_BAND_AUDIT_KEYS: &[&str] = &["alpha_bps", "alpha_snap", "alpha_model"];
 
 const V2_OBLIGATION_KEYS: &[&str] = &[
     "policy_ver", "contract_id", "scope", "trace_only", "abi", "spec_cid", "spec_hash",
@@ -1353,8 +1559,11 @@ impl ActivationRecord {
     ) -> Hash {
         let pr21 = self.has_pr21_switch_binding();
         let has_anchor = self.pinned_utility_anchor.is_some();
+        let has_band = self.calibrated_band.is_some();
         let mut buf = Vec::with_capacity(768 + self.label.len());
-        buf.extend_from_slice(if has_anchor {
+        buf.extend_from_slice(if has_band {
+            b"wrela.activation_record.v5"
+        } else if has_anchor {
             b"wrela.activation_record.v4"
         } else if pr21 {
             b"wrela.activation_record.v3"
@@ -1462,6 +1671,16 @@ impl ActivationRecord {
             buf.push(u8::from(anchor.allow_unproved_conjectures));
             buf.extend_from_slice(&anchor.utility_spec_digest);
             buf.extend_from_slice(&anchor.contract_rules_digest);
+        } else if has_band {
+            buf.push(0);
+        }
+        if let Some(ref band) = self.calibrated_band {
+            buf.push(1);
+            buf.extend_from_slice(&band.schema_version.to_le_bytes());
+            buf.extend_from_slice(&band.alpha_bps.to_le_bytes());
+            buf.extend_from_slice(&band.snapshot_hash);
+            buf.extend_from_slice(&(band.cost_model_name.len() as u64).to_le_bytes());
+            buf.extend_from_slice(band.cost_model_name.as_bytes());
         }
         sha256(&buf)
     }
@@ -1549,6 +1768,14 @@ impl ActivationRecord {
                 u8::from(anchor.allow_unproved_conjectures),
                 to_hex(&anchor.utility_spec_digest),
                 to_hex(&anchor.contract_rules_digest),
+            ));
+        }
+        if let Some(ref band) = self.calibrated_band {
+            note.push_str(&format!(
+                ";alpha_bps={};alpha_snap={};alpha_model={}",
+                band.alpha_bps,
+                to_hex(&band.snapshot_hash),
+                band.cost_model_name,
             ));
         }
         if self.policy_ver >= POLICY_VER_V2 {
@@ -1665,17 +1892,48 @@ impl ActivationRecord {
             );
         }
 
+        let pr32_key_count = PR32_BAND_AUDIT_KEYS
+            .iter()
+            .filter(|&&k| fields.contains_key(k))
+            .count();
+        if pr32_key_count != 0 && pr32_key_count != PR32_BAND_AUDIT_KEYS.len() {
+            return Err("incomplete PR-32 calibrated error-band audit fields".to_owned());
+        }
+        if pr32_key_count > 0 && (chain_key_count == 0 || pr21_key_count == 0) {
+            return Err(
+                "PR-32 error-band activation record requires hash-chain and PR-21 switch fields"
+                    .to_owned(),
+            );
+        }
+
         for &k in fields.keys() {
             let allowed = BASE_AUDIT_KEYS.contains(&k)
                 || (chain_key_count > 0 && CHAIN_AUDIT_KEYS.contains(&k))
                 || (pr21_key_count > 0 && PR21_SWITCH_AUDIT_KEYS.contains(&k))
                 || (pr31_key_count > 0 && PR31_ANCHOR_AUDIT_KEYS.contains(&k))
+                || (pr32_key_count > 0 && PR32_BAND_AUDIT_KEYS.contains(&k))
                 || (policy_ver == POLICY_VER_V2 && V2_OBLIGATION_KEYS.contains(&k))
                 || (policy_ver == POLICY_VER_V1 && k == "policy_ver");
             if !allowed {
                 return Err(format!("unknown activation audit field: {k}"));
             }
         }
+
+        let calibrated_band = if pr32_key_count == PR32_BAND_AUDIT_KEYS.len() {
+            let alpha_bps = req("alpha_bps")?
+                .parse::<u32>()
+                .map_err(|_| "invalid u32 in field alpha_bps".to_owned())?;
+            let snapshot_hash = req_hash("alpha_snap")?;
+            let cost_model_name = req("alpha_model")?.to_owned();
+            validate_label(&cost_model_name)?;
+            Some(CalibratedErrorBand::new(
+                cost_model_name,
+                alpha_bps,
+                snapshot_hash,
+            ))
+        } else {
+            None
+        };
 
         let pinned_utility_anchor = if pr31_key_count == PR31_ANCHOR_AUDIT_KEYS.len() {
             let req_bool = |k: &str| -> Result<bool, String> {
@@ -1857,6 +2115,7 @@ impl ActivationRecord {
             obligation,
             chain,
             pinned_utility_anchor,
+            calibrated_band,
         })
     }
 }
@@ -1868,6 +2127,7 @@ pub struct Activator {
     active_prior_order: Vec<u64>,
     history: Vec<ActivationRecord>,
     pinned_utility_anchor: Option<PinnedUtilityAnchor>,
+    calibrated_band: Option<CalibratedErrorBand>,
 }
 
 impl Activator {
@@ -1877,6 +2137,7 @@ impl Activator {
             active_prior_order: initial_prior_order,
             history: Vec::new(),
             pinned_utility_anchor: None,
+            calibrated_band: None,
         }
     }
 
@@ -1894,7 +2155,23 @@ impl Activator {
             active_prior_order: initial_prior_order,
             history: Vec::new(),
             pinned_utility_anchor: Some(anchor),
+            calibrated_band: None,
         })
+    }
+
+    /// Binds a calibrated `alpha` error band to this `Activator` so every upgrade
+    /// requires strict interval dominance `V_D_lower(installNow(p)) > V_D_upper(continueCurrentPolicy)`.
+    pub fn with_calibrated_band(mut self, band: CalibratedErrorBand) -> Self {
+        self.calibrated_band = Some(band);
+        self
+    }
+
+    pub fn set_calibrated_band(&mut self, band: Option<CalibratedErrorBand>) {
+        self.calibrated_band = band;
+    }
+
+    pub fn calibrated_band(&self) -> Option<&CalibratedErrorBand> {
+        self.calibrated_band.as_ref()
     }
 
     pub fn pinned_utility_anchor(&self) -> Option<&PinnedUtilityAnchor> {
@@ -2163,6 +2440,7 @@ impl Activator {
             obligation: Some(persisted),
             chain: None,
             pinned_utility_anchor: None,
+            calibrated_band: None,
         };
         let activated = record.activated_hash();
         chain.record_hash = record.compute_record_hash(&chain, &activated, chain.wall_ns);
@@ -2195,6 +2473,7 @@ impl Activator {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -2217,6 +2496,7 @@ impl Activator {
             cert,
             admit_obligation,
             Some(contract_obligation),
+            None,
             None,
             None,
         )
@@ -2247,6 +2527,7 @@ impl Activator {
             admit_obligation,
             contract_obligation,
             Some(switch_proof),
+            None,
             None,
         )
     }
@@ -2289,6 +2570,37 @@ impl Activator {
             contract_obligation,
             switch_proof,
             Some(policy_guard),
+            None,
+        )
+    }
+
+    /// PR-32 promotion gate supporting an optional promotion-time Goodhart sanity check
+    /// alongside calibrated `alpha` error-band interval dominance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_with_goodhart_check(
+        &mut self,
+        core: &mut Core,
+        deployment: &RolloutDeployment,
+        rollout: &ContinuationRollout,
+        patch: &ActivationPatch,
+        cert: &SwitchCertificate,
+        admit_obligation: Option<CoreAdmitObligation<'_>>,
+        contract_obligation: Option<&Obligation>,
+        switch_proof: Option<SwitchProofEvidence<'_>>,
+        policy_guard: Option<&DiscoveryPolicyGuard>,
+        goodhart_check: Option<&GoodhartSanityCheck>,
+    ) -> Result<ActivationRecord, ActivationError> {
+        self.activate_inner(
+            core,
+            deployment,
+            rollout,
+            patch,
+            cert,
+            admit_obligation,
+            contract_obligation,
+            switch_proof,
+            policy_guard,
+            goodhart_check,
         )
     }
 
@@ -2304,6 +2616,7 @@ impl Activator {
         contract_obligation: Option<&Obligation>,
         switch_proof: Option<SwitchProofEvidence<'_>>,
         policy_guard: Option<&DiscoveryPolicyGuard>,
+        goodhart_check: Option<&GoodhartSanityCheck>,
     ) -> Result<ActivationRecord, ActivationError> {
         if cert.expected_cursor != self.snapshot.search_cursor {
             return Err(ActivationError::StaleCursor);
@@ -2475,20 +2788,52 @@ impl Activator {
             return Err(ActivationError::UnverifiedMigration);
         }
 
-        let outcome = rollout.evaluate(deployment, &self.snapshot);
-        if cert.proven_install_lower_bound > outcome.install_now
-            || outcome.continue_current > cert.proven_continue_upper_bound
-        {
-            return Err(ActivationError::ForgedCertificate);
+        if let Some(check) = goodhart_check {
+            check.verify().map_err(|violation| {
+                ActivationError::CoreAdmitFailed(format!(
+                    "goodhart_sanity_check_failed: {violation}"
+                ))
+            })?;
         }
-        if !outcome.install_strictly_better()
-            || cert.proven_install_lower_bound <= cert.proven_continue_upper_bound
-        {
-            return Err(ActivationError::ContinuationNotBetter {
-                install_now: outcome.install_now,
-                continue_current: outcome.continue_current,
-            });
-        }
+
+        let outcome = if let Some(ref band) = self.calibrated_band {
+            validate_label(&band.cost_model_name).map_err(ActivationError::CoreAdmitFailed)?;
+            let interval = rollout.evaluate_with_band(deployment, &self.snapshot, band);
+            if !interval.interval_strictly_dominates() {
+                return Err(ActivationError::ContinuationNotBetter {
+                    install_now: interval.install_now_lower_bound,
+                    continue_current: interval.continue_current_upper_bound,
+                });
+            }
+            if cert.proven_install_lower_bound > interval.install_now_lower_bound
+                || interval.continue_current_upper_bound > cert.proven_continue_upper_bound
+            {
+                return Err(ActivationError::ForgedCertificate);
+            }
+            if cert.proven_install_lower_bound <= cert.proven_continue_upper_bound {
+                return Err(ActivationError::ContinuationNotBetter {
+                    install_now: cert.proven_install_lower_bound,
+                    continue_current: cert.proven_continue_upper_bound,
+                });
+            }
+            interval.point
+        } else {
+            let outcome = rollout.evaluate(deployment, &self.snapshot);
+            if cert.proven_install_lower_bound > outcome.install_now
+                || outcome.continue_current > cert.proven_continue_upper_bound
+            {
+                return Err(ActivationError::ForgedCertificate);
+            }
+            if !outcome.install_strictly_better()
+                || cert.proven_install_lower_bound <= cert.proven_continue_upper_bound
+            {
+                return Err(ActivationError::ContinuationNotBetter {
+                    install_now: outcome.install_now,
+                    continue_current: outcome.continue_current,
+                });
+            }
+            outcome
+        };
 
         if core.get_wasm(&patch.candidate_module_hash).is_err() {
             return Err(ActivationError::CoreAdmitFailed(format!(
@@ -2828,6 +3173,7 @@ impl Activator {
             obligation: persisted_obligation,
             chain: None,
             pinned_utility_anchor: self.pinned_utility_anchor.clone(),
+            calibrated_band: self.calibrated_band.clone(),
         };
         let activated = record.activated_hash();
         chain.record_hash = record.compute_record_hash(&chain, &activated, chain.wall_ns);
@@ -2896,9 +3242,12 @@ pub fn verify_activation_audit_log_with_tip(
                         rec.label
                     ));
                 }
-                if rec.switch_thm_hash.is_some() || rec.refines_thm_hash.is_some() {
+                if rec.switch_thm_hash.is_some()
+                    || rec.refines_thm_hash.is_some()
+                    || rec.calibrated_band.is_some()
+                {
                     return Err(format!(
-                        "activation {} cold_install must not carry switch_thm or ref_thm",
+                        "activation {} cold_install must not carry switch_thm, ref_thm, or calibrated_band",
                         rec.label
                     ));
                 }
@@ -5148,5 +5497,329 @@ mod tests {
         fs::write(&scores_path, &orig).expect("restore");
 
         let _ = fs::remove_dir_all(&cas_dir);
+    }
+
+    #[test]
+    fn pr32_calibrated_alpha_switch_gate_rejects_15pct_accepts_above_band_and_replays() {
+        use crate::cost_model::{
+            CacheMode, CalibratedErrorBand, GoodhartCellObservation, GoodhartSanityCheck,
+            DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+        };
+
+        let cas_dir = temp_cas("pr32_alpha_band_gate");
+        let mut core = Core::open(&cas_dir).expect("open cas");
+        let w0_hash = core.put_wasm(&dummy_wasm(10)).expect("put incumbent");
+        let w15_hash = core.put_wasm(&dummy_wasm(15)).expect("put 15pct cand");
+        let wtie_hash = core.put_wasm(&dummy_wasm(56)).expect("put tie cand");
+        let wfast_hash = core.put_wasm(&dummy_wasm(60)).expect("put >56pct cand");
+        let pol_hash = core.put_wasm(&dummy_wasm(100)).expect("put policy");
+
+        let band = CalibratedErrorBand::pinned_synthetic("throughput_x86", 2_500); // alpha = 0.25
+        let snap0 = ActivationSnapshot::from_core(&core, w0_hash, pol_hash, 0, 10_000_000);
+        let mut activator = Activator::new(snap0.clone(), vec![1]).with_calibrated_band(band.clone());
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 16,
+            search_step_fuel: 100,
+            cert_check_fuel: 100,
+            migration_fuel: 0,
+            install_fuel: 100,
+            workload_cost_per_job: 1_000,
+            job_reward: 1,
+        };
+
+        // 1. Reject 15% cost improvement (1000 -> 850, ~17.6% speedup < 56.25% required by alpha=0.25)
+        let rollout_15 = ContinuationRollout::for_worker_upgrade(1_000, 850, 1, 100, 0, 100);
+        let interval_15 = rollout_15.evaluate_with_band(&deploy, activator.snapshot(), &band);
+        assert!(
+            interval_15.point.install_strictly_better(),
+            "point estimate alone improves by >15%"
+        );
+        assert!(
+            !interval_15.interval_strictly_dominates(),
+            "under alpha=0.25, worst-case lower bound ({}) must NOT beat best-case upper bound ({})",
+            interval_15.install_now_lower_bound,
+            interval_15.continue_current_upper_bound
+        );
+        let patch_15 = ActivationPatch {
+            candidate_module_hash: w15_hash,
+            label: "reject_15pct_within_alpha_band".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let cert_15_band = SwitchCertificate::issue_with_band(activator.snapshot(), &patch_15, &interval_15);
+        let entries_before = core.entries().len();
+        assert!(matches!(
+            activator.activate(&mut core, &deploy, &rollout_15, &patch_15, &cert_15_band, None),
+            Err(ActivationError::ContinuationNotBetter { .. })
+        ));
+        // Even a forged point-estimate certificate must be rejected!
+        let cert_15_point = SwitchCertificate::issue(activator.snapshot(), &patch_15, &interval_15.point);
+        assert!(matches!(
+            activator.activate(&mut core, &deploy, &rollout_15, &patch_15, &cert_15_point, None),
+            Err(ActivationError::ContinuationNotBetter { .. })
+        ));
+        assert_eq!(activator.active_module_hash(), w0_hash);
+        assert!(activator.history().is_empty());
+        assert_eq!(core.entries().len(), entries_before);
+
+        // 2. Reject boundary tie at exactly (1 + 0.25)^2 = 1.5625 (1000 -> 640)
+        let rollout_tie = ContinuationRollout::for_worker_upgrade(1_000, 640, 1, 100, 0, 100);
+        let interval_tie = rollout_tie.evaluate_with_band(&deploy, activator.snapshot(), &band);
+        assert!(!interval_tie.interval_strictly_dominates());
+        let patch_tie = ActivationPatch {
+            candidate_module_hash: wtie_hash,
+            label: "reject_exact_5625_tie".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let cert_tie = SwitchCertificate::issue_with_band(activator.snapshot(), &patch_tie, &interval_tie);
+        assert!(matches!(
+            activator.activate(&mut core, &deploy, &rollout_tie, &patch_tie, &cert_tie, None),
+            Err(ActivationError::ContinuationNotBetter { .. })
+        ));
+
+        // 3. Above-band candidate (1000 -> 600, 1.667x > 1.5625x):
+        //    First verify forged point-estimate cert is rejected, AND Goodhart sanity check rejects
+        //    if a real calibration cell regressed!
+        let rollout_fast = ContinuationRollout::for_worker_upgrade(1_000, 600, 1, 100, 0, 100);
+        let interval_fast = rollout_fast.evaluate_with_band(&deploy, activator.snapshot(), &band);
+        assert!(interval_fast.interval_strictly_dominates());
+        assert!(interval_fast.install_now_lower_bound <= interval_fast.point.install_now);
+        assert!(interval_fast.continue_current_upper_bound >= interval_fast.point.continue_current);
+
+        let patch_fast = ActivationPatch {
+            candidate_module_hash: wfast_hash,
+            label: "accept_above_alpha_band".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let forged_point_cert =
+            SwitchCertificate::issue(activator.snapshot(), &patch_fast, &interval_fast.point);
+        assert_eq!(
+            activator.activate(&mut core, &deploy, &rollout_fast, &patch_fast, &forged_point_cert, None),
+            Err(ActivationError::ForgedCertificate)
+        );
+
+        let cert_fast = SwitchCertificate::issue_with_band(activator.snapshot(), &patch_fast, &interval_fast);
+        let bad_goodhart = GoodhartSanityCheck::from_observations(
+            "lookup",
+            "incumbent",
+            "fast_goodhart",
+            1_000,
+            600,
+            &[GoodhartCellObservation {
+                cpu: "n1-commodity".to_owned(),
+                jit: "wasmtime".to_owned(),
+                cache_mode: CacheMode::ColdFlush,
+                baseline_native_ns_x1000: 100_000,
+                candidate_native_ns_x1000: 135_000,
+            }],
+            DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+        );
+        let gh_err = activator
+            .activate_with_goodhart_check(
+                &mut core,
+                &deploy,
+                &rollout_fast,
+                &patch_fast,
+                &cert_fast,
+                None,
+                None,
+                None,
+                None,
+                Some(&bad_goodhart),
+            )
+            .expect_err("Goodhart sanity check must reject regressing candidate");
+        assert!(
+            matches!(gh_err, ActivationError::CoreAdmitFailed(ref m) if m.contains("goodhart_sanity_check_failed"))
+        );
+        assert_eq!(activator.active_module_hash(), w0_hash);
+        assert_eq!(core.entries().len(), entries_before);
+
+        // 4. Clean Goodhart sanity check + above-band interval dominance -> ACCEPTED & REPLAYED!
+        let clean_goodhart = GoodhartSanityCheck::from_observations(
+            "lookup",
+            "incumbent",
+            "fast_real",
+            1_000,
+            600,
+            &[GoodhartCellObservation {
+                cpu: "n1-commodity".to_owned(),
+                jit: "wasmtime".to_owned(),
+                cache_mode: CacheMode::ColdFlush,
+                baseline_native_ns_x1000: 100_000,
+                candidate_native_ns_x1000: 62_000,
+            }],
+            DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+        );
+        let rec = activator
+            .activate_with_goodhart_check(
+                &mut core,
+                &deploy,
+                &rollout_fast,
+                &patch_fast,
+                &cert_fast,
+                None,
+                None,
+                None,
+                None,
+                Some(&clean_goodhart),
+            )
+            .expect("above-band candidate must activate cleanly");
+        assert_eq!(activator.active_module_hash(), wfast_hash);
+        assert_eq!(rec.proven_install_lower_bound, interval_fast.install_now_lower_bound);
+        assert_eq!(
+            rec.proven_continue_upper_bound,
+            interval_fast.continue_current_upper_bound
+        );
+        assert_eq!(rec.calibrated_band, Some(band));
+        assert!(rec.switch_thm_hash.is_some());
+
+        let replayed = Core::replay(&cas_dir).expect("clean-slate Core::replay");
+        let verified = verify_activation_audit_log(&replayed).expect("verify audit log");
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0], rec);
+
+        // 5. Tampering with alpha_bps in scores.jsonl fails verify_activation_audit_log!
+        let scores_path = cas_dir.join("scores.jsonl");
+        let orig = fs::read_to_string(&scores_path).expect("read scores");
+        let tampered = orig.replacen("alpha_bps=2500", "alpha_bps=0", 1);
+        assert_ne!(orig, tampered);
+        fs::write(&scores_path, &tampered).expect("write tampered");
+        assert!(
+            verify_activation_audit_log(&Core::replay(&cas_dir).unwrap()).is_err(),
+            "tampering with alpha_bps must fail audit log verification"
+        );
+        fs::write(&scores_path, &orig).expect("restore");
+
+        let _ = fs::remove_dir_all(&cas_dir);
+    }
+
+    #[test]
+    fn pr32_interval_bound_activation_perf_gate() {
+        use std::time::Instant;
+
+        use archive_theories::godel_switch::admit_switch_gate_base;
+
+        use crate::cost_model::CalibratedErrorBand;
+
+        let w0 = dummy_wasm(10);
+        let w1 = dummy_wasm(20);
+        let p0 = dummy_wasm(100);
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 16,
+            search_step_fuel: 100,
+            cert_check_fuel: 100,
+            migration_fuel: 50,
+            install_fuel: 100,
+            workload_cost_per_job: 1_000,
+            job_reward: 1,
+        };
+        let rollout = ContinuationRollout::for_worker_upgrade(1_000, 400, 64, 100, 50, 100);
+        let band = CalibratedErrorBand::pinned_synthetic("throughput_x86", 2_500);
+
+        let runs = 9usize;
+        let mut base_ms = Vec::with_capacity(runs);
+        let mut band_ms = Vec::with_capacity(runs);
+
+        // Warmup
+        {
+            let mut core = Core::in_memory();
+            let _ = admit_switch_gate_base(&mut core).expect("base");
+            let h0 = core.put_wasm(&w0).unwrap();
+            let h1 = core.put_wasm(&w1).unwrap();
+            let hp = core.put_wasm(&p0).unwrap();
+            let snap = ActivationSnapshot::from_core(&core, h0, hp, 0, 10_000_000);
+            let mut act = Activator::new(snap.clone(), vec![1]).with_calibrated_band(band.clone());
+            let patch = ActivationPatch {
+                candidate_module_hash: h1,
+                label: "warmup".to_owned(),
+                kind: PatchKind::WorkerUpgrade,
+                migration_status: MigrationProofStatus::NotRequired,
+            };
+            let iv = rollout.evaluate_with_band(&deploy, &snap, &band);
+            let cert = SwitchCertificate::issue_with_band(&snap, &patch, &iv);
+            let _ = act
+                .activate(&mut core, &deploy, &rollout, &patch, &cert, None)
+                .expect("warmup");
+        }
+
+        for run in 0..runs {
+            // Interleaved: point-mode vs interval-band mode
+            let run_point = || {
+                let mut core = Core::in_memory();
+                let _ = admit_switch_gate_base(&mut core).expect("base");
+                let h0 = core.put_wasm(&w0).unwrap();
+                let h1 = core.put_wasm(&w1).unwrap();
+                let hp = core.put_wasm(&p0).unwrap();
+                let snap = ActivationSnapshot::from_core(&core, h0, hp, 0, 10_000_000);
+                let mut act = Activator::new(snap.clone(), vec![1]);
+                let patch = ActivationPatch {
+                    candidate_module_hash: h1,
+                    label: format!("point_{run}"),
+                    kind: PatchKind::WorkerUpgrade,
+                    migration_status: MigrationProofStatus::NotRequired,
+                };
+                let t0 = Instant::now();
+                let out = rollout.evaluate(&deploy, &snap);
+                let cert = SwitchCertificate::issue(&snap, &patch, &out);
+                let rec = act
+                    .activate(&mut core, &deploy, &rollout, &patch, &cert, None)
+                    .expect("point activate");
+                let dt = t0.elapsed().as_nanos() as f64 / 1e6;
+                assert_eq!(rec.new_module_hash, h1);
+                dt
+            };
+            let run_band = || {
+                let mut core = Core::in_memory();
+                let _ = admit_switch_gate_base(&mut core).expect("base");
+                let h0 = core.put_wasm(&w0).unwrap();
+                let h1 = core.put_wasm(&w1).unwrap();
+                let hp = core.put_wasm(&p0).unwrap();
+                let snap = ActivationSnapshot::from_core(&core, h0, hp, 0, 10_000_000);
+                let mut act = Activator::new(snap.clone(), vec![1]).with_calibrated_band(band.clone());
+                let patch = ActivationPatch {
+                    candidate_module_hash: h1,
+                    label: format!("band_{run}"),
+                    kind: PatchKind::WorkerUpgrade,
+                    migration_status: MigrationProofStatus::NotRequired,
+                };
+                let t0 = Instant::now();
+                let iv = rollout.evaluate_with_band(&deploy, &snap, &band);
+                let cert = SwitchCertificate::issue_with_band(&snap, &patch, &iv);
+                let rec = act
+                    .activate(&mut core, &deploy, &rollout, &patch, &cert, None)
+                    .expect("band activate");
+                let dt = t0.elapsed().as_nanos() as f64 / 1e6;
+                assert_eq!(rec.new_module_hash, h1);
+                dt
+            };
+            if run % 2 == 0 {
+                base_ms.push(run_point());
+                band_ms.push(run_band());
+            } else {
+                band_ms.push(run_band());
+                base_ms.push(run_point());
+            }
+        }
+
+        base_ms.sort_by(|a, b| a.total_cmp(b));
+        band_ms.sort_by(|a, b| a.total_cmp(b));
+        let base_med = base_ms[runs / 2];
+        let band_med = band_ms[runs / 2];
+        let delta_ms = band_med - base_med;
+        println!(
+            "PR32_ACTIVATOR_PERF: n={runs} point_med={base_med:.4}ms [{:.4}..{:.4}]ms | interval_med={band_med:.4}ms [{:.4}..{:.4}]ms | delta={delta_ms:+.4}ms",
+            base_ms[0],
+            base_ms[runs - 1],
+            band_ms[0],
+            band_ms[runs - 1],
+        );
+        if !cfg!(debug_assertions) {
+            assert!(
+                delta_ms <= 2.0,
+                "PR-32 interval-bound switching added {delta_ms:.4}ms (> 2.0ms fail gate)"
+            );
+        }
     }
 }

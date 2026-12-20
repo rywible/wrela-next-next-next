@@ -1,11 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use holw_core::isa::{decode_alu, eval_alu, AluOp};
-use holw_core::sha256::{sha256, Hash};
+use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
 use holw_core::wasm::{
     eval_module_bytes, parse_det_wasm, ParseError, Trap, Val, ValType, VmOutcome,
     DEFAULT_MAX_MEM_PAGES, MAX_MEM_PAGES, PAGE_ALLOC_FUEL,
@@ -15,6 +16,17 @@ const PAGE_SIZE: usize = 65_536;
 const MAX_CALL_DEPTH: usize = 256;
 const MAX_TABLE_ELEMS: u32 = 16_384;
 const MAX_LOCALS: usize = 4096;
+
+pub const L1_CACHE_BYTES: u64 = 32 * 1024;
+pub const L2_CACHE_BYTES: u64 = 256 * 1024;
+pub const L1_CACHE_LINES: u64 = 512;
+pub const L2_CACHE_LINES: u64 = 4_096;
+pub const ALPHA_BPS_SCALE: u64 = 10_000;
+pub const CALIBRATION_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_IQR_CUTOFF_BPS: u32 = 500;
+pub const DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS: u32 = 5_000;
+pub const COLD_SCRATCH_FLUSH_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_BAND_MANIFEST_JSON: &str = include_str!("../calibration/default_band.json");
 
 static CALIB_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -32,6 +44,10 @@ pub struct CostModel {
     pub cache_line_bytes: u64,
     pub stride_sequential_penalty: u64,
     pub stride_miss_penalty: u64,
+    pub l1_capacity_lines: u64,
+    pub l2_capacity_lines: u64,
+    pub l1_capacity_miss_penalty: u64,
+    pub l2_capacity_miss_penalty: u64,
     pub simd_v128_op_weight: u64,
     pub simd_scalar_lane_factor: u64,
     pub lane_divergence_penalty: u64,
@@ -55,6 +71,10 @@ impl CostModel {
             cache_line_bytes: 64,
             stride_sequential_penalty: 0,
             stride_miss_penalty: 0,
+            l1_capacity_lines: L1_CACHE_LINES,
+            l2_capacity_lines: L2_CACHE_LINES,
+            l1_capacity_miss_penalty: 0,
+            l2_capacity_miss_penalty: 0,
             simd_v128_op_weight: 1,
             simd_scalar_lane_factor: 1,
             lane_divergence_penalty: 0,
@@ -78,6 +98,10 @@ impl CostModel {
             cache_line_bytes: 64,
             stride_sequential_penalty: 0,
             stride_miss_penalty: 6,
+            l1_capacity_lines: L1_CACHE_LINES,
+            l2_capacity_lines: L2_CACHE_LINES,
+            l1_capacity_miss_penalty: 12,
+            l2_capacity_miss_penalty: 48,
             simd_v128_op_weight: 1,
             simd_scalar_lane_factor: 1,
             lane_divergence_penalty: 6,
@@ -101,6 +125,10 @@ impl CostModel {
             cache_line_bytes: 64,
             stride_sequential_penalty: 1,
             stride_miss_penalty: 40,
+            l1_capacity_lines: L1_CACHE_LINES,
+            l2_capacity_lines: L2_CACHE_LINES,
+            l1_capacity_miss_penalty: 24,
+            l2_capacity_miss_penalty: 96,
             simd_v128_op_weight: 1,
             simd_scalar_lane_factor: 1,
             lane_divergence_penalty: 4,
@@ -124,6 +152,10 @@ impl CostModel {
             cache_line_bytes: 64,
             stride_sequential_penalty: 0,
             stride_miss_penalty: 12,
+            l1_capacity_lines: L1_CACHE_LINES,
+            l2_capacity_lines: L2_CACHE_LINES,
+            l1_capacity_miss_penalty: 16,
+            l2_capacity_miss_penalty: 64,
             simd_v128_op_weight: 1,
             simd_scalar_lane_factor: 4,
             lane_divergence_penalty: 24,
@@ -147,6 +179,10 @@ impl CostModel {
             cache_line_bytes: 64,
             stride_sequential_penalty: 0,
             stride_miss_penalty: 4,
+            l1_capacity_lines: L1_CACHE_LINES,
+            l2_capacity_lines: L2_CACHE_LINES,
+            l1_capacity_miss_penalty: 8,
+            l2_capacity_miss_penalty: 32,
             simd_v128_op_weight: 1,
             simd_scalar_lane_factor: 1,
             lane_divergence_penalty: 2,
@@ -168,6 +204,10 @@ impl CostModel {
             )),
         }
     }
+
+    pub fn interval_for(&self, point_cost: u64, band: &CalibratedErrorBand) -> CostInterval {
+        band.interval_for(point_cost)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -177,6 +217,10 @@ pub struct CostScoreBreakdown {
     pub alu_cost: u64,
     pub memory_cost: u64,
     pub stride_penalty: u64,
+    pub working_set_bytes: u64,
+    pub l1_capacity_misses: u64,
+    pub l2_capacity_misses: u64,
+    pub capacity_miss_penalty: u64,
     pub simd_cost: u64,
     pub branch_divergence_penalty: u64,
     pub code_size_penalty: u64,
@@ -194,6 +238,7 @@ impl CostScoreBreakdown {
             .alu_cost
             .saturating_add(self.memory_cost)
             .saturating_add(self.stride_penalty)
+            .saturating_add(self.capacity_miss_penalty)
             .saturating_add(self.simd_cost)
             .saturating_add(self.branch_divergence_penalty)
             .saturating_add(self.code_size_penalty);
@@ -204,6 +249,16 @@ impl CostScoreBreakdown {
         self.alu_cost = self.alu_cost.saturating_add(step.alu_cost);
         self.memory_cost = self.memory_cost.saturating_add(step.memory_cost);
         self.stride_penalty = self.stride_penalty.saturating_add(step.stride_penalty);
+        self.working_set_bytes = self.working_set_bytes.max(step.working_set_bytes);
+        self.l1_capacity_misses = self
+            .l1_capacity_misses
+            .saturating_add(step.l1_capacity_misses);
+        self.l2_capacity_misses = self
+            .l2_capacity_misses
+            .saturating_add(step.l2_capacity_misses);
+        self.capacity_miss_penalty = self
+            .capacity_miss_penalty
+            .saturating_add(step.capacity_miss_penalty);
         self.simd_cost = self.simd_cost.saturating_add(step.simd_cost);
         self.branch_divergence_penalty = self
             .branch_divergence_penalty
@@ -216,6 +271,170 @@ impl CostScoreBreakdown {
             .saturating_add(step.branch_mispredicts);
         self.branch_flips = self.branch_flips.saturating_add(step.branch_flips);
         self.recompute_total();
+    }
+
+    pub fn cost_interval(&self, band: &CalibratedErrorBand) -> CostInterval {
+        band.interval_for(self.total_cost)
+    }
+}
+
+/// Conservative integer fixed-point interval bounds `[lower, upper]` for a cost score
+/// under calibrated multiplicative distortion `alpha = alpha_bps / 10_000`:
+/// `lower = max(1, floor(point * 10_000 / (10_000 + alpha_bps)))` (0 when point == 0),
+/// `upper = ceil(point * (10_000 + alpha_bps) / 10_000)`.
+pub const fn cost_interval_bounds(point: u64, alpha_bps: u32) -> (u64, u64) {
+    if point == 0 {
+        return (0, 0);
+    }
+    if alpha_bps == 0 {
+        return (point, point);
+    }
+    let scale = ALPHA_BPS_SCALE as u128;
+    let factor = scale + (alpha_bps as u128);
+    let p = point as u128;
+    let lo_raw = (p * scale) / factor;
+    let lower = if lo_raw == 0 { 1 } else { lo_raw as u64 };
+    let hi_raw = (p * factor).div_ceil(scale);
+    let upper = if hi_raw > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        hi_raw as u64
+    };
+    (lower, upper)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CostInterval {
+    pub point: u64,
+    pub lower: u64,
+    pub upper: u64,
+    pub alpha_bps: u32,
+    pub snapshot_hash: Hash,
+}
+
+impl CostInterval {
+    pub const fn from_point(point: u64, alpha_bps: u32, snapshot_hash: Hash) -> Self {
+        let (lower, upper) = cost_interval_bounds(point, alpha_bps);
+        Self {
+            point,
+            lower,
+            upper,
+            alpha_bps,
+            snapshot_hash,
+        }
+    }
+
+    pub const fn exact(point: u64) -> Self {
+        Self {
+            point,
+            lower: point,
+            upper: point,
+            alpha_bps: 0,
+            snapshot_hash: [0u8; 32],
+        }
+    }
+
+    /// Strict lower-cost interval dominance: worst-case cost of `self` is strictly
+    /// lower than best-case cost of `incumbent`.
+    pub const fn strictly_dominates_cost(&self, incumbent: &Self) -> bool {
+        self.upper < incumbent.lower
+    }
+
+    pub fn alpha_f64(&self) -> f64 {
+        f64::from(self.alpha_bps) / (ALPHA_BPS_SCALE as f64)
+    }
+
+    pub fn min_speedup_ratio(&self) -> f64 {
+        let one_plus = 1.0 + self.alpha_f64();
+        one_plus * one_plus
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalibratedErrorBand {
+    pub schema_version: u32,
+    pub cost_model_name: String,
+    pub alpha_bps: u32,
+    pub snapshot_hash: Hash,
+}
+
+impl CalibratedErrorBand {
+    pub fn new(cost_model_name: impl Into<String>, alpha_bps: u32, snapshot_hash: Hash) -> Self {
+        Self {
+            schema_version: CALIBRATION_MANIFEST_SCHEMA_VERSION,
+            cost_model_name: cost_model_name.into(),
+            alpha_bps,
+            snapshot_hash,
+        }
+    }
+
+    pub fn pinned_synthetic(cost_model_name: impl Into<String>, alpha_bps: u32) -> Self {
+        let cost_model_name = cost_model_name.into();
+        let mut buf = Vec::with_capacity(64 + cost_model_name.len());
+        buf.extend_from_slice(b"wrela.calibrated_error_band.v1");
+        buf.extend_from_slice(&CALIBRATION_MANIFEST_SCHEMA_VERSION.to_le_bytes());
+        buf.extend_from_slice(&(cost_model_name.len() as u64).to_le_bytes());
+        buf.extend_from_slice(cost_model_name.as_bytes());
+        buf.extend_from_slice(&alpha_bps.to_le_bytes());
+        let snapshot_hash = sha256(&buf);
+        Self {
+            schema_version: CALIBRATION_MANIFEST_SCHEMA_VERSION,
+            cost_model_name,
+            alpha_bps,
+            snapshot_hash,
+        }
+    }
+
+    pub const fn interval_for(&self, point_cost: u64) -> CostInterval {
+        CostInterval::from_point(point_cost, self.alpha_bps, self.snapshot_hash)
+    }
+
+    pub const fn cost_lower(&self, point_cost: u64) -> u64 {
+        cost_interval_bounds(point_cost, self.alpha_bps).0
+    }
+
+    pub const fn cost_upper(&self, point_cost: u64) -> u64 {
+        cost_interval_bounds(point_cost, self.alpha_bps).1
+    }
+
+    pub fn alpha_f64(&self) -> f64 {
+        f64::from(self.alpha_bps) / (ALPHA_BPS_SCALE as f64)
+    }
+
+    pub fn min_speedup_ratio(&self) -> f64 {
+        let one_plus = 1.0 + self.alpha_f64();
+        one_plus * one_plus
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CacheMode {
+    Warm,
+    ColdFlush,
+}
+
+impl CacheMode {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Warm => "warm",
+            Self::ColdFlush => "cold_flush",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "warm" => Ok(Self::Warm),
+            "cold" | "cold_flush" | "cold-flush" => Ok(Self::ColdFlush),
+            other => Err(format!(
+                "unknown cache mode `{other}` (expected warm|cold|cold_flush)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for CacheMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -320,6 +539,8 @@ pub fn score_simd_v128_stream(
         ..CostScoreBreakdown::default()
     };
     let mut last_addr: Option<u64> = None;
+    let mut working_set = CacheWorkingSet::default();
+    let line_bytes = model.cache_line_bytes.max(1);
 
     for &op in ops {
         b.unit_fuel = b.unit_fuel.saturating_add(1);
@@ -338,6 +559,7 @@ pub fn score_simd_v128_stream(
                     }
                 }
                 last_addr = Some(effective_addr);
+                working_set.record_line(effective_addr / line_bytes, model, &mut b);
                 b.simd_ops = b.simd_ops.saturating_add(1);
             }
             SimdV128Op::V128Store { effective_addr } => {
@@ -354,6 +576,7 @@ pub fn score_simd_v128_stream(
                     }
                 }
                 last_addr = Some(effective_addr);
+                working_set.record_line(effective_addr / line_bytes, model, &mut b);
                 b.simd_ops = b.simd_ops.saturating_add(1);
             }
             SimdV128Op::LaneDivergentBranch {
@@ -1386,10 +1609,166 @@ impl Default for BranchPredState {
     }
 }
 
+const BITSET_MAX_LINES: u64 = 1_048_576;
+
+#[derive(Debug, Default, Clone)]
+struct LineSet {
+    bits: Vec<u64>,
+    overflow: BTreeSet<u64>,
+    count: u64,
+}
+
+impl LineSet {
+    fn contains(&self, line: u64) -> bool {
+        if line < BITSET_MAX_LINES {
+            let word = (line >> 6) as usize;
+            let bit = 1u64 << (line & 63);
+            self.bits.get(word).is_some_and(|&w| (w & bit) != 0)
+        } else {
+            self.overflow.contains(&line)
+        }
+    }
+
+    fn insert(&mut self, line: u64) -> bool {
+        if line < BITSET_MAX_LINES {
+            let word = (line >> 6) as usize;
+            if word >= self.bits.len() {
+                self.bits.resize(word + 1, 0);
+            }
+            let bit = 1u64 << (line & 63);
+            if (self.bits[word] & bit) == 0 {
+                self.bits[word] |= bit;
+                self.count += 1;
+                true
+            } else {
+                false
+            }
+        } else if self.overflow.insert(line) {
+            self.count += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove(&mut self, line: u64) -> bool {
+        if line < BITSET_MAX_LINES {
+            let word = (line >> 6) as usize;
+            let bit = 1u64 << (line & 63);
+            if let Some(slot) = self.bits.get_mut(word) {
+                if (*slot & bit) != 0 {
+                    *slot &= !bit;
+                    self.count -= 1;
+                    return true;
+                }
+            }
+            false
+        } else if self.overflow.remove(&line) {
+            self.count -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.count
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct FifoCache {
+    ring: Vec<u64>,
+    head: usize,
+    present: LineSet,
+}
+
+impl FifoCache {
+    /// Returns `(hit, capacity_miss)` for accessing `line` under a fixed capacity `cap`.
+    fn access(&mut self, line: u64, cap: usize) -> (bool, bool) {
+        if cap == 0 {
+            return (true, false);
+        }
+        if self.present.contains(line) {
+            return (true, false);
+        }
+        let evicted = if self.ring.len() < cap {
+            self.ring.push(line);
+            false
+        } else {
+            let old = self.ring[self.head];
+            self.present.remove(old);
+            self.ring[self.head] = line;
+            self.head += 1;
+            if self.head == cap {
+                self.head = 0;
+            }
+            true
+        };
+        self.present.insert(line);
+        (false, evicted)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct CacheWorkingSet {
+    distinct: LineSet,
+    l1: FifoCache,
+    l2: FifoCache,
+}
+
+impl CacheWorkingSet {
+    fn record_line(&mut self, line: u64, model: &CostModel, breakdown: &mut CostScoreBreakdown) {
+        let line_bytes = model.cache_line_bytes.max(1);
+        self.distinct.insert(line);
+        breakdown.working_set_bytes = breakdown
+            .working_set_bytes
+            .max(self.distinct.len().saturating_mul(line_bytes));
+
+        let l1_cap = model.l1_capacity_lines as usize;
+        let l2_cap = model.l2_capacity_lines as usize;
+        let (l1_hit, l1_cap_miss) = self.l1.access(line, l1_cap);
+        if l1_cap_miss {
+            breakdown.l1_capacity_misses = breakdown.l1_capacity_misses.saturating_add(1);
+            breakdown.capacity_miss_penalty = breakdown
+                .capacity_miss_penalty
+                .saturating_add(model.l1_capacity_miss_penalty);
+        }
+        if l1_cap == 0 || !l1_hit {
+            let (_l2_hit, l2_cap_miss) = self.l2.access(line, l2_cap);
+            if l2_cap_miss {
+                breakdown.l2_capacity_misses = breakdown.l2_capacity_misses.saturating_add(1);
+                breakdown.capacity_miss_penalty = breakdown
+                    .capacity_miss_penalty
+                    .saturating_add(model.l2_capacity_miss_penalty);
+            }
+        }
+    }
+
+    fn record_range(
+        &mut self,
+        start_ea: u64,
+        len: u64,
+        model: &CostModel,
+        breakdown: &mut CostScoreBreakdown,
+    ) {
+        if len == 0 {
+            return;
+        }
+        let line_bytes = model.cache_line_bytes.max(1);
+        let first_line = start_ea / line_bytes;
+        let last_line = start_ea.saturating_add(len - 1) / line_bytes;
+        for line in first_line..=last_line {
+            self.record_line(line, model, breakdown);
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct TraceScoringState {
     predictors: BTreeMap<(u32, u32), BranchPredState>,
     last_mem_addr: Option<u64>,
+    working_set: CacheWorkingSet,
 }
 
 impl TraceScoringState {
@@ -1707,6 +2086,8 @@ fn record_mem_access(
         }
     }
     state.last_mem_addr = Some(ea);
+    let line_bytes = model.cache_line_bytes.max(1);
+    state.working_set.record_line(ea / line_bytes, model, breakdown);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2150,6 +2531,12 @@ fn run_trace_vm(
                     }
                 }
                 scoring.last_mem_addr = Some(u64::from(dst).saturating_add(n64));
+                scoring
+                    .working_set
+                    .record_range(u64::from(src), n64, model, breakdown);
+                scoring
+                    .working_set
+                    .record_range(u64::from(dst), n64, model, breakdown);
             }
             Op::MemFill => {
                 let (n, _) = pop_i32(&mut stack, &mut lanes)?;
@@ -2174,6 +2561,9 @@ fn run_trace_vm(
                     .saturating_add(model.mem_store_weight)
                     .saturating_add(bulk_chunks.saturating_mul(model.mem_bulk_per_byte_weight));
                 scoring.last_mem_addr = Some(u64::from(dst).saturating_add(n64));
+                scoring
+                    .working_set
+                    .record_range(u64::from(dst), n64, model, breakdown);
             }
             Op::I32Const(v) => {
                 let lane = swar_const_lanes(v);
@@ -2449,14 +2839,19 @@ pub struct CalibrationEntry {
     pub native_median_ms: f64,
     pub native_min_ms: f64,
     pub native_max_ms: f64,
+    pub native_iqr_ms: f64,
+    pub iqr_ratio_bps: u32,
     pub native_ns_per_workload: f64,
     pub native_iters_per_round: usize,
+    pub round_ms: Vec<f64>,
     pub parity_errors: usize,
 }
 
 #[derive(Debug, Clone)]
 pub struct CalibrationReport {
+    pub cpu: String,
     pub backend: String,
+    pub cache_mode: CacheMode,
     pub cost_model_name: String,
     pub rounds: usize,
     pub entries: Vec<CalibrationEntry>,
@@ -2465,24 +2860,404 @@ pub struct CalibrationReport {
     pub spearman_rho: f64,
 }
 
+pub fn default_host_cpu_label() -> String {
+    format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = p.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - (lo as f64);
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+/// Computes `(median_ms, min_ms, max_ms, iqr_ms, iqr_ratio_bps)` deterministically from `round_ms`.
+pub fn compute_round_stats(round_ms: &[f64]) -> (f64, f64, f64, f64, u32) {
+    if round_ms.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0, 0);
+    }
+    let mut sorted = round_ms.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let min_ms = sorted[0];
+    let max_ms = *sorted.last().unwrap_or(&min_ms);
+    let med_ms = percentile_sorted(&sorted, 0.50);
+    let q1 = percentile_sorted(&sorted, 0.25);
+    let q3 = percentile_sorted(&sorted, 0.75);
+    let iqr_ms = (q3 - q1).max(0.0);
+    let iqr_ratio_bps = if med_ms > 0.0 && med_ms.is_finite() {
+        let ratio = (iqr_ms / med_ms) * (ALPHA_BPS_SCALE as f64);
+        if ratio.is_finite() && ratio > 0.0 {
+            ratio.ceil().min(f64::from(u32::MAX)) as u32
+        } else {
+            0
+        }
+    } else {
+        u32::MAX
+    };
+    (med_ms, min_ms, max_ms, iqr_ms, iqr_ratio_bps)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    fn as_object(&self) -> Result<&BTreeMap<String, JsonValue>, String> {
+        match self {
+            Self::Object(map) => Ok(map),
+            _ => Err("expected JSON object".to_owned()),
+        }
+    }
+
+    fn as_array(&self) -> Result<&[JsonValue], String> {
+        match self {
+            Self::Array(arr) => Ok(arr),
+            _ => Err("expected JSON array".to_owned()),
+        }
+    }
+
+    fn as_str(&self) -> Result<&str, String> {
+        match self {
+            Self::String(s) => Ok(s.as_str()),
+            _ => Err("expected JSON string".to_owned()),
+        }
+    }
+
+    fn as_u64(&self) -> Result<u64, String> {
+        match self {
+            Self::Number(s) => s
+                .parse::<u64>()
+                .map_err(|_| format!("expected integer u64, got `{s}`")),
+            _ => Err("expected JSON integer".to_owned()),
+        }
+    }
+
+    fn as_u32(&self) -> Result<u32, String> {
+        let v = self.as_u64()?;
+        u32::try_from(v).map_err(|_| format!("integer `{v}` overflows u32"))
+    }
+
+    fn as_usize(&self) -> Result<usize, String> {
+        let v = self.as_u64()?;
+        usize::try_from(v).map_err(|_| format!("integer `{v}` overflows usize"))
+    }
+
+    fn as_f64(&self) -> Result<f64, String> {
+        match self {
+            Self::Number(s) => s
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("expected finite JSON number, got `{s}`")),
+            _ => Err("expected JSON number".to_owned()),
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_root(&mut self) -> Result<JsonValue, String> {
+        let val = self.parse_value()?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(format!("trailing JSON bytes at offset {}", self.pos));
+        }
+        Ok(val)
+    }
+
+    fn parse_value(&mut self) -> Result<JsonValue, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => self.parse_string().map(JsonValue::String),
+            Some(b't') => self.expect_lit(b"true", JsonValue::Bool(true)),
+            Some(b'f') => self.expect_lit(b"false", JsonValue::Bool(false)),
+            Some(b'n') => self.expect_lit(b"null", JsonValue::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(other) => Err(format!(
+                "unexpected byte 0x{other:02x} at JSON offset {}",
+                self.pos
+            )),
+            None => Err("unexpected EOF while parsing JSON".to_owned()),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(format!("invalid JSON literal at offset {}", self.pos))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("expected '\"' at JSON offset {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = *self
+                        .bytes
+                        .get(self.pos)
+                        .ok_or_else(|| "unterminated JSON escape".to_owned())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self
+                                .bytes
+                                .get(self.pos..self.pos + 4)
+                                .ok_or_else(|| "truncated \\u escape".to_owned())?;
+                            let hex_s = std::str::from_utf8(hex)
+                                .map_err(|_| "invalid utf8 in \\u escape".to_owned())?;
+                            let code = u32::from_str_radix(hex_s, 16)
+                                .map_err(|_| format!("invalid \\u hex `{hex_s}`"))?;
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| format!("invalid unicode scalar 0x{code:x}"))?;
+                            out.push(ch);
+                            self.pos += 4;
+                        }
+                        other => return Err(format!("invalid JSON escape `\\{}`", other as char)),
+                    }
+                }
+                _ => {
+                    let start = self.pos - 1;
+                    let s = std::str::from_utf8(&self.bytes[start..])
+                        .map_err(|_| "invalid utf8 in JSON string".to_owned())?;
+                    let ch = s
+                        .chars()
+                        .next()
+                        .ok_or_else(|| "unexpected EOF in JSON string".to_owned())?;
+                    out.push(ch);
+                    self.pos = start + ch.len_utf8();
+                }
+            }
+        }
+        Err("unterminated JSON string".to_owned())
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return Err(format!("invalid JSON number at offset {start}"));
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(format!("invalid JSON fraction at offset {start}"));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(format!("invalid JSON exponent at offset {start}"));
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid utf8 in JSON number".to_owned())?;
+        Ok(JsonValue::Number(s.to_owned()))
+    }
+
+    fn parse_array(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => {
+                    return Err(format!(
+                        "expected ',' or ']' in JSON array at offset {}",
+                        self.pos
+                    ))
+                }
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!(
+                    "expected ':' after JSON key `{key}` at offset {}",
+                    self.pos
+                ));
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            if map.insert(key.clone(), val).is_some() {
+                return Err(format!("duplicate JSON key `{key}`"));
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(map));
+                }
+                _ => {
+                    return Err(format!(
+                        "expected ',' or '}}' in JSON object at offset {}",
+                        self.pos
+                    ))
+                }
+            }
+        }
+    }
+}
+
+fn parse_json(input: &str) -> Result<JsonValue, String> {
+    JsonParser::new(input).parse_root()
+}
+
+fn req_field<'a>(obj: &'a BTreeMap<String, JsonValue>, key: &str) -> Result<&'a JsonValue, String> {
+    obj.get(key)
+        .ok_or_else(|| format!("missing JSON field `{key}`"))
+}
+
 impl CalibrationReport {
     pub fn format_table(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "=== Holistic Wasm CostModel Calibration ({}, {} interleaved rounds, cost_model={}) ===",
-            self.backend, self.rounds, self.cost_model_name
+            "=== Holistic Wasm CostModel Calibration ({}, cpu={}, cache_mode={}, {} interleaved rounds, cost_model={}) ===",
+            self.backend, self.cpu, self.cache_mode, self.rounds, self.cost_model_name
         );
         let _ = writeln!(
             out,
-            "{:<26} {:<10} {:>6} {:>10} {:>12} {:>10} {:>18} {:>9} {:>4}",
-            "module", "family", "bytes", "unit_fuel", "model_score", "med_ms", "min..max_ms", "ns/run", "err"
+            "{:<26} {:<10} {:>6} {:>10} {:>12} {:>10} {:>18} {:>7} {:>9} {:>4}",
+            "module",
+            "family",
+            "bytes",
+            "unit_fuel",
+            "model_score",
+            "med_ms",
+            "min..max_ms",
+            "iqr%",
+            "ns/run",
+            "err"
         );
         for e in &self.entries {
             let _ = writeln!(
                 out,
-                "{:<26} {:<10} {:>6} {:>10} {:>12} {:>10.3} {:>8.3}..{:<8.3} {:>9.1} {:>4}",
+                "{:<26} {:<10} {:>6} {:>10} {:>12} {:>10.3} {:>8.3}..{:<8.3} {:>6.2}% {:>9.1} {:>4}",
                 e.name,
                 e.family,
                 e.code_size_bytes,
@@ -2491,6 +3266,7 @@ impl CalibrationReport {
                 e.native_median_ms,
                 e.native_min_ms,
                 e.native_max_ms,
+                f64::from(e.iqr_ratio_bps) / 100.0,
                 e.native_ns_per_workload,
                 e.parity_errors
             );
@@ -2501,6 +3277,1005 @@ impl CalibrationReport {
             self.total_parity_errors, self.pearson_r, self.spearman_rho
         );
         out
+    }
+
+    pub fn to_json(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(out, "{{");
+        let _ = writeln!(
+            out,
+            "  \"schema_version\": {CALIBRATION_MANIFEST_SCHEMA_VERSION},"
+        );
+        let _ = writeln!(out, "  \"cpu\": {},", json_escape(&self.cpu));
+        let _ = writeln!(out, "  \"jit\": {},", json_escape(&self.backend));
+        let _ = writeln!(
+            out,
+            "  \"cache_mode\": {},",
+            json_escape(self.cache_mode.as_str())
+        );
+        let _ = writeln!(
+            out,
+            "  \"cost_model_name\": {},",
+            json_escape(&self.cost_model_name)
+        );
+        let _ = writeln!(out, "  \"rounds\": {},", self.rounds);
+        let _ = writeln!(
+            out,
+            "  \"total_parity_errors\": {},",
+            self.total_parity_errors
+        );
+        let _ = writeln!(out, "  \"pearson_r\": {:.6},", self.pearson_r);
+        let _ = writeln!(out, "  \"spearman_rho\": {:.6},", self.spearman_rho);
+        let _ = writeln!(out, "  \"entries\": [");
+        for (idx, e) in self.entries.iter().enumerate() {
+            let _ = writeln!(out, "    {{");
+            let _ = writeln!(out, "      \"name\": {},", json_escape(&e.name));
+            let _ = writeln!(out, "      \"family\": {},", json_escape(&e.family));
+            let _ = writeln!(out, "      \"code_size_bytes\": {},", e.code_size_bytes);
+            let _ = writeln!(out, "      \"unit_fuel\": {},", e.unit_fuel);
+            let _ = writeln!(out, "      \"cost_model_score\": {},", e.cost_model_score);
+            let _ = writeln!(
+                out,
+                "      \"working_set_bytes\": {},",
+                e.breakdown.working_set_bytes
+            );
+            let _ = writeln!(
+                out,
+                "      \"l1_capacity_misses\": {},",
+                e.breakdown.l1_capacity_misses
+            );
+            let _ = writeln!(
+                out,
+                "      \"l2_capacity_misses\": {},",
+                e.breakdown.l2_capacity_misses
+            );
+            let _ = writeln!(
+                out,
+                "      \"capacity_miss_penalty\": {},",
+                e.breakdown.capacity_miss_penalty
+            );
+            let _ = writeln!(
+                out,
+                "      \"native_iters_per_round\": {},",
+                e.native_iters_per_round
+            );
+            let _ = writeln!(
+                out,
+                "      \"native_median_ms\": {:.6},",
+                e.native_median_ms
+            );
+            let _ = writeln!(out, "      \"native_min_ms\": {:.6},", e.native_min_ms);
+            let _ = writeln!(out, "      \"native_max_ms\": {:.6},", e.native_max_ms);
+            let _ = writeln!(out, "      \"native_iqr_ms\": {:.6},", e.native_iqr_ms);
+            let _ = writeln!(out, "      \"iqr_ratio_bps\": {},", e.iqr_ratio_bps);
+            let _ = writeln!(
+                out,
+                "      \"native_ns_per_workload\": {:.6},",
+                e.native_ns_per_workload
+            );
+            let _ = writeln!(out, "      \"parity_errors\": {},", e.parity_errors);
+            let rounds_str = e
+                .round_ms
+                .iter()
+                .map(|v| format!("{v:.6}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "      \"round_ms\": [{rounds_str}]");
+            let comma = if idx + 1 < self.entries.len() { "," } else { "" };
+            let _ = writeln!(out, "    }}{comma}");
+        }
+        let _ = writeln!(out, "  ]");
+        let _ = writeln!(out, "}}");
+        out
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let root = parse_json(json)?;
+        let obj = root.as_object()?;
+        let schema_version = obj
+            .get("schema_version")
+            .map(JsonValue::as_u32)
+            .transpose()?
+            .unwrap_or(CALIBRATION_MANIFEST_SCHEMA_VERSION);
+        if schema_version != CALIBRATION_MANIFEST_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported calibration report schema_version {schema_version} (expected {CALIBRATION_MANIFEST_SCHEMA_VERSION})"
+            ));
+        }
+        let cpu = req_field(obj, "cpu")?.as_str()?.to_owned();
+        let backend = obj
+            .get("jit")
+            .or_else(|| obj.get("backend"))
+            .ok_or_else(|| "missing JSON field `jit`".to_owned())?
+            .as_str()?
+            .to_owned();
+        let cache_mode = CacheMode::parse(req_field(obj, "cache_mode")?.as_str()?)?;
+        let cost_model_name = req_field(obj, "cost_model_name")?.as_str()?.to_owned();
+        let rounds = req_field(obj, "rounds")?.as_usize()?;
+        let total_parity_errors = obj
+            .get("total_parity_errors")
+            .map(JsonValue::as_usize)
+            .transpose()?
+            .unwrap_or(0);
+        let pearson_r = obj
+            .get("pearson_r")
+            .map(JsonValue::as_f64)
+            .transpose()?
+            .unwrap_or(0.0);
+        let spearman_rho = obj
+            .get("spearman_rho")
+            .map(JsonValue::as_f64)
+            .transpose()?
+            .unwrap_or(0.0);
+
+        let raw_entries = req_field(obj, "entries")?.as_array()?;
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        let mut sum_parity = 0usize;
+        for item in raw_entries {
+            let e = item.as_object()?;
+            let name = req_field(e, "name")?.as_str()?.to_owned();
+            let family = req_field(e, "family")?.as_str()?.to_owned();
+            let code_size_bytes = e
+                .get("code_size_bytes")
+                .map(JsonValue::as_usize)
+                .transpose()?
+                .unwrap_or(0);
+            let unit_fuel = e
+                .get("unit_fuel")
+                .map(JsonValue::as_u64)
+                .transpose()?
+                .unwrap_or(0);
+            let cost_model_score = req_field(e, "cost_model_score")?.as_u64()?;
+            let working_set_bytes = e
+                .get("working_set_bytes")
+                .map(JsonValue::as_u64)
+                .transpose()?
+                .unwrap_or(0);
+            let l1_capacity_misses = e
+                .get("l1_capacity_misses")
+                .map(JsonValue::as_u64)
+                .transpose()?
+                .unwrap_or(0);
+            let l2_capacity_misses = e
+                .get("l2_capacity_misses")
+                .map(JsonValue::as_u64)
+                .transpose()?
+                .unwrap_or(0);
+            let capacity_miss_penalty = e
+                .get("capacity_miss_penalty")
+                .map(JsonValue::as_u64)
+                .transpose()?
+                .unwrap_or(0);
+            let native_iters_per_round = e
+                .get("native_iters_per_round")
+                .map(JsonValue::as_usize)
+                .transpose()?
+                .unwrap_or(1)
+                .max(1);
+            let parity_errors = e
+                .get("parity_errors")
+                .map(JsonValue::as_usize)
+                .transpose()?
+                .unwrap_or(0);
+            sum_parity = sum_parity.saturating_add(parity_errors);
+
+            let round_ms: Vec<f64> = match e.get("round_ms") {
+                Some(v) => v
+                    .as_array()?
+                    .iter()
+                    .map(JsonValue::as_f64)
+                    .collect::<Result<_, _>>()?,
+                None => Vec::new(),
+            };
+
+            let (native_median_ms, native_min_ms, native_max_ms, native_iqr_ms, iqr_ratio_bps) =
+                if !round_ms.is_empty() {
+                    compute_round_stats(&round_ms)
+                } else {
+                    let med = req_field(e, "native_median_ms")?.as_f64()?;
+                    let min_v = e
+                        .get("native_min_ms")
+                        .map(JsonValue::as_f64)
+                        .transpose()?
+                        .unwrap_or(med);
+                    let max_v = e
+                        .get("native_max_ms")
+                        .map(JsonValue::as_f64)
+                        .transpose()?
+                        .unwrap_or(med);
+                    let iqr = e
+                        .get("native_iqr_ms")
+                        .map(JsonValue::as_f64)
+                        .transpose()?
+                        .unwrap_or(0.0);
+                    let ratio_bps = if let Some(raw_bps) = e.get("iqr_ratio_bps") {
+                        raw_bps.as_u32()?
+                    } else if med > 0.0 {
+                        ((iqr / med) * (ALPHA_BPS_SCALE as f64))
+                            .ceil()
+                            .min(f64::from(u32::MAX)) as u32
+                    } else {
+                        u32::MAX
+                    };
+                    (med, min_v, max_v, iqr, ratio_bps)
+                };
+
+            let native_ns_per_workload = if !round_ms.is_empty() {
+                (native_median_ms * 1e6) / (native_iters_per_round as f64)
+            } else {
+                e.get("native_ns_per_workload")
+                    .map(JsonValue::as_f64)
+                    .transpose()?
+                    .unwrap_or_else(|| (native_median_ms * 1e6) / (native_iters_per_round as f64))
+            };
+
+            let breakdown = CostScoreBreakdown {
+                total_cost: cost_model_score,
+                unit_fuel,
+                working_set_bytes,
+                l1_capacity_misses,
+                l2_capacity_misses,
+                capacity_miss_penalty,
+                code_size_bytes,
+                ..CostScoreBreakdown::default()
+            };
+
+            entries.push(CalibrationEntry {
+                name,
+                family,
+                code_size_bytes,
+                unit_fuel,
+                cost_model_score,
+                breakdown,
+                native_median_ms,
+                native_min_ms,
+                native_max_ms,
+                native_iqr_ms,
+                iqr_ratio_bps,
+                native_ns_per_workload,
+                native_iters_per_round,
+                round_ms,
+                parity_errors,
+            });
+        }
+
+        Ok(Self {
+            cpu,
+            backend,
+            cache_mode,
+            cost_model_name,
+            rounds,
+            entries,
+            total_parity_errors: total_parity_errors.max(sum_parity),
+            pearson_r,
+            spearman_rho,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalibrationCellSummary {
+    pub cpu: String,
+    pub jit: String,
+    pub cache_mode: CacheMode,
+    pub entries_total: usize,
+    pub entries_kept: usize,
+    pub entries_rejected_iqr: usize,
+    pub pairs_evaluated: usize,
+    pub pairs_discarded_iqr: usize,
+    pub cell_p99_alpha_bps: u32,
+    pub goodhart_violations: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoodhartViolation {
+    pub cpu: String,
+    pub jit: String,
+    pub cache_mode: CacheMode,
+    pub family: String,
+    pub baseline_name: String,
+    pub candidate_name: String,
+    pub baseline_model_cost: u64,
+    pub candidate_model_cost: u64,
+    pub predicted_speedup_bps: u64,
+    pub baseline_native_ns_x1000: u64,
+    pub candidate_native_ns_x1000: u64,
+}
+
+impl fmt::Display for GoodhartViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Goodhart regression on ({}/{}/{}) family={}: `{}` vs baseline `{}` predicted {:.2}x speedup (cost {} -> {}), but real native time regressed ({:.3}ns -> {:.3}ns)",
+            self.cpu,
+            self.jit,
+            self.cache_mode,
+            self.family,
+            self.candidate_name,
+            self.baseline_name,
+            (self.predicted_speedup_bps as f64) / (ALPHA_BPS_SCALE as f64),
+            self.baseline_model_cost,
+            self.candidate_model_cost,
+            (self.baseline_native_ns_x1000 as f64) / 1000.0,
+            (self.candidate_native_ns_x1000 as f64) / 1000.0,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoodhartCellObservation {
+    pub cpu: String,
+    pub jit: String,
+    pub cache_mode: CacheMode,
+    pub baseline_native_ns_x1000: u64,
+    pub candidate_native_ns_x1000: u64,
+}
+
+/// Optional promotion-time sanity check that rejects out-of-band Goodhart candidates
+/// (candidates predicted to beat baseline by > 50% while regressing on any real calibration cell).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoodhartSanityCheck {
+    pub violations: Vec<GoodhartViolation>,
+}
+
+impl GoodhartSanityCheck {
+    pub fn from_manifest(
+        manifest: &CalibrationBandManifest,
+        candidate_name: Option<&str>,
+    ) -> Self {
+        let violations = manifest
+            .goodhart_violations
+            .iter()
+            .filter(|v| candidate_name.is_none_or(|name| v.candidate_name == name))
+            .cloned()
+            .collect();
+        Self { violations }
+    }
+
+    pub fn from_observations(
+        family: impl Into<String>,
+        baseline_name: impl Into<String>,
+        candidate_name: impl Into<String>,
+        baseline_model_cost: u64,
+        candidate_model_cost: u64,
+        observations: &[GoodhartCellObservation],
+        min_predicted_gain_bps: u32,
+    ) -> Self {
+        let family = family.into();
+        let baseline_name = baseline_name.into();
+        let candidate_name = candidate_name.into();
+        let mut violations = Vec::new();
+        if candidate_model_cost > 0
+            && u128::from(baseline_model_cost) * u128::from(ALPHA_BPS_SCALE)
+                > u128::from(candidate_model_cost)
+                    * (u128::from(ALPHA_BPS_SCALE) + u128::from(min_predicted_gain_bps))
+        {
+            let predicted_speedup_bps = ((u128::from(baseline_model_cost)
+                * u128::from(ALPHA_BPS_SCALE))
+                / u128::from(candidate_model_cost))
+            .min(u128::from(u64::MAX)) as u64;
+            for obs in observations {
+                if obs.candidate_native_ns_x1000 > obs.baseline_native_ns_x1000 {
+                    violations.push(GoodhartViolation {
+                        cpu: obs.cpu.clone(),
+                        jit: obs.jit.clone(),
+                        cache_mode: obs.cache_mode,
+                        family: family.clone(),
+                        baseline_name: baseline_name.clone(),
+                        candidate_name: candidate_name.clone(),
+                        baseline_model_cost,
+                        candidate_model_cost,
+                        predicted_speedup_bps,
+                        baseline_native_ns_x1000: obs.baseline_native_ns_x1000,
+                        candidate_native_ns_x1000: obs.candidate_native_ns_x1000,
+                    });
+                }
+            }
+        }
+        Self { violations }
+    }
+
+    pub fn verify(&self) -> Result<(), Box<GoodhartViolation>> {
+        if let Some(first) = self.violations.first() {
+            Err(Box::new(first.clone()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalibrationBandManifest {
+    pub schema_version: u32,
+    pub cost_model_name: String,
+    pub alpha_bps: u32,
+    pub iqr_cutoff_bps: u32,
+    pub goodhart_min_predicted_gain_bps: u32,
+    pub total_cells: usize,
+    pub total_pairs_evaluated: usize,
+    pub discarded_noisy_pairs: usize,
+    pub cells: Vec<CalibrationCellSummary>,
+    pub goodhart_violations: Vec<GoodhartViolation>,
+    pub snapshot_hash: Hash,
+}
+
+fn nearest_rank_p99(sorted: &[u32]) -> u32 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let n = sorted.len();
+    let idx = (99 * n).div_ceil(100).saturating_sub(1).min(n - 1);
+    sorted[idx]
+}
+
+fn push_len_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+impl CalibrationBandManifest {
+    pub fn aggregate(
+        reports: &[CalibrationReport],
+        iqr_cutoff_bps: u32,
+        goodhart_min_predicted_gain_bps: u32,
+    ) -> Result<Self, String> {
+        if reports.is_empty() {
+            return Err("cannot calibrate error band from zero cell reports".to_owned());
+        }
+
+        let mut ordered: Vec<&CalibrationReport> = reports.iter().collect();
+        ordered.sort_by(|a, b| {
+            (&a.cpu, &a.backend, a.cache_mode, &a.cost_model_name).cmp(&(
+                &b.cpu,
+                &b.backend,
+                b.cache_mode,
+                &b.cost_model_name,
+            ))
+        });
+
+        let cost_model_name = ordered[0].cost_model_name.clone();
+        for rep in &ordered {
+            if rep.cost_model_name != cost_model_name {
+                return Err(format!(
+                    "mismatched cost_model_name across calibration reports: `{}` vs `{}`",
+                    rep.cost_model_name, cost_model_name
+                ));
+            }
+            if rep.total_parity_errors > 0 || rep.entries.iter().any(|e| e.parity_errors > 0) {
+                return Err(format!(
+                    "cell ({}/{}/{}) reported non-zero Wasm parity errors",
+                    rep.cpu, rep.backend, rep.cache_mode
+                ));
+            }
+        }
+
+        let mut all_pair_alphas: Vec<u32> = Vec::new();
+        let mut cells = Vec::with_capacity(ordered.len());
+        let mut goodhart_violations: Vec<GoodhartViolation> = Vec::new();
+        let mut total_pairs_evaluated = 0usize;
+        let mut discarded_noisy_pairs = 0usize;
+
+        for rep in &ordered {
+            let mut by_family: BTreeMap<&str, Vec<&CalibrationEntry>> = BTreeMap::new();
+            for entry in &rep.entries {
+                by_family
+                    .entry(entry.family.as_str())
+                    .or_default()
+                    .push(entry);
+            }
+
+            let mut entries_kept = 0usize;
+            let mut entries_rejected_iqr = 0usize;
+            let mut cell_pairs_evaluated = 0usize;
+            let mut cell_pairs_discarded_iqr = 0usize;
+            let mut cell_pair_alphas: Vec<u32> = Vec::new();
+            let mut cell_goodhart_count = 0usize;
+
+            for (family, mut fam_entries) in by_family {
+                fam_entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+                struct EvaluatedEntry<'a> {
+                    entry: &'a CalibrationEntry,
+                    clean: bool,
+                    ns_per_workload: f64,
+                }
+
+                let mut evaluated = Vec::with_capacity(fam_entries.len());
+                for e in fam_entries {
+                    let (med_ms, iqr_ms, ratio_bps, ns_per_wl) = if !e.round_ms.is_empty() {
+                        let (med, _, _, iqr, bps) = compute_round_stats(&e.round_ms);
+                        let ns = (med * 1e6) / (e.native_iters_per_round.max(1) as f64);
+                        (med, iqr, bps, ns)
+                    } else {
+                        let med = e.native_median_ms;
+                        let iqr = e.native_iqr_ms;
+                        let bps = if e.iqr_ratio_bps > 0 || iqr == 0.0 {
+                            e.iqr_ratio_bps
+                        } else if med > 0.0 {
+                            ((iqr / med) * (ALPHA_BPS_SCALE as f64))
+                                .ceil()
+                                .min(f64::from(u32::MAX)) as u32
+                        } else {
+                            u32::MAX
+                        };
+                        (med, iqr, bps, e.native_ns_per_workload)
+                    };
+
+                    let clean = e.cost_model_score > 0
+                        && med_ms > 0.0
+                        && ns_per_wl > 0.0
+                        && ns_per_wl.is_finite()
+                        && iqr_ms >= 0.0
+                        && (iqr_ms * (ALPHA_BPS_SCALE as f64)
+                            <= med_ms * f64::from(iqr_cutoff_bps))
+                        && ratio_bps <= iqr_cutoff_bps;
+
+                    if clean {
+                        entries_kept += 1;
+                    } else {
+                        entries_rejected_iqr += 1;
+                    }
+                    evaluated.push(EvaluatedEntry {
+                        entry: e,
+                        clean,
+                        ns_per_workload: ns_per_wl,
+                    });
+                }
+
+                for i in 0..evaluated.len() {
+                    for j in (i + 1)..evaluated.len() {
+                        let a = &evaluated[i];
+                        let b = &evaluated[j];
+                        if !a.clean || !b.clean {
+                            cell_pairs_discarded_iqr += 1;
+                            discarded_noisy_pairs += 1;
+                            continue;
+                        }
+
+                        let rate_a = a.ns_per_workload / (a.entry.cost_model_score as f64);
+                        let rate_b = b.ns_per_workload / (b.entry.cost_model_score as f64);
+                        let distortion = if rate_a >= rate_b {
+                            rate_a / rate_b
+                        } else {
+                            rate_b / rate_a
+                        };
+                        let pair_alpha = (distortion.sqrt() - 1.0).max(0.0);
+                        let pair_alpha_bps = (pair_alpha * (ALPHA_BPS_SCALE as f64))
+                            .ceil()
+                            .min(f64::from(u32::MAX))
+                            as u32;
+                        cell_pair_alphas.push(pair_alpha_bps);
+                        all_pair_alphas.push(pair_alpha_bps);
+                        cell_pairs_evaluated += 1;
+                        total_pairs_evaluated += 1;
+
+                        // Goodhart check: if model predicts one entry beats the other by > 50%
+                        // (default goodhart_min_predicted_gain_bps = 5000), check for real-cell regression.
+                        let (slow, fast) = if a.entry.cost_model_score > b.entry.cost_model_score {
+                            (a, b)
+                        } else if b.entry.cost_model_score > a.entry.cost_model_score {
+                            (b, a)
+                        } else {
+                            continue;
+                        };
+                        let slow_c = u128::from(slow.entry.cost_model_score);
+                        let fast_c = u128::from(fast.entry.cost_model_score);
+                        let scale = u128::from(ALPHA_BPS_SCALE);
+                        let threshold = scale + u128::from(goodhart_min_predicted_gain_bps);
+                        if slow_c * scale > fast_c * threshold
+                            && fast.ns_per_workload > slow.ns_per_workload
+                        {
+                            let predicted_speedup_bps =
+                                ((slow_c * scale) / fast_c).min(u128::from(u64::MAX)) as u64;
+                            let slow_ns_x1000 = (slow.ns_per_workload * 1000.0).round() as u64;
+                            let fast_ns_x1000 = (fast.ns_per_workload * 1000.0).round() as u64;
+                            goodhart_violations.push(GoodhartViolation {
+                                cpu: rep.cpu.clone(),
+                                jit: rep.backend.clone(),
+                                cache_mode: rep.cache_mode,
+                                family: family.to_owned(),
+                                baseline_name: slow.entry.name.clone(),
+                                candidate_name: fast.entry.name.clone(),
+                                baseline_model_cost: slow.entry.cost_model_score,
+                                candidate_model_cost: fast.entry.cost_model_score,
+                                predicted_speedup_bps,
+                                baseline_native_ns_x1000: slow_ns_x1000,
+                                candidate_native_ns_x1000: fast_ns_x1000,
+                            });
+                            cell_goodhart_count += 1;
+                        }
+                    }
+                }
+            }
+
+            cell_pair_alphas.sort_unstable();
+            let cell_p99_alpha_bps = nearest_rank_p99(&cell_pair_alphas);
+            cells.push(CalibrationCellSummary {
+                cpu: rep.cpu.clone(),
+                jit: rep.backend.clone(),
+                cache_mode: rep.cache_mode,
+                entries_total: rep.entries.len(),
+                entries_kept,
+                entries_rejected_iqr,
+                pairs_evaluated: cell_pairs_evaluated,
+                pairs_discarded_iqr: cell_pairs_discarded_iqr,
+                cell_p99_alpha_bps,
+                goodhart_violations: cell_goodhart_count,
+            });
+        }
+
+        if all_pair_alphas.is_empty() {
+            return Err(format!(
+                "no clean workload pairs remained after IQR <= {:.2}% filtering (discarded_noisy_pairs={discarded_noisy_pairs})",
+                f64::from(iqr_cutoff_bps) / 100.0
+            ));
+        }
+
+        all_pair_alphas.sort_unstable();
+        let alpha_bps = nearest_rank_p99(&all_pair_alphas);
+
+        let mut manifest = Self {
+            schema_version: CALIBRATION_MANIFEST_SCHEMA_VERSION,
+            cost_model_name,
+            alpha_bps,
+            iqr_cutoff_bps,
+            goodhart_min_predicted_gain_bps,
+            total_cells: cells.len(),
+            total_pairs_evaluated,
+            discarded_noisy_pairs,
+            cells,
+            goodhart_violations,
+            snapshot_hash: [0u8; 32],
+        };
+        manifest.snapshot_hash = manifest.compute_snapshot_hash();
+        Ok(manifest)
+    }
+
+    pub fn compute_snapshot_hash(&self) -> Hash {
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(b"wrela.calibration_band_manifest.v1");
+        buf.extend_from_slice(&self.schema_version.to_le_bytes());
+        push_len_str(&mut buf, &self.cost_model_name);
+        buf.extend_from_slice(&self.alpha_bps.to_le_bytes());
+        buf.extend_from_slice(&self.iqr_cutoff_bps.to_le_bytes());
+        buf.extend_from_slice(&self.goodhart_min_predicted_gain_bps.to_le_bytes());
+        buf.extend_from_slice(&(self.total_cells as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.total_pairs_evaluated as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.discarded_noisy_pairs as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.cells.len() as u64).to_le_bytes());
+        for c in &self.cells {
+            push_len_str(&mut buf, &c.cpu);
+            push_len_str(&mut buf, &c.jit);
+            push_len_str(&mut buf, c.cache_mode.as_str());
+            buf.extend_from_slice(&(c.entries_total as u64).to_le_bytes());
+            buf.extend_from_slice(&(c.entries_kept as u64).to_le_bytes());
+            buf.extend_from_slice(&(c.entries_rejected_iqr as u64).to_le_bytes());
+            buf.extend_from_slice(&(c.pairs_evaluated as u64).to_le_bytes());
+            buf.extend_from_slice(&(c.pairs_discarded_iqr as u64).to_le_bytes());
+            buf.extend_from_slice(&c.cell_p99_alpha_bps.to_le_bytes());
+            buf.extend_from_slice(&(c.goodhart_violations as u64).to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.goodhart_violations.len() as u64).to_le_bytes());
+        for v in &self.goodhart_violations {
+            push_len_str(&mut buf, &v.cpu);
+            push_len_str(&mut buf, &v.jit);
+            push_len_str(&mut buf, v.cache_mode.as_str());
+            push_len_str(&mut buf, &v.family);
+            push_len_str(&mut buf, &v.baseline_name);
+            push_len_str(&mut buf, &v.candidate_name);
+            buf.extend_from_slice(&v.baseline_model_cost.to_le_bytes());
+            buf.extend_from_slice(&v.candidate_model_cost.to_le_bytes());
+            buf.extend_from_slice(&v.predicted_speedup_bps.to_le_bytes());
+            buf.extend_from_slice(&v.baseline_native_ns_x1000.to_le_bytes());
+            buf.extend_from_slice(&v.candidate_native_ns_x1000.to_le_bytes());
+        }
+        sha256(&buf)
+    }
+
+    pub fn verify_integrity(&self) -> Result<(), String> {
+        if self.schema_version != CALIBRATION_MANIFEST_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported calibration manifest schema_version {}",
+                self.schema_version
+            ));
+        }
+        if self.total_cells != self.cells.len() {
+            return Err(format!(
+                "calibration manifest total_cells ({}) != cells.len() ({})",
+                self.total_cells,
+                self.cells.len()
+            ));
+        }
+        let expected = self.compute_snapshot_hash();
+        if self.snapshot_hash != expected {
+            return Err(format!(
+                "calibration manifest snapshot_hash mismatch: expected {}, got {}",
+                to_hex(&expected),
+                to_hex(&self.snapshot_hash)
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn has_goodhart_violation(&self) -> bool {
+        !self.goodhart_violations.is_empty()
+    }
+
+    pub fn band(&self) -> CalibratedErrorBand {
+        CalibratedErrorBand {
+            schema_version: self.schema_version,
+            cost_model_name: self.cost_model_name.clone(),
+            alpha_bps: self.alpha_bps,
+            snapshot_hash: self.snapshot_hash,
+        }
+    }
+
+    pub fn alpha_f64(&self) -> f64 {
+        f64::from(self.alpha_bps) / (ALPHA_BPS_SCALE as f64)
+    }
+
+    pub fn min_speedup_ratio(&self) -> f64 {
+        let one_plus = 1.0 + self.alpha_f64();
+        one_plus * one_plus
+    }
+
+    pub fn to_json(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(out, "{{");
+        let _ = writeln!(out, "  \"schema_version\": {},", self.schema_version);
+        let _ = writeln!(
+            out,
+            "  \"cost_model_name\": {},",
+            json_escape(&self.cost_model_name)
+        );
+        let _ = writeln!(out, "  \"alpha\": {:.4},", self.alpha_f64());
+        let _ = writeln!(out, "  \"alpha_bps\": {},", self.alpha_bps);
+        let _ = writeln!(out, "  \"iqr_cutoff_bps\": {},", self.iqr_cutoff_bps);
+        let _ = writeln!(
+            out,
+            "  \"goodhart_min_predicted_gain_bps\": {},",
+            self.goodhart_min_predicted_gain_bps
+        );
+        let _ = writeln!(out, "  \"total_cells\": {},", self.total_cells);
+        let _ = writeln!(
+            out,
+            "  \"total_pairs_evaluated\": {},",
+            self.total_pairs_evaluated
+        );
+        let _ = writeln!(
+            out,
+            "  \"discarded_noisy_pairs\": {},",
+            self.discarded_noisy_pairs
+        );
+        let _ = writeln!(out, "  \"cells\": [");
+        for (idx, c) in self.cells.iter().enumerate() {
+            let _ = writeln!(out, "    {{");
+            let _ = writeln!(out, "      \"cpu\": {},", json_escape(&c.cpu));
+            let _ = writeln!(out, "      \"jit\": {},", json_escape(&c.jit));
+            let _ = writeln!(
+                out,
+                "      \"cache_mode\": {},",
+                json_escape(c.cache_mode.as_str())
+            );
+            let _ = writeln!(out, "      \"entries_total\": {},", c.entries_total);
+            let _ = writeln!(out, "      \"entries_kept\": {},", c.entries_kept);
+            let _ = writeln!(
+                out,
+                "      \"entries_rejected_iqr\": {},",
+                c.entries_rejected_iqr
+            );
+            let _ = writeln!(out, "      \"pairs_evaluated\": {},", c.pairs_evaluated);
+            let _ = writeln!(
+                out,
+                "      \"pairs_discarded_iqr\": {},",
+                c.pairs_discarded_iqr
+            );
+            let _ = writeln!(
+                out,
+                "      \"cell_p99_alpha_bps\": {},",
+                c.cell_p99_alpha_bps
+            );
+            let _ = writeln!(
+                out,
+                "      \"goodhart_violations\": {}",
+                c.goodhart_violations
+            );
+            let comma = if idx + 1 < self.cells.len() { "," } else { "" };
+            let _ = writeln!(out, "    }}{comma}");
+        }
+        let _ = writeln!(out, "  ],");
+        let _ = writeln!(out, "  \"goodhart_violations\": [");
+        for (idx, v) in self.goodhart_violations.iter().enumerate() {
+            let _ = writeln!(out, "    {{");
+            let _ = writeln!(out, "      \"cpu\": {},", json_escape(&v.cpu));
+            let _ = writeln!(out, "      \"jit\": {},", json_escape(&v.jit));
+            let _ = writeln!(
+                out,
+                "      \"cache_mode\": {},",
+                json_escape(v.cache_mode.as_str())
+            );
+            let _ = writeln!(out, "      \"family\": {},", json_escape(&v.family));
+            let _ = writeln!(
+                out,
+                "      \"baseline_name\": {},",
+                json_escape(&v.baseline_name)
+            );
+            let _ = writeln!(
+                out,
+                "      \"candidate_name\": {},",
+                json_escape(&v.candidate_name)
+            );
+            let _ = writeln!(
+                out,
+                "      \"baseline_model_cost\": {},",
+                v.baseline_model_cost
+            );
+            let _ = writeln!(
+                out,
+                "      \"candidate_model_cost\": {},",
+                v.candidate_model_cost
+            );
+            let _ = writeln!(
+                out,
+                "      \"predicted_speedup_bps\": {},",
+                v.predicted_speedup_bps
+            );
+            let _ = writeln!(
+                out,
+                "      \"baseline_native_ns_x1000\": {},",
+                v.baseline_native_ns_x1000
+            );
+            let _ = writeln!(
+                out,
+                "      \"candidate_native_ns_x1000\": {}",
+                v.candidate_native_ns_x1000
+            );
+            let comma = if idx + 1 < self.goodhart_violations.len() {
+                ","
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "    }}{comma}");
+        }
+        let _ = writeln!(out, "  ],");
+        let _ = writeln!(
+            out,
+            "  \"snapshot_hash\": {}",
+            json_escape(&to_hex(&self.snapshot_hash))
+        );
+        let _ = writeln!(out, "}}");
+        out
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let root = parse_json(json)?;
+        let obj = root.as_object()?;
+        let schema_version = req_field(obj, "schema_version")?.as_u32()?;
+        let cost_model_name = req_field(obj, "cost_model_name")?.as_str()?.to_owned();
+        let alpha_bps = req_field(obj, "alpha_bps")?.as_u32()?;
+        let iqr_cutoff_bps = req_field(obj, "iqr_cutoff_bps")?.as_u32()?;
+        let goodhart_min_predicted_gain_bps =
+            req_field(obj, "goodhart_min_predicted_gain_bps")?.as_u32()?;
+        let total_cells = req_field(obj, "total_cells")?.as_usize()?;
+        let total_pairs_evaluated = req_field(obj, "total_pairs_evaluated")?.as_usize()?;
+        let discarded_noisy_pairs = req_field(obj, "discarded_noisy_pairs")?.as_usize()?;
+
+        let mut cells = Vec::new();
+        for item in req_field(obj, "cells")?.as_array()? {
+            let c = item.as_object()?;
+            cells.push(CalibrationCellSummary {
+                cpu: req_field(c, "cpu")?.as_str()?.to_owned(),
+                jit: req_field(c, "jit")?.as_str()?.to_owned(),
+                cache_mode: CacheMode::parse(req_field(c, "cache_mode")?.as_str()?)?,
+                entries_total: req_field(c, "entries_total")?.as_usize()?,
+                entries_kept: req_field(c, "entries_kept")?.as_usize()?,
+                entries_rejected_iqr: req_field(c, "entries_rejected_iqr")?.as_usize()?,
+                pairs_evaluated: req_field(c, "pairs_evaluated")?.as_usize()?,
+                pairs_discarded_iqr: req_field(c, "pairs_discarded_iqr")?.as_usize()?,
+                cell_p99_alpha_bps: req_field(c, "cell_p99_alpha_bps")?.as_u32()?,
+                goodhart_violations: req_field(c, "goodhart_violations")?.as_usize()?,
+            });
+        }
+
+        let mut goodhart_violations = Vec::new();
+        for item in req_field(obj, "goodhart_violations")?.as_array()? {
+            let v = item.as_object()?;
+            goodhart_violations.push(GoodhartViolation {
+                cpu: req_field(v, "cpu")?.as_str()?.to_owned(),
+                jit: req_field(v, "jit")?.as_str()?.to_owned(),
+                cache_mode: CacheMode::parse(req_field(v, "cache_mode")?.as_str()?)?,
+                family: req_field(v, "family")?.as_str()?.to_owned(),
+                baseline_name: req_field(v, "baseline_name")?.as_str()?.to_owned(),
+                candidate_name: req_field(v, "candidate_name")?.as_str()?.to_owned(),
+                baseline_model_cost: req_field(v, "baseline_model_cost")?.as_u64()?,
+                candidate_model_cost: req_field(v, "candidate_model_cost")?.as_u64()?,
+                predicted_speedup_bps: req_field(v, "predicted_speedup_bps")?.as_u64()?,
+                baseline_native_ns_x1000: req_field(v, "baseline_native_ns_x1000")?.as_u64()?,
+                candidate_native_ns_x1000: req_field(v, "candidate_native_ns_x1000")?.as_u64()?,
+            });
+        }
+
+        let snap_hex = req_field(obj, "snapshot_hash")?.as_str()?;
+        let snapshot_hash = from_hex(snap_hex)
+            .ok_or_else(|| format!("invalid hex snapshot_hash `{snap_hex}`"))?;
+
+        let manifest = Self {
+            schema_version,
+            cost_model_name,
+            alpha_bps,
+            iqr_cutoff_bps,
+            goodhart_min_predicted_gain_bps,
+            total_cells,
+            total_pairs_evaluated,
+            discarded_noisy_pairs,
+            cells,
+            goodhart_violations,
+            snapshot_hash,
+        };
+        manifest.verify_integrity()?;
+        Ok(manifest)
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("read calibration manifest {}: {e}", path.display()))?;
+        Self::from_json(&raw)
+    }
+
+    pub fn format_summary(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "CALIBRATE_BAND_OK schema_v={} cost_model={} alpha={:.4} ({}bps) min_speedup={:.4}x cells={} pairs_evaluated={} discarded_noisy_pairs={} iqr_cutoff={:.2}% goodhart_violations={} snapshot_hash={}",
+            self.schema_version,
+            self.cost_model_name,
+            self.alpha_f64(),
+            self.alpha_bps,
+            self.min_speedup_ratio(),
+            self.total_cells,
+            self.total_pairs_evaluated,
+            self.discarded_noisy_pairs,
+            f64::from(self.iqr_cutoff_bps) / 100.0,
+            self.goodhart_violations.len(),
+            to_hex(&self.snapshot_hash),
+        );
+        for c in &self.cells {
+            let _ = writeln!(
+                out,
+                "  cell: cpu={} jit={} cache_mode={} entries={}/{} (iqr_rej={}) pairs={} (iqr_disc={}) cell_p99_alpha={:.4} ({}bps) goodhart={}",
+                c.cpu,
+                c.jit,
+                c.cache_mode,
+                c.entries_kept,
+                c.entries_total,
+                c.entries_rejected_iqr,
+                c.pairs_evaluated,
+                c.pairs_discarded_iqr,
+                f64::from(c.cell_p99_alpha_bps) / (ALPHA_BPS_SCALE as f64),
+                c.cell_p99_alpha_bps,
+                c.goodhart_violations,
+            );
+        }
+        for v in &self.goodhart_violations {
+            let _ = writeln!(out, "  GOODHART_ALERT: {v}");
+        }
+        out
+    }
+}
+
+/// Loads and verifies the bundled versioned calibration manifest from `archive/policy/calibration/default_band.json`.
+pub fn default_calibration_band_manifest() -> Result<CalibrationBandManifest, String> {
+    CalibrationBandManifest::from_json(DEFAULT_BAND_MANIFEST_JSON)
+}
+
+/// Returns the pinned `CalibratedErrorBand` for `cost_model` backed by `archive/policy/calibration/default_band.json`.
+pub fn default_calibrated_band_for(cost_model: &CostModel) -> CalibratedErrorBand {
+    match default_calibration_band_manifest() {
+        Ok(manifest) => manifest.band(),
+        Err(_) => CalibratedErrorBand::pinned_synthetic(cost_model.name.clone(), 2_500),
     }
 }
 
@@ -2564,11 +4339,24 @@ fn spearman_rank_correlation(xs: &[f64], ys: &[f64]) -> f64 {
     pearson_correlation(&rx, &ry)
 }
 
-type NativeCalibrationOutput = (String, Vec<(Vec<f64>, Vec<u32>)>);
+type NativeCalibrationOutput = (String, Vec<(Vec<f64>, Vec<u32>, usize)>);
 
-fn run_wasmtime_calibration(
+fn flush_host_caches(scratch: &mut [u8], salt: u8) -> u8 {
+    let mut acc = salt;
+    let mut i = 0usize;
+    while i < scratch.len() {
+        let next = scratch[i].wrapping_add(acc.wrapping_add(1));
+        scratch[i] = next;
+        acc ^= next;
+        i += 64;
+    }
+    std::hint::black_box(acc)
+}
+
+fn run_wasmtime_calibration_with_mode(
     cases: &[CalibrationCase],
     rounds: usize,
+    cache_mode: CacheMode,
 ) -> Result<Option<NativeCalibrationOutput>, CostEvalError> {
     if !detect_command_exists("wasmtime") {
         return Ok(None);
@@ -2601,6 +4389,12 @@ fn run_wasmtime_calibration(
         exports.push(exp_name.to_owned());
     }
 
+    let mut scratch = if cache_mode == CacheMode::ColdFlush {
+        vec![0u8; COLD_SCRATCH_FLUSH_BYTES]
+    } else {
+        Vec::new()
+    };
+
     let mut round_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(rounds); cases.len()];
     let mut outputs: Vec<Vec<u32>> = vec![Vec::new(); cases.len()];
 
@@ -2611,6 +4405,9 @@ fn run_wasmtime_calibration(
             (0..cases.len()).rev().collect()
         };
         for idx in order {
+            if cache_mode == CacheMode::ColdFlush {
+                let _ = flush_host_caches(&mut scratch, ((r * 31 + idx) & 0xff) as u8);
+            }
             let c = &cases[idx];
             let t0 = std::time::Instant::now();
             let mut last_outs = Vec::with_capacity(c.inputs.len());
@@ -2646,13 +4443,18 @@ fn run_wasmtime_calibration(
     }
 
     let _ = fs::remove_dir_all(&dir);
-    let combined = round_ms.into_iter().zip(outputs).collect();
+    let combined = round_ms
+        .into_iter()
+        .zip(outputs)
+        .map(|(ms, outs)| (ms, outs, 1usize))
+        .collect();
     Ok(Some(("wasmtime".to_owned(), combined)))
 }
 
-fn run_node_v8_calibration(
+fn run_node_v8_calibration_with_mode(
     cases: &[CalibrationCase],
     rounds: usize,
+    cache_mode: CacheMode,
 ) -> Result<NativeCalibrationOutput, CostEvalError> {
     if !detect_command_exists("node") {
         return Err(CostEvalError::Calibration(
@@ -2667,7 +4469,11 @@ fn run_node_v8_calibration(
 
     let mut manifest = String::from("{\"rounds\":");
     manifest.push_str(&rounds.to_string());
-    manifest.push_str(",\"cases\":[");
+    manifest.push_str(",\"cache_mode\":");
+    manifest.push_str(&json_escape(cache_mode.as_str()));
+    manifest.push_str(",\"cold_scratch_bytes\":");
+    manifest.push_str(&COLD_SCRATCH_FLUSH_BYTES.to_string());
+    manifest.push_str(",\"cold_batches_per_round\":32,\"cases\":[");
 
     for (idx, c) in cases.iter().enumerate() {
         let tm = parse_trace_module(&c.wasm)?;
@@ -2713,26 +4519,58 @@ fn run_node_v8_calibration(
     let js_script = r#"
 const fs = require('fs');
 const manifest = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const coldMode = manifest.cache_mode === 'cold_flush';
+const coldScratch = coldMode ? new Uint8Array(manifest.cold_scratch_bytes || (32 * 1024 * 1024)) : null;
+const coldBatches = manifest.cold_batches_per_round || 16;
+
+function flushL2L3(salt) {
+  if (!coldScratch) return 0;
+  let acc = salt & 0xff;
+  for (let off = 0; off < coldScratch.length; off += 64) {
+    const v = (coldScratch[off] + acc + 1) & 0xff;
+    coldScratch[off] = v;
+    acc ^= v;
+  }
+  return acc;
+}
+
 const prepared = manifest.cases.map((c) => {
   const wasmBytes = fs.readFileSync(c.wasm);
   const mod = new WebAssembly.Module(wasmBytes);
   const inst = new WebAssembly.Instance(mod);
   const fn = inst.exports[c.export];
   const mem = inst.exports.memory || null;
-  const initMem = mem ? new Uint8Array(mem.buffer).slice() : null;
+  const memU8 = mem ? new Uint8Array(mem.buffer) : null;
+  const initMem = memU8 ? memU8.slice() : null;
   const inputs = c.inputs.map((p) => fs.readFileSync(p));
   const args32 = inputs.map((buf) => (buf.length === 4 ? buf.readInt32LE(0) : 0));
-  return { c, fn, mem, initMem, inputs, args32, roundMs: [], outputs: [] };
+  const effIters = coldMode ? coldBatches : c.iters;
+  return { c, fn, mem, memU8, initMem, inputs, args32, effIters, roundMs: [], outputs: [] };
 });
+
+function prepSingleMemInput(p) {
+  if (p.c.has_memory && p.memU8 && p.inputs.length === 1) {
+    p.memU8.set(p.initMem);
+    p.memU8.set(p.inputs[0], 0);
+  }
+}
+
+function runSingleMemPrepared(p, collect) {
+  let res;
+  if (p.c.arity === 0) res = p.fn();
+  else if (p.c.arity === 2) res = p.fn(0, p.inputs[0].length);
+  else res = p.fn(p.inputs[0].length);
+  if (collect) p.outputs.push(res >>> 0);
+  return res | 0;
+}
 
 function runOnce(p, collect) {
   let acc = 0;
   for (let i = 0; i < p.inputs.length; i++) {
     let res;
-    if (p.c.has_memory && p.mem) {
-      const u8 = new Uint8Array(p.mem.buffer);
-      u8.set(p.initMem);
-      u8.set(p.inputs[i], 0);
+    if (p.c.has_memory && p.memU8) {
+      p.memU8.set(p.initMem);
+      p.memU8.set(p.inputs[i], 0);
       if (p.c.arity === 0) res = p.fn();
       else if (p.c.arity === 2) res = p.fn(0, p.inputs[i].length);
       else res = p.fn(p.inputs[i].length);
@@ -2754,6 +4592,9 @@ for (const p of prepared) {
   const warm = Math.max(5, Math.min(200, Math.floor(p.c.iters / 4)));
   for (let k = 0; k < warm; k++) sink ^= runOnce(p, false);
 }
+if (coldMode) {
+  sink ^= flushL2L3(1);
+}
 
 // Interleaved rounds (even forward, odd reverse)
 for (let r = 0; r < manifest.rounds; r++) {
@@ -2761,17 +4602,39 @@ for (let r = 0; r < manifest.rounds; r++) {
   if (r % 2 === 1) indices.reverse();
   for (const idx of indices) {
     const p = prepared[idx];
-    const t0 = process.hrtime.bigint();
-    for (let k = 0; k < p.c.iters; k++) {
-      sink ^= runOnce(p, false);
+    if (coldMode) {
+      let totalNs = 0n;
+      const singleMem = p.c.has_memory && p.memU8 && p.inputs.length === 1;
+      for (let b = 0; b < coldBatches; b++) {
+        if (singleMem) prepSingleMemInput(p);
+        sink ^= flushL2L3((r * 31 + idx * 7 + b + 1) & 0xff);
+        const t0 = process.hrtime.bigint();
+        sink ^= singleMem ? runSingleMemPrepared(p, false) : runOnce(p, false);
+        const t1 = process.hrtime.bigint();
+        totalNs += (t1 - t0);
+      }
+      p.roundMs.push(Number(totalNs) / 1e6);
+    } else {
+      const t0 = process.hrtime.bigint();
+      for (let k = 0; k < p.c.iters; k++) {
+        sink ^= runOnce(p, false);
+      }
+      const t1 = process.hrtime.bigint();
+      p.roundMs.push(Number(t1 - t0) / 1e6);
     }
-    const t1 = process.hrtime.bigint();
-    p.roundMs.push(Number(t1 - t0) / 1e6);
   }
 }
 
 for (const p of prepared) {
-  process.stdout.write('CASE ' + p.roundMs.map((v) => v.toFixed(6)).join(',') + ' | ' + p.outputs.join(',') + '\n');
+  process.stdout.write(
+    'CASE ' +
+      p.effIters +
+      ' | ' +
+      p.roundMs.map((v) => v.toFixed(6)).join(',') +
+      ' | ' +
+      p.outputs.join(',') +
+      '\n'
+  );
 }
 if (sink === 0x7fffffff) process.stderr.write('');
 "#;
@@ -2802,9 +4665,21 @@ if (sink === 0x7fffffff) process.stderr.write('');
         let Some(rest) = line.strip_prefix("CASE ") else {
             continue;
         };
-        let (ms_str, out_str) = rest
-            .split_once(" | ")
+        let mut parts = rest.split(" | ");
+        let iters_str = parts
+            .next()
             .ok_or_else(|| CostEvalError::Calibration(format!("malformed node line: {line}")))?;
+        let ms_str = parts
+            .next()
+            .ok_or_else(|| CostEvalError::Calibration(format!("malformed node line: {line}")))?;
+        let out_str = parts
+            .next()
+            .ok_or_else(|| CostEvalError::Calibration(format!("malformed node line: {line}")))?;
+        let eff_iters = iters_str
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| CostEvalError::Calibration(format!("parse iters `{iters_str}`: {e}")))?
+            .max(1);
         let ms: Vec<f64> = ms_str
             .split(',')
             .filter(|s| !s.is_empty())
@@ -2821,7 +4696,7 @@ if (sink === 0x7fffffff) process.stderr.write('');
                     .map_err(|e| CostEvalError::Calibration(format!("parse out `{s}`: {e}")))
             })
             .collect::<Result<_, _>>()?;
-        parsed.push((ms, outs));
+        parsed.push((ms, outs, eff_iters));
     }
     if parsed.len() != cases.len() {
         return Err(CostEvalError::Calibration(format!(
@@ -2834,13 +4709,16 @@ if (sink === 0x7fffffff) process.stderr.write('');
     Ok(("node-v8-wasm-jit".to_owned(), parsed))
 }
 
-/// Runs 7-round (configurable) interleaved native Wasm calibration via `wasmtime` CLI if available
-/// (and compatible with all cases) or `node` V8 TurboFan Wasm JIT, verifies 100% output parity with
-/// `holw_core::wasm`, and computes Pearson & Spearman rank correlation against deterministic `CostModel`.
-pub fn calibrate_cost_model_native(
+/// Runs interleaved native Wasm calibration via `wasmtime` CLI if available (and compatible with
+/// all cases) or `node` V8 TurboFan Wasm JIT, in either `CacheMode::Warm` or `CacheMode::ColdFlush`
+/// (32 MiB L2/L3 scratch flush between cold iterations), verifies 100% output parity with
+/// `holw_core::wasm`, and computes IQR, Pearson, and Spearman rank correlation.
+pub fn calibrate_cost_model_native_with_mode(
     cases: &[CalibrationCase],
     model: &CostModel,
     rounds: usize,
+    cache_mode: CacheMode,
+    cpu_label: Option<&str>,
 ) -> Result<CalibrationReport, CostEvalError> {
     if cases.is_empty() {
         return Err(CostEvalError::Calibration(
@@ -2848,18 +4726,20 @@ pub fn calibrate_cost_model_native(
         ));
     }
     let rounds = rounds.max(1);
+    let cpu = cpu_label.map_or_else(default_host_cpu_label, str::to_owned);
 
-    let (backend, native_results) = match run_wasmtime_calibration(cases, rounds)? {
-        Some(res) => res,
-        None => run_node_v8_calibration(cases, rounds)?,
-    };
+    let (backend, native_results) =
+        match run_wasmtime_calibration_with_mode(cases, rounds, cache_mode)? {
+            Some(res) => res,
+            None => run_node_v8_calibration_with_mode(cases, rounds, cache_mode)?,
+        };
 
     let mut entries = Vec::with_capacity(cases.len());
     let mut total_parity_errors = 0usize;
     let mut model_scores = Vec::with_capacity(cases.len());
     let mut native_ns = Vec::with_capacity(cases.len());
 
-    for (case, (mut round_ms, native_outs)) in cases.iter().zip(native_results) {
+    for (case, (round_ms, native_outs, eff_iters)) in cases.iter().zip(native_results) {
         let (breakdown, _peak, det_outcomes) =
             score_module_trace(&case.wasm, &case.inputs, case.fuel_cap, model)?;
 
@@ -2875,15 +4755,8 @@ pub fn calibrate_cost_model_native(
         }
         total_parity_errors += parity_errors;
 
-        round_ms.sort_by(|a, b| a.total_cmp(b));
-        let med_ms = round_ms[round_ms.len() / 2];
-        let min_ms = round_ms[0];
-        let max_ms = *round_ms.last().unwrap_or(&med_ms);
-        let iters = if backend == "wasmtime" {
-            1
-        } else {
-            case.native_iters_per_round.max(1)
-        };
+        let (med_ms, min_ms, max_ms, iqr_ms, iqr_ratio_bps) = compute_round_stats(&round_ms);
+        let iters = eff_iters.max(1);
         let ns_per_workload = (med_ms * 1e6) / (iters as f64);
 
         model_scores.push(breakdown.total_cost as f64);
@@ -2899,8 +4772,11 @@ pub fn calibrate_cost_model_native(
             native_median_ms: med_ms,
             native_min_ms: min_ms,
             native_max_ms: max_ms,
+            native_iqr_ms: iqr_ms,
+            iqr_ratio_bps,
             native_ns_per_workload: ns_per_workload,
             native_iters_per_round: iters,
+            round_ms,
             parity_errors,
         });
     }
@@ -2909,7 +4785,9 @@ pub fn calibrate_cost_model_native(
     let spearman_rho = spearman_rank_correlation(&model_scores, &native_ns);
 
     Ok(CalibrationReport {
+        cpu,
         backend,
+        cache_mode,
         cost_model_name: model.name.clone(),
         rounds,
         entries,
@@ -2917,6 +4795,15 @@ pub fn calibrate_cost_model_native(
         pearson_r,
         spearman_rho,
     })
+}
+
+/// Runs warm-cache interleaved native Wasm calibration via `wasmtime` CLI or `node` V8 Wasm JIT.
+pub fn calibrate_cost_model_native(
+    cases: &[CalibrationCase],
+    model: &CostModel,
+    rounds: usize,
+) -> Result<CalibrationReport, CostEvalError> {
+    calibrate_cost_model_native_with_mode(cases, model, rounds, CacheMode::Warm, None)
 }
 
 /// Builds a default Prog2 calibration suite (`v0`, `unrolled_sep3`, `swar3`, `singleton_bitmask_lut6`, `class_lut64`).
@@ -3374,5 +5261,303 @@ mod tests {
             report.spearman_rho,
             report.format_table()
         );
+    }
+
+    /// Emits a `wasm.mem` module with `mem_pages` 64 KiB pages that probes a power-of-two table
+    /// (`table_bytes`) `probes` times at `step_bytes` stride: `addr = (i * step_bytes) & (table_bytes - 1)`.
+    /// Identical instruction count and `unit_fuel` regardless of `table_bytes`.
+    fn emit_working_set_probe_wasm(
+        mem_pages: u32,
+        table_bytes: i32,
+        probes: i32,
+        step_bytes: i32,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        // 3 extra i32 locals: 2=i, 3=sum, 4=addr
+        body.push(1);
+        write_u32_leb(&mut body, 3);
+        body.push(0x7f);
+
+        // i = 0; sum = 0; addr = 0;
+        body.extend_from_slice(&[0x41, 0x00, 0x21, 0x02]);
+        body.extend_from_slice(&[0x41, 0x00, 0x21, 0x03]);
+        body.extend_from_slice(&[0x41, 0x00, 0x21, 0x04]);
+
+        // block { loop { if i >= probes br 1; sum += i32.load(addr); addr = (addr + step) & (table_bytes - 1); i += 1; br 0 } }
+        body.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+        body.extend_from_slice(&[0x20, 0x02, 0x41]);
+        write_i32_leb(&mut body, probes);
+        body.extend_from_slice(&[0x4f, 0x0d, 0x01]);
+        body.extend_from_slice(&[0x20, 0x03, 0x20, 0x04, 0x28, 0x02, 0x00, 0x6a, 0x21, 0x03]);
+        body.extend_from_slice(&[0x20, 0x04, 0x41]);
+        write_i32_leb(&mut body, step_bytes);
+        body.extend_from_slice(&[0x6a, 0x41]);
+        write_i32_leb(&mut body, table_bytes - 1);
+        body.extend_from_slice(&[0x71, 0x21, 0x04]);
+        body.extend_from_slice(&[0x20, 0x02, 0x41, 0x01, 0x6a, 0x21, 0x02]);
+        body.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b]);
+        body.extend_from_slice(&[0x20, 0x03, 0x0b]);
+
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        let type_sec = vec![1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f];
+        wasm.push(1);
+        write_u32_leb(&mut wasm, type_sec.len() as u32);
+        wasm.extend_from_slice(&type_sec);
+        wasm.extend_from_slice(&[3, 2, 1, 0]);
+        let mut mem_sec = vec![1, 0x01];
+        write_u32_leb(&mut mem_sec, mem_pages);
+        write_u32_leb(&mut mem_sec, mem_pages);
+        wasm.push(5);
+        write_u32_leb(&mut wasm, mem_sec.len() as u32);
+        wasm.extend_from_slice(&mem_sec);
+        let mut exp_sec = vec![2];
+        exp_sec.push(5);
+        exp_sec.extend_from_slice(b"check");
+        exp_sec.extend_from_slice(&[0x00, 0]);
+        exp_sec.push(6);
+        exp_sec.extend_from_slice(b"memory");
+        exp_sec.extend_from_slice(&[0x02, 0]);
+        wasm.push(7);
+        write_u32_leb(&mut wasm, exp_sec.len() as u32);
+        wasm.extend_from_slice(&exp_sec);
+        let mut code_sec = vec![1];
+        write_u32_leb(&mut code_sec, body.len() as u32);
+        code_sec.extend_from_slice(&body);
+        wasm.push(10);
+        write_u32_leb(&mut wasm, code_sec.len() as u32);
+        wasm.extend_from_slice(&code_sec);
+        wasm
+    }
+
+    #[test]
+    fn expanding_16kib_table_to_1mib_strictly_increases_l1_l2_capacity_miss_cost() {
+        let probes = 16_384; // 1 full sweep of 1 MiB at 64B cache-line stride
+        let fuel = 1_000_000;
+        let inp = [0u8; 64];
+
+        let wasm_16k = emit_working_set_probe_wasm(16, 16 * 1024, probes, 64);
+        let wasm_64k = emit_working_set_probe_wasm(16, 64 * 1024, probes, 64);
+        let wasm_1m = emit_working_set_probe_wasm(16, 1024 * 1024, probes, 64);
+
+        // Under unit_fuel, all three have identical exact DetVm fuel and zero capacity penalty.
+        let unit = CostModel::unit_fuel();
+        let u16 = score_module_bytes(&wasm_16k, &inp, fuel, &unit).expect("unit 16k");
+        let u64 = score_module_bytes(&wasm_64k, &inp, fuel, &unit).expect("unit 64k");
+        let u1m = score_module_bytes(&wasm_1m, &inp, fuel, &unit).expect("unit 1m");
+        assert_eq!(u16.breakdown.unit_fuel, u64.breakdown.unit_fuel);
+        assert_eq!(u16.breakdown.unit_fuel, u1m.breakdown.unit_fuel);
+        assert_eq!(u16.breakdown.capacity_miss_penalty, 0);
+        assert_eq!(u64.breakdown.capacity_miss_penalty, 0);
+        assert_eq!(u1m.breakdown.capacity_miss_penalty, 0);
+        assert_eq!(u16.breakdown.total_cost, u16.fuel_used);
+        assert_eq!(u1m.breakdown.total_cost, u1m.fuel_used);
+
+        // Under hardware-weighted CostModels, 16 KiB fits in L1 (0 misses), 64 KiB spills L1
+        // only (>0 L1, 0 L2), and 1 MiB spills both L1 and L2 (>0 L1, >0 L2).
+        for model in [
+            CostModel::throughput_x86(),
+            CostModel::memory_locality(),
+            CostModel::simd_weighted(),
+            CostModel::code_size_constrained(),
+        ] {
+            let s16 = score_module_bytes(&wasm_16k, &inp, fuel, &model).expect("16k");
+            let s64 = score_module_bytes(&wasm_64k, &inp, fuel, &model).expect("64k");
+            let s1m = score_module_bytes(&wasm_1m, &inp, fuel, &model).expect("1m");
+
+            assert_eq!(s16.breakdown.working_set_bytes, 16 * 1024);
+            assert_eq!(s16.breakdown.l1_capacity_misses, 0);
+            assert_eq!(s16.breakdown.l2_capacity_misses, 0);
+            assert_eq!(s16.breakdown.capacity_miss_penalty, 0);
+
+            assert_eq!(s64.breakdown.working_set_bytes, 64 * 1024);
+            assert!(s64.breakdown.l1_capacity_misses > 0);
+            assert_eq!(s64.breakdown.l2_capacity_misses, 0);
+            assert!(s64.breakdown.capacity_miss_penalty > 0);
+
+            assert_eq!(s1m.breakdown.working_set_bytes, 1024 * 1024);
+            assert_eq!(s1m.breakdown.l1_capacity_misses, 16_384 - 512);
+            assert_eq!(s1m.breakdown.l2_capacity_misses, 16_384 - 4_096);
+            assert!(
+                s1m.breakdown.capacity_miss_penalty > s64.breakdown.capacity_miss_penalty
+                    && s64.breakdown.capacity_miss_penalty > s16.breakdown.capacity_miss_penalty,
+                "model {} must strictly penalize 16KiB -> 64KiB -> 1MiB capacity misses",
+                model.name
+            );
+            assert!(
+                s1m.breakdown.total_cost > s16.breakdown.total_cost,
+                "model {} total_cost must strictly increase for 1 MiB vs 16 KiB table",
+                model.name
+            );
+        }
+    }
+
+    #[test]
+    fn calibrated_band_aggregation_iqr_filter_goodhart_and_manifest_integrity() {
+        use super::{
+            compute_round_stats, CacheMode, CalibratedErrorBand, CalibrationBandManifest,
+            CalibrationEntry, CalibrationReport, CostInterval, CostScoreBreakdown,
+            DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS, DEFAULT_IQR_CUTOFF_BPS,
+        };
+
+        // 1. CostInterval fixed-point semantics for alpha = 0.25 (2500 bps -> (1+alpha)^2 = 1.5625)
+        let band = CalibratedErrorBand::pinned_synthetic("throughput_x86", 2_500);
+        let inc = band.interval_for(1_000);
+        assert_eq!(inc.lower, 800);
+        assert_eq!(inc.upper, 1_250);
+        let cand_15pct = band.interval_for(850);
+        assert!(!cand_15pct.strictly_dominates_cost(&inc));
+        let cand_exact_tie = band.interval_for(640);
+        assert_eq!(cand_exact_tie.upper, 800);
+        assert!(!cand_exact_tie.strictly_dominates_cost(&inc));
+        let cand_above = band.interval_for(625);
+        assert!(cand_above.strictly_dominates_cost(&inc));
+        assert_eq!(CostInterval::exact(1000).lower, 1000);
+        assert_eq!(CostInterval::exact(1000).upper, 1000);
+
+        let mk_entry = |name: &str, family: &str, cost: u64, rounds: Vec<f64>| {
+            let (med, min_v, max_v, iqr, iqr_bps) = compute_round_stats(&rounds);
+            CalibrationEntry {
+                name: name.to_owned(),
+                family: family.to_owned(),
+                code_size_bytes: 128,
+                unit_fuel: cost,
+                cost_model_score: cost,
+                breakdown: CostScoreBreakdown {
+                    total_cost: cost,
+                    unit_fuel: cost,
+                    ..CostScoreBreakdown::default()
+                },
+                native_median_ms: med,
+                native_min_ms: min_v,
+                native_max_ms: max_v,
+                native_iqr_ms: iqr,
+                iqr_ratio_bps: iqr_bps,
+                native_ns_per_workload: med * 1e6,
+                native_iters_per_round: 1,
+                round_ms: rounds,
+                parity_errors: 0,
+            }
+        };
+
+        // Cell 1 (warm): clean pair with distortion = 1.44 -> alpha = sqrt(1.44) - 1 = 0.20 (2000 bps)
+        // plus one noisy entry (IQR > 5%) that would claim huge distortion if NOT discarded!
+        let cell1 = CalibrationReport {
+            cpu: "c3-intel".to_owned(),
+            backend: "wasmtime".to_owned(),
+            cache_mode: CacheMode::Warm,
+            cost_model_name: "throughput_x86".to_owned(),
+            rounds: 7,
+            entries: vec![
+                mk_entry("seats_ref", "seats", 1_000, vec![10.0; 7]),
+                mk_entry("seats_opt", "seats", 500, vec![7.2; 7]), // rate_opt/rate_ref = (7.2/500)/(10/1000) = 1.44 -> alpha=0.20
+                mk_entry(
+                    "seats_noisy",
+                    "seats",
+                    500,
+                    vec![1.0, 2.0, 5.0, 10.0, 15.0, 18.0, 25.0], // IQR = 13 / 10 = 130% > 5% -> discarded!
+                ),
+            ],
+            total_parity_errors: 0,
+            pearson_r: 1.0,
+            spearman_rho: 1.0,
+        };
+
+        // Cell 2 (cold): clean pair with distortion = 1.5625 -> alpha = sqrt(1.5625) - 1 = 0.25 (2500 bps)
+        let cell2 = CalibrationReport {
+            cpu: "n1-commodity".to_owned(),
+            backend: "node-v8-wasm-jit".to_owned(),
+            cache_mode: CacheMode::ColdFlush,
+            cost_model_name: "throughput_x86".to_owned(),
+            rounds: 7,
+            entries: vec![
+                mk_entry("store_ref", "store", 2_000, vec![20.0; 7]),
+                mk_entry("store_opt", "store", 1_000, vec![15.625; 7]), // distortion = 1.5625 -> alpha = 0.2500 (2500 bps)
+            ],
+            total_parity_errors: 0,
+            pearson_r: 1.0,
+            spearman_rho: 1.0,
+        };
+
+        let m_ab = CalibrationBandManifest::aggregate(
+            &[cell1.clone(), cell2.clone()],
+            DEFAULT_IQR_CUTOFF_BPS,
+            DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+        )
+        .expect("aggregate [1, 2]");
+        let m_ba = CalibrationBandManifest::aggregate(
+            &[cell2, cell1],
+            DEFAULT_IQR_CUTOFF_BPS,
+            DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+        )
+        .expect("aggregate [2, 1]");
+        assert_eq!(m_ab, m_ba, "aggregation must be deterministic and order-independent");
+        assert_eq!(m_ab.alpha_bps, 2_500);
+        assert_eq!(m_ab.total_pairs_evaluated, 2);
+        assert_eq!(m_ab.discarded_noisy_pairs, 2); // (ref, noisy) and (opt, noisy)
+        assert!(!m_ab.has_goodhart_violation());
+
+        // JSON round-trip & snapshot_hash tamper rejection
+        let json = m_ab.to_json();
+        let parsed = CalibrationBandManifest::from_json(&json).expect("round-trip manifest json");
+        assert_eq!(parsed, m_ab);
+        let tampered = json.replacen("\"alpha_bps\": 2500", "\"alpha_bps\": 100", 1);
+        assert!(
+            CalibrationBandManifest::from_json(&tampered).is_err(),
+            "tampered alpha_bps must fail snapshot_hash integrity check"
+        );
+
+        // Synthetic Goodhart cell: candidate predicted 2.0x faster (1000 -> 500, >50% gain),
+        // yet real native time regresses (10.0ms -> 12.0ms)!
+        let goodhart_cell = CalibrationReport {
+            cpu: "n1-commodity".to_owned(),
+            backend: "wasmtime".to_owned(),
+            cache_mode: CacheMode::ColdFlush,
+            cost_model_name: "throughput_x86".to_owned(),
+            rounds: 7,
+            entries: vec![
+                mk_entry("table_16k", "lookup", 1_000, vec![10.0; 7]),
+                mk_entry("table_goodhart", "lookup", 500, vec![12.0; 7]),
+            ],
+            total_parity_errors: 0,
+            pearson_r: -1.0,
+            spearman_rho: -1.0,
+        };
+        let gh_manifest = CalibrationBandManifest::aggregate(
+            &[goodhart_cell],
+            DEFAULT_IQR_CUTOFF_BPS,
+            DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+        )
+        .expect("aggregate goodhart cell");
+        assert!(gh_manifest.has_goodhart_violation());
+        assert_eq!(gh_manifest.goodhart_violations.len(), 1);
+        assert_eq!(gh_manifest.goodhart_violations[0].candidate_name, "table_goodhart");
+    }
+
+    #[test]
+    fn native_calibration_cold_flush_mode_verifies_zero_parity_errors() {
+        use super::{calibrate_cost_model_native_with_mode, CacheMode};
+
+        let cases = default_prog2_calibration_cases().expect("prog2 cases");
+        let rep = calibrate_cost_model_native_with_mode(
+            &cases[..2],
+            &CostModel::throughput_x86(),
+            3,
+            CacheMode::ColdFlush,
+            Some("test-host"),
+        )
+        .expect("cold flush native calibration");
+        assert_eq!(rep.cache_mode, CacheMode::ColdFlush);
+        assert_eq!(rep.cpu, "test-host");
+        assert_eq!(rep.total_parity_errors, 0);
+        assert_eq!(rep.entries.len(), 2);
+        for e in &rep.entries {
+            assert_eq!(e.parity_errors, 0);
+            assert_eq!(e.round_ms.len(), 3);
+            assert!(e.native_median_ms > 0.0);
+        }
+        let roundtrip =
+            super::CalibrationReport::from_json(&rep.to_json()).expect("report json roundtrip");
+        assert_eq!(roundtrip.cache_mode, CacheMode::ColdFlush);
+        assert_eq!(roundtrip.entries.len(), 2);
     }
 }

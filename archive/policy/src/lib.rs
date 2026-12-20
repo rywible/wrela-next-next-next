@@ -16,16 +16,23 @@ pub use activate::{
     compute_archive_root, proof_scope_satisfies_minimum, verify_activation_audit_log,
     ActivationError, ActivationMode, ActivationPatch, ActivationRecord, ActivationSnapshot,
     Activator, ContinuationRollout, CoreAdmitObligation, DiscoveryPolicyGuard,
-    MigrationProofStatus, PatchKind, PinnedUtilityAnchor, RolloutDeployment, RolloutOutcome,
-    RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker, SwitchCertificate, SwitchProofEvidence,
-    UtilityAnchorError, ACTIVATION_AUDIT_SPLIT,
+    IntervalRolloutOutcome, MigrationProofStatus, PatchKind, PinnedUtilityAnchor,
+    RolloutDeployment, RolloutOutcome, RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker,
+    SwitchCertificate, SwitchProofEvidence, UtilityAnchorError, ACTIVATION_AUDIT_SPLIT,
 };
 pub use cost_model::{
-    calibrate_cost_model_native, decode_simd_v128_preview_ops, default_prog2_calibration_cases,
+    calibrate_cost_model_native, calibrate_cost_model_native_with_mode, compute_round_stats,
+    cost_interval_bounds, decode_simd_v128_preview_ops, default_calibrated_band_for,
+    default_calibration_band_manifest, default_host_cpu_label, default_prog2_calibration_cases,
     parse_trace_module, rescore_preserving_proofs, score_module_bytes, score_module_trace,
-    score_simd_v128_stream, CachedProofRecord, CalibrationCase, CalibrationEntry,
-    CalibrationReport, CostEvalError, CostModel, CostScoreBreakdown, RescoredProofPreserving,
-    ScoredRun, SimdV128Op, TraceModule, TraceScoringState,
+    score_simd_v128_stream, CacheMode, CachedProofRecord, CalibratedErrorBand,
+    CalibrationBandManifest, CalibrationCase, CalibrationCellSummary, CalibrationEntry,
+    CalibrationReport, CostEvalError, CostInterval, CostModel, CostScoreBreakdown,
+    GoodhartCellObservation, GoodhartSanityCheck, GoodhartViolation, RescoredProofPreserving,
+    ScoredRun, SimdV128Op, TraceModule, TraceScoringState, ALPHA_BPS_SCALE,
+    CALIBRATION_MANIFEST_SCHEMA_VERSION, COLD_SCRATCH_FLUSH_BYTES,
+    DEFAULT_BAND_MANIFEST_JSON, DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS, DEFAULT_IQR_CUTOFF_BPS,
+    L1_CACHE_BYTES, L1_CACHE_LINES, L2_CACHE_BYTES, L2_CACHE_LINES,
 };
 pub use obligation::{
     expected_disjunctive_spec_def_hash, expected_encoded_trace_spec_def_hash,
@@ -46,7 +53,7 @@ pub use proof_cost::{
 pub use utility::{
     select_for_deployment, select_for_deployment_checked,
     select_for_deployment_checked_with_proof_costs, select_for_deployment_with_proof_costs,
-    DeploymentSelection, DeploymentUtility,
+    DeploymentSelection, DeploymentUtility, UtilityInterval,
 };
 
 pub use domain::{
