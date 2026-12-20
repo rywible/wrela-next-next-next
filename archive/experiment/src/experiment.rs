@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use archive_policy::activate::{ActivationError, ActivationRecord, ActivationSnapshot, Activator};
 use archive_prelude::{admit_checker_spec, admit_prelude, admit_truth_table_spec, PreludeHashes};
 use holw_core::core::{Core, CoreError};
 use holw_core::relation::{Relationship, ScoreRecord};
@@ -15,8 +16,8 @@ use crate::isa::{
     policy_preimages, Program, CHECKER_FUEL, POLICY_FUEL, PROG_FUEL,
 };
 use crate::search::{
-    enumerate_candidate_policies, evaluate_tasks_budgeted, holb_op_count, policy_install_cost,
-    ArchiveSeed, EvalOutcome, FuelBuckets, SolvedHit,
+    activate_policy_upgrade, enumerate_candidate_policies, evaluate_tasks_budgeted, holb_op_count,
+    policy_install_cost, ArchiveSeed, EvalOutcome, FuelBuckets, SolvedHit,
 };
 
 pub const EVAL_BUDGET: u64 = 70_000;
@@ -38,13 +39,24 @@ pub struct VerifiedPolicy {
 pub struct PolicyStack {
     active: VerifiedPolicy,
     fallbacks: Vec<VerifiedPolicy>,
+    activator: Activator,
 }
 
 impl PolicyStack {
     pub fn new(baseline: VerifiedPolicy) -> Self {
+        let initial_snapshot = ActivationSnapshot::new(
+            baseline.module_hash,
+            baseline.module_hash,
+            0,
+            EVAL_BUDGET,
+            0,
+            [0u8; 32],
+        );
+        let initial_order: Vec<u64> = (0..16u64).collect();
         Self {
             active: baseline,
             fallbacks: Vec::new(),
+            activator: Activator::new(initial_snapshot, initial_order),
         }
     }
 
@@ -56,14 +68,33 @@ impl PolicyStack {
         &self.fallbacks
     }
 
-    pub fn try_promote(
+    pub fn activator(&self) -> &Activator {
+        &self.activator
+    }
+
+    pub fn snapshot(&self) -> &ActivationSnapshot {
+        self.activator.snapshot()
+    }
+
+    pub fn activations(&self) -> &[ActivationRecord] {
+        self.activator.history()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_promote_gated(
         &mut self,
         core: &mut Core,
         prelude: &PreludeHashes,
         program: Program,
         wasm: Vec<u8>,
         override_surj_holb: Option<Vec<u8>>,
-    ) -> Result<(&VerifiedPolicy, u64), CoreError> {
+        incumbent_eval: &EvalOutcome,
+        candidate_eval: &EvalOutcome,
+        candidate_install_fuel: u64,
+        meta_search_fuel: u64,
+        search_cursor: u64,
+        horizon_fuel: u64,
+    ) -> Result<(&VerifiedPolicy, u64, ActivationRecord), CoreError> {
         let (order, _) = eval_policy_in_vm(&wasm, POLICY_FUEL)
             .map_err(|_| CoreError::UnboundRelationship("policy vm evaluation failed"))?;
         let preimages = policy_preimages(&order)
@@ -109,14 +140,43 @@ impl PolicyStack {
             POLICY_FUEL,
         )?;
         let refines_ops = holb_op_count(&refines_holb);
-        core.admit(
+
+        let record = activate_policy_upgrade(
+            core,
+            &mut self.activator,
+            incumbent_eval,
+            candidate_eval,
+            &order,
+            program.display(),
+            module_hash,
+            surj_entry.thm_hash,
+            self.active.module_hash,
+            prelude.policy_surjective_spec,
             &refines_holb,
-            Relationship::Refines {
-                old_module_hash: self.active.module_hash,
-                new_module_hash: module_hash,
-                spec_hash: prelude.policy_surjective_spec,
-            },
-        )?;
+            candidate_install_fuel,
+            meta_search_fuel,
+            search_cursor,
+            horizon_fuel,
+        )
+        .map_err(|e| match e {
+            ActivationError::ContinuationNotBetter { .. } => {
+                CoreError::UnboundRelationship("continuation rollout rejected policy switch")
+            }
+            ActivationError::UnverifiedMigration => {
+                CoreError::UnboundRelationship("policy migration/surjectivity unverified")
+            }
+            ActivationError::StaleSnapshot
+            | ActivationError::StaleCursor
+            | ActivationError::StaleHorizon
+            | ActivationError::PatchHashMismatch
+            | ActivationError::ForgedCertificate => {
+                CoreError::UnboundRelationship("switch certificate binding rejected")
+            }
+            ActivationError::CoreAdmitFailed(_) => {
+                CoreError::UnboundRelationship("core admit failed during policy activation")
+            }
+        })?;
+        debug_assert_eq!(self.activator.active_policy_hash(), module_hash);
 
         let next = VerifiedPolicy {
             program,
@@ -127,7 +187,48 @@ impl PolicyStack {
         };
         let prev = std::mem::replace(&mut self.active, next);
         self.fallbacks.push(prev);
-        Ok((&self.active, refines_ops))
+        Ok((&self.active, refines_ops, record))
+    }
+
+    pub fn try_promote(
+        &mut self,
+        core: &mut Core,
+        prelude: &PreludeHashes,
+        program: Program,
+        wasm: Vec<u8>,
+        override_surj_holb: Option<Vec<u8>>,
+    ) -> Result<(&VerifiedPolicy, u64), CoreError> {
+        let baseline_eval = EvalOutcome {
+            solved: 1,
+            total: 12,
+            fuel: FuelBuckets::default(),
+            proposals_checked: 1,
+            hits: Vec::new(),
+            budget_exhausted: false,
+        };
+        let improved_eval = EvalOutcome {
+            solved: 2,
+            total: 12,
+            fuel: FuelBuckets::default(),
+            proposals_checked: 1,
+            hits: Vec::new(),
+            budget_exhausted: false,
+        };
+        let cursor = self.activator.snapshot().search_cursor;
+        let (active, refines_ops, _) = self.try_promote_gated(
+            core,
+            prelude,
+            program,
+            wasm,
+            override_surj_holb,
+            &baseline_eval,
+            &improved_eval,
+            0,
+            0,
+            cursor,
+            EVAL_BUDGET,
+        )?;
+        Ok((active, refines_ops))
     }
 }
 
@@ -491,8 +592,23 @@ pub fn run_experiment_in_core(core: &mut Core) -> Result<ExperimentReport, Strin
 
             if cand_eval.is_strictly_better_than(&train_eval) {
                 let next_name = cand.program.display();
+                let cursor = (gen_idx as u64)
+                    .saturating_mul(META_MAX_CANDIDATES as u64)
+                    .saturating_add(tried as u64);
                 stack
-                    .try_promote(core, &prelude, cand.program, cand.wasm, None)
+                    .try_promote_gated(
+                        core,
+                        &prelude,
+                        cand.program,
+                        cand.wasm,
+                        None,
+                        &train_eval,
+                        &cand_eval,
+                        cand_install,
+                        meta_search_fuel,
+                        cursor,
+                        EVAL_BUDGET,
+                    )
                     .map_err(|e| format!("promote policy {next_name}: {e}"))?;
                 promoted_next = Some(next_name);
                 break;

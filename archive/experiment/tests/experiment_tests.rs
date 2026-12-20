@@ -206,6 +206,24 @@ fn full_experiment_multi_gen_promotions_warm_reuse_determinism_and_replay() {
         }
     }
 
+    let activations = archive_policy::verify_activation_audit_log(&replayed)
+        .expect("clean-slate replay must verify every policy activation from genesis");
+    assert_eq!(activations.len(), rep_a.fallback_count);
+    assert!(activations.len() >= 2);
+    for (idx, act) in activations.iter().enumerate() {
+        assert_eq!(act.kind_tag, "policy_self_upgrade");
+        assert!(act.install_now_value > act.continue_current_value);
+        assert!(act.check_overhead_fuel > 0);
+        assert!(
+            act.check_overhead_fuel * 100 < act.remaining_horizon,
+            "policy switch check overhead must stay under 1% of horizon"
+        );
+        assert!(act.migration_thm_hash.is_some());
+        assert!(act.refines_thm_hash.is_some());
+        assert_eq!(act.prev_policy_hash, rep_a.generations[idx].policy_hash);
+        assert_eq!(act.new_policy_hash, rep_a.generations[idx + 1].policy_hash);
+    }
+
     let report_txt = format_report(&rep_a);
     assert!(report_txt.contains("zero fixture axioms"));
     assert!(report_txt.contains("meta_search_fuel="));
@@ -493,6 +511,8 @@ fn negative_control_5_incumbent_fallback_preserved_on_failed_promotion() {
         .expect("valid promotion");
     assert_eq!(stack.fallbacks().len(), 1);
     assert_eq!(stack.fallbacks()[0].module_hash, baseline_hash);
+    assert_eq!(stack.activator().active_policy_hash(), stack.active().module_hash);
+    assert_eq!(stack.activations().len(), 1);
 }
 
 #[test]

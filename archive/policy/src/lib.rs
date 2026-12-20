@@ -1,10 +1,18 @@
 #![forbid(unsafe_code)]
 
+pub mod activate;
 pub mod domain;
 pub mod frontier;
 pub mod horizon;
 pub mod miner;
 pub mod search;
+
+pub use activate::{
+    compute_archive_root, verify_activation_audit_log, ActivationError, ActivationPatch,
+    ActivationRecord, ActivationSnapshot, Activator, ContinuationRollout, CoreAdmitObligation,
+    MigrationProofStatus, PatchKind, RolloutDeployment, RolloutOutcome, RolloutPatchSpec,
+    RolloutSearchPolicy, RolloutWorker, SwitchCertificate, ACTIVATION_AUDIT_SPLIT,
+};
 
 pub use domain::{
     assert_disjoint_corpora, held_out_pairs, training_pairs, Op4, PairTask, Prog2, CHECKER_FUEL,
