@@ -1,6 +1,6 @@
 # Wrela: Archive-Owned Self-Improving Architecture
 
-This document codifies the system architecture and mental model for Wrela beyond the initial contract-first language design ([wrela-architecture.md](wrela-architecture.md)) and across the staged execution plan ([wrela-roadmap.md](wrela-roadmap.md), PR-16 through PR-30).
+This document codifies the system architecture and mental model for Wrela beyond the initial contract-first language design ([wrela-architecture.md](wrela-architecture.md)) and across the staged execution plan ([wrela-archive-evolution-plan.md](wrela-archive-evolution-plan.md), PR-16 through PR-31). See [tcb.md](tcb.md) for the trusted computing base specification.
 
 ## Governing Principle
 
@@ -61,7 +61,7 @@ The ultimate optimization target is not just the programs Wrela compiles. It is 
    - `UniversalFunction` (all-input functional equivalence over a type/word domain)
    - `ReachableStateInvariant` (equivalence or safety relative to provably reachable states)
    - `UniversalTraceRefinement` (simulation and migration across arbitrary finite event traces)
-4. **Isolated TCB after Lean retirement:** Once Lean is retired (PR-23), `core/` is an explicit, rigorously scrutinized Trusted Computing Base. Replaying `.holb` proofs in `core/` checks derivations against the kernel; it is not an independent metatheory proof of `core/` itself (see [trust-gap.md](trust-gap.md)).
+4. **Isolated TCB after Lean retirement:** After the rigorous TCB audit (PR-23) and Lean retirement (PR-24), `core/` is an explicit, scrutinized Trusted Computing Base documented in [tcb.md](tcb.md) and `docs/trust-gap.md` is deleted. Replaying `.holb` proofs in `core/` checks derivations against the kernel, not an independent metatheory proof of `core/` itself.
 
 ---
 
@@ -183,7 +183,7 @@ It is essential to separate two very different capabilities that are easy to con
 
 ### Capability matrix
 
-| Capability | Archive-owned (PR-16..PR-30) | True Gödel machine / Stage 3 | Why |
+| Capability | Archive-owned (PR-16..PR-31) | True Gödel machine / Stage 3 | Why |
 |---|---|---|---|
 | Discover proofs faster | **Yes** | **Yes** | Search and tactic policies evolve in the archive. |
 | Produce shorter, cheaper proofs | **Yes** | **Yes** | Proof compression + `DefConst` abstractions + `RefThm` reuse. |
@@ -239,7 +239,7 @@ If a consistent (Σ₁-sound) foundation `T` could prove that a strictly stronge
 Three practical nuances keep this mathematical ceiling from limiting Wrela:
 
 1. **HOL-W is already logically massive.** Higher-order logic with `HolEta`, `HolChoice`, and `HolInfinity` far exceeds Peano Arithmetic and already suffices for virtually all discrete mathematics, data structures, algorithms, and verified systems. What Wrela hits in practice is almost never foundational weakness — it is either:
-   - **Missing computational/bridge axioms** describing what the machine actually executes (e.g., connecting decoded Wasm bytes to symbolic denotations in PR-24, or modeling the host ISA/clock), or
+   - **Missing computational/bridge axioms** describing what the machine actually executes (for example, connecting decoded Wasm bytes to symbolic denotations in PR-25, or modeling the host ISA and clock), or
    - **Computational complexity** (proof search time and proof length), which the three archive loops and Stage 3 kernel upgrades directly attack.
 2. **Expected-utility switches vs. deductive soundness:** In Schmidhuber's pure utility formulation, a Gödel machine *can* switch to a successor that adopts empirical or heuristic assumptions *if* the fixed initial axioms `A_0` (modeling the environment) prove that doing so increases expected utility — consciously trading deductive certainty for expected reward. Wrela keeps those worlds strictly separated: unproved hypotheses may be explored freely as **conditional theorems** (`H ⊢ P`), never silently promoted into unconditional truths. Adding a genuinely stronger foundational axiom remains an explicit human/governance trust-root transition.
 3. **Conservative extensions (`DefConst` / `DefType`) are free.** Introducing new concepts, types, and representations conservatively adds enormous expressive and proof-compression power without adding logical strength or risk of inconsistency.
@@ -250,15 +250,15 @@ Three practical nuances keep this mathematical ceiling from limiting Wrela:
 
 | Stage | Scope | Fixed trust root | Self-improving surface |
 |---|---|---|---|
-| **Stage 1** *(PR-9..PR-15, landed)* | Contract-first `.wrela` machines (`Seats`, `Store`, `Universe`), staged `DetWasm` (`narrow`→`mem`→`simd`), Pareto/MAP-Elites/Levin search, bounded model-relative Gödel switch, Lean metatheory. | Rust `core/` + Lean 4.36 metatheory (with documented gaps in [trust-gap.md](trust-gap.md)). | Implementation search, mined `Prog2` checkers, model-level Levin policy priors. |
-| **Stage 2** *(PR-16..PR-30, current roadmap)* | Archive-owned optimizers, provers, theories, decision procedures, autonomous mathematical discovery, joint program/proof search, and recursively improving discovery policies; Lean retired with explicit assurance audit. | Isolated, zero-dependency Rust `core/` (`holw-core`) + fixed deployment contracts & `Activator::activate` invariants. | Everything above `core/`: mathematics, checking strategies, optimizers, lowerers, proof compression, and discovery policies. |
-| **Stage 3** *(Post-PR-30 horizon)* | **Self-hosted reflective kernel** approaching a full Gödel machine. | Minimal immutable execution substrate (deterministic VM / hardware ISA + atomic swap) + initial axiom system `A_0` + fixed utility/contract anchor. | All software above the substrate, **including the HOL-W checker implementation, proof format, and certified built-in decision procedures**, upgraded via proved relative soundness + full-stack continuation dominance. |
+| **Stage 1** *(PR-9..PR-15, landed)* | Contract-first `.wrela` machines (`Seats`, `Store`, `Universe`), staged `DetWasm` (`narrow`→`mem`→`simd`), Pareto/MAP-Elites/Levin search, bounded model-relative Gödel switch, Lean metatheory. | Rust `core/` + Lean 4.36 metatheory (audited and transitioned to [tcb.md](tcb.md) in PR-23..PR-24). | Implementation search, mined `Prog2` checkers, model-level Levin policy priors. |
+| **Stage 2** *(PR-16..PR-31, active plan)* | Archive-owned optimizers, provers, theories, decision procedures, autonomous mathematical discovery, joint program/proof search, and recursively improving discovery policies; rigorous TCB audit (PR-23); Lean and `docs/trust-gap.md` retired (PR-24). | Audited, zero-dependency Rust `core/` (`holw-core`) + fixed deployment contracts & `Activator::activate` invariants ([tcb.md](tcb.md)). | Everything above `core/`: mathematics, checking strategies, optimizers, lowerers, proof compression, and discovery policies. |
+| **Stage 3** *(Post-PR-31 horizon)* | **Self-hosted reflective kernel** approaching a full Gödel machine. | Minimal immutable execution substrate (deterministic VM / hardware ISA + atomic swap) + initial axiom system `A_0` + fixed utility/contract anchor. | All software above the substrate, **including the HOL-W checker implementation, proof format, and certified built-in decision procedures**, upgraded via proved relative soundness + full-stack continuation dominance. |
 
 ### Concrete prerequisites to reach Stage 3
 
-Moving from Stage 2 to Stage 3 requires four explicit engineering and formal milestones — none of which are prerequisites for PR-16..PR-30:
+Moving from Stage 2 to Stage 3 requires four explicit engineering and formal milestones — none of which are prerequisites for PR-16..PR-31:
 
 1. **Minimal immutable substrate:** Extract the smallest possible trusted host runner (deterministic VM + content-addressed immutable store + atomic active-kernel pointer swap + pinned deployment utility `U_D`).
 2. **Self-hosted bootstrap kernel (`K_0`):** Compile a clean reference HOL-W checker to the substrate's verified bytecode (`K_0.wasm`) so the checker itself is an addressable artifact with formal execution semantics.
-3. **Bytecode-to-logic reflection bridge (extending PR-24):** Prove (or minimally axiomatize at the substrate boundary) the correspondence between executing decoded bytecode on the substrate and its symbolic denotation in HOL-W, covering the subset needed to reason about `K_0` and its successors `K_i`.
-4. **Full-stack switch proofs:** Extend the PR-21 / PR-30 switch model to reflect the actual running checker and searcher costs, enabling `K_i` to check `Admissible(K_{i+1}, K_i) ∧ V_D(install(K_{i+1})) > V_D(continue(K_i))` before the substrate atomically swaps `K_i` for `K_{i+1}`.
+3. **Bytecode-to-logic reflection bridge (extending PR-25):** Prove (or minimally axiomatize at the substrate boundary) the correspondence between executing decoded bytecode on the substrate and its symbolic denotation in HOL-W, covering the subset needed to reason about `K_0` and its successors `K_i`.
+4. **Full-stack switch proofs:** Extend the PR-21 / PR-31 switch model to reflect the actual running checker and searcher costs, enabling `K_i` to check `Admissible(K_{i+1}, K_i) ∧ V_D(install(K_{i+1})) > V_D(continue(K_i))` before the substrate atomically swaps `K_i` for `K_{i+1}`.
