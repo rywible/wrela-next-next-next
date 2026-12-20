@@ -1,0 +1,77 @@
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::{env, fs, process};
+
+use holw_core::cas::CasStore;
+use holw_core::core::Core;
+use holw_core::relation::{Relationship, ScoreRecord};
+use holw_core::sha256::{from_hex, to_hex, Hash};
+
+fn es<T, E: ToString>(r: Result<T, E>) -> Result<T, String> { r.map_err(|e| e.to_string()) }
+struct Flags<'a> { vals: HashMap<&'a str, &'a str>, bools: Vec<&'a str>, pos: Vec<&'a str> }
+
+impl<'a> Flags<'a> {
+    fn parse(args: &'a [String], vflags: &[&str], bflags: &[&str], max_pos: usize) -> Result<Self, String> {
+        let (mut vals, mut bools, mut pos, mut i) = (HashMap::new(), Vec::new(), Vec::new(), 0);
+        while i < args.len() {
+            let a = args[i].as_str();
+            if vflags.contains(&a) {
+                let v = args.get(i + 1).ok_or_else(|| format!("missing value for {a}"))?.as_str();
+                if vals.insert(a, v).is_some() { return Err(format!("duplicate flag: {a}")); }
+                i += 2;
+            } else if bflags.contains(&a) { bools.push(a); i += 1; }
+            else if !a.starts_with("--") && pos.len() < max_pos { pos.push(a); i += 1; }
+            else { return Err(format!("unexpected arg: {a}")); }
+        }
+        Ok(Self { vals, bools, pos })
+    }
+    fn req(&self, k: &str) -> Result<&'a str, String> { self.vals.get(k).copied().ok_or_else(|| format!("missing required {k}")) }
+    fn u64(&self, k: &str) -> Result<u64, String> { self.req(k)?.parse().map_err(|_| format!("invalid u64 for {k}")) }
+    fn hash(&self, k: &str) -> Result<Hash, String> { from_hex(self.req(k)?).ok_or_else(|| format!("invalid hex hash for {k}")) }
+    fn opt_hash(&self, k: &str) -> Result<Option<Hash>, String> { self.vals.get(k).map(|s| from_hex(s).ok_or_else(|| format!("invalid hex hash for {k}"))).transpose() }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let (sub, rest) = (args.get(1).map(String::as_str).ok_or("missing subcommand")?, args.get(2..).unwrap_or(&[]));
+    match sub {
+        "put-wasm" => { let f = Flags::parse(rest, &["--cas"], &[], 1)?; println!("{}", to_hex(&es(es(CasStore::open(Path::new(f.req("--cas")?)))?.put_wasm(&es(fs::read(f.pos.first().ok_or("missing <file.wasm>")?))?))?)); }
+        "admit" => {
+            let f = Flags::parse(rest, &["--cas", "--proof", "--rel"], &[], 0)?;
+            let rel = Relationship::parse_cli(f.vals.get("--rel").copied().unwrap_or("theorem"))?;
+            let e = es(es(Core::open(Path::new(f.req("--cas")?)))?.admit(&es(fs::read(f.req("--proof")?))?, rel))?;
+            println!("{}\n{}", to_hex(&e.thm_hash), e.to_json_line());
+        }
+        "replay" => { let f = Flags::parse(rest, &["--cas"], &[], 0)?; let core = es(Core::replay(Path::new(f.req("--cas")?)))?; println!("OK: replayed {} entries ({} wasm modules)", core.entries().len(), core.wasm_count()); }
+        "record-score" => {
+            let f = Flags::parse(rest, &["--cas", "--module", "--split", "--solved", "--total", "--search-fuel", "--cert-prod-fuel", "--check-fuel", "--archive-fuel", "--install-fuel", "--wall-ns", "--note"], &[], 0)?;
+            let rec = ScoreRecord {
+                module_hash: f.hash("--module")?, split: f.req("--split")?.into(), solved: f.u64("--solved")?, total: f.u64("--total")?,
+                search_fuel: f.u64("--search-fuel")?, cert_prod_fuel: f.u64("--cert-prod-fuel")?, check_fuel: f.u64("--check-fuel")?,
+                archive_fuel: f.u64("--archive-fuel")?, install_fuel: f.u64("--install-fuel")?, wall_ns: f.u64("--wall-ns")?,
+                note: f.vals.get("--note").copied().unwrap_or("").into(),
+            };
+            es(es(CasStore::open(Path::new(f.req("--cas")?)))?.append_score(&rec))?; println!("{}", rec.to_json_line());
+        }
+        "inspect" => {
+            let f = Flags::parse(rest, &["--cas", "--module", "--spec"], &["--scores"], 0)?;
+            let dir = Path::new(f.req("--cas")?);
+            if f.bools.contains(&"--scores") {
+                if !dir.is_dir() { return Err("cas directory not found".into()); }
+                for s in es(es(CasStore::open(dir))?.read_scores())? { println!("{}", s.to_json_line()); }
+            } else {
+                let core = es(Core::replay(dir))?;
+                let list = match (f.opt_hash("--module")?, f.opt_hash("--spec")?) {
+                    (Some(m), None) => core.by_module(&m), (None, Some(s)) => core.by_spec(&s),
+                    (None, None) => core.entries().iter().collect(), (Some(_), Some(_)) => return Err("cannot combine --module and --spec".into()),
+                };
+                for e in list { println!("{}", e.to_json_line()); }
+            }
+        }
+        other => return Err(format!("unknown subcommand: {other}")),
+    }
+    Ok(())
+}
+
+fn main() { if let Err(e) = run(&env::args().collect::<Vec<_>>()) { eprintln!("ERR: {e}"); process::exit(1); } }

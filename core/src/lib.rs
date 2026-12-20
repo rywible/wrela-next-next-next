@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
+pub mod cas;
+pub mod core;
 pub mod hol;
 pub mod holb;
 pub mod isa;
+pub mod relation;
 pub mod sha256;
 pub mod wasm;
 pub mod wasm_axioms;
