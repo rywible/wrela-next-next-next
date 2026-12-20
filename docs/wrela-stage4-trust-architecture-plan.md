@@ -1,13 +1,13 @@
-# Wrela Stage 4 trust architecture, archive catalog, crypto agility, and `K_seed` plan (PR-42 to PR-52)
+# Wrela Stage 4 trust architecture, archive catalog, crypto agility, and unified Layer-0 `ChkISA` kernel plan (PR-42 to PR-52)
 
-This standalone plan extends [wrela-stage3-godel-machine-plan.md](wrela-stage3-godel-machine-plan.md) (PR-32 to PR-41) into Stage 4. It merges four tightly connected upgrades into one sequenced execution plan:
+This standalone plan extends [wrela-stage3-godel-machine-plan.md](wrela-stage3-godel-machine-plan.md) (PR-32 to PR-41) into Stage 4. It merges four connected upgrades into one sequenced execution plan:
 
 1. **Epistemic repository separation and write-zone isolation (PR-42 to PR-43).** Moves every human-audited specification out of `archive/` into top-level `specs/` (`targets/`, `bridges/`, `policy/`, `contracts/`) so `archive/` stays 100% untrusted with zero exceptions, and enforces disjoint write zones mechanically in CI so no PR or agent can mix `core/`, `specs/`, `archive/`, and curated catalog names.
 2. **Machine-readable archive catalog with blind semantic curation and RSI CLI tooling (PR-44 to PR-46b).** Splits catalog data into a kernel-derived mechanical index (`archive/catalog/mechanical.jsonl`, regenerated on rebase via `wrela catalog sync`) and per-theorem conflict-free curated cards (`archive/catalog/curated/<domain>/<thm_hash_16>.json`) authored from blinded `holw-core` dossiers, uses versioned digest tags from day one, wires deterministic JSON search (`wrela catalog query --json`) into `archive/provers/` and `archive/discovery/` for `ProofOp::RefThm` reuse, and adds `--json` RSI tooling (`submit`, `profile-archive`, `diagnose-proof`, `checker-bench`) with hash-addressed checker resolution for conflict-free multi-worktree execution.
-3. **Zero-glue Aeneas core hardening, kernel shrinkage, and crypto-agile dual-family hashing (PR-47 to PR-50).** Audits the Stage 3 Aeneas statements, proves the pinned canonical `C_PROV_HOLW` encoding sound in Lean 4, extracts the remaining unextracted Rust glue inside `core/src/` (`holb.rs`, `relation.rs`, FIPS 180-4 `sha256.rs`, and the replay state machine), moves `DetVm` block lifting plus derived algebraic laws out of `core/` into `archive/theories/`, and adds versioned dual-family digests (`v2:sha512+sha3_512`) with exact byte and AST collision guards so no single hash break can compromise `core/`.
-4. **Two-tier `K_seed` verified bootstrap surpassing seL4, CompCert, and Candle (PR-51 to PR-52).** Demotes `DetWasm` from foundational axioms to a conservative `DefConst` specification in `specs/targets/wasm/`, builds a ~300-line pure HOL-W seed checker `K_seed` (`0x07` axioms only, using `v2:sha512+sha3_512`) compiled via CompCert C or CakeML (removing `rustc` and LLVM from Layer 0), verifies `K_seed` independently in two proof assistants, and cross-checks release checkpoints across two clean-room implementations and two CPU architectures (x86_64 and ARM64) while keeping daily execution fast on `holw-core` (`K_fast`) plus `K_1.wasm` and `K_2.wasm`.
+3. **Unified Layer-0 reflective kernel with `ChkISA` and crypto-agile dual-family hashing (PR-47 to PR-50).** Drops Rust Layer 1 (`holw-core` duplicated verifier) and Aeneas extraction completely. Separates the checker execution VM from WebAssembly by building one ~800-line strict CompCert C99 Layer-0 kernel (`core/seed/`: `hol.c`, `vm.c`, `ledger.c`, plus ~200 lines of pure FIPS 180-4 `SHA-512` and FIPS 202 `SHA3-512` in `hash.c`) supporting only `0x07` axioms, one `ReflectChecker` rule over a 23-opcode fixed-width 64-bit register VM (`ChkISA`), versioned dual-family digests (`v2:sha512+sha3_512`), and exact byte and AST collision guards. Moves `DetWasm` out of `core/` into conservative `DefConst` binding tables in `specs/targets/wasm/` over `0x07` math (`Bv32`, `Bv64`, `Bv128`, `LinMem`, `DetParVm`), ports `K_1`, `K_2`, and `K_wasm_eval` onto `ChkISA` via an untrusted `CheckIR -> ChkISA` compiler (`CheckerForge`), and retires `verification/core_aeneas/`.
+4. **Dual-prover CompCert verification and dual-architecture replay (PR-51 to PR-52).** Verifies `core/seed/` (`hol.c`, `vm.c`, `ledger.c`, `hash.c`, and pinned `C_PROV_HOLW`) independently in two proof assistants (Coq targeting CompCert Clight semantics and Lean 4 verifying the independent specification), compiles `core/seed/` with CompCert `ccomp` to verified x86_64 and ARM64 binaries (removing `rustc` and LLVM from the TCB), and cross-checks release replay across two clean-room implementations and two CPU architectures (x86_64 and ARM64).
 
-Preserving the Gödel machine. Shrinking the immutable anchor toward a ~300-line `K_seed` expands the self-modifiable archive (checkers, provers, optimizers, discovery policies, and compilers) while removing wireheading paths. Wrela remains a bounded finite-horizon, model-relative Gödel machine with fast daily execution.
+Preserving the Gödel machine. Collapsing Layer 0 and Layer 1 into one ~800-line C99 reflective kernel removes Rust, LLVM, Aeneas, WebAssembly parsing, SIMD, and rollout utility checks from the TCB while keeping native-speed O(1) reflective checking for `K_1`, `K_2`, `K_wasm_eval`, and future archive checkers.
 
 Companion documents:
 
@@ -21,13 +21,13 @@ Companion documents:
 
 | Assurance dimension | seL4 | CompCert | Candle | Wrela after Stage 4 (PR-52) |
 | --- | --- | --- | --- | --- |
-| Logic and core kernel size | ~10k LOC C OS kernel | ~100k LOC Coq compiler | ~400 LOC CakeML HOL kernel | ~300 LOC pure HOL-W `K_seed` (Layer 0) plus Aeneas-verified `holw-core` (`K_fast`, Layer 1) |
-| Compiler TCB for seed binary | GCC plus binary translation validation | Trusts OCaml runtime and unverified parser | Verified CakeML to x86_64 and ARM64 | Verified CompCert C or CakeML to x86_64 and ARM64 (zero LLVM in Layer 0) |
-| Proof-assistant diversity | Single prover (Isabelle) | Single prover (Coq) | Single prover (HOL4) | Dual provers (Lean 4 plus Coq or HOL4) over `K_seed` |
+| Logic and core kernel size | ~10k LOC C OS kernel | ~100k LOC Coq compiler | ~400 LOC CakeML HOL kernel | Single ~800 LOC C99 Layer-0 kernel (`hol.c` + 23-opcode 64-bit `ChkISA` `vm.c` + `ledger.c`, plus ~200 LOC FIPS `hash.c`) with zero Layer 1 duplication |
+| Compiler TCB for core binary | GCC plus binary translation validation | Trusts OCaml runtime and unverified parser | Verified CakeML to x86_64 and ARM64 | Verified CompCert C (`ccomp`) to x86_64 and ARM64 (zero `rustc` and zero LLVM in the TCB) |
+| Proof-assistant diversity | Single prover (Isabelle) | Single prover (Coq) | Single prover (HOL4) | Dual provers (Coq over CompCert Clight plus Lean 4) over `core/seed/` and `C_PROV_HOLW` |
 | Implementation and CPU diversity | Single C kernel | Single compiler | Single binary | Two clean-room checkers replayed on x86_64 and ARM64 |
 | Cryptographic hash resilience | Not a content-addressed CAS | Not a content-addressed CAS | Not a content-addressed CAS | Crypto-agile versioned dual-family combiner (`v2:sha512+sha3_512`, 256-bit collision resistance per unrelated family) plus exact byte and AST collision checks |
-| Specification-fidelity defenses | Manual audit | Manual audit | Manual audit | Isolated `specs/` folder, write-zone CI gate, blind catalog curation, and distinguishing traces |
-| Practical daily speed and self-improvement | OS microkernel only | C compiler only | Interactive prover only | Fast Rust `K_fast`, O(1) `K_1` and `K_2` checkers, `.wrela` machines, calibrated multi-silicon `CostModel`, autonomous search |
+| Specification-fidelity defenses | Manual audit | Manual audit | Manual audit | Isolated `specs/` folder, write-zone CI gate, blind catalog curation, flat W3C tables + `.wast` + 4-engine fuzzing, and distinguishing traces |
+| Practical daily speed and self-improvement | OS microkernel only | C compiler only | Interactive prover only | Native CompCert C99 speed, O(1) `ChkISA` reflective checkers (`K_wasm_eval`, `K_1`, `K_2`), `.wrela` machines, calibrated multi-silicon `CostModel`, autonomous search |
 
 ## Epistemic folder structure and write-zone contract
 
@@ -35,14 +35,15 @@ Companion documents:
 
 Every file in Wrela belongs to one epistemic category with one clear failure mode and audit method:
 
-1. **Immutable logic and replay kernel (`core/`).** Failure mode is logical inconsistency (`FALSE`). Verified by machine-checked soundness proofs in `verification/` (Aeneas and Lean 4 for `K_fast`, plus dual proof assistants and CompCert C or CakeML for `K_seed`).
+1. **Immutable logic and checker-VM kernel (`core/`).** Failure mode is logical inconsistency (`FALSE`) or VM execution diverging from `vm_run_spec`. Verified by machine-checked soundness and refinement proofs in `verification/seed_proofs/` (Coq over CompCert Clight plus Lean 4) and compiled via CompCert `ccomp`.
 2. **Audited specifications (`specs/`).** Failure mode is fidelity mismatch with external hardware, runtimes, or human intent. Conservative definitions (`DefConst` and `DefType`) inside `specs/` cannot break logical consistency, so reviewers audit fidelity against the W3C Wasm spec, target silicon, and user requirements.
-3. **Untrusted producers and derived facts (`archive/`).** Failure mode is wasted search fuel or rejected proofs, never unsoundness. Every admitted theorem in the CAS is an immutable mathematical consequence of the exact axioms and `specs/` hashes it cites.
+3. **Untrusted producers and derived facts (`archive/`).** Failure mode is wasted search fuel or rejected proofs, never unsoundness. Every admitted theorem in the CAS is an immutable mathematical consequence of the exact `0x07` axioms and `specs/` hashes it cites.
 
 ```text
-core/                 # Category 1: Immutable logic & replay kernel (docs/tcb.lock)
-                      # Layer 0 (PR-51..52): pure HOL-W K_seed (~300 LOC, 0x07 axioms, v2 dual-family digest)
-                      # Layer 1: Aeneas-verified holw-core (K_fast) for daily speed
+core/                 # Category 1: Sole Layer-0 logic & ChkISA VM kernel (docs/tcb.lock)
+                      # ~800 LOC strict CompCert C99 (hol.c, vm.c, ledger.c) + ~200 LOC hash.c
+                      # 0x07 axioms only, one ReflectChecker rule, v2:sha512+sha3_512 digests
+                      # Zero Wasm parser, zero SIMD, zero rollout utility checks, zero Aeneas
 
 specs/                # Category 2: Human-audited specifications (CODEOWNERS-locked, never axioms)
   ├── targets/        # Pay-per-target ISA & runtime binding tables + thin launchers (absorbs tcb-targets/)
@@ -51,22 +52,30 @@ specs/                # Category 2: Human-audited specifications (CODEOWNERS-loc
   │   ├── x86_64/     # Opt-in x86_64 ISA binding tables + native launcher (post-Stage-4)
   │   ├── webgpu/     # Opt-in WebGPU/WGSL compute binding tables + launcher (post-Stage-4)
   │   └── ptx/        # Opt-in NVIDIA PTX Tensor Core binding tables + launcher (post-Stage-4)
-  ├── bridges/        # Pinned reflection specs checked by core/ (Prov_HOLW, WCHK layout, evalRollout)
-  ├── policy/         # Audited Layer-2 activation, obligation, and risk-budget gate rules
+  ├── bridges/        # Pinned reflection specs checked by core/ (Prov_HOLW, 60-line ChkISA vm_run_spec, envelope layout)
+  ├── policy/         # Audited Layer-2 activation, obligation, rollout dominance, and risk-budget gate rules
   └── contracts/      # Human-audited declarative .wrela intent seeds (Seats, Store, Universe, DurableStore)
 
 archive/              # Category 3: 100% untrusted producers & derived facts (zero TCB forever)
-  ├── theories/       # Derived 0x07 math (Bv32/Bv64/Bv128, LinMem, abstract VM), derived operational specs, refinements, DetVm proofs
+  ├── theories/       # Derived 0x07 math (Bv32/Bv64/Bv128, LinMem, DetParVm), ChkISA proof combinators, DetWasm laws
   ├── provers/        # Untrusted proof search and composite checker drivers
   ├── optimizers/     # Untrusted e-graphs and schedule search
   ├── discovery/      # Untrusted conjecture mining and policy search
-  ├── checkers/       # Untrusted K_1/K_2 generators (trusted only after core/ checks soundness)
+  ├── compilers/      # Untrusted compilers (CheckIR -> ChkISA CheckerForge, Wrela -> target ISAs)
+  ├── checkers/       # Untrusted ChkISA checkers (K_wasm_eval, K_1, K_2; trusted only after core/ checks soundness)
   └── catalog/        # Stage 4 mechanical index + blind-curated semantic cards
 
 verification/         # Offline formal audit proofs (never in Cargo workspace, runtime, or CI tests)
-  ├── core_aeneas/    # Charon + Aeneas + Lean 4 proofs over core/src/
-  └── seed_proofs/    # Dual-prover (Lean 4 + Coq or HOL4) proofs over K_seed (PR-52)
+  └── seed_proofs/    # Dual-prover (Coq/CompCert Clight + Lean 4) proofs over core/seed/ and C_PROV_HOLW (PR-51)
 ```
+
+### Unified Layer-0 architecture (`hol.c` + `ChkISA` `vm.c`)
+
+Decouple the kernel's checker execution VM from target execution ISAs (`DetWasm`, ARM64, x86_64, WebGPU, PTX):
+
+- **Fixed-width 23-opcode 64-bit `ChkISA` (`vm.c`, ~250 LOC C99).** Every instruction is a 4-byte struct `Instr { uint8_t op, dst, a, b }` executing over 16 `uint64_t` registers, a `pc`, a `fuel_left` counter, and a flat bounded linear byte array `[claim_hash(64) | claim_len(4) | cert_len(4) | claim | cert | scratch]`. Opcodes cover `CONST`, `MOV`, `ADD`, `SUB`, `MUL`, `DIVU`, `MODU`, `AND`, `OR`, `XOR`, `SHL`, `SHRU`, `EQ`, `LTU`, `LOAD8`, `LOAD32`, `LOAD64`, `STORE8`, `STORE32`, `STORE64`, `JZ`, `JMP`, and `HALT`, returning `VM_ACCEPT (1)`, `VM_REJECT (0)`, `VM_FALLBACK (2)`, `VM_TRAP (3)`, or `VM_OOF (4)`. There is zero LEB128 decoding, zero Wasm section parsing, zero call stack or structured label stack, zero floating point, and zero SIMD inside `core/`.
+- **Single reflection rule (`hol.c`, ~350 LOC C99).** Layer 0 supports the 10 HOL-W inference rules, conservative `DefConst`, witnessed `DefType`, the `0x07` axioms (`HOL_ETA`, `HOL_CHOICE`, `HOL_INFINITY`), `RefThm`, and one reflection rule `ReflectChecker(checker_id, claim, cert, fuel)`. Registering checker `K_i` requires one closed admitted theorem `forall pi phi f. vm_run_spec(K_i_bytes, pack(pi, phi), f) = ACCEPT ==> Prov_HOLW(phi)` over the pinned definition graphs of `vm_run_spec` (~60 lines of `0x07` `DefConst` in `specs/bridges/`) and `Prov_HOLW`. `ReflectChecker` executes `vm_run(K_i, pack(cert, encode(claim)), fuel)` and admits `claim` only when `vm_run` returns `VM_ACCEPT`.
+- **Clean Layer-0 vs. Layer-2 split.** Layer 0 enforces logical soundness only. Gödel switch rollout utility checks (`ROLLOUT` / `V_D(install) > V_D(continue)`) stay in Layer-2 `specs/policy/` (`Activator`), removing `verify_switch_thm` and the `ROLLOUT` pin from `core/`. Target ISA evaluation (`DetWasm`, future ARM64/x86_64/GPU) lives in `archive/checkers/` as ordinary `ChkISA` checkers (starting with `K_wasm_eval`) proved sound against `specs/targets/<isa>/`.
 
 ### Specification derivation and target-binding split
 
@@ -164,9 +173,9 @@ Execute Stage 4 in three self-contained milestones so `main` receives clean, ver
 
 | Milestone | Branch name | Scope | Exit gate before merging into `main` |
 | --- | --- | --- | --- |
-| **Milestone 1** | `feat/stage4-m1-specs-catalog` | PR-42, PR-43, PR-44, PR-45, initial `catalog-curation` commit, PR-46, PR-46b | `check-core-gate.sh`, `check-scope-isolation.sh` per commit from PR-43 onward, clippy, Lean-free `--release` workspace tests, RSI CLI tooling checks (`submit`, `profile-archive`, `diagnose-proof`, `checker-bench`), and genesis replay pass; merge into `main`, then branch `feat/stage4-m2-zero-glue-crypto` from `main`. |
-| **Milestone 2** | `feat/stage4-m2-zero-glue-crypto` | PR-47, PR-48, PR-49 (`archive-proofs` then `kernel`), PR-50 (`kernel` then `archive-proofs`) | Offline Aeneas/Lean 4 verification (`0 sorry`, standard axioms only, zero drift), `docs/tcb.lock` + `docs/tcb.md` audit entries, `check-core-gate.sh`, `check-scope-isolation.sh`, clippy, Lean-free `--release` workspace tests, and both `v1:sha256` and `v2:sha512+sha3_512` genesis replay pass; merge into `main`, then branch `feat/stage4-m3-kseed-bootstrap` from `main`. |
-| **Milestone 3** | `feat/stage4-m3-kseed-bootstrap` | PR-51 (`archive-proofs`, `specs`, `kernel`, `archive-proofs`), PR-52 (`kernel`) | `0x07` derived machine & `DetParVm` proofs, 100% W3C `.wast` `DetWasm` suite + 10k 4-engine differential fuzzing, `K_seed` CompCert/CakeML build, dual-prover (Lean 4 + Coq/HOL4) `0 sorry` proofs, 4-cell x86_64/ARM64 release replay, and Lean-free `--release` workspace tests pass; merge into `main`. |
+| **Milestone 1** | `feat/stage4-m1-specs-catalog` | PR-42, PR-43, PR-43b (`specs` Layer-2 soundness & rollout grounding), PR-43c (`archive-proofs` band calibration & measured promote), PR-44, PR-45, initial `catalog-curation` commit, PR-46, PR-46b | `check-core-gate.sh`, `check-scope-isolation.sh` per commit from PR-43 onward, clippy, Lean-free `--release` workspace tests, probabilistic module-binding + entropy + grounded-rollout negative controls, RSI CLI tooling checks (`submit`, `profile-archive`, `diagnose-proof`, `checker-bench`), and genesis replay pass; merge into `main`, then branch `feat/stage4-m2-layer0-chkvm` from `main`. |
+| **Milestone 2** | `feat/stage4-m2-layer0-chkvm` | PR-47 (`archive-proofs` then `specs`), PR-48 (`kernel`), PR-49 (`archive-proofs`), PR-50 (`kernel` then `archive-proofs`) | `0x07` derived machine and `DetParVm` proofs, 100% W3C `.wast` `DetWasm` suite plus 10k 4-engine differential fuzzing, strict C99 Layer-0 `core/seed/` (`hol.c`, `vm.c`, `ledger.c`, `hash.c`) <= 950 LOC logic with `v2:sha512+sha3_512` and collision guards, `CheckIR -> ChkISA` (`CheckerForge`) with unconditional `K_wasm_eval`, `K_1`, `K_2` (`conditional_bridges=0`), retired Rust Layer 1 and `verification/core_aeneas/`, `docs/tcb.lock`, `check-core-gate.sh`, `check-scope-isolation.sh`, clippy, and Lean-free `--release` workspace tests pass; merge into `main`, then branch `feat/stage4-m3-verified-bootstrap` from `main`. |
+| **Milestone 3** | `feat/stage4-m3-verified-bootstrap` | PR-51 (`kernel`), PR-52 (`kernel`) | Offline dual-prover (`verification/seed_proofs/`: Coq over CompCert Clight plus Lean 4, `0 sorry`, `0 Admitted`, standard axioms only) over `hol.c`, `vm.c`, `ledger.c`, `hash.c`, and `C_PROV_HOLW`; CompCert `ccomp` x86_64 and ARM64 builds; clean-room second implementation passing HOL-W conformance; 4-cell `(implementation x CPU)` release replay printing bit-identical `v2:sha512+sha3_512` digests; and CompCert-free, Coq-free, Lean-free `--release` workspace tests pass; merge into `main`. |
 
 During autonomous execution, satisfy each PR's review gate by recording the required audit checklist and verification evidence in `docs/tcb.md` (and running independent self-review) without pausing between PRs unless blocked on a real soundness defect, missing external credential/toolchain blocker, or ambiguous trade-off. Keep each commit inside its single write zone once PR-43 lands.
 
@@ -176,23 +185,25 @@ During autonomous execution, satisfy each PR's review gate by recording the requ
 | --- | --- | --- | --- | --- |
 | J. Epistemic layout and write zones | PR-42 | Separate audited specifications into `specs/` so `archive/` is 100% untrusted | Pre-gate structural migration | Yes |
 | J. Epistemic layout and write zones | PR-43 | Enforce disjoint write-zone isolation in CI and core gate | `kernel` | Yes |
+| J. Epistemic layout and write zones | PR-43b | Harden Layer-2 probabilistic module binding, entropy bounds, and grounded Activator rollout measurement | `specs` | Yes |
+| J. Epistemic layout and write zones | PR-43c | Fix `default_calibrated_band_for`, `calibrate-band` cell-max alpha, and measured `CheckerStack::try_promote` | `archive-proofs` | No |
 | K. Archive catalog and blind curation | PR-44 | Add mechanical CAS theorem index and `wrela catalog sync` | `archive-proofs` | No |
 | K. Archive catalog and blind curation | PR-45 | Add blind curation dossiers, curated overlay schema, and scope-locked validation | `archive-proofs` | Yes |
 | K. Archive catalog and blind curation | PR-46 | Add `wrela catalog query --json` and catalog-backed `RefThm` reuse | `archive-proofs` | No |
 | K. Archive catalog and blind curation | PR-46b | Add RSI `--json` CLI tooling (`submit`, `profile-archive`, `diagnose-proof`, `checker-bench`) | `archive-proofs` | No |
-| L. Zero-glue Aeneas core hardening | PR-47 | Audit Aeneas statements, prove canonical `C_PROV_HOLW` sound, and bound core DoS inputs | `kernel` | Yes |
-| L. Zero-glue Aeneas core hardening | PR-48 | Extract remaining unextracted `core/src/` glue and FIPS 180-4 SHA-256 via Aeneas | `kernel` | Yes |
-| L. Zero-glue Aeneas core hardening | PR-49 | Shrink `core/` by moving `DetVm` block lifting and derived laws into `archive/theories/` | Two-step (`archive-proofs` then `kernel`) | Yes |
-| L. Zero-glue Aeneas core hardening | PR-50 | Add crypto-agile dual-family digests (`SHA-512 \|\| SHA3-512`) and exact-equality collision guards | Two-step (`kernel` then `archive-proofs`) | Yes |
-| M. Two-tier `K_seed` bootstrap | PR-51 | Separate the `0x07` derived machine from flat W3C Wasm binding tables and build pure HOL-W `K_seed` | Sequenced (`archive-proofs`, `specs`, `kernel`, `archive-proofs`) | Yes |
-| M. Two-tier `K_seed` bootstrap | PR-52 | Compile `K_seed` with CompCert C or CakeML, verify in two provers, and cross-check on x86_64 and ARM64 | `kernel` | Yes |
+| L. Unified Layer-0 `ChkISA` kernel and crypto agility | PR-47 | Build the `0x07` derived machine, `DetParVm`, `ChkISA` `vm_run_spec`, and flat W3C `DetWasm` binding tables | Two-step (`archive-proofs` then `specs`) | Yes |
+| L. Unified Layer-0 `ChkISA` kernel and crypto agility | PR-48 | Build the ~800 LOC CompCert C99 Layer-0 kernel (`hol.c`, `vm.c`, `ledger.c`, `hash.c`) with `v2:sha512+sha3_512` and collision guards | `kernel` | Yes |
+| L. Unified Layer-0 `ChkISA` kernel and crypto agility | PR-49 | Build `CheckIR -> ChkISA` (`CheckerForge`), port `K_wasm_eval`, `K_1`, `K_2`, and derive `DetWasm` laws in `0x07` | `archive-proofs` | No |
+| L. Unified Layer-0 `ChkISA` kernel and crypto agility | PR-50 | Retire Rust Layer-1 verifier and `verification/core_aeneas/` so C99 Layer 0 is the sole TCB | Two-step (`kernel` then `archive-proofs`) | Yes |
+| M. Dual-prover CompCert bootstrap | PR-51 | Verify `core/seed/` (`hol.c`, `vm.c`, `ledger.c`, `hash.c`) and `C_PROV_HOLW` in Coq (CompCert Clight) and Lean 4 | `kernel` | Yes |
+| M. Dual-prover CompCert bootstrap | PR-52 | Compile `core/seed/` with CompCert `ccomp` to x86_64 and ARM64 and cross-check clean-room dual-implementation replay | `kernel` | Yes |
 
 One real `catalog-curation` PR lands between PR-45 and PR-46 to seed curated cards over existing `mechanical.jsonl` entries and prove the two-scope handoff in CI.
 
 ## Dependency graph
 
 ```text
-Stage 3 + Aeneas baseline
+Stage 3 baseline
   └──► PR-42 (Separate audited specs/ from untrusted archive/)
          └──► PR-43 (Disjoint write-zone isolation gate in CI)
                 ├──► PR-44 (Mechanical CAS index & catalog sync)
@@ -200,12 +211,12 @@ Stage 3 + Aeneas baseline
                 │             └──► [Zone catalog-curation PR]
                 │                    └──► PR-46 (Catalog query & RefThm reuse)
                 │                           └──► PR-46b (RSI CLI: submit, profile-archive, diagnose-proof, checker-bench)
-                └──► PR-47 (Statement audit, C_PROV_HOLW soundness, DoS bounds)
-                       └──► PR-48 (Zero-glue Aeneas extraction + FIPS 180-4 SHA-256)
-                              └──► PR-49 (Shrink core/: move block lifting to archive/)
-                                     └──► PR-50 (Crypto-agile SHA-512 || SHA3-512 + collision guards)
-                                            └──► PR-51 (DefConst DetWasm spec + ~300 LOC K_seed)
-                                                   └──► PR-52 (CompCert/CakeML K_seed + dual-prover + dual-CPU replay)
+                └──► PR-47 (0x07 derived machine + DetParVm + ChkISA vm_run_spec + flat W3C DetWasm tables)
+                       └──► PR-48 (Layer-0 C99 core/seed/: hol.c, vm.c, ledger.c, hash.c + v2 dual digest + collision guards)
+                              └──► PR-49 (CheckerForge CheckIR->ChkISA + K_wasm_eval, K_1, K_2 + 0x07 DetWasm laws)
+                                     └──► PR-50 (Retire Rust Layer-1 verifier & verification/core_aeneas/)
+                                            └──► PR-51 (Dual-prover Coq/Clight + Lean 4 proofs over core/seed/ & C_PROV_HOLW)
+                                                   └──► PR-52 (CompCert x86_64/ARM64 builds + clean-room 4-cell replay)
 ```
 
 ### File ownership summary
@@ -218,23 +229,23 @@ Stage 3 + Aeneas baseline
 | PR-45 | `archive/discovery/src/catalog.rs`, `tools/wrela_cli/src/` |
 | PR-46 | `archive/discovery/src/catalog.rs`, `archive/discovery/src/mining.rs`, `archive/provers/src/`, `tools/wrela_cli/src/` |
 | PR-46b | `tools/wrela_cli/src/`, `archive/policy/src/`, `archive/discovery/src/`, `archive/provers/src/` |
-| PR-47 | `verification/core_aeneas/`, `core/src/{hol.rs,holb.rs,relation.rs}`, `docs/tcb.md`, `docs/tcb.lock` |
-| PR-48 | `core/src/{holb.rs,relation.rs,sha256.rs,core.rs}`, `verification/core_aeneas/`, `docs/tcb.md`, `docs/tcb.lock` |
-| PR-49 | Step 1 (`archive-proofs`): `archive/theories/src/{detvm_sem.rs,detvm_k1.rs,detvm_k2.rs}`. Step 2 (`kernel`): `core/src/{wasm.rs,hol.rs,wasm_axioms.rs}`, `verification/core_aeneas/`, `docs/tcb.md`, `docs/tcb.lock` |
-| PR-50 | Step 1 (`kernel`): `core/src/{digest.rs,sha256.rs,sha512.rs,sha3.rs,cas.rs,hol.rs,holb.rs,core.rs}`, `verification/core_aeneas/`, `scripts/check-core-gate.sh`, `docs/tcb.md`, `docs/tcb.lock`. Step 2 (`archive-proofs`): `archive/discovery/src/catalog.rs`, `tools/wrela_cli/src/` |
-| PR-51 | Step 1 (`archive-proofs`): `archive/theories/src/{bv.rs,linmem.rs,abstract_vm.rs,detpar.rs}` (`0x07` derived machine and `DetParVm`). Step 2 (`specs`): `specs/targets/wasm/{decode.hol,validate.hol,exec_wasm_op.hol,conformance/}`. Step 3 (`kernel`): `core/seed/`, `docs/tcb.md`, `docs/tcb.lock`. Step 4 (`archive-proofs`): `archive/theories/src/detwasm_laws.rs`, `tools/wrela_cli/src/` pure HOL-W proof export |
-| PR-52 | `core/seed/`, `verification/seed_proofs/`, `scripts/verify-kseed-release.sh`, `.github/workflows/`, `docs/tcb.md`, `docs/tcb.lock` |
+| PR-47 | Step 1 (`archive-proofs`): `archive/theories/src/{bv.rs,linmem.rs,abstract_vm.rs,detpar.rs}`. Step 2 (`specs`): `specs/bridges/{chkvm.hol,src/chkvm.rs}`, `specs/targets/wasm/{decode.hol,validate.hol,exec_wasm_op.hol,conformance/}` |
+| PR-48 | `core/seed/{hol.c,vm.c,ledger.c,hash.c,core.h,main.c,Makefile}`, `scripts/check-core-gate.sh`, `docs/tcb.md`, `docs/tcb.lock` |
+| PR-49 | `archive/compilers/checker_forge/`, `archive/checkers/`, `archive/theories/src/detwasm_laws.rs`, `archive/discovery/src/catalog.rs`, `tools/wrela_cli/src/` |
+| PR-50 | Step 1 (`kernel`): `core/` (thin FFI/bridge to `core/seed/`, delete duplicated Rust verifier + `wasm.rs`/`wasm_axioms.rs`/`isa.rs`/`pins.rs`/`decisions.rs`), delete `verification/core_aeneas/`, `scripts/check-core-gate.sh`, `docs/tcb.md`, `docs/tcb.lock`. Step 2 (`archive-proofs`): `archive/sdk/holw_sdk/`, `archive/`, `tools/`, `tests/` |
+| PR-51 | `verification/seed_proofs/{coq/,lean4/,verify.sh}`, `core/seed/` (proof-friendly cleanups if needed), `docs/tcb.md`, `docs/tcb.lock` |
+| PR-52 | `core/seed/`, `verification/seed_proofs/cleanroom/`, `scripts/verify-kseed-release.sh`, `.github/workflows/`, `docs/tcb.md`, `docs/tcb.lock` |
 
 ### Trust-boundary placement
 
-| Mechanism | `core/` (Layer 0 and Layer 1) | `specs/` (Audited Reality and Intent) | `archive/` (100% Untrusted) | `verification/` and CI |
+| Mechanism | `core/` (Sole Layer-0 TCB) | `specs/` (Audited Reality and Intent) | `archive/` (100% Untrusted) | `verification/` and CI |
 | --- | --- | --- | --- | --- |
 | Epistemic separation (`PR-42`) | Zero edits to `core/src/*.rs` | Owns `targets/`, `bridges/`, `policy/`, and `contracts/` | Pure untrusted builders, provers, optimizers, discovery, checkers | `.github/CODEOWNERS` and `check-core-gate.sh` guard `/specs/` |
 | Write-zone isolation (`PR-43`) | Zero edits to `core/src/*.rs` | Isolated `specs` zone | Isolated `archive-proofs` and `catalog-curation` zones | Rejects multi-zone diffs and same-scope admission plus naming |
-| Archive catalog (`PR-44` to `PR-46b`) | Read-only `Core` replay only | Zero changes | `mechanical.jsonl`, blind dossiers, curated cards, `RefThm` query, RSI `--json` CLI tooling (`submit`, `profile-archive`, `diagnose-proof`, `checker-bench`) | Enforces `thm_hash` pre-existence, `statement_digest` match, and Pareto/MAP-Elites submit verdicts |
-| Zero-glue Aeneas (`PR-47` to `PR-49`) | Pure extractable Rust for `holb`, `relation`, `sha256`, and replay, plus removal of block lifting | `C_PROV_HOLW` proved sound in Lean 4 | Absorbs block-lifting tactics and derived algebraic lemmas | Proves extraction coverage and zero drift on every `kernel` PR |
-| Crypto-agile dual hashing (`PR-50`) | Versioned `v1:sha256` and `v2:sha512+sha3_512` combiner plus exact byte and AST collision checks | Zero changes | Emits `v2` digests in catalog and CLI tools | Proves `SHA-512` (FIPS 180-4) and `SHA3-512` (FIPS 202) in Lean 4 and locks dual hashes in `docs/tcb.lock` |
-| `K_seed` bootstrap (`PR-51` to `PR-52`) | ~300 LOC pure HOL-W `K_seed` (`0x07` axioms, `v2` dual digest) compiled via CompCert C or CakeML | Flat W3C binding tables (`decode`, `validate`, `exec_wasm_op`) plus W3C `.wast` suite in `specs/targets/wasm/` | Derives `Bv32`, `Bv64`, and `Bv128` machine plus former `WASM_*` laws in `0x07` and exports release proofs from `K_fast` | Dual-prover proofs (Lean 4 plus Coq or HOL4) and x86_64 plus ARM64 release replay |
+| Archive catalog (`PR-44` to `PR-46b`) | Read-only replay only | Zero changes | `mechanical.jsonl`, blind dossiers, curated cards, `RefThm` query, RSI `--json` CLI tooling (`submit`, `profile-archive`, `diagnose-proof`, `checker-bench`) | Enforces `thm_hash` pre-existence, `statement_digest` match, and Pareto/MAP-Elites submit verdicts |
+| `0x07` machine & target tables (`PR-47`) | Zero changes | `ChkISA` `vm_run_spec` in `specs/bridges/` plus flat W3C `DetWasm` tables in `specs/targets/wasm/` | Derives `Bv32`, `Bv64`, `Bv128`, `LinMem`, and `DetParVm` in `0x07` | Official W3C `.wast` suite plus 10k 4-engine differential fuzzing |
+| Unified Layer-0 `ChkISA` kernel & crypto (`PR-48` to `PR-50`) | ~800 LOC C99 (`hol.c`, `vm.c`, `ledger.c`) + ~200 LOC FIPS `hash.c` (`v2:sha512+sha3_512`), collision guards, `0x07` + `ReflectChecker`; retires Rust Layer 1 and Aeneas | Zero Wasm axioms; `ROLLOUT` utility gate stays in `specs/policy/` | `CheckIR -> ChkISA` (`CheckerForge`), `K_wasm_eval`, `K_1`, `K_2`, derived `DetWasm` laws, untrusted `holw_sdk`, `v2` catalog writers | Enforces C99 line cap, `-Werror`, dual-family `docs/tcb.lock`, DoS and collision rejection tests |
+| Verified CompCert bootstrap (`PR-51` to `PR-52`) | CompCert `ccomp` verified x86_64 and ARM64 binaries | Zero changes | Runs daily at native C99 + `ChkISA` checker speed | Dual-prover proofs (Coq/CompCert Clight plus Lean 4) and 4-cell x86_64 plus ARM64 clean-room replay |
 
 ---
 
@@ -261,6 +272,24 @@ Stage 3 + Aeneas baseline
 - [ ] **Live.** Run `./scripts/check-core-gate.sh --base HEAD~1` on the PR branch itself and confirm exit code 0 with `kernel` detected as the sole touched zone.
 - [ ] **Perf.** Measure `scripts/check-scope-isolation.sh` wall time on a 500-file synthetic diff. Fail if classification and JSONL checks exceed 500 ms.
 - [ ] **Review gate.** Operator approves the four write-zone path rules, neutral-path list, and additive-first API migration policy before merge.
+
+## PR-43b. Harden Layer-2 probabilistic module binding, entropy validation, and grounded Activator rollouts
+
+- [ ] **Depends on.** PR-43.
+- [ ] **Write zone.** `specs`.
+- [ ] **Files.** `specs/policy/src/{obligation.rs,risk_ledger.rs,activate.rs}`.
+- [ ] **Change.** Close two adversarial-audit Layer-2 bypasses inside `specs/policy/`:
+  1. **Probabilistic module binding and entropy checks.** Pass `candidate_module_hash` into `verify_probabilistic_claim_binding` and require an admitted HOL-W bridge/equivalence theorem binding `candidate_module_hash` to the checked polynomial or matrix AST (removing the unconditional `Ok(())` bypass in `verify_implements_clause` for `ObligationDomain::ProbabilisticClaim`). Tighten `ChallengeReceipt::validate_entropy` to reject low-entropy degenerate buffers such as `[1, 0, ..., 0]` via minimum distinct byte count and bit-popcount sanity bounds.
+  2. **Grounded Activator rollout costs and default error band.** Verify `ContinuationRollout` candidate and incumbent worker sweep costs directly against CAS Wasm execution (rejecting fabricated rollout costs that underreport candidate cost or overreport incumbent cost), and enable a non-zero `CalibratedErrorBand` by default on `Activator::with_pinned_utility_anchor`.
+- [ ] **Unit.** Add negative regression tests proving an always-trapping `DivByZero` Wasm binary masquerading behind an unrelated polynomial identity is rejected, `[1, 0, ..., 0]` entropy is rejected, and a `50x` slower worker with fabricated rollout costs is rejected under `alpha = 0.2737`.
+
+## PR-43c. Fix `default_calibrated_band_for`, `calibrate-band` cell-max alpha, and measured `CheckerStack::try_promote`
+
+- [ ] **Depends on.** PR-43b.
+- [ ] **Write zone.** `archive-proofs`.
+- [ ] **Files.** `archive/policy/src/{cost_model.rs,horizon.rs}`, `archive/policy/calibration/default_band.json`, plus caller/test updates in `archive/` and `tools/`.
+- [ ] **Change.** Fix `default_calibrated_band_for(cost_model)` so it respects the requested `cost_model` (never returning `throughput_x86` silently for `unit_fuel` or `simd_weighted`), ensure `CalibrationBandManifest::aggregate` sets `global_alpha_bps >= max(cell_p99_alpha_bps)` and rejects cells with `>50%` discarded pairs, and replace hardcoded `ContinuationRollout::for_worker_upgrade(2, 1, 1, 0, 0, 0)` in `archive/policy/src/horizon.rs` with real measured costs.
+- [ ] **Unit.** Verify `default_calibrated_band_for` distinguishes cost models, `CalibrationBandManifest::aggregate` enforces `global_alpha_bps >= max(cell_p99_alpha_bps)` and rejects `>50%` discarded-pair cells, and `CheckerStack::try_promote` rejects slower challengers.
 
 ## PR-44. Add mechanical CAS theorem index and `wrela catalog sync`
 
@@ -312,97 +341,109 @@ Stage 3 + Aeneas baseline
 - [ ] **Live.** Run all four commands against a freshly replayed CAS directory in release mode, verify `holw-core replay --cas <dir>` passes, and confirm `./scripts/check-scope-isolation.sh` reports only `archive-proofs`.
 - [ ] **Perf.** Measure release wall time on a 1,000-entry CAS store. Fail if `profile-archive` exceeds 250 ms, `diagnose-proof` exceeds 100 ms on a 1,000-op proof, or `checker-bench` exceeds 1 second on a 100-claim corpus.
 
-## PR-47. Audit Aeneas statements, prove canonical `C_PROV_HOLW` sound, and bound core DoS inputs
+## PR-47. Build the `0x07` derived machine, `DetParVm`, `ChkISA` `vm_run_spec`, and flat W3C `DetWasm` binding tables
 
-- [ ] **Depends on.** PR-43 and Stage 3 Aeneas core verification.
-- [ ] **Write zone.** `kernel`.
-- [ ] **Files.** `verification/core_aeneas/`, `core/src/{hol.rs,holb.rs,relation.rs}`, `docs/tcb.md`, `docs/tcb.lock`.
-- [ ] **Change.** Perform an independent cross-vendor statement and extraction-coverage audit of `verification/core_aeneas/`, confirming every admission path in `core/src/` calls the extracted Rust functions and every top-level Lean theorem statement is non-vacuous. Add a Lean 4 soundness proof in `verification/core_aeneas/` proving that the canonical pinned `C_PROV_HOLW` inductive definition (from `specs/bridges/`) preserves semantic validity in the HOL-W model for every one of its 10 rules and 6 axiom constructors, ruling out `Prov_HOLW(FALSE)` by construction. Audit and bound non-soundness DoS paths in `core/src/` (stack recursion depth during term traversal, canonical hashing, `.holb` and `.wchk` decoding, and JSON line parsing) with explicit iterative or depth-capped loops and negative regression tests. Regenerate `docs/tcb.lock` and update `docs/tcb.md`. Keep Lean strictly offline under `verification/` with zero runtime, Cargo, or CI test dependency.
-- [ ] **Result you see.** Our own pinned `C_PROV_HOLW` encoding is machine-checked sound in Lean 4 with zero `sorry` and zero custom axioms, extraction coverage gaps are inventoried explicitly, and crafted deep `.holb`, `.wchk`, or JSON inputs fail cleanly with deterministic errors instead of stack overflows.
-- [ ] **Unit.** Add hostile deep-nesting and worst-case parsing tests across `holb.rs`, `hol.rs`, and `relation.rs` asserting bounded memory, bounded time, and clean `Err` returns. Pass `verification/core_aeneas/verify.sh` with `AuditAxioms.lean` confirming only standard Lean axioms.
-- [ ] **Live.** Run Lean-free workspace tests (`env -i` with `lean`, `lake`, `charon`, and `aeneas` absent from `PATH`), run `./scripts/check-core-gate.sh --base HEAD~1`, and replay genesis `K_0 -> K_1 -> K_2` with `conditional_bridges=0`.
-- [ ] **Perf.** Measure hostile-input rejection latency and legacy `.holb` replay wall time on trunk before edits. Fail if legacy `.holb` replay regresses by more than 1% or hostile 16 MiB input rejection exceeds 100 ms.
-- [ ] **Review gate.** Operator and an independent cross-vendor model sign off on the Lean statement audit report and `C_PROV_HOLW` soundness theorem.
+- [ ] **Depends on.** PR-43.
+- [ ] **Write zone.** Two sequential single-zone PRs (`archive-proofs` first, then `specs`) obeying PR-43 write-zone isolation.
+- [ ] **Files.** Step 1 (`archive-proofs`): `archive/theories/src/{bv.rs,linmem.rs,abstract_vm.rs,detpar.rs}`. Step 2 (`specs`): `specs/bridges/{chkvm.hol,src/chkvm.rs}`, `specs/targets/wasm/{decode.hol,validate.hol,exec_wasm_op.hol,conformance/}`.
+- [ ] **Change.** In Step 1 (`archive-proofs`), construct the target-agnostic mathematical machine library purely from `0x07` axioms (`HOL_ETA`, `HOL_CHOICE`, `HOL_INFINITY`) using conservative `DefConst` and witnessed `DefType`: `Bv32`, `Bv64`, `Bv128`, total linear memory (`load_u32_le`, `store_u32_le`, bounded page growth), generic stepping, and the four `DetParVm` bulk-parallel combinators (`par_map`, `par_reduce`, `par_scan`, `par_scatter_reduce`) in `detpar.rs`. Prove `Bv32` unique up to isomorphism via exact cardinality (`2^32`), modular ring laws, two's-complement bijection onto `[-2^31, 2^31 - 1]`, bitwise projection, and little-endian byte serialization. Prove the three parametric runtime lane-dispatch lemmas once in `0x07`: SIMD strip-mining plus scalar tail for all `W >= 1`, disjoint CPU slice partitioning plus associative partial-reduce merge for all `C >= 1`, and GPU grid-stride bijection for all `total_threads >= 1`, plus sequential loop equivalence. In Step 2 (`specs`), define three small audited specifications over that `0x07` library: (a) in `specs/bridges/`, replace the Potemkin `Prov_HOLW` stub (`TY_HOLW_RULE` unit type, hardcoded `b"HOLW:REFL"`, and `Poly34`-only shortcut) with a real conservative `0x07` formalization of HOL-W syntax, typing, substitution, equality, and 10-rule + `0x07` provability over canonical term bytes; (b) in `specs/bridges/`, define the 23-opcode fixed-width 4-byte `ChkISA` instruction format (`Instr { op, dst, a, b }`), 16-register `uint64_t` `VmState`, flat envelope layout, and the ~60-line conservative `DefConst` `vm_run_spec(prog, input, fuel)`; and (c) in `specs/targets/wasm/`, define `DetWasm` as three flat `DefConst` tables binding W3C WebAssembly onto `0x07` math (`decode_wasm`, `validate_wasm`, `exec_wasm_op`). Validate `specs/targets/wasm/` against the official W3C `.wast` conformance suite (`i32.wast`, `i64.wast`, `memory.wast`, `br.wast`, `simd_*.wast` for the `DetWasm` subset) plus 4-engine differential fuzzing across `specs/targets/wasm/`, the W3C reference interpreter, Wasmtime, and Node V8.
+- [ ] **Result you see.** Both the Layer-0 checker VM (`ChkISA`) and the W3C `DetWasm` target ISA have small, human-audited conservative `DefConst` semantics built on one shared `0x07` mathematical library, with zero new axioms in `core/`.
+- [ ] **Unit.** Verify all `Bv32`, `Bv64`, `Bv128` isomorphism theorems and `detpar.rs` strip-mine, slice-merge, and grid-stride lemmas replay under `used_axioms <= 0x07`. Verify `vm_run_spec` unit traces cover all 23 `ChkISA` opcodes, out-of-bounds traps, division-by-zero traps, and out-of-fuel traps. Verify the W3C `.wast` `DetWasm` suite passes 100% with zero trap or boundary mismatches.
+- [ ] **Live.** Run 4-engine differential fuzzing (at least 10,000 random valid `DetWasm` modules across `specs/targets/wasm/`, W3C reference interpreter, Wasmtime, and Node V8 with zero divergences), verify Lean-free `--release` workspace tests, and confirm `./scripts/check-scope-isolation.sh` passes per commit.
+- [ ] **Perf.** Measure Step 1 theory admission and Step 2 `.wast` conformance runtime in release mode. Fail if Step 1 theory replay exceeds 2 seconds or the W3C `.wast` suite exceeds 10 seconds.
+- [ ] **Review gate.** Operator audits `specs/bridges/chkvm.hol` (`vm_run_spec`) and the three flat W3C tables in `specs/targets/wasm/` before implementing `core/seed/` in PR-48.
 
-## PR-48. Extract remaining unextracted `core/src/` glue and FIPS 180-4 SHA-256 via Aeneas
+## PR-48. Build the ~800 LOC CompCert C99 Layer-0 kernel (`hol.c`, `vm.c`, `ledger.c`, `hash.c`) with `v2:sha512+sha3_512` and collision guards
 
 - [ ] **Depends on.** PR-47.
 - [ ] **Write zone.** `kernel`.
-- [ ] **Files.** `core/src/{holb.rs,relation.rs,sha256.rs,core.rs}`, `verification/core_aeneas/`, `docs/tcb.md`, `docs/tcb.lock`.
-- [ ] **Change.** Refactor remaining unextracted pure logic inside `core/src/` (`holb.rs` binary codec and canonical term serializer, `relation.rs` JSON cursor and `AdmitEntry` parser, `sha256.rs`, and the `Core::replay` chronological registration and rollback state machine) into pure Rust modules extractable by Charon and Aeneas and executed directly on `core/src/`'s production paths. Leave only a minimal (~50-line) OS filesystem and CLI wrapper (`cas.rs` file syscalls and `main.rs` argument dispatch) outside Lean. Prove in `verification/core_aeneas/` that `sha256.rs` matches the FIPS 180-4 bit-level specification, `holb.rs` canonical encoding is injective and panic-free, `relation.rs` parses and serializes `AdmitEntry` faithfully, and `Core::replay` enforces chronological `checker_id` heights and full rollback on failure. Add an extraction-coverage manifest check to `verification/core_aeneas/verify.sh` that fails if any non-syscall file in `core/src/` loses Charon extraction coverage. Regenerate `docs/tcb.lock` and update `docs/tcb.md`.
-- [ ] **Result you see.** Nearly the entire Layer-1 admission and replay path in `core/src/` is formally verified in Lean 4 directly from extracted Rust MIR, with only thin OS filesystem calls left unextracted.
-- [ ] **Unit.** Pass all existing `holw-core` unit, conformance, and red-team tests plus `verification/core_aeneas/verify.sh` (0 `sorry`, 0 custom axioms, 0 extraction drift, coverage check green).
-- [ ] **Live.** Run Lean-free `--release` workspace tests, `./scripts/check-core-gate.sh --base HEAD~1`, and full genesis `holw-core replay --cas <dir>`.
-- [ ] **Perf.** Measure release `.holb` replay wall time on the `K_0` benchmark corpus before and after refactoring. Fail if extraction-friendly refactors regress legacy `.holb` replay by more than 1%.
-- [ ] **Review gate.** Operator audits the remaining unextracted filesystem-wrapper line inventory in `docs/tcb.md` and verifies `docs/tcb.lock`.
+- [ ] **Files.** `core/seed/{hol.c,vm.c,ledger.c,hash.c,core.h,main.c,Makefile}`, `scripts/check-core-gate.sh`, `docs/tcb.md`, `docs/tcb.lock`.
+- [ ] **Change.** Implement the unified Layer-0 kernel in strict CompCert-compatible C99 under `core/seed/` with zero external libraries, zero Wasm parser, zero SIMD, zero JSON, zero `ROLLOUT` utility checks, and zero `ConditionalBridge` paths:
+  1. `hol.c` (~350 LOC): 10 HOL-W inference rules, conservative `DefConst`, witnessed `DefType`, `0x07` foundational axioms only (`HOL_ETA`, `HOL_CHOICE`, `HOL_INFINITY`), `RefThm`, and one reflection rule `ReflectChecker(checker_id, claim, cert, fuel)` gated by the real pinned `Prov_HOLW` and `vm_run_spec` definition graphs (any non-vacuity/accept witness check binds a valid packed checker input envelope so an always-rejecting checker cannot register).
+  2. `vm.c` (~250 LOC): exact 23-opcode fixed-width 64-bit `ChkISA` VM (`CONST`, `MOV`, `ADD`, `SUB`, `MUL`, `DIVU`, `MODU`, `AND`, `OR`, `XOR`, `SHL`, `SHRU`, `EQ`, `LTU`, `LOAD8`, `LOAD32`, `LOAD64`, `STORE8`, `STORE32`, `STORE64`, `JZ`, `JMP`, `HALT`) over 16 `uint64_t` registers, flat bounded memory, and overflow-safe fuel metering.
+  3. `ledger.c` (~150 LOC): binary `.holb` and `.chk` v2 decoder with explicit iterative depth and size DoS caps (`MAX_AST_DEPTH`, `MAX_HOLB_BYTES`, `MAX_CANON_BYTES`), chronological `checker_registry[]`, transactional rollback on failure, and **exact byte and AST equality collision guards** returning `ERR_HASH_COLLISION` if two distinct blobs or terms ever share a digest.
+  4. `hash.c` (~200 LOC): pure zero-table C99 FIPS 180-4 `SHA-512` and FIPS 202 `SHA3-512` (`Keccak-f[1600]`) implementing versioned `v2:sha512+sha3_512` 128-byte dual-family digests.
+  Expose a clean C ABI (`core_c_new`, `core_c_admit`, `core_c_register_checker`, `core_c_replay`) and standalone CLI (`holw-seed`) compilable cleanly with `-std=c99 -Wall -Wextra -Werror` under both `cc`/`gcc`/`clang` and CompCert `ccomp`. Update `scripts/check-core-gate.sh` to enforce `core/seed/` dual-family digests in `docs/tcb.lock` and a strict <= 950 LOC logic cap (excluding `hash.c`).
+- [ ] **Result you see.** One self-contained ~800-line C99 Layer-0 kernel checks `0x07` HOL-W proofs, runs `ChkISA` reflective checkers at native speed, defends against single-hash breaks and DoS inputs, and builds cleanly offline with any C99 compiler.
+- [ ] **Unit.** Verify `hash.c` against official NIST FIPS 180-4 and FIPS 202 test vectors and system `sha512sum`/`sha3sum`. Verify `hol.c` passes the full positive and negative HOL-W conformance corpus (`tests/fixtures/hol_conformance.tsv`) and rejects every single-rule violation (bad type, free-variable capture in `Abs`, dropped hypothesis, duplicate `DefConst`, non-Boolean `DefType` predicate, forbidden axiom bit). Verify `vm.c` matches `vm_run_spec` across all 23 opcodes and traps. Add hostile deep-nesting DoS tests (16 MiB crafted inputs) and simulated hash-collision injection tests asserting clean `ERR_HASH_COLLISION` rejection.
+- [ ] **Live.** Build and run `holw-seed` in release mode on a freshly generated `v2:sha512+sha3_512` ledger with a registered `ChkISA` checker, verify `./scripts/check-core-gate.sh --base HEAD~1` passes, and run Lean-free workspace tests.
+- [ ] **Perf.** Measure `core/seed/` non-blank, non-comment LOC (excluding `hash.c`), hostile 16 MiB rejection latency, and 10,000-step `.holb` replay wall time. Fail if logic LOC exceeds 950, if hostile input rejection exceeds 100 ms, or if 10,000-step proof checking exceeds 250 ms.
+- [ ] **Review gate.** Operator audits `hol.c`, `vm.c`, `ledger.c`, and `hash.c` line by line and verifies `docs/tcb.lock` before porting archive checkers in PR-49.
 
-## PR-49. Shrink `core/` by moving `DetVm` block lifting and derived laws into `archive/theories/`
+## PR-49. Build `CheckIR -> ChkISA` (`CheckerForge`), port `K_wasm_eval`, `K_1`, `K_2`, and derive `DetWasm` laws in `0x07`
 
-- [ ] **Depends on.** PR-46, PR-48.
-- [ ] **Write zone.** Two sequential single-zone PRs (`archive-proofs` first, then `kernel`) obeying PR-43 write-zone isolation.
-- [ ] **Files.** Step 1 (`archive-proofs`): `archive/theories/src/{detvm_sem.rs,detvm_k1.rs,detvm_k2.rs}`. Step 2 (`kernel`): `core/src/{wasm.rs,hol.rs,wasm_axioms.rs}`, `verification/core_aeneas/`, `docs/tcb.md`, `docs/tcb.lock`.
-- [ ] **Change.** In Step 1 (`archive-proofs`), replace calls to `core/`'s multi-instruction `lift_detvm_block`, `lift_detvm_init`, and derived algebraic axioms in `archive/theories/` with archive-proved block-composition lemmas built over minimal single-instruction `DetVm` stepping and `WASM_BYTES`, keeping `K_1.wasm` and `K_2.wasm` unconditionally proved (`conditional_bridges=0`). In Step 2 (`kernel`), delete the now-unused block-lifting code and derived algebraic axiom schemas from `core/src/{wasm.rs,hol.rs,wasm_axioms.rs}`, re-verify the smaller `core/src/` with `verification/core_aeneas/verify.sh`, and update `docs/tcb.md` and `docs/tcb.lock`.
-- [ ] **Result you see.** `core/src/` drops substantially in line count and Lean proof complexity while `K_0 -> K_1 -> K_2` continues to register and replay unconditionally with zero `--allow-checker-bridge` flags.
-- [ ] **Unit.** Pass all Step 1 `archive-theories` and `archive-provers` tests (including 1-byte mutation rejection on `K_1.wasm` and `K_2.wasm`), then pass Step 2 `verification/core_aeneas/verify.sh` and `./scripts/check-core-gate.sh --base HEAD~1`.
-- [ ] **Live.** Run clean-slate genesis `holw-core replay --cas <dir>` across `K_0 -> K_1 -> K_2` with zero conditional bridges and zero Lean tools on `PATH`.
-- [ ] **Perf.** Measure `core/src/` LOC, legacy `.holb` replay wall time, and `Poly34` corpus speedup before and after both steps. Fail if `core/src/` LOC does not shrink by at least 1,500 lines, if legacy `.holb` replay regresses by more than 1%, or if `K_1.wasm` fails to beat `K_0` by at least 5x on `Poly34`.
-- [ ] **Review gate.** Operator verifies Step 1 migration completeness before authorizing Step 2 `core/` deletion and updated `docs/tcb.lock`.
+- [ ] **Depends on.** PR-46b, PR-48.
+- [ ] **Write zone.** `archive-proofs`.
+- [ ] **Files.** `archive/compilers/checker_forge/`, `archive/checkers/`, `archive/theories/src/detwasm_laws.rs`, `archive/discovery/src/catalog.rs`, `tools/wrela_cli/src/`.
+- [ ] **Change.** Build an untrusted ~200-line `CheckIR -> ChkISA` compiler (`archive/compilers/checker_forge/`) that lowers structured checker IR into 23-opcode 64-bit `ChkISA` instruction arrays and emits compositional `0x07` HOL-W soundness proofs against `specs/bridges/chkvm.hol` (`vm_run_spec`). Use `CheckerForge` to compile and unconditionally prove three foundational archive checkers registered in `core/seed/` (`conditional_bridges=0`):
+  1. `K_wasm_eval`: certified `DetWasm` interpreter over `specs/targets/wasm/` proving `vm_run_spec(K_wasm_eval, (wasm_bytes, input, fuel)) = ACCEPT ==> eval_detwasm_spec(wasm_bytes, input, fuel) = outcome` targeting the real 10-rule + `0x07` `Prov_HOLW`.
+  2. `K_1` (`Poly34`): direct 34-probe universal polynomial ring equivalence checker in `ChkISA` restricted strictly to ring operations (`ADD`, `SUB`, `MUL`) with degree/separating-set soundness (rejecting bitwise `I32And`/`I32Xor` impostors such as `x & 63` vs `x`).
+  3. `K_2`: improved/scheduled `Poly34` ring checker (such as Horner evaluation) proved sound directly in `ChkISA` with `RefThm` reuse from `K_1`.
+  Prove all former `WASM_SMALL_STEP` and `WASM_BYTECODE_BRIDGE` laws (`AluIdentity`, `FuelMonotonicity`, `OkIsOk`, `U32RingArith`, `VmFuelInd`, determinism, memory isolation, type soundness) as ordinary `0x07` theorems in `archive/theories/src/detwasm_laws.rs`. Update `tools/wrela_cli/` and `archive/catalog/` writers to emit `v2:sha512+sha3_512` digests by default while reading legacy `v1:sha256` snapshots cleanly.
+- [ ] **Result you see.** `DetWasm` evaluation, `K_1`, and `K_2` run as unconditionally proved `ChkISA` checkers inside Layer-0 `core/seed/` with zero Wasm code or axioms in the kernel, and every former Wasm axiom law is proved from `0x07`.
+- [ ] **Unit.** Verify all derived `detwasm_laws.rs` theorems replay under `used_axioms <= 0x07`. Verify 1-byte mutation rejection on `K_wasm_eval`, `K_1`, and `K_2` bytecode. Verify `K_wasm_eval` reproduces exact verdicts on `Seats`, `Store`, and `Universe` fixtures. Verify `archive/catalog/` emits valid `v2:sha512+sha3_512` rows.
+- [ ] **Live.** Replay a clean-slate genesis `v2:sha512+sha3_512` store containing `K_0 -> K_wasm_eval -> K_1 -> K_2` directly in `holw-seed` (`conditional_bridges=0`) and verify `./scripts/check-scope-isolation.sh` reports only `archive-proofs`.
+- [ ] **Perf.** Measure `Poly34` 30-claim corpus check latency and full genesis replay time on `holw-seed`. Fail if `K_1` or `K_2` fails to beat `K_0` by at least 10x on `Poly34` checking or if `v2:sha512+sha3_512` hashing adds more than 5% total replay overhead.
 
-## PR-50. Add crypto-agile dual-family digests (`SHA-512 || SHA3-512`) and exact-equality collision guards
+## PR-50. Retire Rust Layer-1 verifier and `verification/core_aeneas/` so C99 Layer 0 is the sole TCB
 
 - [ ] **Depends on.** PR-49.
-- [ ] **Write zone.** Two sequential single-zone PRs (`kernel` first, then `archive-proofs`) obeying PR-43 write-zone isolation and additive-first evolution.
-- [ ] **Files.** Step 1 (`kernel`): `core/src/{digest.rs,sha256.rs,sha512.rs,sha3.rs,cas.rs,hol.rs,holb.rs,core.rs}`, `verification/core_aeneas/`, `scripts/check-core-gate.sh`, `docs/tcb.md`, `docs/tcb.lock`. Step 2 (`archive-proofs`): `archive/discovery/src/catalog.rs`, `tools/wrela_cli/src/`.
-- [ ] **Change.** In Step 1 (`kernel`), add zero-dependency, `#![forbid(unsafe_code)]`, panic-free pure Rust implementations of `SHA-512` (FIPS 180-4) and `SHA3-512` (Keccak-f[1600], FIPS 202, ~110 LOC with zero lookup tables) alongside existing `sha256.rs`, and prove both implementations against their bit-level FIPS specifications in `verification/core_aeneas/`. Introduce a versioned `Digest` type (`v1:sha256` for backward-compatible legacy replay and `v2:sha512+sha3_512` 128-byte dual-family digests for new admissions, `.holb` and `.wchk` v2 headers, `ledger.jsonl`, and `docs/tcb.lock`) so future rotation to `v3` needs no protocol rewrite. Enforce **exact byte and AST equality on every hash match** inside `CasStore::put_blob_hashed`, `Kernel::verify_ops`, and `Core::admit`, returning `CoreError::HashCollisionDetected` if two distinct inputs ever map to the same digest. Update `scripts/check-core-gate.sh` to verify dual-family digests in `docs/tcb.lock`. In Step 2 (`archive-proofs`), switch `tools/wrela_cli/` and `archive/catalog/` writers to emit `v2:sha512+sha3_512` digests by default while still reading legacy `v1:sha256` snapshots.
-- [ ] **Result you see.** Breaking either SHA-2 or SHA-3 completely still leaves 256-bit collision resistance from the unrelated family, exact-equality checks trap any hash collision on existing CAS or theorem entries, and versioned digest tags allow clean future algorithm rotation.
-- [ ] **Unit.** Verify `sha512.rs` and `sha3.rs` against official NIST FIPS 180-4 and FIPS 202 test vectors and system `sha512sum` and `sha3sum`. Add negative tests injecting a simulated digest collision into `CasStore` and `Core` and confirming `CoreError::HashCollisionDetected` rejects silent substitution. Verify `v1:sha256` legacy fixtures replay identically alongside new `v2:sha512+sha3_512` stores. Pass `verification/core_aeneas/verify.sh` with zero `sorry` and zero custom axioms.
-- [ ] **Live.** Run clean-slate genesis `holw-core replay --cas <dir>` on both a legacy `v1:sha256` store and a new `v2:sha512+sha3_512` `K_0 -> K_1 -> K_2` store with `conditional_bridges=0`, verify `./scripts/check-core-gate.sh --base HEAD~1` passes, and run Lean-free `--release` workspace tests.
-- [ ] **Perf.** Measure release replay wall time on the `K_0` benchmark corpus for `v1:sha256` and `v2:sha512+sha3_512`. Fail if legacy `v1:sha256` replay regresses by more than 1% or if `v2:sha512+sha3_512` dual-family hashing adds more than 5% total replay overhead.
-- [ ] **Review gate.** Operator audits `sha512.rs`, `sha3.rs`, versioned `Digest` encoding, exact-equality collision guards, and the Lean 4 FIPS 180-4 and FIPS 202 proofs before merge.
+- [ ] **Write zone.** Two sequential single-zone PRs (`kernel` first, then `archive-proofs`) obeying PR-43 write-zone isolation.
+- [ ] **Files.** Step 1 (`kernel`): `core/` (thin Rust FFI/process bridge over `core/seed/`, deleting duplicated Rust verifier `core/src/{hol.rs,holb.rs,wasm.rs,wasm_axioms.rs,isa.rs,pins.rs,decisions.rs,core.rs,sha256.rs}`), delete `verification/core_aeneas/`, `scripts/check-core-gate.sh`, `docs/tcb.md`, `docs/tcb.lock`. Step 2 (`archive-proofs`): `archive/sdk/holw_sdk/`, `archive/`, `tools/`, `tests/`.
+- [ ] **Change.** In Step 1 (`kernel`), replace the duplicated ~7,500-LOC Rust Layer-1 verifier inside `core/` with a thin FFI/bridge crate calling `core/seed/` (compiled via C99), move read-only term/proof-construction data types to `archive/sdk/holw_sdk/` if not already there, and delete `verification/core_aeneas/` completely so Charon and Aeneas are retired from the repository. Update `scripts/check-core-gate.sh`, `docs/tcb.md`, and `docs/tcb.lock` so `core/seed/` is the sole locked Layer-0 TCB (zero Wasm axioms, zero Layer 1 duplication, zero Aeneas). In Step 2 (`archive-proofs`), migrate any remaining workspace crates (`archive/`, `tools/`, `tests/`) onto the Layer-0 `core/seed/` API and `K_wasm_eval` so every existing `.wrela` machine (`Seats`, `Store`, `Universe`, `DurableStore`, `Renderer`), catalog command, and RSI CLI test runs cleanly through Layer 0.
+- [ ] **Result you see.** Wrela has one ~800-line Layer-0 C99 TCB with zero Rust verifier duplication, zero Wasm/SIMD in `core/`, and zero Aeneas maintenance.
+- [ ] **Unit.** Pass `cargo clippy --offline --locked --workspace --all-targets -- -D warnings`, all workspace unit and negative-control tests, and `./scripts/check-core-gate.sh --base HEAD~1` with zero references to `core_aeneas` or `WASM_*` axioms in `core/`.
+- [ ] **Live.** Run full end-to-end `wrela check`, `wrela compile`, `wrela submit --json`, `wrela catalog sync`, and `holw-seed replay --cas <dir>` from genesis with `lean`, `lake`, `coqc`, `ccomp`, `charon`, and `aeneas` absent from `PATH`.
+- [ ] **Perf.** Measure full workspace test wall time and `Poly34` / `Seats` genesis replay latency against pre-PR-50 baselines. Fail if `core/seed/` logic exceeds 950 LOC or if daily `K_1`/`K_2` checking regresses compared to PR-49.
+- [ ] **Review gate.** Operator verifies the deletion of Layer 1 Rust verifier code and `verification/core_aeneas/`, and signs off on the single-layer `docs/tcb.md` and `docs/tcb.lock`.
 
-## PR-51. Separate the `0x07` derived machine from flat W3C Wasm binding tables and build pure HOL-W `K_seed`
+## PR-51. Verify `core/seed/` (`hol.c`, `vm.c`, `ledger.c`, `hash.c`) and `C_PROV_HOLW` in Coq (CompCert Clight) and Lean 4
 
 - [ ] **Depends on.** PR-50.
-- [ ] **Write zone.** Four sequential single-zone PRs (`archive-proofs`, then `specs`, then `kernel`, then `archive-proofs`) obeying PR-43 write-zone isolation.
-- [ ] **Files.** Step 1 (`archive-proofs`): `archive/theories/src/{bv.rs,linmem.rs,abstract_vm.rs,detpar.rs}`. Step 2 (`specs`): `specs/targets/wasm/{decode.hol,validate.hol,exec_wasm_op.hol,conformance/}`. Step 3 (`kernel`): `core/seed/` (`K_seed` source and binary format spec), `docs/tcb.md`, `docs/tcb.lock`. Step 4 (`archive-proofs`): `archive/theories/src/detwasm_laws.rs`, `tools/wrela_cli/src/` (`wrela export-seed-proof`).
-- [ ] **Change.** In Step 1 (`archive-proofs`), construct the target-agnostic mathematical machine library purely from `0x07` axioms (`HOL_ETA`, `HOL_CHOICE`, `HOL_INFINITY`) using conservative `DefConst` and witnessed `DefType`: `Bv32`, `Bv64`, `Bv128`, total linear memory (`load_u32_le`, `store_u32_le`, bounded page growth), generic stack and control-frame stepping, and the four `DetParVm` bulk-parallel combinators (`par_map`, `par_reduce`, `par_scan`, `par_scatter_reduce`) in `detpar.rs`. Prove `Bv32` unique up to isomorphism via exact cardinality (`2^32`), modular ring laws, two's-complement bijection onto `[-2^31, 2^31 - 1]`, bitwise projection, and little-endian byte serialization, and prove the three parametric runtime lane-dispatch lemmas once in `0x07` (SIMD strip-mining plus scalar tail for all `W >= 1`, disjoint CPU slice partitioning plus associative partial-reduce merge for all `C >= 1`, and GPU grid-stride bijection for all `total_threads >= 1`, plus sequential Wasm loop equivalence). In Step 2 (`specs`), define `DetWasm` under `specs/targets/wasm/` as three small, flat `DefConst` tables binding W3C WebAssembly onto that `0x07` library: `decode_wasm` (wire format, LEB128, opcode byte map), `validate_wasm` (static typing), and `exec_wasm_op` (1-line opcode dispatch encoding W3C edge cases such as shift masking `mod 32`, `I32DivS` traps on `0` and `INT32_MIN / -1`, and `MemoryGrow` returning `-1`). Validate external fidelity with the official W3C `.wast` conformance suite (`i32.wast`, `i64.wast`, `memory.wast`, `br.wast`, `simd_*.wast` for the `DetWasm` subset) plus 4-engine differential fuzzing across `specs/targets/wasm/`, the W3C OCaml reference interpreter, Wasmtime, and Node V8. In Step 3 (`kernel`), implement a minimal ~300-line pure HOL-W seed checker `K_seed` under `core/seed/` in strict C (ready for CompCert) or CakeML with zero Wasm interpreter, zero SIMD, zero JSON, zero `HashMap`, and zero `WASM_*` axioms, outputting `v2:sha512+sha3_512` theorem digests. In Step 4 (`archive-proofs`), prove all former `WASM_SMALL_STEP` and `WASM_BYTECODE_BRIDGE` laws (`AluIdentity`, `FuelMonotonicity`, `OkIsOk`, `U32RingArith`, `VmFuelInd`, determinism, memory isolation, and type soundness) as ordinary `0x07` theorems over `specs/targets/wasm/`, and add `wrela export-seed-proof` so `K_fast` (`holw-core`) exports pure `0x07` release certificates checked directly by `K_seed`.
-- [ ] **Result you see.** Zero Wasm axioms remain in Layer 0, `Bv32` is proved mathematically isomorphic to 32-bit two's-complement integers under `0x07`, the `DetParVm` combinators and parametric SIMD, multi-core, and GPU dispatch lemmas are proved once for all future targets, W3C opcode alignment is audited via three flat tables plus official `.wast` and 4-engine fuzzing, and a ~300-line `K_seed` binary independently checks exported release proofs without trusting `K_fast` or any Wasm runtime.
-- [ ] **Unit.** Verify all `Bv32`, `Bv64`, `Bv128` isomorphism theorems, `detpar.rs` strip-mine, slice-merge, and grid-stride lemmas, and derived `detwasm_laws.rs` theorems replay under `used_axioms <= 0x07`. Verify the W3C `.wast` `DetWasm` suite passes 100% with zero trap or boundary mismatches. Verify `K_seed` accepts valid `0x07` proofs, rejects every single-rule violation (bad type, free-variable capture in `Abs`, dropped hypothesis, duplicate `DefConst`, non-Boolean `DefType` predicate, forbidden axiom bit), and matches `holw-core`'s canonical `v2:sha512+sha3_512` theorem digest byte for byte.
-- [ ] **Live.** Run 4-engine differential fuzzing (at least 10,000 random valid `DetWasm` modules across `specs/targets/wasm/`, W3C reference interpreter, Wasmtime, and Node V8 with zero divergences), export pure `0x07` release certificates via `wrela export-seed-proof`, check them with `K_seed`, and confirm identical dual-family digests against `holw-core replay`.
-- [ ] **Perf.** Measure `K_seed` core logic line count (excluding standard FIPS 180-4 and FIPS 202 hash routines) and release-certificate verification wall time. Fail if `K_seed` proof-checking logic exceeds 450 non-blank, non-comment lines or if checking a 10,000-step exported proof exceeds 2 seconds.
-- [ ] **Review gate.** Operator audits `K_seed` line by line and audits the three flat binding tables in `specs/targets/wasm/` against the W3C WebAssembly specification before proceeding to PR-52.
+- [ ] **Write zone.** `kernel`.
+- [ ] **Files.** `verification/seed_proofs/{coq/,lean4/,verify.sh}`, `core/seed/` (minimal proof-friendly cleanups if needed), `docs/tcb.md`, `docs/tcb.lock`.
+- [ ] **Change.** Prove Layer-0 soundness independently in **two proof assistants** under `verification/seed_proofs/` (strictly offline, never in Cargo, runtime, or daily CI tests):
+  1. **Coq over CompCert Clight (`verification/seed_proofs/coq/`):** parse `core/seed/{hol.c,vm.c,ledger.c,hash.c}` through CompCert `clightgen` and prove that (a) `vm_run` refines `vm_run_spec` for all 23 `ChkISA` opcodes, bounds, and fuel checks, (b) `hash.c` matches FIPS 180-4 `SHA-512` and FIPS 202 `SHA3-512`, (c) `C_PROV_HOLW` preserves semantic validity in HOL for all 10 rules and 3 `0x07` axioms, and (d) `hol.c` plus `ReflectChecker` plus `ledger.c` never admit `FALSE` (`Accept(h)` implies semantic validity in HOL).
+  2. **Lean 4 (`verification/seed_proofs/lean4/`):** independently formalize and prove the same top-level soundness theorem (`C_PROV_HOLW` soundness, `vm_run_spec` / `vm.c` semantics correspondence, FIPS 180-4 `SHA-512` and FIPS 202 `SHA3-512` equivalence, and `hol.c` + `ReflectChecker` soundness ruling out `FALSE`), with an axiom-audit script confirming only `{propext, Classical.choice, Quot.sound}`.
+  Add `verification/seed_proofs/verify.sh` rejecting any `sorry`, `Admitted`, `axiom`, `Axiom`, `Parameter`, `unsafe`, or `opaque` across both proof trees.
+- [ ] **Result you see.** The entire ~800-line Layer-0 kernel, its 23-opcode 64-bit `ChkISA` VM, its dual-family hash routines, and `C_PROV_HOLW` are verified independently in Coq (tied directly to CompCert Clight) and Lean 4 with zero `sorry` and zero `Admitted`.
+- [ ] **Unit.** Run `verification/seed_proofs/verify.sh` offline and confirm both Coq and Lean 4 pass with standard axioms only and zero proof-drift against `core/seed/`.
+- [ ] **Live.** Run Lean-free and Coq-free `cargo test --offline --locked --release --workspace` and `./scripts/check-core-gate.sh --base HEAD~1`.
+- [ ] **Perf.** Measure offline `verification/seed_proofs/verify.sh` build time and confirm zero impact on daily `core/seed/` replay runtime.
+- [ ] **Review gate.** Operator and an independent cross-vendor model audit the top-level Coq and Lean 4 theorem statements to confirm non-vacuity and exact correspondence with `core/seed/`.
 
-## PR-52. Compile `K_seed` with CompCert C or CakeML, verify in two provers, and cross-check on x86_64 and ARM64
+## PR-52. Compile `core/seed/` with CompCert `ccomp` to x86_64 and ARM64 and cross-check clean-room dual-implementation replay
 
 - [ ] **Depends on.** PR-51.
 - [ ] **Write zone.** `kernel`.
-- [ ] **Files.** `core/seed/`, `verification/seed_proofs/`, `scripts/verify-kseed-release.sh`, `.github/workflows/`, `docs/tcb.md`, `docs/tcb.lock`.
-- [ ] **Change.** Eliminate single-compiler, single-prover, and single-CPU trust from Layer 0 (`K_seed`) through three independent checks:
-  1. **Verified compilation (zero LLVM in Layer 0).** Compile `core/seed/` to verified x86_64 and ARM64 binaries using **CompCert** (`ccomp`) or **CakeML** (the Candle pattern), recording exact compiler versions and dual-family binary digests in release manifests.
-  2. **Dual proof-assistant verification.** Verify `K_seed` soundness (`K_seed(proof) = Accept(h)` implies semantic validity in HOL and `¬ K_seed_proves_false`, plus FIPS 180-4 `SHA-512` and FIPS 202 `SHA3-512` conformance) independently in **two proof assistants** under `verification/seed_proofs/`: Lean 4 AND a second independent prover (Coq or HOL4), both passing zero-`sorry`, standard-axioms-only checks offline.
-  3. **Clean-room dual-implementation and dual-architecture release replay.** Add a second independent clean-room checker in a different language (sharing zero code with `core/seed/`) and a release verification workflow (`scripts/verify-kseed-release.sh`) that runs both checkers on both x86_64 and ARM64 (reusing existing multi-silicon GCP Spot runner patterns from PR-33) and requires bit-identical `v2:sha512+sha3_512` output theorem digests across all four `(implementation x CPU)` cells.
-  Keep `holw-core` (`K_fast`), `K_1.wasm`, `K_2.wasm`, `.wrela`, and all daily `cargo test` runs 100% offline with zero dependency on CompCert, CakeML, Lean, Coq, or HOL4.
-- [ ] **Result you see.** Layer 0 removes `rustc` and LLVM, eliminates single-prover and single-hash trust (going past seL4, CompCert, and Candle individually), and guards release theorems against single-CPU hardware errata, while developers and agents still run at full native speed on `K_fast` plus `K_1` and `K_2`.
-- [ ] **Unit.** Run offline verification scripts in `verification/seed_proofs/` for both proof assistants (confirming zero `sorry`, zero `Admitted`, zero custom axioms), verify the clean-room checker passes the full positive and negative HOL-W conformance corpus (`tests/fixtures/hol_conformance.tsv`), and verify CompCert or CakeML builds reproduce deterministic dual-family binary digests.
-- [ ] **Live.** Run `scripts/verify-kseed-release.sh` on a release proof bundle across x86_64 and ARM64 for both `K_seed` and the clean-room checker, confirming all four cells print the exact same `v2:sha512+sha3_512` theorem digest and exit 0, while Lean-free and CompCert-free `cargo test --offline --locked --release --workspace` stays green.
-- [ ] **Perf.** Measure full dual-architecture release verification wall time. Fail if a complete 4-cell release check exceeds 5 minutes wall time or adds any measurable overhead to daily `holw-core` replay.
-- [ ] **Review gate.** Operator signs off on both proof assistants' top-level theorem statements, the verified compiler toolchain manifest, and the updated Layer 0 through Layer 4 summary in `docs/tcb.md`.
+- [ ] **Files.** `core/seed/`, `verification/seed_proofs/cleanroom/`, `scripts/verify-kseed-release.sh`, `.github/workflows/`, `docs/tcb.md`, `docs/tcb.lock`.
+- [ ] **Change.** Eliminate single-compiler, single-implementation, and single-CPU trust from Layer 0 through three independent checks:
+  1. **Verified compilation (zero `rustc` and zero LLVM in the TCB).** Compile `core/seed/` to verified x86_64 and ARM64 binaries using CompCert (`ccomp`), recording exact compiler versions and deterministic `v2:sha512+sha3_512` binary digests in release manifests.
+  2. **Clean-room second implementation.** Implement an independent clean-room Layer-0 checker (`hol` + 23-opcode 64-bit `ChkISA` VM + `SHA-512`/`SHA3-512`) in a second language sharing zero code with `core/seed/` (under `verification/seed_proofs/cleanroom/`).
+  3. **Dual-architecture 4-cell release replay.** Add `scripts/verify-kseed-release.sh` and a release workflow that runs both `core/seed/` (CompCert binary) and the clean-room checker on both x86_64 and ARM64 (locally via `qemu-aarch64` plus native ARM64 GCP Spot runner reusing PR-33 patterns) and requires bit-identical `v2:sha512+sha3_512` output theorem digests across all four `(implementation x CPU)` cells on the full corpus (`K_0 -> K_wasm_eval -> K_1 -> K_2`).
+  Keep daily `cargo test --offline --locked --release --workspace` and `holw-seed` dev builds 100% offline with zero dependency on CompCert, Coq, or Lean (using system `cc` when `ccomp` is absent).
+- [ ] **Result you see.** Layer 0 has zero `rustc` and zero LLVM, eliminates single-prover, single-implementation, single-hash, and single-CPU trust (going past seL4, CompCert, and Candle individually), and executes daily workflows directly at native C99 plus `ChkISA` checker speed.
+- [ ] **Unit.** Verify the clean-room checker passes the full positive and negative HOL-W conformance corpus (`tests/fixtures/hol_conformance.tsv`) and `ChkISA` opcode corpus, and verify CompCert builds reproduce deterministic `v2:sha512+sha3_512` binary digests.
+- [ ] **Live.** Run `scripts/verify-kseed-release.sh` on a release proof bundle across x86_64 and ARM64 for both CompCert `core/seed/` and the clean-room checker, confirming all four cells print the exact same `v2:sha512+sha3_512` theorem digest and exit 0, while Lean-free, Coq-free, and CompCert-free `cargo test --offline --locked --release --workspace` stays green.
+- [ ] **Perf.** Measure full 4-cell release verification wall time. Fail if a complete 4-cell release check exceeds 5 minutes wall time or if CompCert `ccomp` adds more than 40% overhead relative to `cc -O2` on `Poly34` replay.
+- [ ] **Review gate.** Operator signs off on the verified compiler toolchain manifest, the clean-room audit summary, and the updated Layer 0 through Layer 4 documentation in `docs/tcb.md`.
 
 ---
 
 ## Intentionally deferred scope
 
-- **Implementing additional target backends beyond Wasm (`specs/targets/{arm64,x86_64,webgpu,ptx}/`).** Deferred past Stage 4. PR-51 establishes the full `0x07` sequential and `DetParVm` data-parallel foundation (including SIMD strip-mining, multi-core slice merging, and GPU grid-stride proofs) so later target PRs only add flat ISA binding tables, untrusted lowering schedules, and thin audited launchers without modifying `core/` or re-proving high-level theories.
+- **Implementing additional target backends beyond Wasm (`specs/targets/{arm64,x86_64,webgpu,ptx}/`).** Deferred past Stage 4. PR-47 establishes the full `0x07` sequential and `DetParVm` data-parallel foundation (including SIMD strip-mining, multi-core slice merging, and GPU grid-stride proofs) so later target PRs only add flat ISA binding tables, untrusted lowering schedules, `ChkISA` target evaluators, and thin audited launchers without modifying `core/` or re-proving high-level theories.
 - **Shared-memory threads, locks, and relaxed atomics inside the baseline VM.** Rejected. Structured data-parallel combinators (`par_map`, `par_reduce`, `par_scan`, `par_scatter_reduce`) preserve bit-exact determinism and data-race freedom across single-core Wasm, SIMD, multi-core CPUs, and GPUs without weak-memory axioms.
-- **Proving LLVM-compiled x86_64 or ARM64 machine code of Rust `K_fast` inside `K_seed`.** Rejected. Rust compiles through unverified LLVM C++, making machine-code verification of `K_fast` a multi-year effort. Exporting pure HOL-W release certificates checked by CompCert-compiled or CakeML-compiled `K_seed` achieves the same zero-LLVM assurance in weeks instead of years.
-- **Lazy memoized Merkle-DAG term hashing (`v3` digest tag).** Deferred until profiling shows flat `hash_thm_concl` exceeds 5% of replay time or hits `MAX_CANON_BYTES` on large shared theorem DAGs. Versioned digest tags from PR-50 leave a clean opt-in migration path without altering proof semantics.
+- **Maintaining a separate Aeneas-verified Rust Layer-1 kernel (`K_fast`) alongside Layer 0.** Rejected. Once Layer 0 combines the ~350-line HOL-W kernel with the ~250-line `ChkISA` VM in CompCert C99, native C99 plus O(1) `ChkISA` reflection is already fast enough for daily execution, making Rust Layer 1 and Aeneas redundant TCB surface that still trusted `rustc` and LLVM.
+- **Putting a WebAssembly binary parser or structured-control VM inside Layer 0.** Rejected. Separating the 23-opcode 64-bit `ChkISA` checker VM (`core/seed/vm.c`) from target ISAs (`specs/targets/wasm/`) eliminates LEB128 parsing, Wasm section handling, label stacks, SIMD, and `lift_detvm_block` from Layer 0 while letting `K_wasm_eval` run as an ordinary archive checker.
+- **CompCert AOT compilation of hot `ChkISA` checkers.** Deferred past Stage 4. If interpreter dispatch ever becomes a bottleneck on large checker workloads, any proved-sound `ChkISA` checker can be translated 1-to-1 into flat C99 (charging fuel once per basic block) and compiled with CompCert `ccomp -O2` to recover near-native speed with zero custom JIT TCB.
+- **Lazy memoized Merkle-DAG term hashing (`v3` digest tag).** Deferred until profiling shows flat `hash_thm_concl` exceeds 5% of replay time or hits `MAX_CANON_BYTES` on large shared theorem DAGs. Versioned digest tags from PR-48 leave a clean opt-in migration path without altering proof semantics.
 - **Symbolic names inside `.holb` or `ProofOp::RefThm`.** Rejected. Keeping `core/` strictly hash-addressed guarantees curated catalog names can never become a soundness boundary.
 - **Two-scope naming for private local proof steps.** Deferred and unwanted. Local helper functions inside `archive/theories/src/*.rs` are internal implementation detail, not shared catalog entries.
 - **Dense embedding similarity search over theorems.** Deferred until the curated catalog exceeds several thousand entries and exact tag, symbol, and keyword lookup stops finding relevant lemmas.
 
 ## What stays unproven
 
-- Whether blind curators reading only `canonical_statement`, unfolded `Kernel::const_def` terms, and direct `used_thms` statements produce accurate names for complex multi-layer proofs (such as `DetVm` loop invariants) without a canonical proof-sketch summary.
-- Whether `K_1.wasm` and `K_2.wasm` proof generation stays fast enough after PR-49 removes `lift_detvm_block` from `core/src/` without adding an intermediate archive tactic cache.
-- Whether exporting pure `0x07` HOL-W certificates for large `DetVm` proofs in PR-51 stays compact enough for `K_seed` to check within release time budgets, or whether `K_seed` should verify a CompCert-compiled `K_fast` binary directly instead of replaying unfolded `DetVm` derivations.
+- Whether blind curators reading only `canonical_statement`, unfolded `Kernel::const_def` terms, and direct `used_thms` statements produce accurate names for complex multi-layer proofs (such as `ChkISA` loop invariants) without a canonical proof-sketch summary.
+- Whether `K_wasm_eval` running on the 23-opcode 64-bit `ChkISA` VM executes large `.wrela` test traces fast enough during daily development without CompCert AOT compilation or a specialized symbolic translation-validation checker for hot workloads.
 - Whether fidelity of `specs/targets/{wasm,arm64,x86_64,webgpu}/` and `specs/contracts/*.wrela` to external silicon and human intent holds without continuous differential conformance testing and human review (mathematically unprovable by any proof assistant).
