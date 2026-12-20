@@ -63,15 +63,16 @@ pub use proof_cost::{
     ProofReuseDelta, ProofVsExecutionAccounting, JOINT_COMPILE_COST_SPLIT, PROOF_COST_SPLIT,
 };
 pub use risk_ledger::{
+    canonical_freivalds_checker_wasm_hash, canonical_sz_checker_wasm_hash,
     derive_freivalds_challenges_from_digest, derive_sz_challenges_from_digest,
     expected_continuation_utility_dominates_i64, expected_continuation_utility_dominates_u64,
     inspect_wasm_eval_accept_thm, verify_deductive_thm_isolation, verify_holb_deductive_isolation,
-    verify_probabilistic_checker_binding, CandidateCommitment, ChallengeReceipt,
-    DeployedArtifactRiskView, DyadicRisk, EscalationJobStatus, EscalationTrigger, ExactBigUint,
-    HostEntropySource, OsHostEntropy, ProbabilisticCheckerKind, ProbabilisticPromotionEvidence,
-    ProofEscalationJob, RiskAllocation, RiskAuditRecord, RiskLedger, RiskLedgerError,
-    RiskLedgerReplaySummary, RiskPolicySpec, ScriptedHostEntropy, MAX_DYADIC_RISK_SHIFT,
-    PR36_RISK_AUDIT_KEYS,
+    verify_probabilistic_checker_binding, verify_probabilistic_claim_binding, CandidateCommitment,
+    ChallengeReceipt, DeployedArtifactRiskView, DyadicRisk, EscalationJobStatus,
+    EscalationTrigger, ExactBigUint, HostEntropySource, OsHostEntropy, ProbabilisticCheckerKind,
+    ProbabilisticPromotionEvidence, ProofEscalationJob, RiskAllocation, RiskAuditRecord,
+    RiskLedger, RiskLedgerError, RiskLedgerReplaySummary, RiskPolicySpec, ScriptedHostEntropy,
+    MAX_DYADIC_RISK_SHIFT, PR36_RISK_AUDIT_KEYS,
 };
 pub use utility::{
     expected_switch_utility_dominates, select_for_deployment, select_for_deployment_checked,

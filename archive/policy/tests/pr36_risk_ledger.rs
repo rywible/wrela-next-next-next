@@ -15,7 +15,8 @@ use archive_policy::{
     proof_scope_satisfies_minimum, reconstruct_risk_ledger_summary,
     tag_probabilistic_theorem_in_core, verify_activation_audit_log,
     verify_deductive_thm_isolation, verify_holb_deductive_isolation,
-    verify_probabilistic_checker_binding, ActivationError, ActivationMode, ActivationPatch,
+    verify_probabilistic_checker_binding, verify_probabilistic_claim_binding, ActivationError,
+    ActivationMode, ActivationPatch,
     ActivationSnapshot, Activator, CalibratedErrorBand, CandidateCommitment, ChallengeReceipt,
     ContinuationRollout, CoreAdmitObligation, CostInterval, DyadicRisk, EscalationJobStatus,
     EscalationTrigger, MigrationProofStatus, Obligation, ObligationError, ObligationScope,
@@ -774,52 +775,51 @@ fn prove_real_pr35_freivalds_with_params(
     )
 }
 
-/// Fast lightweight challenge-bound custom checker admission (used for fast negative controls
-/// and perf benchmarks so they don't re-admit the full 29k-line probability theory per iteration).
-fn admit_custom_challenge_bound_proof(
+/// Helper that builds an uncertified always-accepting checker + two HashLit reflexivities,
+/// used strictly by NC6 to verify production rejects this legacy backdoor.
+fn admit_forged_hash_refl_bundle(
     core: &mut Core,
     challenge_digest: &Hash,
 ) -> (Hash, Hash, Hash, Hash) {
     let _ = admit_prelude(core).expect("admit prelude");
     let checker_wasm = emit_custom_challenge_checker_wasm();
-    let checker_wasm_hash = core.put_wasm(&checker_wasm).expect("put custom checker");
+    let checker_wasm_hash = core.put_wasm(&checker_wasm).expect("put forged checker");
     let mut input = b"pr36_challenge:".to_vec();
     input.extend_from_slice(challenge_digest);
-    let parsed = parse_det_wasm(&checker_wasm).expect("parse custom checker");
+    let parsed = parse_det_wasm(&checker_wasm).expect("parse forged checker");
     let run = eval_module_bytes(&parsed, &input, 50_000);
     assert_eq!(run.outcome, VmOutcome::Ok(Some(Val::I32(1))));
     let eval_holb = {
         let mut arena = HolArena::new();
         let mut pb = ProofBuilder::new(&mut arena);
         let _ = pb.wasm_eval(checker_wasm_hash, input, run.fuel_used);
-        pb.encode_holb().expect("encode custom eval")
+        pb.encode_holb().expect("encode forged eval")
     };
     let wasm_eval_thm_hash = core
         .admit(&eval_holb, Relationship::Theorem)
-        .expect("admit custom eval")
+        .expect("admit forged eval")
         .thm_hash;
-    // Admit dedicated challenge-scoped soundness & bound theorems (distinct from prelude.truth!).
     let snd_holb = {
         let mut arena = HolArena::new();
-        let h_tm = arena.intern_term(TermKind::HashLit(sha256(b"pr36_custom_soundness")));
+        let h_tm = arena.intern_term(TermKind::HashLit(sha256(b"pr36_forged_soundness")));
         let mut pb = ProofBuilder::new(&mut arena);
         let _ = pb.refl(h_tm);
-        pb.encode_holb().expect("encode custom snd")
+        pb.encode_holb().expect("encode forged snd")
     };
     let snd_thm = core
         .admit(&snd_holb, Relationship::Theorem)
-        .expect("admit custom snd")
+        .expect("admit forged snd")
         .thm_hash;
     let bnd_holb = {
         let mut arena = HolArena::new();
         let h_tm = arena.intern_term(TermKind::HashLit(*challenge_digest));
         let mut pb = ProofBuilder::new(&mut arena);
         let _ = pb.refl(h_tm);
-        pb.encode_holb().expect("encode custom bnd")
+        pb.encode_holb().expect("encode forged bnd")
     };
     let bnd_thm = core
         .admit(&bnd_holb, Relationship::Theorem)
-        .expect("admit custom bnd")
+        .expect("admit forged bnd")
         .thm_hash;
     (snd_thm, bnd_thm, wasm_eval_thm_hash, checker_wasm_hash)
 }
@@ -973,6 +973,7 @@ fn pr36_exact_dyadic_risk_and_expected_utility_arithmetic() {
 fn pr36_negative_control_1_rejects_precommitted_predictable_and_replayed_challenge_seeds() {
     let mut core = Core::in_memory();
     let _ = admit_switch_gate_base(&mut core).expect("switch gate base");
+    let th = admit_probability_theories(&mut core).expect("admit probability theories");
     let cases = [(0u32, 1u32), (1u32, 2u32), (7u32, 8u32)];
     let spec_hash = admit_io_table_spec(&mut core, TEST_SPEC_CONST_ID, &cases);
     let inc_wasm = emit_inc_worker_wasm(4);
@@ -1074,9 +1075,9 @@ fn pr36_negative_control_1_rejects_precommitted_predictable_and_replayed_challen
         .expect("draw valid challenge");
     let wrong_challenge = sha256(b"precommitted_attacker_challenge");
     let (snd, bnd, wrong_eval, chk_wasm) =
-        admit_custom_challenge_bound_proof(&mut core, &wrong_challenge);
+        prove_real_pr35_sz_bound_to_challenge(&mut core, &th, &wrong_challenge, 128);
     let wrong_ev = ProbabilisticPromotionEvidence {
-        checker_kind: ProbabilisticCheckerKind::CustomChallengeBound,
+        checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
         max_eps_neg_log2: 128,
         blast_radius: 100,
         soundness_thm_hash: snd,
@@ -1127,9 +1128,9 @@ fn pr36_negative_control_1_rejects_precommitted_predictable_and_replayed_challen
     // 1e. Succeed with the genuine challenge-bound proof, then reject REPLAYING the same
     //     32-byte host entropy nonce on a second candidate!
     let (snd2, bnd2, good_eval, chk_wasm2) =
-        admit_custom_challenge_bound_proof(&mut core, &receipt.challenge_digest);
+        prove_real_pr35_sz_bound_to_challenge(&mut core, &th, &receipt.challenge_digest, 129);
     let good_ev = ProbabilisticPromotionEvidence {
-        checker_kind: ProbabilisticCheckerKind::CustomChallengeBound,
+        checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
         max_eps_neg_log2: 129,
         blast_radius: 100,
         soundness_thm_hash: snd2,
@@ -1187,6 +1188,7 @@ fn pr36_negative_control_1_rejects_precommitted_predictable_and_replayed_challen
 fn pr36_negative_control_2_enforces_exact_union_bound_with_zero_mutation_on_overflow() {
     let mut core = Core::in_memory();
     let _ = admit_switch_gate_base(&mut core).expect("switch gate base");
+    let th = admit_probability_theories(&mut core).expect("admit probability theories");
     let cases = [(0u32, 1u32), (2u32, 3u32)];
     let spec_hash = admit_io_table_spec(&mut core, TEST_SPEC_CONST_ID, &cases);
     let (inc_hash, _) = admit_io_table_implements(
@@ -1244,9 +1246,9 @@ fn pr36_negative_control_2_enforces_exact_union_bound_with_zero_mutation_on_over
         let commit = act.commit_candidate(core, cand)?;
         let receipt = act.draw_host_challenge(&commit, &mut entropy)?;
         let (snd, bnd, eval, chk_wasm) =
-            admit_custom_challenge_bound_proof(core, &receipt.challenge_digest);
+            prove_real_pr35_sz_bound_to_challenge(core, &th, &receipt.challenge_digest, neg_log2);
         let ev = ProbabilisticPromotionEvidence {
-            checker_kind: ProbabilisticCheckerKind::CustomChallengeBound,
+            checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
             max_eps_neg_log2: neg_log2,
             blast_radius: 100,
             soundness_thm_hash: snd,
@@ -1359,8 +1361,9 @@ fn pr36_negative_control_3_rejects_direct_and_transitive_probabilistic_ref_thm_c
     let pol_hash = core.put_wasm(&dummy_wasm(55)).unwrap();
 
     // Admit a ProbabilisticBound theorem (e.g. a checker WasmEval) and tag it under ProbabilisticBound(128).
+    let th = admit_probability_theories(&mut core).expect("admit probability theories");
     let chal = sha256(b"prob_isolation_chal");
-    let (_, _, prob_thm, _) = admit_custom_challenge_bound_proof(&mut core, &chal);
+    let (_, _, prob_thm, _) = prove_real_pr35_sz_bound_to_challenge(&mut core, &th, &chal, 128);
     tag_probabilistic_theorem_in_core(&mut core, prob_thm, 128, "sz_prob_thm")
         .expect("tag prob thm");
 
@@ -1531,6 +1534,7 @@ fn pr36_negative_control_3_rejects_direct_and_transitive_probabilistic_ref_thm_c
 fn pr36_negative_control_4_expected_utility_rejection_and_automatic_fallback_escalation() {
     let mut core = Core::in_memory();
     let _ = admit_switch_gate_base(&mut core).expect("switch gate base");
+    let th = admit_probability_theories(&mut core).expect("admit probability theories");
     let cases = [(0u32, 1u32), (5u32, 6u32)];
     let spec_hash = admit_io_table_spec(&mut core, TEST_SPEC_CONST_ID, &cases);
     let (inc_hash, _) = admit_io_table_implements(
@@ -1584,7 +1588,7 @@ fn pr36_negative_control_4_expected_utility_rejection_and_automatic_fallback_esc
     let commit = act.commit_candidate(&core, cand_hash).unwrap();
     let receipt = act.draw_host_challenge(&commit, &mut entropy).unwrap();
     let (snd, bnd, eval, chk_wasm) =
-        admit_custom_challenge_bound_proof(&mut core, &receipt.challenge_digest);
+        prove_real_pr35_sz_bound_to_challenge(&mut core, &th, &receipt.challenge_digest, 128);
 
     let deploy = default_deploy();
     let rollout = ContinuationRollout::for_worker_upgrade(1_000, 400, 64, 100, 50, 100);
@@ -1604,7 +1608,7 @@ fn pr36_negative_control_4_expected_utility_rejection_and_automatic_fallback_esc
     )
     .unwrap();
     let ev_weak = ProbabilisticPromotionEvidence {
-        checker_kind: ProbabilisticCheckerKind::CustomChallengeBound,
+        checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
         max_eps_neg_log2: 10,
         blast_radius: 1_000,
         soundness_thm_hash: snd,
@@ -1665,7 +1669,7 @@ fn pr36_negative_control_4_expected_utility_rejection_and_automatic_fallback_esc
     )
     .unwrap();
     let ev_tight = ProbabilisticPromotionEvidence {
-        checker_kind: ProbabilisticCheckerKind::CustomChallengeBound,
+        checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
         max_eps_neg_log2: 128,
         blast_radius: 1_000,
         soundness_thm_hash: snd,
@@ -2566,6 +2570,7 @@ fn pr36_release_activation_and_audit_perf_gate() {
         {
             let mut core = Core::in_memory();
             let _ = admit_switch_gate_base(&mut core).unwrap();
+            let th = admit_probability_theories(&mut core).unwrap();
             let h0 = core.put_wasm(&w0).unwrap();
             let h1 = core.put_wasm(&w1).unwrap();
             let hp = core.put_wasm(&p0).unwrap();
@@ -2576,10 +2581,14 @@ fn pr36_release_activation_and_audit_perf_gate() {
             let mut ent = ScriptedHostEntropy::from_host_salt(format!("perf_{run}").as_bytes(), 2);
             let commit = act.commit_candidate(&core, h1).unwrap();
             let receipt = act.draw_host_challenge(&commit, &mut ent).unwrap();
-            let (snd, bnd, eval, chk_wasm) =
-                admit_custom_challenge_bound_proof(&mut core, &receipt.challenge_digest);
+            let (snd, bnd, eval, chk_wasm) = prove_real_pr35_sz_bound_to_challenge(
+                &mut core,
+                &th,
+                &receipt.challenge_digest,
+                128,
+            );
             let ev = ProbabilisticPromotionEvidence {
-                checker_kind: ProbabilisticCheckerKind::CustomChallengeBound,
+                checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
                 max_eps_neg_log2: 128,
                 blast_radius: 100,
                 soundness_thm_hash: snd,
@@ -2665,4 +2674,192 @@ fn pr36_release_activation_and_audit_perf_gate() {
             "PR-36 verify_activation_audit_log added {ver_delta:.4}ms (> +5.0ms fail gate)"
         );
     }
+}
+
+// ============================================================================
+// Negative Control 6: Reject HashLit Reflexivity Backdoor, Spoofed Always-1
+// Checker Wasm, and Polynomial / Matrix Payload Mismatch
+// ============================================================================
+
+#[test]
+fn pr36_negative_control_6_rejects_hash_refl_spoofed_checker_and_payload_mismatch() {
+    let mut core = Core::in_memory();
+    let th = admit_probability_theories(&mut core).expect("admit probability theories");
+    let cand_hash = core.put_wasm(&emit_inc_worker_wasm(0)).expect("put cand");
+    let chal = sha256(b"nc6_strict_binding_challenge");
+
+    // 6a. Two HashLit = HashLit reflexivities + digest-suffixed always-accepting checker
+    //     MUST be rejected by BOTH verify_probabilistic_claim_binding and Obligation::verify!
+    let (forged_snd, forged_bnd, forged_eval, forged_chk) =
+        admit_forged_hash_refl_bundle(&mut core, &chal);
+    let err_claim = verify_probabilistic_claim_binding(
+        &core,
+        forged_chk,
+        forged_snd,
+        forged_bnd,
+        forged_eval,
+        &chal,
+        128,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_claim, RiskLedgerError::ChallengeBindingMismatch(_)),
+        "HashLit reflexivities must be rejected, got {err_claim:?}"
+    );
+    let forged_ob = Obligation::for_probabilistic_bound(
+        "inc_worker".to_owned(),
+        128,
+        WasmAbi::Narrow,
+        cand_hash,
+        64,
+        64,
+        forged_snd,
+        forged_bnd,
+        forged_eval,
+        forged_chk,
+        chal,
+        "forged_hash_refl".to_owned(),
+    )
+    .unwrap();
+    assert!(
+        forged_ob.verify(&core).is_err(),
+        "Obligation::verify must reject HashLit reflexivity fallback"
+    );
+
+    // 6b. Real PR-35 SZ soundness & target-bound theorems paired with a spoofed always-1 checker
+    //     Wasm (even given the exact SZ input bytes!) MUST be rejected!
+    let (sz_snd, sz_bnd, sz_eval, sz_chk) =
+        prove_real_pr35_sz_bound_to_challenge(&mut core, &th, &chal, 128);
+    // Positive sanity check first
+    verify_probabilistic_checker_binding(
+        &core,
+        ProbabilisticCheckerKind::SchwartzZippel,
+        sz_chk,
+        sz_snd,
+        sz_bnd,
+        sz_eval,
+        &chal,
+        128,
+    )
+    .expect("real PR-35 SZ bundle must pass");
+
+    let spoof_wasm = emit_custom_challenge_checker_wasm();
+    let spoof_chk_hash = core.put_wasm(&spoof_wasm).expect("put spoof checker");
+    let (_, valid_sz_input, _) =
+        archive_policy::inspect_wasm_eval_accept_thm(&core, sz_eval).expect("inspect sz eval");
+    let spoof_run = eval_module_bytes(
+        &parse_det_wasm(&spoof_wasm).unwrap(),
+        &valid_sz_input,
+        50_000,
+    );
+    assert_eq!(spoof_run.outcome, VmOutcome::Ok(Some(Val::I32(1))));
+    let spoof_eval_holb = {
+        let mut arena = HolArena::new();
+        let mut pb = ProofBuilder::new(&mut arena);
+        let _ = pb.wasm_eval(spoof_chk_hash, valid_sz_input, spoof_run.fuel_used);
+        pb.encode_holb().unwrap()
+    };
+    let spoof_eval_thm = core
+        .admit(&spoof_eval_holb, Relationship::Theorem)
+        .unwrap()
+        .thm_hash;
+    let err_spoof = verify_probabilistic_checker_binding(
+        &core,
+        ProbabilisticCheckerKind::SchwartzZippel,
+        spoof_chk_hash,
+        sz_snd,
+        sz_bnd,
+        spoof_eval_thm,
+        &chal,
+        128,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_spoof, RiskLedgerError::ChallengeBindingMismatch(_)),
+        "spoofed always-1 checker wasm must be rejected, got {err_spoof:?}"
+    );
+
+    // 6c. Real PR-35 SZ theorems for (x0+x1)*(x0-x1) == x0^2 - x1^2 paired with canonical SZ
+    //     checker evaluated on a DIFFERENT polynomial payload (0 == 0, same prime/vars/trials/chals!)
+    //     MUST be rejected!
+    let sz_chals = derive_sz_challenges_from_digest(&chal, 65_521, 2, 9);
+    let diff_p_rpn = vec![pr35_checkers::RpnOp::Const(0)];
+    let diff_q_rpn = vec![pr35_checkers::RpnOp::Const(0)];
+    let diff_sz_input = pr35_checkers::encode_sz_input(65_521, 2, &diff_p_rpn, &diff_q_rpn, &sz_chals);
+    let sz_wasm = pr35_checkers::emit_schwartz_zippel_checker_wasm().unwrap();
+    let (v_diff_sz, fuel_diff_sz) =
+        pr35_checkers::run_probabilistic_checker_wasm(&sz_wasm, &diff_sz_input, 500_000).unwrap();
+    assert_eq!(v_diff_sz, 1);
+    let diff_sz_eval_thm = {
+        let mut arena = HolArena::new();
+        let mut pb = ProofBuilder::new(&mut arena);
+        let _ = pb.wasm_eval(sz_chk, diff_sz_input, fuel_diff_sz);
+        core.admit(&pb.encode_holb().unwrap(), Relationship::Theorem)
+            .unwrap()
+            .thm_hash
+    };
+    let err_sz_payload = verify_probabilistic_checker_binding(
+        &core,
+        ProbabilisticCheckerKind::SchwartzZippel,
+        sz_chk,
+        sz_snd,
+        sz_bnd,
+        diff_sz_eval_thm,
+        &chal,
+        128,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_sz_payload, RiskLedgerError::ChallengeBindingMismatch(_)),
+        "SZ mismatched polynomial payload must be rejected, got {err_sz_payload:?}"
+    );
+
+    // 6d. Real PR-35 Freivalds theorems for 0 * 0 == 0 paired with canonical Freivalds checker
+    //     evaluated on a DIFFERENT matrix payload (I * I == I, same prime/n/trials/chals!)
+    //     MUST be rejected!
+    let (fv_snd, fv_bnd, fv_eval, fv_chk) =
+        prove_real_pr35_freivalds_with_params(&mut core, &th, &chal, 65_521, 2, 9, 128);
+    verify_probabilistic_checker_binding(
+        &core,
+        ProbabilisticCheckerKind::Freivalds,
+        fv_chk,
+        fv_snd,
+        fv_bnd,
+        fv_eval,
+        &chal,
+        128,
+    )
+    .expect("real PR-35 Freivalds bundle must pass");
+
+    let fv_chals = derive_freivalds_challenges_from_digest(&chal, 65_521, 2, 9);
+    let id_mat = vec![1u16, 0, 0, 1];
+    let diff_fv_input =
+        pr35_checkers::encode_freivalds_input(65_521, 2, &id_mat, &id_mat, &id_mat, &fv_chals);
+    let fv_wasm = pr35_checkers::emit_freivalds_u16_checker_wasm().unwrap();
+    let (v_diff_fv, fuel_diff_fv) =
+        pr35_checkers::run_probabilistic_checker_wasm(&fv_wasm, &diff_fv_input, 500_000).unwrap();
+    assert_eq!(v_diff_fv, 1);
+    let diff_fv_eval_thm = {
+        let mut arena = HolArena::new();
+        let mut pb = ProofBuilder::new(&mut arena);
+        let _ = pb.wasm_eval(fv_chk, diff_fv_input, fuel_diff_fv);
+        core.admit(&pb.encode_holb().unwrap(), Relationship::Theorem)
+            .unwrap()
+            .thm_hash
+    };
+    let err_fv_payload = verify_probabilistic_checker_binding(
+        &core,
+        ProbabilisticCheckerKind::Freivalds,
+        fv_chk,
+        fv_snd,
+        fv_bnd,
+        diff_fv_eval_thm,
+        &chal,
+        128,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_fv_payload, RiskLedgerError::ChallengeBindingMismatch(_)),
+        "Freivalds mismatched matrix payload must be rejected, got {err_fv_payload:?}"
+    );
 }

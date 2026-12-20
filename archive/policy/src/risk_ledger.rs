@@ -12,18 +12,26 @@ use std::fs::File;
 use std::io::Read;
 use std::sync::OnceLock;
 
+#[allow(dead_code)]
+#[path = "../../checkers/probabilistic_checkers.rs"]
+mod pr35_checkers;
+
 use archive_theories::godel_switch::{
-    mk_list_len, mk_nat_le, mk_nat_mul, C_NAT_BIT0, C_NAT_BIT1, C_NAT_LE, C_NAT_MUL,
+    mk_list_len, mk_nat_le, mk_nat_mul, C_NAT_ADD, C_NAT_BIT0, C_NAT_BIT1, C_NAT_LE, C_NAT_MOD,
+    C_NAT_MUL,
 };
 use archive_theories::logic::{mk_c_false, mk_lam, mk_lam_many, C_NOT};
-use archive_theories::nat_list::{ty_list, ty_nat, C_NAT_SUC, C_NAT_ZERO, TY_LIST, TY_NAT};
+use archive_theories::nat_list::{
+    ty_list, ty_nat, C_CONS, C_NAT_SUC, C_NAT_ZERO, C_NIL, TY_LIST, TY_NAT,
+};
 use archive_theories::probability::{
     mk_count, C_ALL_PASS, C_EQUIV_MPOLY, C_FIN_RANGE, C_IS_MAT_MOD, C_IS_MPOLY_DEG_LE, C_IS_PRIME,
-    C_MAT_MUL_MOD, C_MAT_VEC_MOD, C_NAT_POW, C_PR_LE, C_TRIAL_SPACE,
+    C_MAT_MUL_MOD, C_MAT_VEC_MOD, C_MK_MAT, C_MPOLY_ADD, C_MPOLY_CONST, C_MPOLY_MUL, C_MPOLY_SUB,
+    C_MPOLY_VAR, C_NAT_POW, C_PR_LE, C_TRIAL_SPACE,
 };
 pub use archive_theories::probability::{admit_probability_theories, ProbabilityTheoryHashes};
 use holw_core::core::Core;
-use holw_core::hol::{HolArena, TermId, TermKind, TypeId, TypeKind, CONST_EQ, CONST_EVAL_WASM, TY_FUN, TY_HASH};
+use holw_core::hol::{HolArena, TermId, TermKind, TypeId, TypeKind, CONST_EQ, CONST_EVAL_WASM, TY_FUN};
 use holw_core::holb::hash_thm_concl;
 use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
@@ -1113,7 +1121,6 @@ impl ChallengeReceipt {
 pub enum ProbabilisticCheckerKind {
     SchwartzZippel,
     Freivalds,
-    CustomChallengeBound,
 }
 
 impl ProbabilisticCheckerKind {
@@ -1121,7 +1128,6 @@ impl ProbabilisticCheckerKind {
         match self {
             Self::SchwartzZippel => "schwartz_zippel",
             Self::Freivalds => "freivalds",
-            Self::CustomChallengeBound => "custom_challenge_bound",
         }
     }
 
@@ -1129,10 +1135,29 @@ impl ProbabilisticCheckerKind {
         match s {
             "schwartz_zippel" => Ok(Self::SchwartzZippel),
             "freivalds" => Ok(Self::Freivalds),
-            "custom_challenge_bound" => Ok(Self::CustomChallengeBound),
             other => Err(format!("unknown ProbabilisticCheckerKind `{other}`")),
         }
     }
+}
+
+/// Returns the pinned SHA-256 hash of the verified PR-35 Schwartz-Zippel DetWasm checker.
+pub fn canonical_sz_checker_wasm_hash() -> Hash {
+    static HASH: OnceLock<Hash> = OnceLock::new();
+    *HASH.get_or_init(|| {
+        let bytes = pr35_checkers::emit_schwartz_zippel_checker_wasm()
+            .expect("emit canonical PR-35 Schwartz-Zippel checker wasm");
+        sha256(&bytes)
+    })
+}
+
+/// Returns the pinned SHA-256 hash of the verified PR-35 Freivalds DetWasm checker.
+pub fn canonical_freivalds_checker_wasm_hash() -> Hash {
+    static HASH: OnceLock<Hash> = OnceLock::new();
+    *HASH.get_or_init(|| {
+        let bytes = pr35_checkers::emit_freivalds_u16_checker_wasm()
+            .expect("emit canonical PR-35 Freivalds checker wasm");
+        sha256(&bytes)
+    })
 }
 
 impl fmt::Display for ProbabilisticCheckerKind {
@@ -1481,10 +1506,6 @@ fn is_ty_mpoly_fn(arena: &HolArena, ty: TypeId) -> bool {
     matches!(arena.types.get(ty), Ok(TypeKind::App(c, args)) if *c == TY_FUN && args.len() == 2 && is_ty_list_nat(arena, args[0]) && is_ty_nat(arena, args[1]))
 }
 
-fn is_ty_hash(arena: &HolArena, ty: TypeId) -> bool {
-    matches!(arena.types.get(ty), Ok(TypeKind::App(c, args)) if *c == TY_HASH && args.is_empty())
-}
-
 fn strip_const_app(
     arena: &HolArena,
     mut t: TermId,
@@ -1736,11 +1757,24 @@ fn check_rational_bound_against_pow2(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DecodedTargetBound {
+struct DecodedSzTargetBound {
     prime: u64,
     dim: usize,
     trials: usize,
     proved_neg_log2: u32,
+    p_tm: TermId,
+    q_tm: TermId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecodedFreivaldsTargetBound {
+    prime: u64,
+    dim: usize,
+    trials: usize,
+    proved_neg_log2: u32,
+    a_tm: TermId,
+    b_tm: TermId,
+    c_tm: TermId,
 }
 
 fn thm_depends_on(core: &Core, root_thm_hash: Hash, required_dep: Hash) -> bool {
@@ -2334,7 +2368,7 @@ fn inspect_sz_target_bound_concl(
     arena: &HolArena,
     concl: TermId,
     required_max_eps_neg_log2: u16,
-) -> Result<DecodedTargetBound, RiskLedgerError> {
+) -> Result<DecodedSzTargetBound, RiskLedgerError> {
     let (lhs, rhs) = strip_imp(arena, concl).ok_or_else(|| {
         RiskLedgerError::ChallengeBindingMismatch(
             "Schwartz-Zippel target_bound_thm conclusion is not an implication".to_owned(),
@@ -2382,11 +2416,13 @@ fn inspect_sz_target_bound_concl(
     let proved_neg_log2 =
         decode_and_check_pr_le_bound(arena, num_tm, den_tm, required_max_eps_neg_log2)?;
 
-    Ok(DecodedTargetBound {
+    Ok(DecodedSzTargetBound {
         prime,
         dim: num_vars,
         trials,
         proved_neg_log2,
+        p_tm,
+        q_tm: qf_tm,
     })
 }
 
@@ -2394,7 +2430,7 @@ fn inspect_freivalds_target_bound_concl(
     arena: &HolArena,
     concl: TermId,
     required_max_eps_neg_log2: u16,
-) -> Result<DecodedTargetBound, RiskLedgerError> {
+) -> Result<DecodedFreivaldsTargetBound, RiskLedgerError> {
     let (lhs, rhs) = strip_imp(arena, concl).ok_or_else(|| {
         RiskLedgerError::ChallengeBindingMismatch(
             "Freivalds target_bound_thm conclusion is not an implication".to_owned(),
@@ -2452,12 +2488,301 @@ fn inspect_freivalds_target_bound_concl(
     let proved_neg_log2 =
         decode_and_check_pr_le_bound(arena, num_tm, den_tm, required_max_eps_neg_log2)?;
 
-    Ok(DecodedTargetBound {
+    Ok(DecodedFreivaldsTargetBound {
         prime,
         dim: n,
         trials,
         proved_neg_log2,
+        a_tm,
+        b_tm,
+        c_tm,
     })
+}
+
+fn decode_hol_mpoly_to_rpn_bytes(
+    arena: &HolArena,
+    tm: TermId,
+    expected_prime: u64,
+    num_vars: usize,
+    depth: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), RiskLedgerError> {
+    if depth > 128 {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Schwartz-Zippel polynomial AST exceeds depth limit".to_owned(),
+        ));
+    }
+    if let Some((ty_args, args)) = strip_const_app(arena, tm, C_MPOLY_CONST, 2) {
+        if !ty_args.is_empty() {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(
+                "C_MPOLY_CONST unexpected type args".to_owned(),
+            ));
+        }
+        let q = decode_hol_nat_u64(arena, args[0], "mpoly_const_prime")?;
+        if q != expected_prime {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "C_MPOLY_CONST prime {q} != expected {expected_prime}"
+            )));
+        }
+        let c = decode_hol_nat_u64(arena, args[1], "mpoly_const_val")? % expected_prime;
+        let c_u32 = u32::try_from(c).map_err(|_| {
+            RiskLedgerError::ChallengeBindingMismatch("mpoly constant overflows u32".to_owned())
+        })?;
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&c_u32.to_le_bytes());
+        return Ok(());
+    }
+    if let Some((ty_args, args)) = strip_const_app(arena, tm, C_MPOLY_VAR, 2) {
+        if !ty_args.is_empty() {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(
+                "C_MPOLY_VAR unexpected type args".to_owned(),
+            ));
+        }
+        let q = decode_hol_nat_u64(arena, args[0], "mpoly_var_prime")?;
+        if q != expected_prime {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "C_MPOLY_VAR prime {q} != expected {expected_prime}"
+            )));
+        }
+        let idx = decode_hol_nat_u64(arena, args[1], "mpoly_var_idx")?;
+        if idx as usize >= num_vars {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "C_MPOLY_VAR index {idx} out of bounds for num_vars={num_vars}"
+            )));
+        }
+        let idx_u32 = u32::try_from(idx).map_err(|_| {
+            RiskLedgerError::ChallengeBindingMismatch("mpoly var idx overflows u32".to_owned())
+        })?;
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&idx_u32.to_le_bytes());
+        return Ok(());
+    }
+    for (cid, tag) in [
+        (C_MPOLY_ADD, 2u32),
+        (C_MPOLY_SUB, 3u32),
+        (C_MPOLY_MUL, 4u32),
+    ] {
+        if let Some((ty_args, args)) = strip_const_app(arena, tm, cid, 3) {
+            if !ty_args.is_empty() {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(
+                    "C_MPOLY binary op unexpected type args".to_owned(),
+                ));
+            }
+            let q = decode_hol_nat_u64(arena, args[0], "mpoly_bin_prime")?;
+            if q != expected_prime {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                    "C_MPOLY binary op prime {q} != expected {expected_prime}"
+                )));
+            }
+            decode_hol_mpoly_to_rpn_bytes(arena, args[1], expected_prime, num_vars, depth + 1, out)?;
+            decode_hol_mpoly_to_rpn_bytes(arena, args[2], expected_prime, num_vars, depth + 1, out)?;
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            return Ok(());
+        }
+    }
+    Err(RiskLedgerError::ChallengeBindingMismatch(
+        "Schwartz-Zippel polynomial term uses unsupported constructor (cannot bind to RPN payload)"
+            .to_owned(),
+    ))
+}
+
+fn eval_hol_nat_expr_ij(
+    arena: &HolArena,
+    tm: TermId,
+    i_val: u128,
+    j_val: u128,
+    depth: u32,
+) -> Result<u128, RiskLedgerError> {
+    if depth > 128 {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "Freivalds matrix entry expression exceeds depth limit".to_owned(),
+        ));
+    }
+    match arena.terms.get(tm) {
+        Ok(TermKind::BVar(1, ty)) if is_ty_nat(arena, *ty) => return Ok(i_val),
+        Ok(TermKind::BVar(0, ty)) if is_ty_nat(arena, *ty) => return Ok(j_val),
+        Ok(TermKind::Const(id, ty_args)) if *id == C_NAT_ZERO && ty_args.is_empty() => {
+            return Ok(0);
+        }
+        _ => {}
+    }
+    if let Some((ty_args, args)) = strip_const_app(arena, tm, C_NAT_SUC, 1) {
+        if ty_args.is_empty() {
+            return eval_hol_nat_expr_ij(arena, args[0], i_val, j_val, depth + 1)?
+                .checked_add(1)
+                .ok_or_else(|| {
+                    RiskLedgerError::ChallengeBindingMismatch("C_NAT_SUC overflow".to_owned())
+                });
+        }
+    }
+    if let Some((ty_args, args)) = strip_const_app(arena, tm, C_NAT_BIT0, 1) {
+        if ty_args.is_empty() {
+            return eval_hol_nat_expr_ij(arena, args[0], i_val, j_val, depth + 1)?
+                .checked_mul(2)
+                .ok_or_else(|| {
+                    RiskLedgerError::ChallengeBindingMismatch("C_NAT_BIT0 overflow".to_owned())
+                });
+        }
+    }
+    if let Some((ty_args, args)) = strip_const_app(arena, tm, C_NAT_BIT1, 1) {
+        if ty_args.is_empty() {
+            return eval_hol_nat_expr_ij(arena, args[0], i_val, j_val, depth + 1)?
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| {
+                    RiskLedgerError::ChallengeBindingMismatch("C_NAT_BIT1 overflow".to_owned())
+                });
+        }
+    }
+    if let Some((ty_args, args)) = strip_const_app(arena, tm, C_NAT_ADD, 2) {
+        if ty_args.is_empty() {
+            let l = eval_hol_nat_expr_ij(arena, args[0], i_val, j_val, depth + 1)?;
+            let r = eval_hol_nat_expr_ij(arena, args[1], i_val, j_val, depth + 1)?;
+            return l.checked_add(r).ok_or_else(|| {
+                RiskLedgerError::ChallengeBindingMismatch("C_NAT_ADD overflow".to_owned())
+            });
+        }
+    }
+    if let Some((ty_args, args)) = strip_const_app(arena, tm, C_NAT_MUL, 2) {
+        if ty_args.is_empty() {
+            let l = eval_hol_nat_expr_ij(arena, args[0], i_val, j_val, depth + 1)?;
+            let r = eval_hol_nat_expr_ij(arena, args[1], i_val, j_val, depth + 1)?;
+            return l.checked_mul(r).ok_or_else(|| {
+                RiskLedgerError::ChallengeBindingMismatch("C_NAT_MUL overflow".to_owned())
+            });
+        }
+    }
+    if let Some((ty_args, args)) = strip_const_app(arena, tm, C_NAT_MOD, 2) {
+        if ty_args.is_empty() {
+            let l = eval_hol_nat_expr_ij(arena, args[0], i_val, j_val, depth + 1)?;
+            let r = eval_hol_nat_expr_ij(arena, args[1], i_val, j_val, depth + 1)?;
+            if r == 0 {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(
+                    "C_NAT_MOD by zero in matrix expression".to_owned(),
+                ));
+            }
+            return Ok(l % r);
+        }
+    }
+    Err(RiskLedgerError::ChallengeBindingMismatch(
+        "Freivalds matrix entry term uses unsupported constructor".to_owned(),
+    ))
+}
+
+fn decode_hol_list(arena: &HolArena, mut tm: TermId, max_len: usize) -> Result<Vec<TermId>, RiskLedgerError> {
+    let mut items = Vec::new();
+    loop {
+        if let Ok(TermKind::Const(id, ty_args)) = arena.terms.get(tm) {
+            if *id == C_NIL && ty_args.len() == 1 {
+                return Ok(items);
+            }
+        }
+        let Some((ty_args, args)) = strip_const_app(arena, tm, C_CONS, 2) else {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(
+                "Freivalds explicit matrix term is not a concrete CONS/NIL list".to_owned(),
+            ));
+        };
+        if ty_args.len() != 1 {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(
+                "C_CONS unexpected type args".to_owned(),
+            ));
+        }
+        if items.len() >= max_len {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(
+                "Freivalds explicit matrix list exceeds declared dimension".to_owned(),
+            ));
+        }
+        items.push(args[0]);
+        tm = args[1];
+    }
+}
+
+fn decode_hol_mat_to_u16_bytes(
+    arena: &HolArena,
+    tm: TermId,
+    expected_n: usize,
+    expected_prime: u64,
+    out: &mut Vec<u8>,
+) -> Result<(), RiskLedgerError> {
+    if let Some((ty_args, args)) = strip_const_app(arena, tm, C_MK_MAT, 2) {
+        if !ty_args.is_empty() {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(
+                "C_MK_MAT unexpected type args".to_owned(),
+            ));
+        }
+        let n = decode_hol_nat_u64(arena, args[0], "mk_mat_n")? as usize;
+        if n != expected_n {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "C_MK_MAT dim {n} != expected {expected_n}"
+            )));
+        }
+        let Ok(TermKind::Abs(ty_i, inner)) = arena.terms.get(args[1]) else {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(
+                "C_MK_MAT entry function is not a lambda over i".to_owned(),
+            ));
+        };
+        if !is_ty_nat(arena, *ty_i) {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(
+                "C_MK_MAT outer binder is not Nat".to_owned(),
+            ));
+        }
+        let Ok(TermKind::Abs(ty_j, body)) = arena.terms.get(*inner) else {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(
+                "C_MK_MAT entry function is not a nested lambda over j".to_owned(),
+            ));
+        };
+        if !is_ty_nat(arena, *ty_j) {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(
+                "C_MK_MAT inner binder is not Nat".to_owned(),
+            ));
+        }
+        for i in 0..expected_n {
+            for j in 0..expected_n {
+                let v = eval_hol_nat_expr_ij(arena, *body, i as u128, j as u128, 0)?;
+                if v >= u128::from(expected_prime) {
+                    return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                        "C_MK_MAT entry ({i},{j}) = {v} >= prime {expected_prime}"
+                    )));
+                }
+                let u = u16::try_from(v).map_err(|_| {
+                    RiskLedgerError::ChallengeBindingMismatch("matrix entry overflows u16".to_owned())
+                })?;
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        return Ok(());
+    }
+
+    let rows = decode_hol_list(arena, tm, expected_n)?;
+    if rows.len() != expected_n {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+            "Freivalds explicit matrix row count {} != expected {expected_n}",
+            rows.len()
+        )));
+    }
+    for (i, row_tm) in rows.into_iter().enumerate() {
+        let cols = decode_hol_list(arena, row_tm, expected_n)?;
+        if cols.len() != expected_n {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "Freivalds explicit matrix row {i} len {} != expected {expected_n}",
+                cols.len()
+            )));
+        }
+        for (j, cell_tm) in cols.into_iter().enumerate() {
+            let v = decode_hol_nat_u64(arena, cell_tm, "mat_cell")?;
+            if v >= expected_prime {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                    "Freivalds explicit matrix entry ({i},{j}) = {v} >= prime {expected_prime}"
+                )));
+            }
+            let u = u16::try_from(v).map_err(|_| {
+                RiskLedgerError::ChallengeBindingMismatch("matrix entry overflows u16".to_owned())
+            })?;
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    Ok(())
 }
 
 fn looks_like_sz_target_bound(arena: &HolArena, concl: TermId) -> bool {
@@ -2481,17 +2806,6 @@ fn looks_like_freivalds_target_bound(arena: &HolArena, concl: TermId) -> bool {
         return false;
     };
     strip_const_app(arena, eq_lhs, C_MAT_MUL_MOD, 4).is_some()
-}
-
-fn extract_hash_refl_concl(arena: &HolArena, concl: TermId) -> Option<Hash> {
-    let (ty, lhs, rhs) = strip_eq(arena, concl)?;
-    if !is_ty_hash(arena, ty) || lhs != rhs {
-        return None;
-    }
-    match arena.terms.get(lhs) {
-        Ok(TermKind::HashLit(h)) => Some(*h),
-        _ => None,
-    }
 }
 
 /// Verifies that the admitted PR-35 checker theorems (`soundness_thm_hash`,
@@ -2573,6 +2887,14 @@ pub fn verify_probabilistic_checker_binding(
 
     match checker_kind {
         ProbabilisticCheckerKind::SchwartzZippel => {
+            let expected_checker = canonical_sz_checker_wasm_hash();
+            if checker_wasm_hash != expected_checker {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                    "Schwartz-Zippel checker wasm {} != canonical PR-35 SZ checker {}",
+                    to_hex(&checker_wasm_hash),
+                    to_hex(&expected_checker)
+                )));
+            }
             verify_pr35_core_defs(core)?;
             verify_sz_soundness_concl(arena, snd_thm.concl)?;
             if !thm_depends_on(core, target_bound_thm_hash, soundness_thm_hash) {
@@ -2632,6 +2954,37 @@ pub fn verify_probabilistic_checker_binding(
                     chal_offset.saturating_add(expected_chal_bytes)
                 )));
             }
+            let mut expected_p_rpn = Vec::with_capacity(p_len * 8);
+            decode_hol_mpoly_to_rpn_bytes(
+                arena,
+                bound.p_tm,
+                bound.prime,
+                bound.dim,
+                0,
+                &mut expected_p_rpn,
+            )?;
+            let mut expected_q_rpn = Vec::with_capacity(q_len * 8);
+            decode_hol_mpoly_to_rpn_bytes(
+                arena,
+                bound.q_tm,
+                bound.prime,
+                bound.dim,
+                0,
+                &mut expected_q_rpn,
+            )?;
+            let q_offset = 20usize + p_len * 8;
+            if expected_p_rpn.len() != p_len * 8 || &input_bytes[20..q_offset] != expected_p_rpn.as_slice() {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(
+                    "Schwartz-Zippel WasmEval P polynomial RPN payload does not match target_bound_thm AST"
+                        .to_owned(),
+                ));
+            }
+            if expected_q_rpn.len() != q_len * 8 || &input_bytes[q_offset..chal_offset] != expected_q_rpn.as_slice() {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(
+                    "Schwartz-Zippel WasmEval Q polynomial RPN payload does not match target_bound_thm AST"
+                        .to_owned(),
+                ));
+            }
             let expected_chals =
                 derive_sz_challenges_from_digest(challenge_digest, prime, num_vars, num_trials);
             let mut expected_tail = Vec::with_capacity(expected_chal_bytes);
@@ -2648,6 +3001,14 @@ pub fn verify_probabilistic_checker_binding(
             }
         }
         ProbabilisticCheckerKind::Freivalds => {
+            let expected_checker = canonical_freivalds_checker_wasm_hash();
+            if checker_wasm_hash != expected_checker {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                    "Freivalds checker wasm {} != canonical PR-35 Freivalds checker {}",
+                    to_hex(&checker_wasm_hash),
+                    to_hex(&expected_checker)
+                )));
+            }
             verify_pr35_core_defs(core)?;
             verify_freivalds_soundness_concl(arena, snd_thm.concl)?;
             if !thm_depends_on(core, target_bound_thm_hash, soundness_thm_hash) {
@@ -2703,6 +3064,16 @@ pub fn verify_probabilistic_checker_binding(
                     chal_offset.saturating_add(expected_chal_bytes)
                 )));
             }
+            let mut expected_mats = Vec::with_capacity(mats_bytes);
+            decode_hol_mat_to_u16_bytes(arena, bound.a_tm, bound.dim, bound.prime, &mut expected_mats)?;
+            decode_hol_mat_to_u16_bytes(arena, bound.b_tm, bound.dim, bound.prime, &mut expected_mats)?;
+            decode_hol_mat_to_u16_bytes(arena, bound.c_tm, bound.dim, bound.prime, &mut expected_mats)?;
+            if expected_mats.len() != mats_bytes || &input_bytes[12..chal_offset] != expected_mats.as_slice() {
+                return Err(RiskLedgerError::ChallengeBindingMismatch(
+                    "Freivalds WasmEval (A, B, C) matrix payload does not match target_bound_thm AST"
+                        .to_owned(),
+                ));
+            }
             let expected_chals =
                 derive_freivalds_challenges_from_digest(challenge_digest, prime, n, num_trials);
             let mut expected_tail = Vec::with_capacity(expected_chal_bytes);
@@ -2718,52 +3089,16 @@ pub fn verify_probabilistic_checker_binding(
                 ));
             }
         }
-        ProbabilisticCheckerKind::CustomChallengeBound => {
-            if soundness_thm_hash == target_bound_thm_hash {
-                return Err(RiskLedgerError::ChallengeBindingMismatch(
-                    "custom checker soundness_thm and target_bound_thm must be distinct".to_owned(),
-                ));
-            }
-            let Some(snd_tag) = extract_hash_refl_concl(arena, snd_thm.concl) else {
-                return Err(RiskLedgerError::ChallengeBindingMismatch(
-                    "custom checker soundness_thm must be a scoped HashLit equality theorem"
-                        .to_owned(),
-                ));
-            };
-            if snd_tag == [0u8; 32] || snd_tag == *challenge_digest {
-                return Err(RiskLedgerError::ChallengeBindingMismatch(
-                    "custom checker soundness_thm hash tag is degenerate".to_owned(),
-                ));
-            }
-            let Some(bnd_digest) = extract_hash_refl_concl(arena, bnd_thm.concl) else {
-                return Err(RiskLedgerError::ChallengeBindingMismatch(
-                    "custom checker target_bound_thm must bind challenge_digest via HashLit equality"
-                        .to_owned(),
-                ));
-            };
-            if bnd_digest != *challenge_digest {
-                return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
-                    "custom checker target_bound_thm digest {} != challenge_digest {}",
-                    to_hex(&bnd_digest),
-                    to_hex(challenge_digest)
-                )));
-            }
-            if input_bytes.len() < 32 || &input_bytes[input_bytes.len() - 32..] != challenge_digest {
-                return Err(RiskLedgerError::ChallengeBindingMismatch(
-                    "custom checker WasmEval input does not end with exact post-commit challenge_digest"
-                        .to_owned(),
-                ));
-            }
-        }
     }
     Ok(())
 }
 
 /// Shared structural probabilistic claim verifier invoked by `Obligation::verify`
 /// when `ObligationDomain::ProbabilisticClaim` does not carry an explicit
-/// `ProbabilisticCheckerKind`: infers Schwartz-Zippel vs Freivalds vs custom
-/// challenge-bound checker from the admitted HOL-W theorem conclusions and runs
-/// the exact same [`verify_probabilistic_checker_binding`] check.
+/// `ProbabilisticCheckerKind`: infers certified Schwartz-Zippel vs Freivalds from
+/// the admitted HOL-W theorem conclusions and runs the exact same
+/// [`verify_probabilistic_checker_binding`] check (rejecting any unrecognized or
+/// unproved custom/reflexivity theorem).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_probabilistic_claim_binding(
     core: &Core,
@@ -2799,7 +3134,10 @@ pub fn verify_probabilistic_claim_binding(
     {
         ProbabilisticCheckerKind::Freivalds
     } else {
-        ProbabilisticCheckerKind::CustomChallengeBound
+        return Err(RiskLedgerError::ChallengeBindingMismatch(
+            "unrecognized probabilistic soundness/bound theorem: only certified Schwartz-Zippel and Freivalds PR_LE proofs are accepted"
+                .to_owned(),
+        ));
     };
     verify_probabilistic_checker_binding(
         core,

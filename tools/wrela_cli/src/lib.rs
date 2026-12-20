@@ -6445,20 +6445,17 @@ deploy DurableStore on wasm.mem {
 
     #[test]
     fn pr36_cli_explain_json_and_replay_risk_ledger() {
+        use archive_policy::risk_ledger::admit_probability_theories;
         use archive_policy::{
-            verify_activation_audit_log, ActivationPatch, ActivationSnapshot, Activator,
+            derive_sz_challenges_from_digest, verify_activation_audit_log, ActivationPatch, ActivationSnapshot, Activator,
             CasStoreIntegritySnapshot, ContinuationRollout, DyadicRisk, EscalationJobStatus,
             MigrationProofStatus, Obligation, PatchKind, ProbabilisticCheckerKind,
             ProbabilisticPromotionEvidence, ProofScope, RiskPolicySpec, RolloutDeployment,
             ScriptedHostEntropy, SwitchCertificate, WasmAbi,
         };
-        use archive_prelude::admit_prelude;
+        use archive_provers::{build_fresh_sz_target_5var_deg4, prove_schwartz_zippel_certified};
         use holw_core::core::Core;
-        use holw_core::hol::{HolArena, TermKind};
-        use holw_core::relation::Relationship;
-        use holw_core::sha256::sha256;
-        use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
-        use holw_sdk::{ProofBuilder, WasmBuilder};
+        use holw_sdk::WasmBuilder;
 
         let work_dir = temp_dir("pr36_cli");
         let cas_dir = work_dir.join("cas");
@@ -6481,7 +6478,7 @@ deploy DurableStore on wasm.mem {
 
         // Open CAS and perform PR-36 ProbabilisticPromotion -> RiskFallbackToDeductive!
         let mut core = Core::open(&cas_dir).expect("open cas");
-        let _ = admit_prelude(&mut core).expect("admit prelude");
+        let th = admit_probability_theories(&mut core).expect("admit probability theories");
         let recs = verify_activation_audit_log(&core).expect("verify initial log");
         let cold = recs.last().expect("cold install record");
         let inc_hash = cold.new_module_hash;
@@ -6506,46 +6503,28 @@ deploy DurableStore on wasm.mem {
         let mut ent = ScriptedHostEntropy::from_host_salt(b"wrela_cli_pr36", 2);
         let receipt = act.draw_host_challenge(&commit, &mut ent).expect("draw chal");
 
-        // Admit challenge-bound custom checker WasmEval returning 1 + dedicated soundness/bound thms.
-        let mut chk_wasm = b"\0asm\x01\0\0\0".to_vec();
-        chk_wasm.extend_from_slice(&[1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f]);
-        chk_wasm.extend_from_slice(&[3, 2, 1, 0]);
-        chk_wasm.extend_from_slice(&[5, 4, 1, 0x01, 1, 1]);
-        chk_wasm.extend_from_slice(&[7, 9, 1, 5, b'c', b'h', b'e', b'c', b'k', 0x00, 0]);
-        chk_wasm.extend_from_slice(&[10, 6, 1, 4, 0, 0x41, 1, 0x0b]);
-        let chk_hash = core.put_wasm(&chk_wasm).expect("put checker");
-        let mut inp = b"cli_chal:".to_vec();
-        inp.extend_from_slice(&receipt.challenge_digest);
-        let run = eval_module_bytes(&parse_det_wasm(&chk_wasm).unwrap(), &inp, 50_000);
-        assert_eq!(run.outcome, VmOutcome::Ok(Some(Val::I32(1))));
-        let eval_holb = {
-            let mut arena = HolArena::new();
-            let mut pb = ProofBuilder::new(&mut arena);
-            let _ = pb.wasm_eval(chk_hash, inp, run.fuel_used);
-            pb.encode_holb().unwrap()
-        };
-        let eval_thm = core
-            .admit(&eval_holb, Relationship::Theorem)
-            .unwrap()
-            .thm_hash;
-        let snd_thm = {
-            let mut arena = HolArena::new();
-            let h = arena.intern_term(TermKind::HashLit(sha256(b"cli_prob_snd")));
-            let mut pb = ProofBuilder::new(&mut arena);
-            let _ = pb.refl(h);
-            core.admit(&pb.encode_holb().unwrap(), Relationship::Theorem)
-                .unwrap()
-                .thm_hash
-        };
-        let bnd_thm = {
-            let mut arena = HolArena::new();
-            let h = arena.intern_term(TermKind::HashLit(receipt.challenge_digest));
-            let mut pb = ProofBuilder::new(&mut arena);
-            let _ = pb.refl(h);
-            core.admit(&pb.encode_holb().unwrap(), Relationship::Theorem)
-                .unwrap()
-                .thm_hash
-        };
+        // Admit a real PR-35 5-variable degree-4 Schwartz-Zippel eps <= 2^-128 proof bound to
+        // the exact post-commit challenge digest!
+        let (p_expr, q_expr) = build_fresh_sz_target_5var_deg4();
+        let sz_chals = derive_sz_challenges_from_digest(&receipt.challenge_digest, 65_521, 5, 10);
+        let sz_cert = prove_schwartz_zippel_certified(
+            &mut core,
+            &th,
+            &p_expr,
+            &q_expr,
+            65_521,
+            5,
+            4,
+            10,
+            128,
+            &sz_chals,
+            2_000_000,
+        )
+        .expect("prove real PR-35 SZ eps <= 2^-128 bound");
+        let snd_thm = sz_cert.soundness_thm_hash;
+        let bnd_thm = sz_cert.target_bound_thm_hash;
+        let eval_thm = sz_cert.wasm_eval_thm_hash;
+        let chk_hash = sz_cert.wasm_hash;
 
         let prob_ob = Obligation::for_probabilistic_bound(
             "seats".to_owned(),
@@ -6563,7 +6542,7 @@ deploy DurableStore on wasm.mem {
         )
         .unwrap();
         let prob_ev = ProbabilisticPromotionEvidence {
-            checker_kind: ProbabilisticCheckerKind::CustomChallengeBound,
+            checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
             max_eps_neg_log2: 128,
             blast_radius: 500,
             soundness_thm_hash: snd_thm,
