@@ -1,0 +1,15 @@
+machine WrappingI32 {
+  state acc: U32 = 0
+
+  view out: U32 = acc
+
+  on eval(x: U32) {
+    next acc = (x + 0) * 1
+    reply Ok
+  }
+}
+
+deploy WrappingI32 on wasm.narrow {
+  require code_size <= 2 KiB
+  minimize fuel_used over wrapping_i32_trace within 100_000 fuel
+}
