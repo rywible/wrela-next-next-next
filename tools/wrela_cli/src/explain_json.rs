@@ -10,9 +10,10 @@ use archive_discovery::{
 };
 use archive_optimizers::{search_machine_plans, search_machine_plans_with_optimizer, NoOpProducer};
 use archive_policy::{
-    default_calibrated_band_for, verify_activation_audit_log, CalibratedErrorBand,
+    default_calibrated_band_for, reconstruct_risk_ledger_summary, CalibratedErrorBand,
     CalibrationBandManifest, CasStoreIntegritySnapshot, CostInterval, CostModel,
-    CostScoreBreakdown, DeploymentUtility, UtilityInterval,
+    CostScoreBreakdown, DeploymentUtility, DyadicRisk, EscalationJobStatus, ProofEscalationJob,
+    ProofScope, RiskLedgerReplaySummary, UtilityInterval,
 };
 use holw_core::core::Core;
 use holw_core::sha256::to_hex;
@@ -81,10 +82,26 @@ pub fn cmd_explain_json(
         .with_calibrated_band(calibrated_band.clone());
 
     // Read-only CAS verification if `--cas` was passed (Core::replay never writes!).
-    if let Some(dir) = cas_dir {
+    let risk_summary = if let Some(dir) = cas_dir {
         let replayed = Core::replay(dir).map_err(|e| format!("Core::replay failed: {e}"))?;
-        let _ = verify_activation_audit_log(&replayed)?;
-    }
+        reconstruct_risk_ledger_summary(&replayed)?
+    } else {
+        RiskLedgerReplaySummary {
+            has_risk_ledger: false,
+            risk_policy: None,
+            active_module_hash: None,
+            active_proof_scope: util.required_scope.or(Some(ProofScope::FiniteDomain)),
+            active_proved_eps: DyadicRisk::zero(),
+            active_incumbent_mode: "deductive_default".to_owned(),
+            last_deductive_incumbent: None,
+            cumulative_risk_used: DyadicRisk::zero(),
+            remaining_risk_budget: None,
+            risk_budget_ok: true,
+            queued_escalation_jobs: Vec::new(),
+            discharged_escalation_jobs: Vec::new(),
+            deployed_artifacts: Vec::new(),
+        }
+    };
 
     let (champion, utility_score, utility_interval, cost_interval, pareto_frontier) =
         evaluate_explain_metrics(ir, &prog, cost_model, &util, &calibrated_band, optimizer)?;
@@ -109,6 +126,7 @@ pub fn cmd_explain_json(
         cost_interval,
         &pareto_frontier,
         &constraint_profile,
+        &risk_summary,
     ))
 }
 
@@ -284,6 +302,7 @@ fn render_explain_json(
     cost_interval: CostInterval,
     pareto_frontier: &[ParetoFrontierJsonEntry],
     constraint_profile: &ConstraintProfileReport,
+    risk_summary: &RiskLedgerReplaySummary,
 ) -> String {
     let mut out = String::with_capacity(2048);
     let _ = write!(out, r#"{{"schema_version":{EXPLAIN_SCHEMA_VERSION},"machine":"#);
@@ -320,6 +339,97 @@ fn render_explain_json(
     }
     out.push_str(r#"],"constraint_profile":"#);
     constraint_profile.push_json(&mut out);
+    out.push_str(r#","risk_ledger":"#);
+    push_risk_ledger_json(&mut out, risk_summary);
     out.push_str("}\n");
     out
+}
+
+fn push_escalation_job_json(out: &mut String, job: &ProofEscalationJob) {
+    let status_str = match job.status {
+        EscalationJobStatus::Queued => "queued".to_owned(),
+        EscalationJobStatus::Discharged { deductive_thm_hash } => {
+            format!("discharged:{}", to_hex(&deductive_thm_hash))
+        }
+    };
+    let _ = write!(
+        out,
+        r#"{{"job_id":"{}","candidate_module_hash":"{}","current_eps_neg_log2":{},"target_scope":"#,
+        to_hex(&job.job_id),
+        to_hex(&job.candidate_module_hash),
+        job.current_eps_neg_log2,
+    );
+    push_json_str(out, &job.target_scope.to_string());
+    out.push_str(r#","trigger_reason":"#);
+    push_json_str(out, job.trigger_reason.as_str());
+    let _ = write!(out, r#","queued_at_seq":{},"status":"#, job.queued_at_seq);
+    push_json_str(out, &status_str);
+    out.push('}');
+}
+
+fn push_risk_ledger_json(out: &mut String, summary: &RiskLedgerReplaySummary) {
+    let scope_str = summary
+        .active_proof_scope
+        .map_or_else(|| "unspecified".to_owned(), |s| s.to_string());
+    let proved_eps_str = summary.active_proof_scope.map_or_else(
+        || "eps=0".to_owned(),
+        |s| RiskLedgerReplaySummary::proved_eps_label(s, &summary.active_proved_eps),
+    );
+    let rem_str = summary
+        .remaining_risk_budget
+        .as_ref()
+        .map_or_else(|| "deductive_only".to_owned(), DyadicRisk::to_string);
+    let _ = write!(
+        out,
+        r#"{{"has_risk_ledger":{},"proof_scope":"#,
+        summary.has_risk_ledger
+    );
+    push_json_str(out, &scope_str);
+    out.push_str(r#","proved_eps":"#);
+    push_json_str(out, &proved_eps_str);
+    out.push_str(r#","cumulative_risk_used":"#);
+    push_json_str(out, &summary.cumulative_risk_used.to_string());
+    out.push_str(r#","remaining_risk_budget":"#);
+    push_json_str(out, &rem_str);
+    let _ = write!(
+        out,
+        r#","risk_budget_ok":{},"active_incumbent_mode":"#,
+        summary.risk_budget_ok
+    );
+    push_json_str(out, &summary.active_incumbent_mode);
+    out.push_str(r#","queued_escalation_jobs":["#);
+    for (i, job) in summary.queued_escalation_jobs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_escalation_job_json(out, job);
+    }
+    out.push_str(r#"],"discharged_escalation_jobs":["#);
+    for (i, job) in summary.discharged_escalation_jobs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_escalation_job_json(out, job);
+    }
+    out.push_str(r#"],"deployed_artifacts":["#);
+    for (i, art) in summary.deployed_artifacts.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let art_eps = RiskLedgerReplaySummary::proved_eps_label(art.proof_scope, &art.proved_eps);
+        let _ = write!(out, r#"{{"seq":{},"label":"#, art.seq);
+        push_json_str(out, &art.label);
+        let _ = write!(out, r#","module_hash":"{}","activation_mode":"#, to_hex(&art.module_hash));
+        push_json_str(out, &art.activation_mode);
+        out.push_str(r#","proof_scope":"#);
+        push_json_str(out, &art.proof_scope.to_string());
+        out.push_str(r#","proved_eps":"#);
+        push_json_str(out, &art_eps);
+        let _ = write!(
+            out,
+            r#","blast_radius":{},"is_active":{}}}"#,
+            art.blast_radius, art.is_active
+        );
+    }
+    out.push_str("]}");
 }

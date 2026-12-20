@@ -18,17 +18,17 @@ use archive_policy::{
     calibrate_cost_model_native, calibrate_cost_model_native_with_mode,
     calibrate_cost_model_with_options, certify_and_admit_checker, default_calibrated_band_for,
     default_prog2_calibration_cases, held_out_pairs, mine_all_families,
-    prepare_verification_domain, run_levin_search, score_module_trace,
-    select_for_deployment_checked, training_pairs, verify_activation_audit_log, ActivationError,
-    ActivationMode, ActivationPatch, ActivationRecord, ActivationSnapshot, Activator,
-    ArchivePlanEntry, ArchivePrimitiveIndex, CacheMode, CalibrationBandManifest, CalibrationCase,
-    CalibrationJit, CalibrationReport, CandidateFamily, CertContext, ContinuationRollout,
-    CoreAdmitObligation, CostModel, DeploymentSelection, DeploymentUtility, EmitterKind,
-    ExecutionFuelCost, GoodhartSanityCheck, LevinSearchConfig, MigrationObligation,
-    MigrationProofStatus, Obligation, ParetoArchive, PatchKind, PlanMetrics, ProofCostWeights,
-    ProofScope, RolloutDeployment, SeatsObligationSpec, SwitchCertificate, VerifiedObligation,
-    WasmAbi, DEFAULT_DRIFT_THRESHOLD_BPS, DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
-    DEFAULT_IQR_CUTOFF_BPS,
+    prepare_verification_domain, reconstruct_risk_ledger_summary, run_levin_search,
+    score_module_trace, select_for_deployment_checked, training_pairs,
+    verify_activation_audit_log, ActivationError, ActivationMode, ActivationPatch,
+    ActivationRecord, ActivationSnapshot, Activator, ArchivePlanEntry, ArchivePrimitiveIndex,
+    CacheMode, CalibrationBandManifest, CalibrationCase, CalibrationJit, CalibrationReport,
+    CandidateFamily, CertContext, ContinuationRollout, CoreAdmitObligation, CostModel,
+    DeploymentSelection, DeploymentUtility, DyadicRisk, EmitterKind, ExecutionFuelCost,
+    GoodhartSanityCheck, LevinSearchConfig, MigrationObligation, MigrationProofStatus, Obligation,
+    ParetoArchive, PatchKind, PlanMetrics, ProofCostWeights, ProofScope, RiskLedgerReplaySummary,
+    RolloutDeployment, SeatsObligationSpec, SwitchCertificate, VerifiedObligation, WasmAbi,
+    DEFAULT_DRIFT_THRESHOLD_BPS, DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS, DEFAULT_IQR_CUTOFF_BPS,
 };
 use archive_optimizers::{
     build_seats_trace_inputs, decoupled_compile, default_bv8_fragment_workload,
@@ -3407,6 +3407,7 @@ fn cmd_explain(
     if let Some(dir) = cas_dir {
         let replayed = Core::replay(dir).map_err(|e| format!("Core::replay failed: {e}"))?;
         let activations = verify_activation_audit_log(&replayed)?;
+        let risk_summary = reconstruct_risk_ledger_summary(&replayed)?;
         let last = activations.last().ok_or_else(|| {
             format!(
                 "no verified activation records found in CAS {}",
@@ -3448,6 +3449,16 @@ fn cmd_explain(
                 last.continue_current_value,
             );
         }
+        format_risk_ledger_explain_section(&mut out, &risk_summary);
+        out.push('\n');
+    } else {
+        let default_scope = util.required_scope.unwrap_or(ProofScope::FiniteDomain);
+        let _ = writeln!(out, "=== Verified Risk Ledger & Proof Scope ===");
+        let _ = writeln!(
+            out,
+            "proof_scope: {} | proved_eps: eps=0 | active_incumbent_mode: deductive_default | cumulative_risk_used: 0 | remaining_risk_budget: deductive_only | queued_escalation_jobs: 0\n",
+            default_scope
+        );
     }
 
     if matches!(ir.name.as_str(), "Seats" | "Store" | "Universe") || is_pure_wrapping_i32_machine(ir)
@@ -3742,18 +3753,22 @@ fn cmd_deploy(
         );
     }
     match act_rec.activation_mode {
-        ActivationMode::ColdInstall => {
+        ActivationMode::ColdInstall | ActivationMode::RiskFallbackToDeductive => {
             let _ = writeln!(
                 out,
-                "activation: mode=cold_install label={} cert={}",
+                "activation: mode={} label={} cert={}",
+                act_rec.activation_mode.tag(),
                 act_rec.label,
                 &to_hex(&act_rec.cert_digest)[..16]
             );
         }
-        ActivationMode::ProvedUpgrade => {
+        ActivationMode::ProvedUpgrade
+        | ActivationMode::ProbabilisticPromotion
+        | ActivationMode::DeductiveEscalationRepromote => {
             let _ = writeln!(
                 out,
-                "activation: mode=proved_upgrade label={} install_now={} > continue_current={} switch_thm={} cert={}",
+                "activation: mode={} label={} install_now={} > continue_current={} switch_thm={} cert={}",
+                act_rec.activation_mode.tag(),
                 act_rec.label,
                 act_rec.install_now_value,
                 act_rec.continue_current_value,
@@ -3777,6 +3792,68 @@ fn cmd_deploy(
     Ok(out)
 }
 
+fn format_risk_ledger_explain_section(out: &mut String, summary: &RiskLedgerReplaySummary) {
+    let scope_str = summary
+        .active_proof_scope
+        .map_or_else(|| "unspecified".to_owned(), |s| s.to_string());
+    let proved_eps_str = summary.active_proof_scope.map_or_else(
+        || "eps=0".to_owned(),
+        |s| RiskLedgerReplaySummary::proved_eps_label(s, &summary.active_proved_eps),
+    );
+    let rem_str = summary
+        .remaining_risk_budget
+        .as_ref()
+        .map_or_else(|| "deductive_only".to_owned(), DyadicRisk::to_string);
+    let _ = writeln!(out, "=== Verified Risk Ledger & Proof Scope ===");
+    let _ = writeln!(
+        out,
+        "proof_scope: {} | proved_eps: {} | active_incumbent_mode: {} | risk_budget_ok: {}",
+        scope_str, proved_eps_str, summary.active_incumbent_mode, summary.risk_budget_ok
+    );
+    let _ = writeln!(
+        out,
+        "cumulative_risk_used: {} | remaining_risk_budget: {} | queued_escalation_jobs: {} | discharged_escalation_jobs: {}",
+        summary.cumulative_risk_used,
+        rem_str,
+        summary.queued_escalation_jobs.len(),
+        summary.discharged_escalation_jobs.len()
+    );
+    if !summary.queued_escalation_jobs.is_empty() {
+        let _ = writeln!(out, "queued_escalations:");
+        for job in &summary.queued_escalation_jobs {
+            let _ = writeln!(
+                out,
+                "  - job={} candidate={} eps<=2^-{} target_scope={} trigger={} status={}",
+                &to_hex(&job.job_id)[..16],
+                &to_hex(&job.candidate_module_hash)[..16],
+                job.current_eps_neg_log2,
+                job.target_scope,
+                job.trigger_reason,
+                job.status,
+            );
+        }
+    }
+    if !summary.deployed_artifacts.is_empty() {
+        let _ = writeln!(out, "deployed_artifacts:");
+        for art in &summary.deployed_artifacts {
+            let marker = if art.is_active { "*" } else { " " };
+            let eps_lbl =
+                RiskLedgerReplaySummary::proved_eps_label(art.proof_scope, &art.proved_eps);
+            let _ = writeln!(
+                out,
+                "  {marker} seq={} label={} module={} mode={} proof_scope={} proved_eps={} blast_radius={}",
+                art.seq,
+                art.label,
+                &to_hex(&art.module_hash)[..16],
+                art.activation_mode,
+                art.proof_scope,
+                eps_lbl,
+                art.blast_radius,
+            );
+        }
+    }
+}
+
 fn cmd_replay(cas_dir: &Path, max_mem_pages: u32) -> Result<String, String> {
     let core = Core::replay_with_max_mem_pages(cas_dir, max_mem_pages)
         .map_err(|e| format!("Core::replay failed: {e}"))?;
@@ -3790,6 +3867,7 @@ fn cmd_replay(cas_dir: &Path, max_mem_pages: u32) -> Result<String, String> {
         ));
     }
     let activations = verify_activation_audit_log(&core)?;
+    let risk_summary = reconstruct_risk_ledger_summary(&core)?;
 
     let mut out = String::new();
     let _ = writeln!(
@@ -3824,7 +3902,27 @@ fn cmd_replay(cas_dir: &Path, max_mem_pages: u32) -> Result<String, String> {
                         .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned())
                 );
             }
-            ActivationMode::ProvedUpgrade => {
+            ActivationMode::RiskFallbackToDeductive => {
+                let (trig, job_str) = rec
+                    .risk_audit
+                    .as_ref()
+                    .and_then(|r| r.escalation_job.as_ref())
+                    .map_or_else(
+                        || ("none".to_owned(), "none".to_owned()),
+                        |j| (j.trigger_reason.as_str().to_owned(), to_hex(&j.job_id)[..16].to_owned()),
+                    );
+                let _ = writeln!(
+                    out,
+                    "  activation: mode=risk_fallback_to_deductive label={} active_deductive={} trigger={} queued_job={}",
+                    rec.label,
+                    &to_hex(&rec.activated_hash())[..16],
+                    trig,
+                    job_str
+                );
+            }
+            ActivationMode::ProvedUpgrade
+            | ActivationMode::ProbabilisticPromotion
+            | ActivationMode::DeductiveEscalationRepromote => {
                 let anchor_str = rec
                     .pinned_utility_anchor
                     .as_ref()
@@ -3833,9 +3931,14 @@ fn cmd_replay(cas_dir: &Path, max_mem_pages: u32) -> Result<String, String> {
                     || "none".to_owned(),
                     |b| format!("{}bps:{}", b.alpha_bps, &to_hex(&b.snapshot_hash)[..16]),
                 );
+                let risk_str = rec.risk_audit.as_ref().map_or_else(
+                    || "none".to_owned(),
+                    |r| format!("eps={};cum={}", r.entry_eps, r.cumulative_risk_after),
+                );
                 let _ = writeln!(
                     out,
-                    "  activation: mode=proved_upgrade label={} kind={} policy_ver={} scope={} thm_hash={} active={} install_now={} > continue={} bounds=[lb={} > ub={}] switch_thm={} refines={} migration={} util_anchor={} alpha_band={}",
+                    "  activation: mode={} label={} kind={} policy_ver={} scope={} thm_hash={} active={} install_now={} > continue={} bounds=[lb={} > ub={}] switch_thm={} refines={} migration={} util_anchor={} alpha_band={} risk={}",
+                    rec.activation_mode.tag(),
                     rec.label,
                     rec.kind_tag,
                     rec.policy_ver,
@@ -3856,10 +3959,36 @@ fn cmd_replay(cas_dir: &Path, max_mem_pages: u32) -> Result<String, String> {
                         .as_ref()
                         .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned()),
                     anchor_str,
-                    band_str
+                    band_str,
+                    risk_str
                 );
             }
         }
+    }
+    if risk_summary.has_risk_ledger {
+        let active_scope = risk_summary
+            .active_proof_scope
+            .map_or_else(|| "unspecified".to_owned(), |s| s.to_string());
+        let proved_eps = risk_summary.active_proof_scope.map_or_else(
+            || "eps=0".to_owned(),
+            |s| RiskLedgerReplaySummary::proved_eps_label(s, &risk_summary.active_proved_eps),
+        );
+        let rem_str = risk_summary
+            .remaining_risk_budget
+            .as_ref()
+            .map_or_else(|| "deductive_only".to_owned(), DyadicRisk::to_string);
+        let _ = writeln!(
+            out,
+            "  risk_summary: risk_budget_ok={} active_mode={} active_scope={} proved_eps={} cumulative_risk_used={} remaining_risk_budget={} escalations=queued:{},discharged:{}",
+            risk_summary.risk_budget_ok,
+            risk_summary.active_incumbent_mode,
+            active_scope,
+            proved_eps,
+            risk_summary.cumulative_risk_used,
+            rem_str,
+            risk_summary.queued_escalation_jobs.len(),
+            risk_summary.discharged_escalation_jobs.len(),
+        );
     }
     Ok(out)
 }
@@ -6310,6 +6439,228 @@ deploy DurableStore on wasm.mem {
         // Replay fresh CAS cleanly from genesis!
         let replayed = Core::replay(&fresh_cas).expect("Core::replay fresh patched CAS");
         assert!(replayed.entries().len() >= 10);
+
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn pr36_cli_explain_json_and_replay_risk_ledger() {
+        use archive_policy::{
+            verify_activation_audit_log, ActivationPatch, ActivationSnapshot, Activator,
+            CasStoreIntegritySnapshot, ContinuationRollout, DyadicRisk, EscalationJobStatus,
+            MigrationProofStatus, Obligation, PatchKind, ProbabilisticCheckerKind,
+            ProbabilisticPromotionEvidence, ProofScope, RiskPolicySpec, RolloutDeployment,
+            ScriptedHostEntropy, SwitchCertificate, WasmAbi,
+        };
+        use archive_prelude::admit_prelude;
+        use holw_core::core::Core;
+        use holw_core::hol::{HolArena, TermKind};
+        use holw_core::relation::Relationship;
+        use holw_core::sha256::sha256;
+        use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+        use holw_sdk::{ProofBuilder, WasmBuilder};
+
+        let work_dir = temp_dir("pr36_cli");
+        let cas_dir = work_dir.join("cas");
+        fs::create_dir_all(&cas_dir).expect("mkdir cas");
+
+        // Deploy Seats first to establish a real eps=0 deductive ColdInstall in fresh CAS!
+        let seats_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../archive/machines/seats.wrela");
+        let deploy_cmd = parse_cli_args(&[
+            "wrela".to_owned(),
+            "deploy".to_owned(),
+            seats_path.to_string_lossy().into_owned(),
+            "--cas".to_owned(),
+            cas_dir.to_string_lossy().into_owned(),
+            "--optimizer".to_owned(),
+            "noop".to_owned(),
+        ])
+        .expect("parse deploy seats");
+        let _ = execute_command(&deploy_cmd).expect("cold-install seats");
+
+        // Open CAS and perform PR-36 ProbabilisticPromotion -> RiskFallbackToDeductive!
+        let mut core = Core::open(&cas_dir).expect("open cas");
+        let _ = admit_prelude(&mut core).expect("admit prelude");
+        let recs = verify_activation_audit_log(&core).expect("verify initial log");
+        let cold = recs.last().expect("cold install record");
+        let inc_hash = cold.new_module_hash;
+        let pol_hash = cold.new_policy_hash;
+
+        let cand_wasm = {
+            let mut wb = WasmBuilder::with_export("check");
+            wb.local_get(0).i32_const(1).i32_add();
+            wb.finish_narrow_verified().expect("cand wasm")
+        };
+        let cand_hash = core.put_wasm(&cand_wasm).expect("put cand wasm");
+        let budget = DyadicRisk::from_neg_log2(128);
+        let policy = RiskPolicySpec::new(1_000_000, budget.clone(), 5_000, 128).unwrap();
+        let snap0 = ActivationSnapshot::from_core(&core, inc_hash, pol_hash, 0, 20_000_000);
+        let mut act = Activator::new(snap0, vec![1])
+            .with_risk_policy(policy)
+            .unwrap();
+
+        let commit = act
+            .commit_candidate(&core, cand_hash)
+            .expect("commit cand against live CAS tip");
+        let mut ent = ScriptedHostEntropy::from_host_salt(b"wrela_cli_pr36", 2);
+        let receipt = act.draw_host_challenge(&commit, &mut ent).expect("draw chal");
+
+        // Admit challenge-bound custom checker WasmEval returning 1 + dedicated soundness/bound thms.
+        let mut chk_wasm = b"\0asm\x01\0\0\0".to_vec();
+        chk_wasm.extend_from_slice(&[1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f]);
+        chk_wasm.extend_from_slice(&[3, 2, 1, 0]);
+        chk_wasm.extend_from_slice(&[5, 4, 1, 0x01, 1, 1]);
+        chk_wasm.extend_from_slice(&[7, 9, 1, 5, b'c', b'h', b'e', b'c', b'k', 0x00, 0]);
+        chk_wasm.extend_from_slice(&[10, 6, 1, 4, 0, 0x41, 1, 0x0b]);
+        let chk_hash = core.put_wasm(&chk_wasm).expect("put checker");
+        let mut inp = b"cli_chal:".to_vec();
+        inp.extend_from_slice(&receipt.challenge_digest);
+        let run = eval_module_bytes(&parse_det_wasm(&chk_wasm).unwrap(), &inp, 50_000);
+        assert_eq!(run.outcome, VmOutcome::Ok(Some(Val::I32(1))));
+        let eval_holb = {
+            let mut arena = HolArena::new();
+            let mut pb = ProofBuilder::new(&mut arena);
+            let _ = pb.wasm_eval(chk_hash, inp, run.fuel_used);
+            pb.encode_holb().unwrap()
+        };
+        let eval_thm = core
+            .admit(&eval_holb, Relationship::Theorem)
+            .unwrap()
+            .thm_hash;
+        let snd_thm = {
+            let mut arena = HolArena::new();
+            let h = arena.intern_term(TermKind::HashLit(sha256(b"cli_prob_snd")));
+            let mut pb = ProofBuilder::new(&mut arena);
+            let _ = pb.refl(h);
+            core.admit(&pb.encode_holb().unwrap(), Relationship::Theorem)
+                .unwrap()
+                .thm_hash
+        };
+        let bnd_thm = {
+            let mut arena = HolArena::new();
+            let h = arena.intern_term(TermKind::HashLit(receipt.challenge_digest));
+            let mut pb = ProofBuilder::new(&mut arena);
+            let _ = pb.refl(h);
+            core.admit(&pb.encode_holb().unwrap(), Relationship::Theorem)
+                .unwrap()
+                .thm_hash
+        };
+
+        let prob_ob = Obligation::for_probabilistic_bound(
+            "seats".to_owned(),
+            128,
+            WasmAbi::Narrow,
+            cand_hash,
+            64,
+            64,
+            snd_thm,
+            bnd_thm,
+            eval_thm,
+            chk_hash,
+            receipt.challenge_digest,
+            "cli_prob_test".to_owned(),
+        )
+        .unwrap();
+        let prob_ev = ProbabilisticPromotionEvidence {
+            checker_kind: ProbabilisticCheckerKind::CustomChallengeBound,
+            max_eps_neg_log2: 128,
+            blast_radius: 500,
+            soundness_thm_hash: snd_thm,
+            target_bound_thm_hash: bnd_thm,
+            wasm_eval_thm_hash: eval_thm,
+            checker_wasm_hash: chk_hash,
+            challenge_receipt: receipt,
+        };
+        act.sync_observation(&core, 0, 20_000_000);
+        let snap1 = act.snapshot().clone();
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 16,
+            search_step_fuel: 100,
+            cert_check_fuel: 100,
+            migration_fuel: 50,
+            install_fuel: 100,
+            workload_cost_per_job: 1_000,
+            job_reward: 1,
+        };
+        let rollout = ContinuationRollout::for_worker_upgrade(1_000, 400, 64, 100, 50, 100);
+        let patch = ActivationPatch {
+            candidate_module_hash: cand_hash,
+            label: "cli_prob_2m128".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let out = rollout.evaluate(&deploy, &snap1);
+        let cert = SwitchCertificate::issue_with_obligation(&snap1, &patch, &out, &prob_ob).unwrap();
+        act.activate_probabilistic(
+            &mut core, &deploy, &rollout, &patch, &cert, &prob_ob, &prob_ev, None, None,
+        )
+        .expect("probabilistic promotion");
+
+        // 1. Inspect `wrela explain` (text + `--json`) while ProbabilisticBound(128) is active!
+        let snap_before = CasStoreIntegritySnapshot::capture(&cas_dir).unwrap();
+        let explain_txt_cmd = parse_cli_args(&[
+            "wrela".to_owned(),
+            "explain".to_owned(),
+            seats_path.to_string_lossy().into_owned(),
+            "--cas".to_owned(),
+            cas_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let explain_txt = execute_command(&explain_txt_cmd).expect("explain text");
+        assert!(explain_txt.contains("proof_scope: ProbabilisticBound(128)"));
+        assert!(explain_txt.contains("proved_eps: eps<=2^-128"));
+        assert!(explain_txt.contains("cumulative_risk_used: 2^-128"));
+        assert!(explain_txt.contains("remaining_risk_budget: 0"));
+
+        let explain_json_cmd = parse_cli_args(&[
+            "wrela".to_owned(),
+            "explain".to_owned(),
+            seats_path.to_string_lossy().into_owned(),
+            "--json".to_owned(),
+            "--cas".to_owned(),
+            cas_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let explain_json = execute_command(&explain_json_cmd).expect("explain --json");
+        snap_before
+            .verify_unmutated(&cas_dir)
+            .expect("explain must not mutate CAS");
+        assert!(explain_json.contains(r#""proof_scope":"ProbabilisticBound(128)""#));
+        assert!(explain_json.contains(r#""proved_eps":"eps<=2^-128""#));
+        assert!(explain_json.contains(r#""cumulative_risk_used":"2^-128""#));
+        assert!(explain_json.contains(r#""remaining_risk_budget":"0""#));
+        assert!(explain_json.contains(r#""active_incumbent_mode":"probabilistic_promotion""#));
+
+        // 2. Trip cumulative risk ceiling -> fallback to eps=0 + queued escalation job!
+        let (_, job) = act
+            .enforce_risk_ceiling_or_fallback(
+                &mut core,
+                "cli_risk_cap_fallback".to_owned(),
+                None,
+                None,
+                ProofScope::FiniteDomain,
+            )
+            .unwrap()
+            .expect("fallback triggered");
+        assert_eq!(job.status, EscalationJobStatus::Queued);
+
+        let replay_cmd = parse_cli_args(&[
+            "wrela".to_owned(),
+            "replay".to_owned(),
+            "--cas".to_owned(),
+            cas_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let replay_out = execute_command(&replay_cmd).expect("wrela replay");
+        assert!(replay_out.contains("REPLAY_OK"));
+        assert!(replay_out.contains("risk_budget_ok=true"));
+        assert!(replay_out.contains("active_mode=risk_fallback_to_deductive"));
+        assert!(replay_out.contains("escalations=queued:1,discharged:0"));
+
+        let explain_after_fb = execute_command(&explain_json_cmd).expect("explain --json fallback");
+        assert!(explain_after_fb.contains(r#""active_incumbent_mode":"risk_fallback_to_deductive""#));
+        assert!(explain_after_fb.contains(r#""trigger_reason":"cumulative_risk_ceiling""#));
 
         let _ = fs::remove_dir_all(&work_dir);
     }

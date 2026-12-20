@@ -11,16 +11,18 @@ pub mod las_vegas_cost;
 pub mod miner;
 pub mod obligation;
 pub mod proof_cost;
+pub mod risk_ledger;
 pub mod search;
 pub mod utility;
 
 pub use activate::{
-    compute_archive_root, proof_scope_satisfies_minimum, verify_activation_audit_log,
-    ActivationError, ActivationMode, ActivationPatch, ActivationRecord, ActivationSnapshot,
-    Activator, ContinuationRollout, CoreAdmitObligation, DiscoveryPolicyGuard,
-    IntervalRolloutOutcome, MigrationProofStatus, PatchKind, PinnedUtilityAnchor,
-    RolloutDeployment, RolloutOutcome, RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker,
-    SwitchCertificate, SwitchProofEvidence, UtilityAnchorError, ACTIVATION_AUDIT_SPLIT,
+    compute_archive_root, proof_scope_satisfies_minimum, reconstruct_risk_ledger_summary,
+    verify_activation_audit_log, verify_activation_audit_log_with_tip, ActivationError,
+    ActivationMode, ActivationPatch, ActivationRecord, ActivationSnapshot, Activator,
+    ContinuationRollout, CoreAdmitObligation, DiscoveryPolicyGuard, IntervalRolloutOutcome,
+    MigrationProofStatus, PatchKind, PinnedUtilityAnchor, RolloutDeployment, RolloutOutcome,
+    RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker, SwitchCertificate, SwitchProofEvidence,
+    UtilityAnchorError, ACTIVATION_AUDIT_SPLIT,
 };
 pub use constraint_advisory::{
     validate_advisory_relaxation, AdvisoryBoundaryStatus, AdvisoryRelaxationCertificate,
@@ -43,29 +45,43 @@ pub use cost_model::{
     L1_CACHE_LINES, L2_CACHE_BYTES, L2_CACHE_LINES,
 };
 pub use obligation::{
-    expected_disjunctive_spec_def_hash, expected_encoded_trace_spec_def_hash,
-    expected_io_table_spec_def_hash, expected_named_spec_implements_thm_hash,
-    expected_named_spec_refines_thm_hash, expected_or_def_hash, expected_prog2_refines_thm_hash,
-    expected_prog2_sound_thm_hash, hash_checker_domain, hash_io_table_cases,
-    inspect_encoded_trace_spec_thm, inspect_io_table_spec_thm, inspect_prog2_domain_formula,
+    collect_probabilistic_thm_hashes_from_core, expected_disjunctive_spec_def_hash,
+    expected_encoded_trace_spec_def_hash, expected_io_table_spec_def_hash,
+    expected_named_spec_implements_thm_hash, expected_named_spec_refines_thm_hash,
+    expected_or_def_hash, expected_prog2_refines_thm_hash, expected_prog2_sound_thm_hash,
+    hash_checker_domain, hash_io_table_cases, inspect_encoded_trace_spec_thm,
+    inspect_io_table_spec_thm, inspect_prog2_domain_formula, tag_probabilistic_theorem_in_core,
     ContractObligation, EncodedTraceObligationSpec, FuelPolicy, MigrationObligation, Obligation,
     ObligationDomain, ObligationError, ObservationRelation, PersistedObligation, ProofScope,
     SeatsObligationSpec, VerifiedObligation, WasmAbi, C_SEATS_BITSET_SPEC,
     C_SEATS_MIGRATE_BACK_SPEC, C_SEATS_MIGRATE_SPEC, C_SEATS_REF_SPEC, C_SEATS_SPEC,
     C_STORE_TRACE_SPEC, C_UNIVERSE_TRACE_SPEC, C_WRELA_OR, POLICY_VER_V1, POLICY_VER_V2,
+    PROBABILISTIC_THM_TAG_SPLIT,
 };
 pub use proof_cost::{
     ExecutionFuelCost, ProofCostMetrics, ProofCostWeights, ProofGenCost, ProofReplayCost,
     ProofReuseDelta, ProofVsExecutionAccounting, JOINT_COMPILE_COST_SPLIT, PROOF_COST_SPLIT,
 };
+pub use risk_ledger::{
+    derive_freivalds_challenges_from_digest, derive_sz_challenges_from_digest,
+    expected_continuation_utility_dominates_i64, expected_continuation_utility_dominates_u64,
+    inspect_wasm_eval_accept_thm, verify_deductive_thm_isolation, verify_holb_deductive_isolation,
+    verify_probabilistic_checker_binding, CandidateCommitment, ChallengeReceipt,
+    DeployedArtifactRiskView, DyadicRisk, EscalationJobStatus, EscalationTrigger, ExactBigUint,
+    HostEntropySource, OsHostEntropy, ProbabilisticCheckerKind, ProbabilisticPromotionEvidence,
+    ProofEscalationJob, RiskAllocation, RiskAuditRecord, RiskLedger, RiskLedgerError,
+    RiskLedgerReplaySummary, RiskPolicySpec, ScriptedHostEntropy, MAX_DYADIC_RISK_SHIFT,
+    PR36_RISK_AUDIT_KEYS,
+};
 pub use utility::{
-    select_for_deployment, select_for_deployment_checked,
+    expected_switch_utility_dominates, select_for_deployment, select_for_deployment_checked,
     select_for_deployment_checked_with_proof_costs, select_for_deployment_with_proof_costs,
     DeploymentSelection, DeploymentUtility, UtilityInterval,
 };
 
 pub use domain::{
-    assert_disjoint_corpora, held_out_pairs, training_pairs, Op4, PairTask, Prog2, CHECKER_FUEL,
+    assert_disjoint_corpora, held_out_pairs, training_pairs, ObligationScope, Op4, PairTask, Prog2,
+    CHECKER_FUEL,
 };
 pub use effect_obligation::{
     admit_effects_theory, audit_core_zero_host_io, expected_dirty_rect_preserves_pixel_equiv_hash,

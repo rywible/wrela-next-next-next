@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use holw_core::core::Core;
 use holw_core::hol::{HolArena, HolError, TermId, TermKind, CONST_EVAL_WASM};
 use holw_core::holb::hash_thm_concl;
-use holw_core::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
 use holw_core::wasm::{parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{
@@ -18,9 +18,14 @@ use mini_rust_to_wasm::{
 };
 
 use crate::cost_model::{decode_simd_v128_preview_ops, parse_trace_module};
+use crate::risk_ledger::{verify_deductive_thm_isolation, RiskLedgerError};
 
 pub const POLICY_VER_V1: u32 = 1;
 pub const POLICY_VER_V2: u32 = 2;
+
+/// Dedicated score split tagging theorems admitted under `ProofScope::ProbabilisticBound`
+/// so deductive `RefThm` isolation catches contamination even prior to activation.
+pub const PROBABILISTIC_THM_TAG_SPLIT: &str = "probabilistic_thm_tag";
 
 pub const C_WRELA_OR: u32 = 0x2000_0001;
 pub const C_SEATS_REF_SPEC: u32 = 0x2000_0010;
@@ -38,6 +43,7 @@ pub enum ProofScope {
     UniversalFunction,
     ReachableStateInvariant,
     UniversalTraceRefinement,
+    ProbabilisticBound { max_eps_neg_log2: u16 },
 }
 
 impl ProofScope {
@@ -56,6 +62,7 @@ impl ProofScope {
             Self::UniversalFunction => "UniversalFunction",
             Self::ReachableStateInvariant => "ReachableStateInvariant",
             Self::UniversalTraceRefinement => "UniversalTraceRefinement",
+            Self::ProbabilisticBound { .. } => "ProbabilisticBound",
         }
     }
 
@@ -70,7 +77,25 @@ impl ProofScope {
             "UniversalTraceRefinement" | "universal_trace_refinement" => {
                 Ok(Self::UniversalTraceRefinement)
             }
-            other => Err(format!("unknown ProofScope `{other}`")),
+            other => {
+                let inner = other
+                    .strip_prefix("ProbabilisticBound(")
+                    .or_else(|| other.strip_prefix("probabilistic_bound("))
+                    .and_then(|rest| rest.strip_suffix(')'));
+                if let Some(bits_str) = inner {
+                    let max_eps_neg_log2 = bits_str.parse::<u16>().map_err(|_| {
+                        format!("invalid ProbabilisticBound exponent in `{other}`")
+                    })?;
+                    if max_eps_neg_log2 == 0 {
+                        return Err(
+                            "ProbabilisticBound max_eps_neg_log2 must be >= 1".to_owned(),
+                        );
+                    }
+                    Ok(Self::ProbabilisticBound { max_eps_neg_log2 })
+                } else {
+                    Err(format!("unknown ProofScope `{other}`"))
+                }
+            }
         }
     }
 
@@ -78,8 +103,52 @@ impl ProofScope {
         matches!(self, Self::ConcreteWitness)
     }
 
+    pub const fn is_probabilistic(self) -> bool {
+        matches!(self, Self::ProbabilisticBound { .. })
+    }
+
+    pub const fn is_deductive(self) -> bool {
+        !self.is_probabilistic()
+    }
+
+    pub const fn max_eps_neg_log2(self) -> Option<u16> {
+        match self {
+            Self::ProbabilisticBound { max_eps_neg_log2 } => Some(max_eps_neg_log2),
+            _ => None,
+        }
+    }
+
+    pub fn encode_digest_bytes(self, buf: &mut Vec<u8>) {
+        match self {
+            Self::ConcreteWitness => buf.push(0),
+            Self::FiniteDomain => buf.push(1),
+            Self::UniversalFunction => buf.push(2),
+            Self::ReachableStateInvariant => buf.push(3),
+            Self::UniversalTraceRefinement => buf.push(4),
+            Self::ProbabilisticBound { max_eps_neg_log2 } => {
+                buf.push(5);
+                buf.extend_from_slice(&max_eps_neg_log2.to_le_bytes());
+            }
+        }
+    }
+
     pub const fn satisfies(self, required: Self) -> bool {
-        self as u8 == required as u8
+        match (self, required) {
+            (Self::ConcreteWitness, Self::ConcreteWitness)
+            | (Self::FiniteDomain, Self::FiniteDomain)
+            | (Self::UniversalFunction, Self::UniversalFunction)
+            | (Self::ReachableStateInvariant, Self::ReachableStateInvariant)
+            | (Self::UniversalTraceRefinement, Self::UniversalTraceRefinement) => true,
+            (
+                Self::ProbabilisticBound {
+                    max_eps_neg_log2: actual,
+                },
+                Self::ProbabilisticBound {
+                    max_eps_neg_log2: req,
+                },
+            ) => req >= 1 && actual >= req,
+            _ => false,
+        }
     }
 
     pub const fn summary(self) -> &'static str {
@@ -91,13 +160,21 @@ impl ProofScope {
             Self::UniversalTraceRefinement => {
                 "simulation and migration across arbitrary finite event traces"
             }
+            Self::ProbabilisticBound { .. } => {
+                "post-commit randomized verification with proved error bound eps <= 2^-k (isolated from eps=0)"
+            }
         }
     }
 }
 
 impl fmt::Display for ProofScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        match self {
+            Self::ProbabilisticBound { max_eps_neg_log2 } => {
+                write!(f, "ProbabilisticBound({max_eps_neg_log2})")
+            }
+            other => f.write_str(other.as_str()),
+        }
     }
 }
 
@@ -446,6 +523,15 @@ pub enum ObligationDomain {
         domain_digest: Hash,
         description: String,
     },
+    ProbabilisticClaim {
+        max_eps_neg_log2: u16,
+        soundness_thm_hash: Hash,
+        target_bound_thm_hash: Hash,
+        wasm_eval_thm_hash: Hash,
+        checker_wasm_hash: Option<Hash>,
+        challenge_digest: Hash,
+        description: String,
+    },
 }
 
 impl ObligationDomain {
@@ -458,6 +544,7 @@ impl ObligationDomain {
             }
             Self::IoTable { .. } => "io_table",
             Self::UniversalClaim { .. } => "universal_claim",
+            Self::ProbabilisticClaim { .. } => "probabilistic_claim",
         }
     }
 
@@ -476,6 +563,9 @@ impl ObligationDomain {
             } => accepted_cases.saturating_add(*rejected_cases),
             Self::IoTable { case_count, .. } => *case_count,
             Self::UniversalClaim { .. } => 0,
+            Self::ProbabilisticClaim {
+                max_eps_neg_log2, ..
+            } => u32::from(*max_eps_neg_log2),
         }
     }
 
@@ -499,6 +589,9 @@ impl ObligationDomain {
             | Self::Prog2DigestSummary { domain_digest, .. } => *domain_digest,
             Self::IoTable { table_digest, .. } => *table_digest,
             Self::UniversalClaim { domain_digest, .. } => *domain_digest,
+            Self::ProbabilisticClaim {
+                challenge_digest, ..
+            } => *challenge_digest,
         }
     }
 }
@@ -532,6 +625,10 @@ pub enum ObligationError {
         role: &'static str,
         expected: Hash,
         actual: Hash,
+    },
+    ProbabilisticContamination {
+        deductive_thm: Hash,
+        probabilistic_thm: Hash,
     },
     Hol(String),
     InvalidPersisted(String),
@@ -571,6 +668,15 @@ impl fmt::Display for ObligationError {
                 "{role} conclusion hash mismatch: expected {}, actual {}",
                 to_hex(expected),
                 to_hex(actual)
+            ),
+            Self::ProbabilisticContamination {
+                deductive_thm,
+                probabilistic_thm,
+            } => write!(
+                f,
+                "deductive theorem {} transitively cites ProbabilisticBound theorem {}",
+                to_hex(deductive_thm),
+                to_hex(probabilistic_thm)
             ),
             Self::Hol(msg) => write!(f, "HOL reconstruction error: {msg}"),
             Self::InvalidPersisted(msg) => write!(f, "invalid persisted obligation: {msg}"),
@@ -856,7 +962,12 @@ impl Obligation {
         expected_concl_hash: Hash,
         description: String,
     ) -> Result<Self, ObligationError> {
-        if matches!(scope, ProofScope::ConcreteWitness | ProofScope::FiniteDomain) {
+        if matches!(
+            scope,
+            ProofScope::ConcreteWitness
+                | ProofScope::FiniteDomain
+                | ProofScope::ProbabilisticBound { .. }
+        ) {
             return Err(ObligationError::ScopeMismatch {
                 offered: scope,
                 required: ProofScope::UniversalFunction,
@@ -883,6 +994,60 @@ impl Obligation {
             observation: ObservationRelation::Custom {
                 label: description,
                 domain_digest,
+            },
+            fuel_policy: FuelPolicy::new(fuel_cap, false),
+            migration_required: false,
+            migration: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_probabilistic_bound(
+        contract_id: String,
+        max_eps_neg_log2: u16,
+        abi: WasmAbi,
+        candidate_module_hash: Hash,
+        candidate_fuel: u64,
+        fuel_cap: u64,
+        soundness_thm_hash: Hash,
+        target_bound_thm_hash: Hash,
+        wasm_eval_thm_hash: Hash,
+        checker_wasm_hash: Hash,
+        challenge_digest: Hash,
+        description: String,
+    ) -> Result<Self, ObligationError> {
+        if max_eps_neg_log2 == 0 {
+            return Err(ObligationError::ScopeMismatch {
+                offered: ProofScope::ProbabilisticBound { max_eps_neg_log2 },
+                required: ProofScope::ProbabilisticBound {
+                    max_eps_neg_log2: 1,
+                },
+            });
+        }
+        Ok(Self {
+            contract_id,
+            scope: ProofScope::ProbabilisticBound { max_eps_neg_log2 },
+            trace_only_declared: false,
+            abi,
+            spec_const_id: 0,
+            spec_hash: soundness_thm_hash,
+            spec_deps: vec![target_bound_thm_hash],
+            old_module_hash: None,
+            old_fuel: None,
+            candidate_module_hash,
+            candidate_fuel,
+            domain: ObligationDomain::ProbabilisticClaim {
+                max_eps_neg_log2,
+                soundness_thm_hash,
+                target_bound_thm_hash,
+                wasm_eval_thm_hash,
+                checker_wasm_hash: Some(checker_wasm_hash),
+                challenge_digest,
+                description: description.clone(),
+            },
+            observation: ObservationRelation::Custom {
+                label: description,
+                domain_digest: challenge_digest,
             },
             fuel_policy: FuelPolicy::new(fuel_cap, false),
             migration_required: false,
@@ -929,6 +1094,10 @@ impl Obligation {
                 expected_concl_hash,
                 ..
             } => Ok(*expected_concl_hash),
+            ObligationDomain::ProbabilisticClaim {
+                target_bound_thm_hash,
+                ..
+            } => Ok(*target_bound_thm_hash),
         }
     }
 
@@ -967,6 +1136,12 @@ impl Obligation {
                     ..
                 },
             ) => Ok(*expected_primary_thm_hash),
+            (
+                _,
+                ObligationDomain::ProbabilisticClaim {
+                    wasm_eval_thm_hash, ..
+                },
+            ) => Ok(*wasm_eval_thm_hash),
             (None, _) => self.expected_implements_thm_hash(),
             (Some(_), ObligationDomain::UniversalClaim { expected_concl_hash, .. }) => {
                 Ok(*expected_concl_hash)
@@ -975,6 +1150,9 @@ impl Obligation {
     }
 
     pub fn expected_relationship(&self) -> Relationship {
+        if matches!(self.domain, ObligationDomain::ProbabilisticClaim { .. }) {
+            return Relationship::Theorem;
+        }
         if let Some(old_m) = self.old_module_hash {
             Relationship::Refines {
                 old_module_hash: old_m,
@@ -1071,7 +1249,9 @@ impl Obligation {
                 Some(*accepted_cases),
                 Some(*rejected_cases),
             ),
-            ObligationDomain::IoTable { .. } | ObligationDomain::UniversalClaim { .. } => {
+            ObligationDomain::IoTable { .. }
+            | ObligationDomain::UniversalClaim { .. }
+            | ObligationDomain::ProbabilisticClaim { .. } => {
                 (0, 0, None, None, None, None)
             }
         };
@@ -1200,6 +1380,23 @@ impl Obligation {
     }
 
     pub fn verify(&self, core: &Core) -> Result<VerifiedObligation, ObligationError> {
+        let prob_thms = if self.scope.is_deductive() {
+            collect_probabilistic_thm_hashes_from_core(core)
+        } else {
+            BTreeSet::new()
+        };
+        self.verify_with_probabilistic_theorems(core, &prob_thms)
+    }
+
+    /// Full obligation verification enforcing deductive `RefThm` chain isolation against
+    /// `probabilistic_thms`: if `self.scope.is_deductive()`, rejects if ANY theorem in
+    /// this obligation (spec, deps, implements, refines, or migration) directly or
+    /// transitively cites a `ProbabilisticBound` theorem!
+    pub fn verify_with_probabilistic_theorems(
+        &self,
+        core: &Core,
+        probabilistic_thms: &BTreeSet<Hash>,
+    ) -> Result<VerifiedObligation, ObligationError> {
         let (mig_thm, mig_back_thm) = self.verify_pre_admit(core)?;
         let implements_thm_hash = self.expected_implements_thm_hash()?;
         let primary_thm_hash = self.expected_primary_thm_hash()?;
@@ -1289,6 +1486,33 @@ impl Obligation {
             }
         }
 
+        // PR-36 Deductive RefThm chain isolation: NO deductive (eps = 0) obligation may
+        // directly or transitively cite ANY ProbabilisticBound theorem!
+        if self.scope.is_deductive() && !probabilistic_thms.is_empty() {
+            let mut roots = vec![self.spec_hash, implements_thm_hash, primary_thm_hash];
+            roots.extend_from_slice(&self.spec_deps);
+            if let Some(m) = mig_thm {
+                roots.push(m);
+            }
+            if let Some(mb) = mig_back_thm {
+                roots.push(mb);
+            }
+            for root in roots {
+                verify_deductive_thm_isolation(core, root, probabilistic_thms).map_err(|e| {
+                    match e {
+                        RiskLedgerError::DeductiveContamination {
+                            deductive_thm,
+                            probabilistic_thm,
+                        } => ObligationError::ProbabilisticContamination {
+                            deductive_thm,
+                            probabilistic_thm,
+                        },
+                        other => ObligationError::RelationshipMismatch(other.to_string()),
+                    }
+                })?;
+            }
+        }
+
         Ok(VerifiedObligation {
             contract_id: self.contract_id.clone(),
             scope: self.scope,
@@ -1336,11 +1560,37 @@ impl Obligation {
             ObligationDomain::UniversalClaim { .. } => {
                 if matches!(
                     self.scope,
-                    ProofScope::ConcreteWitness | ProofScope::FiniteDomain
+                    ProofScope::ConcreteWitness
+                        | ProofScope::FiniteDomain
+                        | ProofScope::ProbabilisticBound { .. }
                 ) {
                     return Err(ObligationError::ScopeMismatch {
                         offered: self.scope,
                         required: ProofScope::UniversalFunction,
+                    });
+                }
+            }
+            ObligationDomain::ProbabilisticClaim {
+                max_eps_neg_log2, ..
+            } => {
+                if *max_eps_neg_log2 == 0 {
+                    return Err(ObligationError::ScopeMismatch {
+                        offered: self.scope,
+                        required: ProofScope::ProbabilisticBound {
+                            max_eps_neg_log2: 1,
+                        },
+                    });
+                }
+                if self.scope
+                    != (ProofScope::ProbabilisticBound {
+                        max_eps_neg_log2: *max_eps_neg_log2,
+                    })
+                {
+                    return Err(ObligationError::ScopeMismatch {
+                        offered: self.scope,
+                        required: ProofScope::ProbabilisticBound {
+                            max_eps_neg_log2: *max_eps_neg_log2,
+                        },
                     });
                 }
             }
@@ -1486,11 +1736,71 @@ impl Obligation {
             ObligationDomain::Prog2FiniteDomain { .. }
             | ObligationDomain::Prog2DigestSummary { .. }
             | ObligationDomain::UniversalClaim { .. } => {}
+            ObligationDomain::ProbabilisticClaim {
+                soundness_thm_hash,
+                target_bound_thm_hash,
+                wasm_eval_thm_hash,
+                checker_wasm_hash,
+                ..
+            } => {
+                if *soundness_thm_hash != self.spec_hash {
+                    return Err(ObligationError::SpecMismatch(
+                        "ProbabilisticClaim soundness_thm_hash != spec_hash".to_owned(),
+                    ));
+                }
+                for (role, h) in [
+                    ("prob_target_bound", *target_bound_thm_hash),
+                    ("prob_wasm_eval", *wasm_eval_thm_hash),
+                ] {
+                    let entry = core.by_thm(&h).ok_or(ObligationError::MissingTheorem {
+                        role,
+                        expected: h,
+                    })?;
+                    verify_entry_foundational_and_closed(core, entry, role)?;
+                }
+                let (actual_checker, _, _) =
+                    crate::risk_ledger::inspect_wasm_eval_accept_thm(core, *wasm_eval_thm_hash)
+                        .map_err(|e| ObligationError::RelationshipMismatch(e.to_string()))?;
+                if let Some(expected_checker) = checker_wasm_hash {
+                    if actual_checker != *expected_checker {
+                        return Err(ObligationError::RelationshipMismatch(format!(
+                            "probabilistic wasm_eval checker {} != expected {}",
+                            to_hex(&actual_checker),
+                            to_hex(expected_checker)
+                        )));
+                    }
+                }
+                if core.get_wasm(&actual_checker).is_err() {
+                    return Err(ObligationError::MissingModule(actual_checker));
+                }
+            }
         }
         Ok(())
     }
 
     fn verify_implements_clause(&self, core: &Core) -> Result<(), ObligationError> {
+        if let ObligationDomain::ProbabilisticClaim {
+            target_bound_thm_hash,
+            wasm_eval_thm_hash,
+            ..
+        } = &self.domain
+        {
+            let tb_entry =
+                core.by_thm(target_bound_thm_hash)
+                    .ok_or(ObligationError::MissingTheorem {
+                        role: "prob_target_bound",
+                        expected: *target_bound_thm_hash,
+                    })?;
+            verify_entry_foundational_and_closed(core, tb_entry, "prob_target_bound")?;
+            let eval_entry =
+                core.by_thm(wasm_eval_thm_hash)
+                    .ok_or(ObligationError::MissingTheorem {
+                        role: "prob_wasm_eval",
+                        expected: *wasm_eval_thm_hash,
+                    })?;
+            verify_entry_foundational_and_closed(core, eval_entry, "prob_wasm_eval")?;
+            return Ok(());
+        }
         let expected_impl = self.expected_implements_thm_hash()?;
         let expected_rel = match self.domain {
             ObligationDomain::Prog2FiniteDomain { .. }
@@ -1628,7 +1938,7 @@ impl PersistedObligation {
         let mut buf = Vec::with_capacity(512);
         buf.extend_from_slice(b"wrela.obligation.v2");
         push_len_bytes(&mut buf, self.contract_id.as_bytes());
-        buf.push(self.scope as u8);
+        self.scope.encode_digest_bytes(&mut buf);
         buf.push(u8::from(self.trace_only_declared));
         buf.push(self.abi as u8);
         buf.extend_from_slice(&self.spec_const_id.to_le_bytes());
@@ -1694,7 +2004,7 @@ impl PersistedObligation {
             ";policy_ver={};contract_id={};scope={};trace_only={};abi={};spec_cid={};spec_hash={};spec_deps={};dom_kind={};dom_cases={};dom_digest={};obs_rel={};obs_digest={};trace_len={};fuel_cap={};old_fuel={};new_fuel={};req_rb={};exp_thm={};exp_impl={};mig_req={}",
             POLICY_VER_V2,
             sanitize_field(&self.contract_id),
-            self.scope.as_str(),
+            self.scope,
             u8::from(self.trace_only_declared),
             self.abi.as_str(),
             self.spec_const_id,
@@ -1992,6 +2302,28 @@ impl PersistedObligation {
                 let dom = ObligationDomain::UniversalClaim {
                     expected_concl_hash: self.expected_thm_hash,
                     domain_digest: self.domain_digest,
+                    description: self.obs_relation.clone(),
+                };
+                let obs = ObservationRelation::Custom {
+                    label: self.obs_relation.clone(),
+                    domain_digest: self.domain_digest,
+                };
+                (dom, obs)
+            }
+            "probabilistic_claim" => {
+                let max_eps_neg_log2 = u16::try_from(self.domain_cases).map_err(|_| {
+                    ObligationError::InvalidPersisted(format!(
+                        "invalid probabilistic max_eps_neg_log2 {}",
+                        self.domain_cases
+                    ))
+                })?;
+                let dom = ObligationDomain::ProbabilisticClaim {
+                    max_eps_neg_log2,
+                    soundness_thm_hash: self.spec_hash,
+                    target_bound_thm_hash: self.expected_implements_thm_hash,
+                    wasm_eval_thm_hash: self.expected_thm_hash,
+                    checker_wasm_hash: None,
+                    challenge_digest: self.domain_digest,
                     description: self.obs_relation.clone(),
                 };
                 let obs = ObservationRelation::Custom {
@@ -2872,8 +3204,123 @@ impl UniversalTraceRefinementObligation {
             })?;
             verify_entry_foundational_and_closed(core, bridge_entry, "wasm_byte_bridge")?;
         }
+        let prob_thms = collect_probabilistic_thm_hashes_from_core(core);
+        if !prob_thms.is_empty() {
+            verify_deductive_thm_isolation(core, offered_thm_hash, &prob_thms).map_err(|e| {
+                match e {
+                    RiskLedgerError::DeductiveContamination {
+                        deductive_thm,
+                        probabilistic_thm,
+                    } => ObligationError::ProbabilisticContamination {
+                        deductive_thm,
+                        probabilistic_thm,
+                    },
+                    other => ObligationError::RelationshipMismatch(other.to_string()),
+                }
+            })?;
+        }
         Ok(offered_thm_hash)
     }
+}
+
+/// Tags an admitted theorem in `core`'s score log as belonging to `ProofScope::ProbabilisticBound`,
+/// preventing any deductive (`eps = 0`) obligation or `RefThm` chain from citing it.
+pub fn tag_probabilistic_theorem_in_core(
+    core: &mut Core,
+    thm_hash: Hash,
+    max_eps_neg_log2: u16,
+    label: &str,
+) -> Result<(), ObligationError> {
+    if max_eps_neg_log2 == 0 {
+        return Err(ObligationError::ScopeMismatch {
+            offered: ProofScope::ProbabilisticBound { max_eps_neg_log2 },
+            required: ProofScope::ProbabilisticBound {
+                max_eps_neg_log2: 1,
+            },
+        });
+    }
+    if core.by_thm(&thm_hash).is_none() {
+        return Err(ObligationError::MissingTheorem {
+            role: "probabilistic_tag",
+            expected: thm_hash,
+        });
+    }
+    let clean_label = sanitize_field(label);
+    let rec = ScoreRecord {
+        module_hash: thm_hash,
+        split: PROBABILISTIC_THM_TAG_SPLIT.to_owned(),
+        solved: u64::from(max_eps_neg_log2),
+        total: 0,
+        search_fuel: 0,
+        cert_prod_fuel: 0,
+        check_fuel: 0,
+        archive_fuel: 0,
+        install_fuel: 0,
+        wall_ns: 0,
+        note: format!(
+            "scope=ProbabilisticBound({max_eps_neg_log2});thm={};label={clean_label}",
+            to_hex(&thm_hash)
+        ),
+    };
+    core.record_score(rec)
+        .map_err(|e| ObligationError::InvalidPersisted(format!("record probabilistic tag: {e}")))
+}
+
+/// Scans `core`'s persisted score/audit log for all theorem hashes admitted or tagged
+/// under `ProofScope::ProbabilisticBound`.
+pub fn collect_probabilistic_thm_hashes_from_core(core: &Core) -> BTreeSet<Hash> {
+    let mut out = BTreeSet::new();
+    let Ok(scores) = core.scores() else {
+        return out;
+    };
+    for score in &scores {
+        if score.split == PROBABILISTIC_THM_TAG_SPLIT {
+            out.insert(score.module_hash);
+            for part in score.note.split(';') {
+                if let Some((k, v)) = part.split_once('=') {
+                    if k == "thm" {
+                        if let Some(h) = from_hex(v) {
+                            out.insert(h);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if score.split != crate::activate::ACTIVATION_AUDIT_SPLIT {
+            continue;
+        }
+        let mut is_prob_record = false;
+        let mut record_thms = Vec::new();
+        for part in score.note.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            match k {
+                "act_mode" if v == "probabilistic_promotion" => {
+                    is_prob_record = true;
+                }
+                "scope" if v.starts_with("ProbabilisticBound(") => {
+                    is_prob_record = true;
+                }
+                "rl_snd_thm" | "rl_bnd_thm" | "rl_eval_thm" if v != "none" => {
+                    if let Some(h) = from_hex(v) {
+                        out.insert(h);
+                    }
+                }
+                "exp_thm" | "exp_impl" | "spec_hash" if v != "none" => {
+                    if let Some(h) = from_hex(v) {
+                        record_thms.push(h);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if is_prob_record {
+            out.extend(record_thms);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

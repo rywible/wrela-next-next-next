@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 
 use holw_sdk::WasmBuilder;
 
+pub use crate::obligation::ProofScope as ObligationScope;
+
 pub const CHECKER_FUEL: u64 = 4096;
 
 #[repr(u8)]

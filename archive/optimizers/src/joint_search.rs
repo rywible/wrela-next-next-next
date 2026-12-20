@@ -761,21 +761,7 @@ fn check_scope_against_deployment(
         ));
     }
     if let Some(required) = deployment.required_scope {
-        let satisfied = match required {
-            ProofScope::ConcreteWitness => true,
-            ProofScope::FiniteDomain => !matches!(candidate_scope, ProofScope::ConcreteWitness),
-            ProofScope::UniversalFunction => matches!(
-                candidate_scope,
-                ProofScope::UniversalFunction | ProofScope::UniversalTraceRefinement
-            ),
-            ProofScope::ReachableStateInvariant => matches!(
-                candidate_scope,
-                ProofScope::ReachableStateInvariant | ProofScope::UniversalTraceRefinement
-            ),
-            ProofScope::UniversalTraceRefinement => {
-                candidate_scope == ProofScope::UniversalTraceRefinement
-            }
-        };
+        let satisfied = archive_policy::proof_scope_satisfies_minimum(candidate_scope, required);
         if !satisfied {
             return Err(format!(
                 "proof scope mismatch: deployment `{}` requires `{required}`, candidate provides `{candidate_scope}`",

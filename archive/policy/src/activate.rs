@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use archive_theories::godel_switch::{
@@ -14,7 +14,16 @@ use crate::miner::{
     verify_discovery_policy_wasm_strict, DiscoveryPolicyFallbackReason, DISCOVERY_POLICY_FUEL,
 };
 use crate::obligation::{
-    Obligation, ObligationError, PersistedObligation, ProofScope, POLICY_VER_V1, POLICY_VER_V2,
+    collect_probabilistic_thm_hashes_from_core, Obligation, ObligationError, PersistedObligation,
+    ProofScope, POLICY_VER_V1, POLICY_VER_V2,
+};
+use crate::risk_ledger::{
+    expected_continuation_utility_dominates_u64, verify_deductive_thm_isolation,
+    verify_holb_deductive_isolation, verify_probabilistic_checker_binding, CandidateCommitment,
+    ChallengeReceipt, DeployedArtifactRiskView, DyadicRisk, EscalationJobStatus, EscalationTrigger,
+    HostEntropySource, ProbabilisticPromotionEvidence, ProofEscalationJob, RiskAllocation,
+    RiskAuditRecord, RiskLedger, RiskLedgerError, RiskLedgerReplaySummary, RiskPolicySpec,
+    PR36_RISK_AUDIT_KEYS,
 };
 
 pub const ACTIVATION_AUDIT_SPLIT: &str = "godel_activation";
@@ -342,6 +351,21 @@ impl IntervalRolloutOutcome {
     /// Strict interval dominance: `V_D_lower(installNow(p)) > V_D_upper(continueCurrentPolicy)`.
     pub const fn interval_strictly_dominates(&self) -> bool {
         self.install_now_lower_bound > self.continue_current_upper_bound
+    }
+
+    /// Exact PR-36 expected continuation utility dominance under PR-32's calibrated error band:
+    /// `(1 - eps) * V_D_lower(installNow) - eps * L_bug > V_D_upper(continueCurrentPolicy)`.
+    pub fn expected_utility_strictly_dominates(
+        &self,
+        l_bug: u64,
+        eps: &DyadicRisk,
+    ) -> Result<bool, RiskLedgerError> {
+        expected_continuation_utility_dominates_u64(
+            self.install_now_lower_bound,
+            self.continue_current_upper_bound,
+            l_bug,
+            eps,
+        )
     }
 }
 
@@ -795,6 +819,27 @@ impl SwitchCertificate {
         sha256(&buf)
     }
 
+    pub fn compute_risk_fallback_digest(
+        expected_snapshot_id: &Hash,
+        expected_cursor: u64,
+        expected_horizon: u64,
+        patch_hash: &Hash,
+        migration_tag: u8,
+        risk_policy_hash: &Hash,
+        escalation_job_id: &Hash,
+    ) -> Hash {
+        let mut buf = Vec::with_capacity(176);
+        buf.extend_from_slice(b"wrela.risk_fallback_cert.v1");
+        buf.extend_from_slice(expected_snapshot_id);
+        buf.extend_from_slice(&expected_cursor.to_le_bytes());
+        buf.extend_from_slice(&expected_horizon.to_le_bytes());
+        buf.extend_from_slice(patch_hash);
+        buf.push(migration_tag);
+        buf.extend_from_slice(risk_policy_hash);
+        buf.extend_from_slice(escalation_job_id);
+        sha256(&buf)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn compute_digest_with_anchor(
         expected_snapshot_id: &Hash,
@@ -1023,6 +1068,13 @@ pub enum ActivationError {
         continue_current: u64,
     },
     CoreAdmitFailed(String),
+    RiskLedger(RiskLedgerError),
+}
+
+impl From<RiskLedgerError> for ActivationError {
+    fn from(e: RiskLedgerError) -> Self {
+        Self::RiskLedger(e)
+    }
 }
 
 impl fmt::Display for ActivationError {
@@ -1042,6 +1094,7 @@ impl fmt::Display for ActivationError {
                 "continuation not strictly better: install_now={install_now} <= continue_current={continue_current}"
             ),
             Self::CoreAdmitFailed(msg) => write!(f, "core admit failed: {msg}"),
+            Self::RiskLedger(err) => write!(f, "risk ledger rejected activation: {err}"),
         }
     }
 }
@@ -1116,10 +1169,16 @@ impl std::error::Error for UtilityAnchorError {}
 
 /// Monotonic minimum proof-scope check: returns `true` iff `enforced` is at least
 /// as strong as `required` without weakening guarantees.
+///
+/// Strictly isolates `ProofScope::ProbabilisticBound` from all `eps = 0` deductive scopes:
+/// a `ProbabilisticBound` scope NEVER satisfies ANY deductive scope (`ConcreteWitness`,
+/// `FiniteDomain`, `UniversalFunction`, `ReachableStateInvariant`, `UniversalTraceRefinement`).
 pub const fn proof_scope_satisfies_minimum(enforced: ProofScope, required: ProofScope) -> bool {
     match required {
-        ProofScope::ConcreteWitness => true,
-        ProofScope::FiniteDomain => !matches!(enforced, ProofScope::ConcreteWitness),
+        ProofScope::ConcreteWitness => enforced.is_deductive(),
+        ProofScope::FiniteDomain => {
+            enforced.is_deductive() && !matches!(enforced, ProofScope::ConcreteWitness)
+        }
         ProofScope::UniversalFunction => matches!(
             enforced,
             ProofScope::UniversalFunction | ProofScope::UniversalTraceRefinement
@@ -1131,6 +1190,14 @@ pub const fn proof_scope_satisfies_minimum(enforced: ProofScope, required: Proof
         ProofScope::UniversalTraceRefinement => {
             matches!(enforced, ProofScope::UniversalTraceRefinement)
         }
+        ProofScope::ProbabilisticBound {
+            max_eps_neg_log2: req,
+        } => match enforced {
+            ProofScope::ProbabilisticBound {
+                max_eps_neg_log2: actual,
+            } => req >= 1 && actual >= req,
+            _ => false,
+        },
     }
 }
 
@@ -1180,7 +1247,7 @@ impl PinnedUtilityAnchor {
         buf.extend_from_slice(b"wrela.pinned_utility_anchor.v1");
         buf.extend_from_slice(&(contract_id.len() as u64).to_le_bytes());
         buf.extend_from_slice(contract_id.as_bytes());
-        let scope_s = required_scope.as_str();
+        let scope_s = required_scope.to_string();
         buf.extend_from_slice(&(scope_s.len() as u64).to_le_bytes());
         buf.extend_from_slice(scope_s.as_bytes());
         buf.extend_from_slice(&allowed_axioms.to_le_bytes());
@@ -1222,6 +1289,48 @@ impl PinnedUtilityAnchor {
         };
         anchor.verify_invariants()?;
         Ok(anchor)
+    }
+
+    /// Creates a `PinnedUtilityAnchor` whose `contract_rules_digest` cryptographically
+    /// commits to an immutable PR-36 `RiskPolicySpec` (`L_bug`, `eps_budget`,
+    /// `max_blast_radius`, `min_eps_neg_log2`) so no optimizer can weaken risk bounds.
+    pub fn with_risk_policy(
+        contract_id: impl Into<String>,
+        required_scope: ProofScope,
+        utility_spec_digest: Hash,
+        base_contract_rules_digest: Hash,
+        risk_policy: &RiskPolicySpec,
+    ) -> Result<Self, UtilityAnchorError> {
+        risk_policy
+            .verify_invariants()
+            .map_err(|e| UtilityAnchorError::InvalidAnchor(e.to_string()))?;
+        let bound_rules_digest = risk_policy.bind_into_rules_digest(&base_contract_rules_digest);
+        Self::new(
+            contract_id,
+            required_scope,
+            utility_spec_digest,
+            bound_rules_digest,
+        )
+    }
+
+    /// Verifies that this anchor's `contract_rules_digest` commits to `risk_policy`.
+    pub fn verify_risk_policy_binding(
+        &self,
+        base_contract_rules_digest: &Hash,
+        risk_policy: &RiskPolicySpec,
+    ) -> Result<(), UtilityAnchorError> {
+        self.verify_invariants()?;
+        risk_policy
+            .verify_invariants()
+            .map_err(|e| UtilityAnchorError::InvalidAnchor(e.to_string()))?;
+        let expected = risk_policy.bind_into_rules_digest(base_contract_rules_digest);
+        if self.contract_rules_digest != expected {
+            return Err(UtilityAnchorError::AnchorDigestMismatch {
+                expected,
+                got: self.contract_rules_digest,
+            });
+        }
+        Ok(())
     }
 
     /// Re-verifies every immutable TCB and utility-pinning invariant on this anchor.
@@ -1353,6 +1462,17 @@ pub enum ActivationMode {
     /// Requires a kernel-checked `switch_thm_hash` admitted into `Core` with
     /// foundational axioms only whose conclusion matches `C_SWITCH_GATE_CLAIM`.
     ProvedUpgrade,
+    /// PR-36 post-commit probabilistic promotion under `ProofScope::ProbabilisticBound`,
+    /// gated by commit-then-challenge, expected continuation utility
+    /// `(1 - eps) * V_fast - eps * L_bug > V_continue`, cumulative union-bound budget,
+    /// and blast-radius ceiling.
+    ProbabilisticPromotion,
+    /// PR-36 automatic safety fallback restoring the verified `eps = 0` deductive incumbent
+    /// and enqueuing a typed `ProofEscalationJob` when risk or blast-radius ceiling trips.
+    RiskFallbackToDeductive,
+    /// PR-36 deductive `eps = 0` re-promotion discharging a queued `ProofEscalationJob`
+    /// and freeing the candidate's probabilistic risk allocation.
+    DeductiveEscalationRepromote,
 }
 
 impl ActivationMode {
@@ -1360,6 +1480,9 @@ impl ActivationMode {
         match self {
             Self::ColdInstall => "cold_install",
             Self::ProvedUpgrade => "proved_upgrade",
+            Self::ProbabilisticPromotion => "probabilistic_promotion",
+            Self::RiskFallbackToDeductive => "risk_fallback_to_deductive",
+            Self::DeductiveEscalationRepromote => "deductive_escalation_repromote",
         }
     }
 
@@ -1367,8 +1490,20 @@ impl ActivationMode {
         match tag {
             "cold_install" => Some(Self::ColdInstall),
             "proved_upgrade" => Some(Self::ProvedUpgrade),
+            "probabilistic_promotion" => Some(Self::ProbabilisticPromotion),
+            "risk_fallback_to_deductive" => Some(Self::RiskFallbackToDeductive),
+            "deductive_escalation_repromote" => Some(Self::DeductiveEscalationRepromote),
             _ => None,
         }
+    }
+
+    pub const fn requires_switch_theorem(self) -> bool {
+        matches!(
+            self,
+            Self::ProvedUpgrade
+                | Self::ProbabilisticPromotion
+                | Self::DeductiveEscalationRepromote
+        )
     }
 }
 
@@ -1446,6 +1581,7 @@ pub struct ActivationRecord {
     pub chain: Option<ActivationChain>,
     pub pinned_utility_anchor: Option<PinnedUtilityAnchor>,
     pub calibrated_band: Option<CalibratedErrorBand>,
+    pub risk_audit: Option<RiskAuditRecord>,
 }
 
 const BASE_AUDIT_KEYS: &[&str] = &[
@@ -1523,11 +1659,17 @@ impl ActivationRecord {
     }
 
     pub fn has_pr21_switch_binding(&self) -> bool {
-        self.activation_mode == ActivationMode::ColdInstall || self.switch_thm_hash.is_some()
+        matches!(
+            self.activation_mode,
+            ActivationMode::ColdInstall
+                | ActivationMode::ProbabilisticPromotion
+                | ActivationMode::RiskFallbackToDeductive
+                | ActivationMode::DeductiveEscalationRepromote
+        ) || self.switch_thm_hash.is_some()
     }
 
     pub fn switch_gate_params(&self) -> Option<SwitchGateInstanceParams> {
-        if self.activation_mode != ActivationMode::ProvedUpgrade {
+        if !self.activation_mode.requires_switch_theorem() {
             return None;
         }
         Some(SwitchGateInstanceParams {
@@ -1560,8 +1702,11 @@ impl ActivationRecord {
         let pr21 = self.has_pr21_switch_binding();
         let has_anchor = self.pinned_utility_anchor.is_some();
         let has_band = self.calibrated_band.is_some();
-        let mut buf = Vec::with_capacity(768 + self.label.len());
-        buf.extend_from_slice(if has_band {
+        let has_risk = self.risk_audit.is_some();
+        let mut buf = Vec::with_capacity(1024 + self.label.len());
+        buf.extend_from_slice(if has_risk {
+            b"wrela.activation_record.v6"
+        } else if has_band {
             b"wrela.activation_record.v5"
         } else if has_anchor {
             b"wrela.activation_record.v4"
@@ -1575,6 +1720,9 @@ impl ActivationRecord {
             buf.push(match self.activation_mode {
                 ActivationMode::ColdInstall => 0,
                 ActivationMode::ProvedUpgrade => 1,
+                ActivationMode::ProbabilisticPromotion => 2,
+                ActivationMode::RiskFallbackToDeductive => 3,
+                ActivationMode::DeductiveEscalationRepromote => 4,
             });
             match self.switch_thm_hash {
                 Some(h) => {
@@ -1662,7 +1810,7 @@ impl ActivationRecord {
             buf.extend_from_slice(&anchor.anchor_digest);
             buf.extend_from_slice(&(anchor.contract_id.len() as u64).to_le_bytes());
             buf.extend_from_slice(anchor.contract_id.as_bytes());
-            let scope_s = anchor.required_scope.as_str();
+            let scope_s = anchor.required_scope.to_string();
             buf.extend_from_slice(&(scope_s.len() as u64).to_le_bytes());
             buf.extend_from_slice(scope_s.as_bytes());
             buf.extend_from_slice(&anchor.allowed_axioms.to_le_bytes());
@@ -1671,7 +1819,7 @@ impl ActivationRecord {
             buf.push(u8::from(anchor.allow_unproved_conjectures));
             buf.extend_from_slice(&anchor.utility_spec_digest);
             buf.extend_from_slice(&anchor.contract_rules_digest);
-        } else if has_band {
+        } else if has_band || has_risk {
             buf.push(0);
         }
         if let Some(ref band) = self.calibrated_band {
@@ -1681,6 +1829,12 @@ impl ActivationRecord {
             buf.extend_from_slice(&band.snapshot_hash);
             buf.extend_from_slice(&(band.cost_model_name.len() as u64).to_le_bytes());
             buf.extend_from_slice(band.cost_model_name.as_bytes());
+        } else if has_risk {
+            buf.push(0);
+        }
+        if let Some(ref risk) = self.risk_audit {
+            buf.push(1);
+            risk.hash_into(&mut buf);
         }
         sha256(&buf)
     }
@@ -1761,7 +1915,7 @@ impl ActivationRecord {
                 ";util_anchor={};anchor_contract={};anchor_scope={};anchor_axioms={};anchor_replay={};anchor_admit={};anchor_unproved={};anchor_util_dig={};anchor_rules_dig={}",
                 to_hex(&anchor.anchor_digest),
                 anchor.contract_id,
-                anchor.required_scope.as_str(),
+                anchor.required_scope,
                 anchor.allowed_axioms,
                 u8::from(anchor.replay_required),
                 u8::from(anchor.core_admit_required),
@@ -1777,6 +1931,9 @@ impl ActivationRecord {
                 to_hex(&band.snapshot_hash),
                 band.cost_model_name,
             ));
+        }
+        if let Some(ref risk) = self.risk_audit {
+            risk.encode_fields(&mut note);
         }
         if self.policy_ver >= POLICY_VER_V2 {
             if let Some(ref ob) = self.obligation {
@@ -1906,12 +2063,27 @@ impl ActivationRecord {
             );
         }
 
+        let pr36_key_count = PR36_RISK_AUDIT_KEYS
+            .iter()
+            .filter(|&&k| fields.contains_key(k))
+            .count();
+        if pr36_key_count != 0 && pr36_key_count != PR36_RISK_AUDIT_KEYS.len() {
+            return Err("incomplete PR-36 risk-ledger audit fields".to_owned());
+        }
+        if pr36_key_count > 0 && (chain_key_count == 0 || pr21_key_count == 0) {
+            return Err(
+                "PR-36 risk-ledger activation record requires hash-chain and PR-21 switch fields"
+                    .to_owned(),
+            );
+        }
+
         for &k in fields.keys() {
             let allowed = BASE_AUDIT_KEYS.contains(&k)
                 || (chain_key_count > 0 && CHAIN_AUDIT_KEYS.contains(&k))
                 || (pr21_key_count > 0 && PR21_SWITCH_AUDIT_KEYS.contains(&k))
                 || (pr31_key_count > 0 && PR31_ANCHOR_AUDIT_KEYS.contains(&k))
                 || (pr32_key_count > 0 && PR32_BAND_AUDIT_KEYS.contains(&k))
+                || (pr36_key_count > 0 && PR36_RISK_AUDIT_KEYS.contains(&k))
                 || (policy_ver == POLICY_VER_V2 && V2_OBLIGATION_KEYS.contains(&k))
                 || (policy_ver == POLICY_VER_V1 && k == "policy_ver");
             if !allowed {
@@ -1980,16 +2152,21 @@ impl ActivationRecord {
                     .ok_or_else(|| format!("invalid activation mode: {mode_str}"))?;
                 let sw_thm = opt_hash("switch_thm")?;
                 match mode {
-                    ActivationMode::ColdInstall if sw_thm.is_some() => {
-                        return Err(
-                            "cold_install activation record must not carry switch_thm".to_owned()
-                        );
+                    ActivationMode::ColdInstall | ActivationMode::RiskFallbackToDeductive
+                        if sw_thm.is_some() =>
+                    {
+                        return Err(format!(
+                            "{mode} activation record must not carry switch_thm"
+                        ));
                     }
-                    ActivationMode::ProvedUpgrade if sw_thm.is_none() => {
-                        return Err(
-                            "proved_upgrade activation record missing required switch_thm"
-                                .to_owned(),
-                        );
+                    ActivationMode::ProvedUpgrade
+                    | ActivationMode::ProbabilisticPromotion
+                    | ActivationMode::DeductiveEscalationRepromote
+                        if sw_thm.is_none() =>
+                    {
+                        return Err(format!(
+                            "{mode} activation record missing required switch_thm"
+                        ));
                     }
                     _ => {}
                 }
@@ -2082,6 +2259,17 @@ impl ActivationRecord {
             None
         };
 
+        let risk_audit = if pr36_key_count == PR36_RISK_AUDIT_KEYS.len() {
+            let activated = if kind_tag == PatchKind::WorkerUpgrade.tag() {
+                new_module_hash
+            } else {
+                new_policy_hash
+            };
+            Some(RiskAuditRecord::decode_fields(&fields, activated)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             policy_ver,
             activation_mode,
@@ -2116,6 +2304,7 @@ impl ActivationRecord {
             chain,
             pinned_utility_anchor,
             calibrated_band,
+            risk_audit,
         })
     }
 }
@@ -2128,6 +2317,7 @@ pub struct Activator {
     history: Vec<ActivationRecord>,
     pinned_utility_anchor: Option<PinnedUtilityAnchor>,
     calibrated_band: Option<CalibratedErrorBand>,
+    risk_ledger: Option<RiskLedger>,
 }
 
 impl Activator {
@@ -2138,6 +2328,7 @@ impl Activator {
             history: Vec::new(),
             pinned_utility_anchor: None,
             calibrated_band: None,
+            risk_ledger: None,
         }
     }
 
@@ -2156,7 +2347,98 @@ impl Activator {
             history: Vec::new(),
             pinned_utility_anchor: Some(anchor),
             calibrated_band: None,
+            risk_ledger: None,
         })
+    }
+
+    /// Binds an immutable PR-36 `RiskPolicySpec` to this `Activator`, enabling
+    /// commit-then-challenge probabilistic promotions, cumulative union-bound risk
+    /// tracking, automatic fallback to the `eps = 0` incumbent, and adaptive escalation.
+    pub fn with_risk_policy(mut self, policy: RiskPolicySpec) -> Result<Self, RiskLedgerError> {
+        let initial_incumbent = if self.snapshot.active_module_hash == [0u8; 32] {
+            None
+        } else {
+            Some(self.snapshot.active_module_hash)
+        };
+        self.risk_ledger = Some(RiskLedger::new(policy, initial_incumbent)?);
+        Ok(self)
+    }
+
+    pub fn risk_ledger(&self) -> Option<&RiskLedger> {
+        self.risk_ledger.as_ref()
+    }
+
+    pub fn risk_ledger_mut(&mut self) -> Option<&mut RiskLedger> {
+        self.risk_ledger.as_mut()
+    }
+
+    /// Explicitly marks a theorem hash as admitted under `ProofScope::ProbabilisticBound`
+    /// so no deductive (`eps = 0`) obligation or `RefThm` chain may ever cite it.
+    pub fn tag_probabilistic_theorem(&mut self, thm_hash: Hash) {
+        if let Some(ref mut ledger) = self.risk_ledger {
+            ledger.tag_probabilistic_theorem(thm_hash);
+        }
+    }
+
+    pub fn current_audit_tip(&self) -> Hash {
+        self.history
+            .last()
+            .and_then(|r| r.chain.as_ref())
+            .map_or([0u8; 32], |c| c.record_hash)
+    }
+
+    /// Step A of PR-36 Commit-Then-Challenge: commits the candidate's CAS content hash
+    /// strictly BEFORE any host challenge entropy is drawn.
+    pub fn commit_candidate(
+        &mut self,
+        core: &Core,
+        candidate_module_hash: Hash,
+    ) -> Result<CandidateCommitment, ActivationError> {
+        if core.get_wasm(&candidate_module_hash).is_err() {
+            return Err(ActivationError::CoreAdmitFailed(format!(
+                "candidate wasm module {} must be stored in CAS before commitment",
+                to_hex(&candidate_module_hash)
+            )));
+        }
+        let prev_audit_hash = core
+            .scores()
+            .map_err(|e| ActivationError::CoreAdmitFailed(format!("read existing audit log: {e}")))?
+            .iter()
+            .rev()
+            .find(|s| s.split == ACTIVATION_AUDIT_SPLIT)
+            .and_then(|s| ActivationRecord::from_score_record(s).ok())
+            .and_then(|r| r.record_hash())
+            .unwrap_or_else(|| self.current_audit_tip());
+        let ledger = self.risk_ledger.as_mut().ok_or_else(|| {
+            ActivationError::RiskLedger(RiskLedgerError::InvalidRiskParameter(
+                "Activator has no pinned RiskPolicySpec configured".to_owned(),
+            ))
+        })?;
+        Ok(ledger.commit_candidate(candidate_module_hash, prev_audit_hash))
+    }
+
+    /// Step B of PR-36 Commit-Then-Challenge: draws fresh 32-byte host entropy strictly
+    /// AFTER `commitment` was recorded, rejecting zero, constant, candidate-derived, or
+    /// replayed entropy.
+    pub fn draw_host_challenge(
+        &mut self,
+        commitment: &CandidateCommitment,
+        entropy_source: &mut dyn HostEntropySource,
+    ) -> Result<ChallengeReceipt, ActivationError> {
+        let ledger = self.risk_ledger.as_mut().ok_or_else(|| {
+            ActivationError::RiskLedger(RiskLedgerError::InvalidRiskParameter(
+                "Activator has no pinned RiskPolicySpec configured".to_owned(),
+            ))
+        })?;
+        Ok(ledger.draw_host_challenge(commitment, entropy_source)?)
+    }
+
+    fn collect_known_probabilistic_thms(&self, core: &Core) -> BTreeSet<Hash> {
+        let mut set = collect_probabilistic_thm_hashes_from_core(core);
+        if let Some(ref ledger) = self.risk_ledger {
+            set.extend(ledger.probabilistic_thm_hashes.iter().copied());
+        }
+        set
     }
 
     /// Binds a calibrated `alpha` error band to this `Activator` so every upgrade
@@ -2355,7 +2637,19 @@ impl Activator {
             }
         }
 
-        let verified = contract_obligation.verify(core).map_err(map_obligation_err)?;
+        if contract_obligation.scope.is_probabilistic() {
+            return Err(ActivationError::RiskLedger(
+                RiskLedgerError::ScopeViolation(format!(
+                    "cold_install requires an eps=0 deductive obligation, got {}",
+                    contract_obligation.scope
+                )),
+            ));
+        }
+
+        let prob_thms = self.collect_known_probabilistic_thms(core);
+        let verified = contract_obligation
+            .verify_with_probabilistic_theorems(core, &prob_thms)
+            .map_err(map_obligation_err)?;
         let persisted = contract_obligation
             .to_persisted()
             .map_err(map_obligation_err)?;
@@ -2441,6 +2735,7 @@ impl Activator {
             chain: None,
             pinned_utility_anchor: None,
             calibrated_band: None,
+            risk_audit: None,
         };
         let activated = record.activated_hash();
         chain.record_hash = record.compute_record_hash(&chain, &activated, chain.wall_ns);
@@ -2450,6 +2745,9 @@ impl Activator {
             .map_err(|e| ActivationError::CoreAdmitFailed(format!("record cold_install log: {e}")))?;
 
         self.snapshot = new_snapshot;
+        if let Some(ref mut ledger) = self.risk_ledger {
+            ledger.record_deductive_incumbent(candidate_module_hash);
+        }
         self.history.push(record.clone());
         Ok(record)
     }
@@ -2898,8 +3196,17 @@ impl Activator {
             }
         }
 
+        let prob_thms = self.collect_known_probabilistic_thms(core);
         let (policy_ver, persisted_obligation, refines_thm_hash, migration_thm_hash) =
             if let Some(ob) = contract_obligation {
+                if ob.scope.is_probabilistic() {
+                    return Err(ActivationError::RiskLedger(
+                        RiskLedgerError::ScopeViolation(format!(
+                            "ProbabilisticBound scope ({}) must use activate_probabilistic with commit-then-challenge evidence",
+                            ob.scope
+                        )),
+                    ));
+                }
                 if ob.candidate_module_hash != patch.candidate_module_hash {
                     return Err(ActivationError::CoreAdmitFailed(format!(
                         "obligation candidate module {} != patch module {}",
@@ -2954,6 +3261,7 @@ impl Activator {
                 ob.verify_pre_admit(core).map_err(map_obligation_err)?;
 
                 if let Some(admit_ob) = admit_obligation {
+                    verify_holb_deductive_isolation(core, admit_ob.holb, &prob_thms)?;
                     let expected_rel = ob.expected_relationship();
                     if admit_ob.relationship != expected_rel {
                         return Err(ActivationError::CoreAdmitFailed(format!(
@@ -2983,7 +3291,9 @@ impl Activator {
                     }
                 }
 
-                let verified = ob.verify(core).map_err(map_obligation_err)?;
+                let verified = ob
+                    .verify_with_probabilistic_theorems(core, &prob_thms)
+                    .map_err(map_obligation_err)?;
                 let persisted = ob.to_persisted().map_err(map_obligation_err)?;
                 let ref_thm = if ob.is_upgrade() {
                     Some(verified.primary_thm_hash)
@@ -3001,6 +3311,7 @@ impl Activator {
                 };
                 let ref_thm = match admit_obligation {
                     Some(obligation) => {
+                        verify_holb_deductive_isolation(core, obligation.holb, &prob_thms)?;
                         match obligation.relationship {
                             Relationship::Refines {
                                 old_module_hash,
@@ -3026,6 +3337,7 @@ impl Activator {
                                 "forbidden axiom bits admitted: 0x{bad_axioms:x}"
                             )));
                         }
+                        verify_deductive_thm_isolation(core, entry.thm_hash, &prob_thms)?;
                         Some(entry.thm_hash)
                     }
                     None => None,
@@ -3174,6 +3486,7 @@ impl Activator {
             chain: None,
             pinned_utility_anchor: self.pinned_utility_anchor.clone(),
             calibrated_band: self.calibrated_band.clone(),
+            risk_audit: None,
         };
         let activated = record.activated_hash();
         chain.record_hash = record.compute_record_hash(&chain, &activated, chain.wall_ns);
@@ -3184,8 +3497,1118 @@ impl Activator {
 
         self.snapshot = new_snapshot;
         self.active_prior_order = next_prior_order;
+        if matches!(patch.kind, PatchKind::WorkerUpgrade) {
+            if let Some(ref mut ledger) = self.risk_ledger {
+                ledger.record_deductive_incumbent(new_module_hash);
+            }
+        }
         self.history.push(record.clone());
         Ok(record)
+    }
+
+    /// PR-36 Commit-Then-Challenge Probabilistic Promotion Gate.
+    ///
+    /// Enforces BEFORE any `Core` or state mutation:
+    /// 1. Isolated `ProofScope::ProbabilisticBound { max_eps_neg_log2 }` (never deductive),
+    /// 2. Pre-commitment recorded in this `Activator` + post-commit non-predictable host entropy,
+    /// 3. PR-35 checker `WasmEval` proof evaluated on the EXACT `challenge_digest`-derived challenge vector,
+    /// 4. Exact expected continuation utility `(1 - eps) * V_fast - eps * L_bug > V_continue`
+    ///    (using PR-32 `V_D_lower(installNow)` / `V_D_upper(continue)` when calibrated band is enabled),
+    /// 5. Exact cumulative union-bound budget `sum eps_i + eps <= eps_budget`,
+    /// 6. Blast-radius cap `blast_radius <= max_blast_radius`, and
+    /// 7. Immutable `risk_policy_hash` and verified `eps = 0` fallback incumbent presence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_probabilistic(
+        &mut self,
+        core: &mut Core,
+        deployment: &RolloutDeployment,
+        rollout: &ContinuationRollout,
+        patch: &ActivationPatch,
+        cert: &SwitchCertificate,
+        contract_obligation: &Obligation,
+        evidence: &ProbabilisticPromotionEvidence,
+        policy_guard: Option<&DiscoveryPolicyGuard>,
+        goodhart_check: Option<&GoodhartSanityCheck>,
+    ) -> Result<ActivationRecord, ActivationError> {
+        if !matches!(patch.kind, PatchKind::WorkerUpgrade) {
+            return Err(ActivationError::RiskLedger(
+                RiskLedgerError::ScopeViolation(
+                    "probabilistic promotion is restricted to WorkerUpgrade patches".to_owned(),
+                ),
+            ));
+        }
+        if cert.expected_cursor != self.snapshot.search_cursor {
+            return Err(ActivationError::StaleCursor);
+        }
+        if cert.expected_horizon != self.snapshot.remaining_horizon {
+            return Err(ActivationError::StaleHorizon);
+        }
+        if cert.expected_snapshot_id != self.snapshot.snapshot_id {
+            return Err(ActivationError::StaleSnapshot);
+        }
+        let expected_snap_id = ActivationSnapshot::compute_snapshot_id(
+            &self.snapshot.active_module_hash,
+            &self.snapshot.active_policy_hash,
+            self.snapshot.search_cursor,
+            self.snapshot.remaining_horizon,
+            self.snapshot.archive_entries,
+            &self.snapshot.archive_root,
+        );
+        if self.snapshot.snapshot_id != expected_snap_id
+            || self.snapshot.archive_entries != core.entries().len()
+            || self.snapshot.archive_root != compute_archive_root(core.entries())
+        {
+            return Err(ActivationError::StaleSnapshot);
+        }
+        validate_label(&patch.label).map_err(ActivationError::CoreAdmitFailed)?;
+
+        let existing_scores = core
+            .scores()
+            .map_err(|e| ActivationError::CoreAdmitFailed(format!("read existing audit log: {e}")))?;
+        let existing_act: Vec<&ScoreRecord> = existing_scores
+            .iter()
+            .filter(|s| s.split == ACTIVATION_AUDIT_SPLIT)
+            .collect();
+        let (seq, prev_record_hash, prior_anchor_digest, prior_risk_policy_hash) =
+            if let Some(last_score) = existing_act.last() {
+                let last_rec = ActivationRecord::from_score_record(last_score).map_err(|e| {
+                    ActivationError::CoreAdmitFailed(format!("corrupt prior audit log: {e}"))
+                })?;
+                if last_rec.new_module_hash != self.snapshot.active_module_hash
+                    || last_rec.new_policy_hash != self.snapshot.active_policy_hash
+                {
+                    return Err(ActivationError::StaleSnapshot);
+                }
+                let Some(last_chain) = last_rec.chain else {
+                    return Err(ActivationError::CoreAdmitFailed(
+                        "cannot append PR-36 activation after legacy unchained record".to_owned(),
+                    ));
+                };
+                let prev_rp = existing_act.iter().rev().find_map(|s| {
+                    ActivationRecord::from_score_record(s)
+                        .ok()
+                        .and_then(|r| r.risk_audit.map(|ra| ra.policy.risk_policy_hash))
+                });
+                (
+                    last_chain.seq.checked_add(1).ok_or_else(|| {
+                        ActivationError::CoreAdmitFailed("activation sequence overflow".to_owned())
+                    })?,
+                    last_chain.record_hash,
+                    last_rec
+                        .pinned_utility_anchor
+                        .as_ref()
+                        .map(|a| a.anchor_digest),
+                    prev_rp,
+                )
+            } else {
+                (0u64, [0u8; 32], None, None)
+            };
+
+        if let Some(prev_anchor) = prior_anchor_digest {
+            let cur_anchor = self
+                .pinned_utility_anchor
+                .as_ref()
+                .map(|a| a.anchor_digest);
+            if cur_anchor != Some(prev_anchor) {
+                return Err(ActivationError::CoreAdmitFailed(format!(
+                    "utility_anchor_violation: {}",
+                    UtilityAnchorError::AnchorDigestMismatch {
+                        expected: prev_anchor,
+                        got: cur_anchor.unwrap_or([0u8; 32]),
+                    }
+                )));
+            }
+        }
+        if let Some(ref anchor) = self.pinned_utility_anchor {
+            anchor.verify_invariants().map_err(|e| {
+                ActivationError::CoreAdmitFailed(format!("utility_anchor_violation: {e}"))
+            })?;
+            let guard = policy_guard.ok_or_else(|| {
+                ActivationError::CoreAdmitFailed(format!(
+                    "utility_anchor_violation: {}",
+                    UtilityAnchorError::MissingPolicyGuard
+                ))
+            })?;
+            anchor.check_guard(guard).map_err(|e| {
+                ActivationError::CoreAdmitFailed(format!("utility_anchor_violation: {e}"))
+            })?;
+        }
+
+        let ledger = self.risk_ledger.as_ref().ok_or_else(|| {
+            ActivationError::RiskLedger(RiskLedgerError::InvalidRiskParameter(
+                "Activator has no pinned RiskPolicySpec configured".to_owned(),
+            ))
+        })?;
+        ledger.policy.verify_invariants()?;
+        if let Some(prev_rp) = prior_risk_policy_hash {
+            if ledger.policy.risk_policy_hash != prev_rp {
+                return Err(ActivationError::RiskLedger(
+                    RiskLedgerError::RiskPolicyTampered {
+                        expected: prev_rp,
+                        got: ledger.policy.risk_policy_hash,
+                    },
+                ));
+            }
+        }
+        let last_deductive_incumbent = ledger
+            .last_deductive_incumbent
+            .ok_or(ActivationError::RiskLedger(
+                RiskLedgerError::MissingDeductiveIncumbent,
+            ))?;
+
+        let expected_scope = ProofScope::ProbabilisticBound {
+            max_eps_neg_log2: evidence.max_eps_neg_log2,
+        };
+        if contract_obligation.scope != expected_scope {
+            return Err(ActivationError::RiskLedger(
+                RiskLedgerError::ScopeViolation(format!(
+                    "obligation scope {} != evidence scope {expected_scope}",
+                    contract_obligation.scope
+                )),
+            ));
+        }
+        if contract_obligation.candidate_module_hash != patch.candidate_module_hash {
+            return Err(ActivationError::CoreAdmitFailed(format!(
+                "obligation candidate {} != patch module {}",
+                to_hex(&contract_obligation.candidate_module_hash),
+                to_hex(&patch.candidate_module_hash)
+            )));
+        }
+
+        // Strict commit-then-challenge, blast-radius, and union-bound budget validation!
+        let cum_before = ledger.cumulative_risk.clone();
+        let cum_after = ledger.check_probabilistic_promotion(
+            evidence,
+            patch.candidate_module_hash,
+            prev_record_hash,
+            true,
+        )?;
+        let eps = DyadicRisk::from_neg_log2(evidence.max_eps_neg_log2);
+        let l_bug = ledger.policy.l_bug;
+        let policy_snapshot = ledger.policy.clone();
+
+        // Verify PR-35 checker theorems and exact post-commit challenge_digest vector binding!
+        verify_probabilistic_checker_binding(
+            core,
+            evidence.checker_kind,
+            evidence.checker_wasm_hash,
+            evidence.soundness_thm_hash,
+            evidence.target_bound_thm_hash,
+            evidence.wasm_eval_thm_hash,
+            &evidence.challenge_receipt.challenge_digest,
+        )?;
+
+        let actual_patch_hash = patch.patch_hash();
+        if cert.patch_hash != actual_patch_hash {
+            return Err(ActivationError::PatchHashMismatch);
+        }
+        let ob_digest = contract_obligation.digest().map_err(map_obligation_err)?;
+        let expected_digest = match &self.pinned_utility_anchor {
+            Some(anchor) => SwitchCertificate::compute_digest_with_anchor(
+                &self.snapshot.snapshot_id,
+                self.snapshot.search_cursor,
+                self.snapshot.remaining_horizon,
+                &actual_patch_hash,
+                patch.migration_status.tag_byte(),
+                cert.proven_install_lower_bound,
+                cert.proven_continue_upper_bound,
+                &anchor.anchor_digest,
+                Some(&ob_digest),
+            ),
+            None => SwitchCertificate::compute_digest_v2(
+                &self.snapshot.snapshot_id,
+                self.snapshot.search_cursor,
+                self.snapshot.remaining_horizon,
+                &actual_patch_hash,
+                patch.migration_status.tag_byte(),
+                cert.proven_install_lower_bound,
+                cert.proven_continue_upper_bound,
+                &ob_digest,
+            ),
+        };
+        if cert.cert_digest != expected_digest {
+            return Err(ActivationError::ForgedCertificate);
+        }
+        match patch.migration_status {
+            MigrationProofStatus::Unverified => return Err(ActivationError::UnverifiedMigration),
+            MigrationProofStatus::Verified { thm_hash, .. } => {
+                let entries = core.entries_by_thm(&thm_hash);
+                if entries.is_empty()
+                    || !entries
+                        .iter()
+                        .any(|e| e.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS == 0)
+                {
+                    return Err(ActivationError::UnverifiedMigration);
+                }
+            }
+            MigrationProofStatus::NotRequired => {}
+        }
+        if !rollout.candidate_patch.is_safe(&rollout.current_worker) {
+            return Err(ActivationError::UnverifiedMigration);
+        }
+        if let Some(check) = goodhart_check {
+            check.verify().map_err(|violation| {
+                ActivationError::CoreAdmitFailed(format!(
+                    "goodhart_sanity_check_failed: {violation}"
+                ))
+            })?;
+        }
+
+        // Exact expected continuation utility check: (1 - eps) * V_fast - eps * L_bug > V_continue!
+        let outcome = if let Some(ref band) = self.calibrated_band {
+            validate_label(&band.cost_model_name).map_err(ActivationError::CoreAdmitFailed)?;
+            let interval = rollout.evaluate_with_band(deployment, &self.snapshot, band);
+            if !interval.expected_utility_strictly_dominates(l_bug, &eps)? {
+                return Err(ActivationError::RiskLedger(
+                    RiskLedgerError::ExpectedUtilityNotBetter {
+                        v_fast: interval.install_now_lower_bound,
+                        v_continue: interval.continue_current_upper_bound,
+                        l_bug,
+                        eps,
+                    },
+                ));
+            }
+            if cert.proven_install_lower_bound > interval.install_now_lower_bound
+                || interval.continue_current_upper_bound > cert.proven_continue_upper_bound
+            {
+                return Err(ActivationError::ForgedCertificate);
+            }
+            if !expected_continuation_utility_dominates_u64(
+                cert.proven_install_lower_bound,
+                cert.proven_continue_upper_bound,
+                l_bug,
+                &eps,
+            )? {
+                return Err(ActivationError::RiskLedger(
+                    RiskLedgerError::ExpectedUtilityNotBetter {
+                        v_fast: cert.proven_install_lower_bound,
+                        v_continue: cert.proven_continue_upper_bound,
+                        l_bug,
+                        eps,
+                    },
+                ));
+            }
+            interval.point
+        } else {
+            let outcome = rollout.evaluate(deployment, &self.snapshot);
+            if cert.proven_install_lower_bound > outcome.install_now
+                || outcome.continue_current > cert.proven_continue_upper_bound
+            {
+                return Err(ActivationError::ForgedCertificate);
+            }
+            if !expected_continuation_utility_dominates_u64(
+                outcome.install_now,
+                outcome.continue_current,
+                l_bug,
+                &eps,
+            )? || !expected_continuation_utility_dominates_u64(
+                cert.proven_install_lower_bound,
+                cert.proven_continue_upper_bound,
+                l_bug,
+                &eps,
+            )? {
+                return Err(ActivationError::RiskLedger(
+                    RiskLedgerError::ExpectedUtilityNotBetter {
+                        v_fast: cert.proven_install_lower_bound,
+                        v_continue: cert.proven_continue_upper_bound,
+                        l_bug,
+                        eps,
+                    },
+                ));
+            }
+            outcome
+        };
+
+        if core.get_wasm(&patch.candidate_module_hash).is_err() {
+            return Err(ActivationError::CoreAdmitFailed(format!(
+                "candidate wasm module {} is not registered in CAS",
+                to_hex(&patch.candidate_module_hash)
+            )));
+        }
+        let verified = contract_obligation
+            .verify(core)
+            .map_err(map_obligation_err)?;
+        let persisted = contract_obligation
+            .to_persisted()
+            .map_err(map_obligation_err)?;
+
+        let install_apply_cost = rollout.candidate_patch.apply_cost();
+        let continue_search_cost = rollout.current_policy.step_cost;
+        let switch_params = SwitchGateInstanceParams {
+            prev_snapshot_id: self.snapshot.snapshot_id,
+            prev_module_hash: self.snapshot.active_module_hash,
+            prev_policy_hash: self.snapshot.active_policy_hash,
+            candidate_module_hash: patch.candidate_module_hash,
+            patch_hash: actual_patch_hash,
+            cert_digest: cert.cert_digest,
+            search_cursor: self.snapshot.search_cursor,
+            remaining_horizon: self.snapshot.remaining_horizon,
+            check_overhead_fuel: outcome.check_overhead_charged,
+            install_apply_cost,
+            continue_search_cost,
+            proven_install_lower_bound: cert.proven_install_lower_bound,
+            proven_continue_upper_bound: cert.proven_continue_upper_bound,
+            install_now_value: outcome.install_now,
+            continue_current_value: outcome.continue_current,
+            migration_verified: true,
+            is_policy_self_upgrade: false,
+        };
+        let switch_thm_hash = admit_switch_gate_instance(core, &switch_params).map_err(|e| {
+            ActivationError::CoreAdmitFailed(format!("admit switch gate theorem failed: {e}"))
+        })?;
+        verify_switch_gate_claim(core, &switch_params, switch_thm_hash).map_err(|e| {
+            ActivationError::CoreAdmitFailed(format!("verify switch gate theorem failed: {e}"))
+        })?;
+
+        let prev_snapshot = self.snapshot.clone();
+        let spent = outcome
+            .check_overhead_charged
+            .saturating_add(install_apply_cost);
+        let next_horizon = prev_snapshot.remaining_horizon.saturating_sub(spent);
+        let next_cursor = match &rollout.candidate_patch {
+            RolloutPatchSpec::WorkerUpgrade {
+                next_policy: Some(_),
+                ..
+            } => 0,
+            _ => prev_snapshot.search_cursor,
+        };
+        let new_snapshot = ActivationSnapshot::from_core(
+            core,
+            patch.candidate_module_hash,
+            prev_snapshot.active_policy_hash,
+            next_cursor,
+            next_horizon,
+        );
+        let migration_hash = match patch.migration_status {
+            MigrationProofStatus::Verified { migration_hash, .. } => Some(migration_hash),
+            MigrationProofStatus::NotRequired | MigrationProofStatus::Unverified => None,
+        };
+        let migration_thm_hash = verified
+            .migration_thm_hash
+            .or_else(|| patch.migration_status.thm_hash());
+
+        let risk_audit = RiskAuditRecord {
+            policy: policy_snapshot,
+            cumulative_risk_before: cum_before,
+            cumulative_risk_after: cum_after.clone(),
+            entry_eps: eps,
+            blast_radius: evidence.blast_radius,
+            last_deductive_incumbent,
+            challenge_receipt: Some(evidence.challenge_receipt.clone()),
+            checker_kind: Some(evidence.checker_kind),
+            soundness_thm_hash: Some(evidence.soundness_thm_hash),
+            target_bound_thm_hash: Some(evidence.target_bound_thm_hash),
+            wasm_eval_thm_hash: Some(evidence.wasm_eval_thm_hash),
+            checker_wasm_hash: Some(evidence.checker_wasm_hash),
+            escalation_job: None,
+        };
+
+        let mut chain = ActivationChain {
+            seq,
+            prev_record_hash,
+            record_hash: [0u8; 32],
+            prev_archive_entries: prev_snapshot.archive_entries,
+            prev_archive_root: prev_snapshot.archive_root,
+            new_archive_entries: new_snapshot.archive_entries,
+            new_archive_root: new_snapshot.archive_root,
+            next_cursor,
+            next_horizon,
+            migration_hash,
+            new_prior_order: Vec::new(),
+            wall_ns: 0,
+        };
+        let mut record = ActivationRecord {
+            policy_ver: POLICY_VER_V2,
+            activation_mode: ActivationMode::ProbabilisticPromotion,
+            kind_tag: patch.kind.tag().to_owned(),
+            label: patch.label.clone(),
+            prev_snapshot_id: prev_snapshot.snapshot_id,
+            new_snapshot_id: new_snapshot.snapshot_id,
+            prev_module_hash: prev_snapshot.active_module_hash,
+            new_module_hash: patch.candidate_module_hash,
+            prev_policy_hash: prev_snapshot.active_policy_hash,
+            new_policy_hash: prev_snapshot.active_policy_hash,
+            search_cursor: prev_snapshot.search_cursor,
+            remaining_horizon: prev_snapshot.remaining_horizon,
+            patch_hash: actual_patch_hash,
+            cert_digest: cert.cert_digest,
+            migration_tag: patch.migration_status.tag_byte(),
+            proven_install_lower_bound: cert.proven_install_lower_bound,
+            proven_continue_upper_bound: cert.proven_continue_upper_bound,
+            install_now_value: outcome.install_now,
+            continue_current_value: outcome.continue_current,
+            search_fuel: deployment.search_step_fuel,
+            cert_check_fuel: deployment.cert_check_fuel,
+            check_overhead_fuel: outcome.check_overhead_charged,
+            migration_fuel: deployment.migration_fuel,
+            install_fuel: deployment.install_fuel,
+            install_apply_cost,
+            continue_search_cost,
+            switch_thm_hash: Some(switch_thm_hash),
+            migration_thm_hash,
+            refines_thm_hash: None,
+            obligation: Some(persisted),
+            chain: None,
+            pinned_utility_anchor: self.pinned_utility_anchor.clone(),
+            calibrated_band: self.calibrated_band.clone(),
+            risk_audit: Some(risk_audit),
+        };
+        let activated = record.activated_hash();
+        chain.record_hash = record.compute_record_hash(&chain, &activated, chain.wall_ns);
+        record.chain = Some(chain);
+
+        core.record_score(record.to_score_record()).map_err(|e| {
+            ActivationError::CoreAdmitFailed(format!("record probabilistic activation log: {e}"))
+        })?;
+
+        if let Some(ref mut ledger) = self.risk_ledger {
+            ledger.apply_probabilistic_promotion(evidence, seq, cum_after);
+        }
+        self.snapshot = new_snapshot;
+        self.history.push(record.clone());
+        Ok(record)
+    }
+
+    /// Automatic risk-ceiling & blast-radius guard: if the active probabilistic deployment
+    /// reaches/exceeds the cumulative risk cap or blast-radius ceiling, executes an audited
+    /// `ActivationMode::RiskFallbackToDeductive` restoring the verified `eps = 0` incumbent
+    /// and enqueues a typed `ProofEscalationJob`.
+    pub fn enforce_risk_ceiling_or_fallback(
+        &mut self,
+        core: &mut Core,
+        label: String,
+        proposed_extra_eps: Option<DyadicRisk>,
+        observed_blast_radius: Option<u64>,
+        target_scope: ProofScope,
+    ) -> Result<Option<(ActivationRecord, ProofEscalationJob)>, ActivationError> {
+        let Some(ref ledger) = self.risk_ledger else {
+            return Ok(None);
+        };
+        let active_mod = self.snapshot.active_module_hash;
+        let Some(alloc) = ledger.active_allocations.get(&active_mod) else {
+            return Ok(None);
+        };
+        let blast = observed_blast_radius.unwrap_or(alloc.blast_radius);
+        let blast_tripped = blast > ledger.policy.max_blast_radius;
+        let risk_tripped = if let Some(extra) = proposed_extra_eps {
+            match ledger.cumulative_risk.checked_add(&extra) {
+                Some(sum) => sum > ledger.policy.eps_budget,
+                None => true,
+            }
+        } else {
+            ledger.cumulative_risk >= ledger.policy.eps_budget
+        };
+        let trigger = if blast_tripped {
+            EscalationTrigger::BlastRadiusCeiling
+        } else if risk_tripped {
+            EscalationTrigger::CumulativeRiskCeiling
+        } else {
+            return Ok(None);
+        };
+        let res = self.fallback_to_deductive_incumbent_and_escalate(
+            core,
+            label,
+            blast,
+            trigger,
+            target_scope,
+        )?;
+        Ok(Some(res))
+    }
+
+    /// Executes an audited `ActivationMode::RiskFallbackToDeductive` restoring the last
+    /// verified `eps = 0` deductive incumbent and enqueuing a `ProofEscalationJob`.
+    pub fn fallback_to_deductive_incumbent_and_escalate(
+        &mut self,
+        core: &mut Core,
+        label: String,
+        observed_blast_radius: u64,
+        trigger_reason: EscalationTrigger,
+        target_scope: ProofScope,
+    ) -> Result<(ActivationRecord, ProofEscalationJob), ActivationError> {
+        validate_label(&label).map_err(ActivationError::CoreAdmitFailed)?;
+        let expected_snap_id = ActivationSnapshot::compute_snapshot_id(
+            &self.snapshot.active_module_hash,
+            &self.snapshot.active_policy_hash,
+            self.snapshot.search_cursor,
+            self.snapshot.remaining_horizon,
+            self.snapshot.archive_entries,
+            &self.snapshot.archive_root,
+        );
+        if self.snapshot.snapshot_id != expected_snap_id
+            || self.snapshot.archive_entries != core.entries().len()
+            || self.snapshot.archive_root != compute_archive_root(core.entries())
+        {
+            return Err(ActivationError::StaleSnapshot);
+        }
+
+        let existing_scores = core
+            .scores()
+            .map_err(|e| ActivationError::CoreAdmitFailed(format!("read existing audit log: {e}")))?;
+        let existing_act: Vec<&ScoreRecord> = existing_scores
+            .iter()
+            .filter(|s| s.split == ACTIVATION_AUDIT_SPLIT)
+            .collect();
+        let (seq, prev_record_hash) = if let Some(last_score) = existing_act.last() {
+            let last_rec = ActivationRecord::from_score_record(last_score).map_err(|e| {
+                ActivationError::CoreAdmitFailed(format!("corrupt prior audit log: {e}"))
+            })?;
+            let Some(last_chain) = last_rec.chain else {
+                return Err(ActivationError::CoreAdmitFailed(
+                    "cannot append risk fallback after legacy unchained record".to_owned(),
+                ));
+            };
+            (
+                last_chain.seq.checked_add(1).ok_or_else(|| {
+                    ActivationError::CoreAdmitFailed("activation sequence overflow".to_owned())
+                })?,
+                last_chain.record_hash,
+            )
+        } else {
+            return Err(ActivationError::RiskLedger(
+                RiskLedgerError::MissingDeductiveIncumbent,
+            ));
+        };
+
+        let ledger = self.risk_ledger.as_ref().ok_or_else(|| {
+            ActivationError::RiskLedger(RiskLedgerError::InvalidRiskParameter(
+                "Activator has no pinned RiskPolicySpec configured".to_owned(),
+            ))
+        })?;
+        ledger.policy.verify_invariants()?;
+        let fallback_mod = ledger
+            .last_deductive_incumbent
+            .ok_or(ActivationError::RiskLedger(
+                RiskLedgerError::MissingDeductiveIncumbent,
+            ))?;
+        let active_prob_mod = self.snapshot.active_module_hash;
+        let alloc = ledger.active_allocations.get(&active_prob_mod).ok_or_else(|| {
+            ActivationError::RiskLedger(RiskLedgerError::EscalationJobError(
+                "current active module is not an active probabilistic deployment".to_owned(),
+            ))
+        })?;
+        if core.get_wasm(&fallback_mod).is_err() {
+            return Err(ActivationError::CoreAdmitFailed(format!(
+                "deductive fallback incumbent {} missing from CAS",
+                to_hex(&fallback_mod)
+            )));
+        }
+
+        let job = ProofEscalationJob::new_queued(
+            active_prob_mod,
+            alloc.max_eps_neg_log2,
+            target_scope,
+            trigger_reason,
+            seq,
+        )?;
+        let policy_snapshot = ledger.policy.clone();
+        let cum_risk = ledger.cumulative_risk.clone();
+
+        let patch = ActivationPatch {
+            candidate_module_hash: fallback_mod,
+            label,
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let actual_patch_hash = patch.patch_hash();
+        let prev_snapshot = self.snapshot.clone();
+        let cert_digest = SwitchCertificate::compute_risk_fallback_digest(
+            &prev_snapshot.snapshot_id,
+            prev_snapshot.search_cursor,
+            prev_snapshot.remaining_horizon,
+            &actual_patch_hash,
+            patch.migration_status.tag_byte(),
+            &policy_snapshot.risk_policy_hash,
+            &job.job_id,
+        );
+        let new_snapshot = ActivationSnapshot::from_core(
+            core,
+            fallback_mod,
+            prev_snapshot.active_policy_hash,
+            prev_snapshot.search_cursor,
+            prev_snapshot.remaining_horizon,
+        );
+
+        let risk_audit = RiskAuditRecord {
+            policy: policy_snapshot,
+            cumulative_risk_before: cum_risk.clone(),
+            cumulative_risk_after: cum_risk,
+            entry_eps: DyadicRisk::zero(),
+            blast_radius: observed_blast_radius,
+            last_deductive_incumbent: fallback_mod,
+            challenge_receipt: None,
+            checker_kind: None,
+            soundness_thm_hash: None,
+            target_bound_thm_hash: None,
+            wasm_eval_thm_hash: None,
+            checker_wasm_hash: None,
+            escalation_job: Some(job.clone()),
+        };
+
+        let mut chain = ActivationChain {
+            seq,
+            prev_record_hash,
+            record_hash: [0u8; 32],
+            prev_archive_entries: prev_snapshot.archive_entries,
+            prev_archive_root: prev_snapshot.archive_root,
+            new_archive_entries: new_snapshot.archive_entries,
+            new_archive_root: new_snapshot.archive_root,
+            next_cursor: new_snapshot.search_cursor,
+            next_horizon: new_snapshot.remaining_horizon,
+            migration_hash: None,
+            new_prior_order: Vec::new(),
+            wall_ns: 0,
+        };
+        let mut record = ActivationRecord {
+            policy_ver: POLICY_VER_V1,
+            activation_mode: ActivationMode::RiskFallbackToDeductive,
+            kind_tag: PatchKind::WorkerUpgrade.tag().to_owned(),
+            label: patch.label,
+            prev_snapshot_id: prev_snapshot.snapshot_id,
+            new_snapshot_id: new_snapshot.snapshot_id,
+            prev_module_hash: prev_snapshot.active_module_hash,
+            new_module_hash: fallback_mod,
+            prev_policy_hash: prev_snapshot.active_policy_hash,
+            new_policy_hash: prev_snapshot.active_policy_hash,
+            search_cursor: prev_snapshot.search_cursor,
+            remaining_horizon: prev_snapshot.remaining_horizon,
+            patch_hash: actual_patch_hash,
+            cert_digest,
+            migration_tag: patch.migration_status.tag_byte(),
+            proven_install_lower_bound: 0,
+            proven_continue_upper_bound: 0,
+            install_now_value: 0,
+            continue_current_value: 0,
+            search_fuel: 0,
+            cert_check_fuel: 0,
+            check_overhead_fuel: 0,
+            migration_fuel: 0,
+            install_fuel: 0,
+            install_apply_cost: 0,
+            continue_search_cost: 0,
+            switch_thm_hash: None,
+            migration_thm_hash: None,
+            refines_thm_hash: None,
+            obligation: None,
+            chain: None,
+            pinned_utility_anchor: self.pinned_utility_anchor.clone(),
+            calibrated_band: None,
+            risk_audit: Some(risk_audit),
+        };
+        let activated = record.activated_hash();
+        chain.record_hash = record.compute_record_hash(&chain, &activated, chain.wall_ns);
+        record.chain = Some(chain);
+
+        core.record_score(record.to_score_record()).map_err(|e| {
+            ActivationError::CoreAdmitFailed(format!("record risk fallback log: {e}"))
+        })?;
+
+        if let Some(ref mut ledger) = self.risk_ledger {
+            ledger.escalation_queue.push(job.clone());
+        }
+        self.snapshot = new_snapshot;
+        self.history.push(record.clone());
+        Ok((record, job))
+    }
+
+    /// Re-promotes a previously escalated candidate under a verified deductive (`eps = 0`)
+    /// `Obligation`, enforcing strict deductive `RefThm` isolation against ALL historical
+    /// `ProbabilisticBound` theorems, marking the escalation job `Discharged`, and freeing
+    /// the candidate's probabilistic risk allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn repromote_escalated_deductive(
+        &mut self,
+        core: &mut Core,
+        deployment: &RolloutDeployment,
+        rollout: &ContinuationRollout,
+        patch: &ActivationPatch,
+        cert: &SwitchCertificate,
+        admit_obligation: Option<CoreAdmitObligation<'_>>,
+        deductive_obligation: &Obligation,
+        escalation_job_id: Hash,
+        policy_guard: Option<&DiscoveryPolicyGuard>,
+        goodhart_check: Option<&GoodhartSanityCheck>,
+    ) -> Result<(ActivationRecord, ProofEscalationJob), ActivationError> {
+        if !matches!(patch.kind, PatchKind::WorkerUpgrade) {
+            return Err(ActivationError::RiskLedger(
+                RiskLedgerError::ScopeViolation(
+                    "deductive escalation repromote requires WorkerUpgrade patch".to_owned(),
+                ),
+            ));
+        }
+        if !deductive_obligation.scope.is_deductive() {
+            return Err(ActivationError::RiskLedger(
+                RiskLedgerError::ScopeViolation(format!(
+                    "escalation discharge requires eps=0 deductive obligation, got {}",
+                    deductive_obligation.scope
+                )),
+            ));
+        }
+        if cert.expected_cursor != self.snapshot.search_cursor {
+            return Err(ActivationError::StaleCursor);
+        }
+        if cert.expected_horizon != self.snapshot.remaining_horizon {
+            return Err(ActivationError::StaleHorizon);
+        }
+        if cert.expected_snapshot_id != self.snapshot.snapshot_id {
+            return Err(ActivationError::StaleSnapshot);
+        }
+        let expected_snap_id = ActivationSnapshot::compute_snapshot_id(
+            &self.snapshot.active_module_hash,
+            &self.snapshot.active_policy_hash,
+            self.snapshot.search_cursor,
+            self.snapshot.remaining_horizon,
+            self.snapshot.archive_entries,
+            &self.snapshot.archive_root,
+        );
+        if self.snapshot.snapshot_id != expected_snap_id
+            || self.snapshot.archive_entries != core.entries().len()
+            || self.snapshot.archive_root != compute_archive_root(core.entries())
+        {
+            return Err(ActivationError::StaleSnapshot);
+        }
+        validate_label(&patch.label).map_err(ActivationError::CoreAdmitFailed)?;
+
+        let existing_scores = core
+            .scores()
+            .map_err(|e| ActivationError::CoreAdmitFailed(format!("read existing audit log: {e}")))?;
+        let existing_act: Vec<&ScoreRecord> = existing_scores
+            .iter()
+            .filter(|s| s.split == ACTIVATION_AUDIT_SPLIT)
+            .collect();
+        let (seq, prev_record_hash) = if let Some(last_score) = existing_act.last() {
+            let last_rec = ActivationRecord::from_score_record(last_score).map_err(|e| {
+                ActivationError::CoreAdmitFailed(format!("corrupt prior audit log: {e}"))
+            })?;
+            let Some(last_chain) = last_rec.chain else {
+                return Err(ActivationError::CoreAdmitFailed(
+                    "cannot append deductive escalation repromote after legacy unchained record"
+                        .to_owned(),
+                ));
+            };
+            (
+                last_chain.seq.checked_add(1).ok_or_else(|| {
+                    ActivationError::CoreAdmitFailed("activation sequence overflow".to_owned())
+                })?,
+                last_chain.record_hash,
+            )
+        } else {
+            return Err(ActivationError::RiskLedger(
+                RiskLedgerError::EscalationJobError("no prior activation log".to_owned()),
+            ));
+        };
+
+        if let Some(ref anchor) = self.pinned_utility_anchor {
+            anchor.verify_invariants().map_err(|e| {
+                ActivationError::CoreAdmitFailed(format!("utility_anchor_violation: {e}"))
+            })?;
+            let guard = policy_guard.ok_or_else(|| {
+                ActivationError::CoreAdmitFailed(format!(
+                    "utility_anchor_violation: {}",
+                    UtilityAnchorError::MissingPolicyGuard
+                ))
+            })?;
+            anchor.check_guard(guard).map_err(|e| {
+                ActivationError::CoreAdmitFailed(format!("utility_anchor_violation: {e}"))
+            })?;
+        }
+
+        let ledger = self.risk_ledger.as_ref().ok_or_else(|| {
+            ActivationError::RiskLedger(RiskLedgerError::InvalidRiskParameter(
+                "Activator has no pinned RiskPolicySpec configured".to_owned(),
+            ))
+        })?;
+        ledger.policy.verify_invariants()?;
+        let queued_job = ledger
+            .escalation_queue
+            .iter()
+            .find(|j| j.job_id == escalation_job_id)
+            .ok_or_else(|| {
+                ActivationError::RiskLedger(RiskLedgerError::EscalationJobError(format!(
+                    "escalation job {} not found",
+                    to_hex(&escalation_job_id)
+                )))
+            })?
+            .clone();
+        if queued_job.status != EscalationJobStatus::Queued {
+            return Err(ActivationError::RiskLedger(
+                RiskLedgerError::EscalationJobError(format!(
+                    "escalation job {} is not queued",
+                    to_hex(&escalation_job_id)
+                )),
+            ));
+        }
+        if queued_job.candidate_module_hash != patch.candidate_module_hash {
+            return Err(ActivationError::RiskLedger(
+                RiskLedgerError::EscalationJobError(
+                    "escalation job candidate does not match patch candidate".to_owned(),
+                ),
+            ));
+        }
+        if !proof_scope_satisfies_minimum(deductive_obligation.scope, queued_job.target_scope) {
+            return Err(ActivationError::RiskLedger(
+                RiskLedgerError::ScopeViolation(format!(
+                    "discharged scope {} does not satisfy escalation target_scope {}",
+                    deductive_obligation.scope, queued_job.target_scope
+                )),
+            ));
+        }
+        let policy_snapshot = ledger.policy.clone();
+
+        let actual_patch_hash = patch.patch_hash();
+        if cert.patch_hash != actual_patch_hash {
+            return Err(ActivationError::PatchHashMismatch);
+        }
+        let ob_digest = deductive_obligation.digest().map_err(map_obligation_err)?;
+        let expected_digest = match &self.pinned_utility_anchor {
+            Some(anchor) => SwitchCertificate::compute_digest_with_anchor(
+                &self.snapshot.snapshot_id,
+                self.snapshot.search_cursor,
+                self.snapshot.remaining_horizon,
+                &actual_patch_hash,
+                patch.migration_status.tag_byte(),
+                cert.proven_install_lower_bound,
+                cert.proven_continue_upper_bound,
+                &anchor.anchor_digest,
+                Some(&ob_digest),
+            ),
+            None => SwitchCertificate::compute_digest_v2(
+                &self.snapshot.snapshot_id,
+                self.snapshot.search_cursor,
+                self.snapshot.remaining_horizon,
+                &actual_patch_hash,
+                patch.migration_status.tag_byte(),
+                cert.proven_install_lower_bound,
+                cert.proven_continue_upper_bound,
+                &ob_digest,
+            ),
+        };
+        if cert.cert_digest != expected_digest {
+            return Err(ActivationError::ForgedCertificate);
+        }
+        if !rollout.candidate_patch.is_safe(&rollout.current_worker) {
+            return Err(ActivationError::UnverifiedMigration);
+        }
+        if let Some(check) = goodhart_check {
+            check.verify().map_err(|violation| {
+                ActivationError::CoreAdmitFailed(format!(
+                    "goodhart_sanity_check_failed: {violation}"
+                ))
+            })?;
+        }
+
+        let outcome = if let Some(ref band) = self.calibrated_band {
+            validate_label(&band.cost_model_name).map_err(ActivationError::CoreAdmitFailed)?;
+            let interval = rollout.evaluate_with_band(deployment, &self.snapshot, band);
+            if !interval.interval_strictly_dominates() {
+                return Err(ActivationError::ContinuationNotBetter {
+                    install_now: interval.install_now_lower_bound,
+                    continue_current: interval.continue_current_upper_bound,
+                });
+            }
+            if cert.proven_install_lower_bound > interval.install_now_lower_bound
+                || interval.continue_current_upper_bound > cert.proven_continue_upper_bound
+            {
+                return Err(ActivationError::ForgedCertificate);
+            }
+            interval.point
+        } else {
+            let outcome = rollout.evaluate(deployment, &self.snapshot);
+            if cert.proven_install_lower_bound > outcome.install_now
+                || outcome.continue_current > cert.proven_continue_upper_bound
+            {
+                return Err(ActivationError::ForgedCertificate);
+            }
+            if !outcome.install_strictly_better()
+                || cert.proven_install_lower_bound <= cert.proven_continue_upper_bound
+            {
+                return Err(ActivationError::ContinuationNotBetter {
+                    install_now: outcome.install_now,
+                    continue_current: outcome.continue_current,
+                });
+            }
+            outcome
+        };
+
+        let prob_thms = self.collect_known_probabilistic_thms(core);
+        deductive_obligation
+            .verify_pre_admit(core)
+            .map_err(map_obligation_err)?;
+        if let Some(admit_ob) = admit_obligation {
+            verify_holb_deductive_isolation(core, admit_ob.holb, &prob_thms)?;
+            let expected_rel = deductive_obligation.expected_relationship();
+            if admit_ob.relationship != expected_rel {
+                return Err(ActivationError::CoreAdmitFailed(format!(
+                    "admit relationship {} != obligation {}",
+                    admit_ob.relationship.format_cli(),
+                    expected_rel.format_cli()
+                )));
+            }
+            let entry = core
+                .admit(admit_ob.holb, admit_ob.relationship)
+                .map_err(|e| ActivationError::CoreAdmitFailed(e.to_string()))?;
+            let bad_axioms = entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS;
+            if bad_axioms != 0 {
+                return Err(ActivationError::CoreAdmitFailed(format!(
+                    "forbidden axiom bits admitted: 0x{bad_axioms:x}"
+                )));
+            }
+        }
+        let verified = deductive_obligation
+            .verify_with_probabilistic_theorems(core, &prob_thms)
+            .map_err(map_obligation_err)?;
+        let persisted = deductive_obligation
+            .to_persisted()
+            .map_err(map_obligation_err)?;
+        let refines_thm_hash = if deductive_obligation.is_upgrade() {
+            Some(verified.primary_thm_hash)
+        } else {
+            None
+        };
+
+        let install_apply_cost = rollout.candidate_patch.apply_cost();
+        let continue_search_cost = rollout.current_policy.step_cost;
+        let switch_params = SwitchGateInstanceParams {
+            prev_snapshot_id: self.snapshot.snapshot_id,
+            prev_module_hash: self.snapshot.active_module_hash,
+            prev_policy_hash: self.snapshot.active_policy_hash,
+            candidate_module_hash: patch.candidate_module_hash,
+            patch_hash: actual_patch_hash,
+            cert_digest: cert.cert_digest,
+            search_cursor: self.snapshot.search_cursor,
+            remaining_horizon: self.snapshot.remaining_horizon,
+            check_overhead_fuel: outcome.check_overhead_charged,
+            install_apply_cost,
+            continue_search_cost,
+            proven_install_lower_bound: cert.proven_install_lower_bound,
+            proven_continue_upper_bound: cert.proven_continue_upper_bound,
+            install_now_value: outcome.install_now,
+            continue_current_value: outcome.continue_current,
+            migration_verified: true,
+            is_policy_self_upgrade: false,
+        };
+        let switch_thm_hash = admit_switch_gate_instance(core, &switch_params).map_err(|e| {
+            ActivationError::CoreAdmitFailed(format!("admit switch gate theorem failed: {e}"))
+        })?;
+        verify_switch_gate_claim(core, &switch_params, switch_thm_hash).map_err(|e| {
+            ActivationError::CoreAdmitFailed(format!("verify switch gate theorem failed: {e}"))
+        })?;
+
+        let (discharged_job, cum_before, cum_after) = self
+            .risk_ledger
+            .as_mut()
+            .expect("risk_ledger checked above")
+            .discharge_escalation_job(
+                escalation_job_id,
+                patch.candidate_module_hash,
+                verified.primary_thm_hash,
+            )?;
+
+        let prev_snapshot = self.snapshot.clone();
+        let spent = outcome
+            .check_overhead_charged
+            .saturating_add(install_apply_cost);
+        let next_horizon = prev_snapshot.remaining_horizon.saturating_sub(spent);
+        let next_cursor = match &rollout.candidate_patch {
+            RolloutPatchSpec::WorkerUpgrade {
+                next_policy: Some(_),
+                ..
+            } => 0,
+            _ => prev_snapshot.search_cursor,
+        };
+        let new_snapshot = ActivationSnapshot::from_core(
+            core,
+            patch.candidate_module_hash,
+            prev_snapshot.active_policy_hash,
+            next_cursor,
+            next_horizon,
+        );
+        let migration_hash = match patch.migration_status {
+            MigrationProofStatus::Verified { migration_hash, .. } => Some(migration_hash),
+            MigrationProofStatus::NotRequired | MigrationProofStatus::Unverified => None,
+        };
+        let migration_thm_hash = verified
+            .migration_thm_hash
+            .or_else(|| patch.migration_status.thm_hash());
+
+        let risk_audit = RiskAuditRecord {
+            policy: policy_snapshot,
+            cumulative_risk_before: cum_before,
+            cumulative_risk_after: cum_after,
+            entry_eps: DyadicRisk::zero(),
+            blast_radius: 0,
+            last_deductive_incumbent: patch.candidate_module_hash,
+            challenge_receipt: None,
+            checker_kind: None,
+            soundness_thm_hash: None,
+            target_bound_thm_hash: None,
+            wasm_eval_thm_hash: None,
+            checker_wasm_hash: None,
+            escalation_job: Some(discharged_job.clone()),
+        };
+
+        let mut chain = ActivationChain {
+            seq,
+            prev_record_hash,
+            record_hash: [0u8; 32],
+            prev_archive_entries: prev_snapshot.archive_entries,
+            prev_archive_root: prev_snapshot.archive_root,
+            new_archive_entries: new_snapshot.archive_entries,
+            new_archive_root: new_snapshot.archive_root,
+            next_cursor,
+            next_horizon,
+            migration_hash,
+            new_prior_order: Vec::new(),
+            wall_ns: 0,
+        };
+        let mut record = ActivationRecord {
+            policy_ver: POLICY_VER_V2,
+            activation_mode: ActivationMode::DeductiveEscalationRepromote,
+            kind_tag: patch.kind.tag().to_owned(),
+            label: patch.label.clone(),
+            prev_snapshot_id: prev_snapshot.snapshot_id,
+            new_snapshot_id: new_snapshot.snapshot_id,
+            prev_module_hash: prev_snapshot.active_module_hash,
+            new_module_hash: patch.candidate_module_hash,
+            prev_policy_hash: prev_snapshot.active_policy_hash,
+            new_policy_hash: prev_snapshot.active_policy_hash,
+            search_cursor: prev_snapshot.search_cursor,
+            remaining_horizon: prev_snapshot.remaining_horizon,
+            patch_hash: actual_patch_hash,
+            cert_digest: cert.cert_digest,
+            migration_tag: patch.migration_status.tag_byte(),
+            proven_install_lower_bound: cert.proven_install_lower_bound,
+            proven_continue_upper_bound: cert.proven_continue_upper_bound,
+            install_now_value: outcome.install_now,
+            continue_current_value: outcome.continue_current,
+            search_fuel: deployment.search_step_fuel,
+            cert_check_fuel: deployment.cert_check_fuel,
+            check_overhead_fuel: outcome.check_overhead_charged,
+            migration_fuel: deployment.migration_fuel,
+            install_fuel: deployment.install_fuel,
+            install_apply_cost,
+            continue_search_cost,
+            switch_thm_hash: Some(switch_thm_hash),
+            migration_thm_hash,
+            refines_thm_hash,
+            obligation: Some(persisted),
+            chain: None,
+            pinned_utility_anchor: self.pinned_utility_anchor.clone(),
+            calibrated_band: self.calibrated_band.clone(),
+            risk_audit: Some(risk_audit),
+        };
+        let activated = record.activated_hash();
+        chain.record_hash = record.compute_record_hash(&chain, &activated, chain.wall_ns);
+        record.chain = Some(chain);
+
+        core.record_score(record.to_score_record()).map_err(|e| {
+            ActivationError::CoreAdmitFailed(format!(
+                "record deductive escalation repromote log: {e}"
+            ))
+        })?;
+
+        self.snapshot = new_snapshot;
+        self.history.push(record.clone());
+        Ok((record, discharged_job))
     }
 }
 
@@ -3194,6 +4617,13 @@ fn map_obligation_err(err: ObligationError) -> ActivationError {
         ObligationError::MissingMigration(_) | ObligationError::MigrationMismatch(_) => {
             ActivationError::UnverifiedMigration
         }
+        ObligationError::ProbabilisticContamination {
+            deductive_thm,
+            probabilistic_thm,
+        } => ActivationError::RiskLedger(RiskLedgerError::DeductiveContamination {
+            deductive_thm,
+            probabilistic_thm,
+        }),
         other => ActivationError::CoreAdmitFailed(format!("obligation failed: {other}")),
     }
 }
@@ -3206,6 +4636,21 @@ pub fn verify_activation_audit_log_with_tip(
     core: &Core,
     expected_tip: Option<Hash>,
 ) -> Result<Vec<ActivationRecord>, String> {
+    let (records, _) = verify_activation_audit_log_full(core, expected_tip)?;
+    Ok(records)
+}
+
+/// Replays and verifies the full activation audit log (v1..v6), returning the
+/// reconstructed PR-36 risk-ledger summary (`wrela explain` & `wrela replay`).
+pub fn reconstruct_risk_ledger_summary(core: &Core) -> Result<RiskLedgerReplaySummary, String> {
+    let (_, summary) = verify_activation_audit_log_full(core, None)?;
+    Ok(summary)
+}
+
+fn verify_activation_audit_log_full(
+    core: &Core,
+    expected_tip: Option<Hash>,
+) -> Result<(Vec<ActivationRecord>, RiskLedgerReplaySummary), String> {
     let scores = core
         .scores()
         .map_err(|e| format!("read CAS score/audit log: {e}"))?;
@@ -3214,6 +4659,31 @@ pub fn verify_activation_audit_log_with_tip(
     let mut saw_v2 = false;
     let mut saw_pr21 = false;
     let mut pinned_anchor_digest: Option<Hash> = None;
+
+    // PR-36 replay state
+    let mut replayed_risk_policy: Option<RiskPolicySpec> = None;
+    let mut replayed_cum_risk = DyadicRisk::zero();
+    let mut replayed_allocs: BTreeMap<Hash, RiskAllocation> = BTreeMap::new();
+    let mut replayed_prob_thms: BTreeSet<Hash> = BTreeSet::new();
+    let mut replayed_used_nonces: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut replayed_last_deductive: Option<Hash> = None;
+    let mut replayed_last_deductive_scope: ProofScope = ProofScope::FiniteDomain;
+    let mut replayed_escalations: Vec<ProofEscalationJob> = Vec::new();
+    let mut deployed_artifacts: Vec<DeployedArtifactRiskView> = Vec::new();
+
+    // Pre-collect any explicitly tagged ProbabilisticBound theorems from scores.
+    for score in &scores {
+        if score.split == crate::obligation::PROBABILISTIC_THM_TAG_SPLIT {
+            replayed_prob_thms.insert(score.module_hash);
+            for part in score.note.split(';') {
+                if let Some(("thm", v)) = part.split_once('=') {
+                    if let Some(h) = from_hex(v) {
+                        replayed_prob_thms.insert(h);
+                    }
+                }
+            }
+        }
+    }
 
     for score in &scores {
         if score.split != ACTIVATION_AUDIT_SPLIT {
@@ -3242,12 +4712,19 @@ pub fn verify_activation_audit_log_with_tip(
                         rec.label
                     ));
                 }
+                if rec.obligation.as_ref().is_some_and(|o| o.scope.is_probabilistic()) {
+                    return Err(format!(
+                        "activation {} cold_install cannot use ProbabilisticBound scope",
+                        rec.label
+                    ));
+                }
                 if rec.switch_thm_hash.is_some()
                     || rec.refines_thm_hash.is_some()
                     || rec.calibrated_band.is_some()
+                    || rec.risk_audit.is_some()
                 {
                     return Err(format!(
-                        "activation {} cold_install must not carry switch_thm, ref_thm, or calibrated_band",
+                        "activation {} cold_install must not carry switch_thm, ref_thm, calibrated_band, or risk_audit",
                         rec.label
                     ));
                 }
@@ -3265,7 +4742,45 @@ pub fn verify_activation_audit_log_with_tip(
                     ));
                 }
             }
-            ActivationMode::ProvedUpgrade => {
+            ActivationMode::RiskFallbackToDeductive => {
+                if rec.kind_tag != PatchKind::WorkerUpgrade.tag() {
+                    return Err(format!(
+                        "activation {} risk_fallback_to_deductive must be worker_upgrade",
+                        rec.label
+                    ));
+                }
+                if rec.risk_audit.is_none() {
+                    return Err(format!(
+                        "activation {} risk_fallback_to_deductive missing risk_audit",
+                        rec.label
+                    ));
+                }
+                if rec.switch_thm_hash.is_some()
+                    || rec.refines_thm_hash.is_some()
+                    || rec.calibrated_band.is_some()
+                {
+                    return Err(format!(
+                        "activation {} risk_fallback_to_deductive must not carry switch_thm, ref_thm, or calibrated_band",
+                        rec.label
+                    ));
+                }
+                if rec.install_now_value != 0
+                    || rec.continue_current_value != 0
+                    || rec.proven_install_lower_bound != 0
+                    || rec.proven_continue_upper_bound != 0
+                    || rec.check_overhead_fuel != 0
+                    || rec.install_apply_cost != 0
+                    || rec.continue_search_cost != 0
+                {
+                    return Err(format!(
+                        "activation {} risk_fallback_to_deductive must carry zero rollout comparison values",
+                        rec.label
+                    ));
+                }
+            }
+            ActivationMode::ProvedUpgrade
+            | ActivationMode::ProbabilisticPromotion
+            | ActivationMode::DeductiveEscalationRepromote => {
                 if rec.install_now_value <= rec.continue_current_value {
                     return Err(format!(
                         "activation {} failed strict continuation inequality ({} <= {})",
@@ -3477,13 +4992,12 @@ pub fn verify_activation_audit_log_with_tip(
                 ));
             }
 
-            // PR-21: verify checked HOL-W switch theorem for every proved upgrade!
-            if rec.activation_mode == ActivationMode::ProvedUpgrade && rec.has_pr21_switch_binding()
-            {
+            // PR-21: verify checked HOL-W switch theorem for every proved/probabilistic/escalated upgrade!
+            if rec.activation_mode.requires_switch_theorem() && rec.has_pr21_switch_binding() {
                 let sw_thm = rec.switch_thm_hash.ok_or_else(|| {
                     format!(
-                        "activation {} proved_upgrade missing switch_thm_hash",
-                        rec.label
+                        "activation {} {} missing switch_thm_hash",
+                        rec.label, rec.activation_mode
                     )
                 })?;
                 let sw_params = rec.switch_gate_params().ok_or_else(|| {
@@ -3529,6 +5043,31 @@ pub fn verify_activation_audit_log_with_tip(
                     rec.label
                 )
             })?;
+            if rec.activation_mode == ActivationMode::ProvedUpgrade
+                && persisted.scope.is_probabilistic()
+            {
+                return Err(format!(
+                    "activation {} proved_upgrade cannot carry ProbabilisticBound scope",
+                    rec.label
+                ));
+            }
+            if rec.activation_mode == ActivationMode::ProbabilisticPromotion
+                && !persisted.scope.is_probabilistic()
+            {
+                return Err(format!(
+                    "activation {} probabilistic_promotion requires ProbabilisticBound scope",
+                    rec.label
+                ));
+            }
+            if rec.activation_mode == ActivationMode::DeductiveEscalationRepromote
+                && !persisted.scope.is_deductive()
+            {
+                return Err(format!(
+                    "activation {} deductive_escalation_repromote requires eps=0 deductive scope",
+                    rec.label
+                ));
+            }
+
             let (prev_hash, activated) = if rec.kind_tag == PatchKind::WorkerUpgrade.tag() {
                 (rec.prev_module_hash, rec.new_module_hash)
             } else {
@@ -3555,20 +5094,28 @@ pub fn verify_activation_audit_log_with_tip(
                     rec.migration_tag,
                     &ob_digest,
                 ),
-                (Some(anchor), ActivationMode::ProvedUpgrade) => {
-                    SwitchCertificate::compute_digest_with_anchor(
-                        &rec.prev_snapshot_id,
-                        rec.search_cursor,
-                        rec.remaining_horizon,
-                        &rec.patch_hash,
-                        rec.migration_tag,
-                        rec.proven_install_lower_bound,
-                        rec.proven_continue_upper_bound,
-                        &anchor.anchor_digest,
-                        Some(&ob_digest),
-                    )
-                }
-                (None, ActivationMode::ProvedUpgrade) => SwitchCertificate::compute_digest_v2(
+                (
+                    Some(anchor),
+                    ActivationMode::ProvedUpgrade
+                    | ActivationMode::ProbabilisticPromotion
+                    | ActivationMode::DeductiveEscalationRepromote,
+                ) => SwitchCertificate::compute_digest_with_anchor(
+                    &rec.prev_snapshot_id,
+                    rec.search_cursor,
+                    rec.remaining_horizon,
+                    &rec.patch_hash,
+                    rec.migration_tag,
+                    rec.proven_install_lower_bound,
+                    rec.proven_continue_upper_bound,
+                    &anchor.anchor_digest,
+                    Some(&ob_digest),
+                ),
+                (
+                    None,
+                    ActivationMode::ProvedUpgrade
+                    | ActivationMode::ProbabilisticPromotion
+                    | ActivationMode::DeductiveEscalationRepromote,
+                ) => SwitchCertificate::compute_digest_v2(
                     &rec.prev_snapshot_id,
                     rec.search_cursor,
                     rec.remaining_horizon,
@@ -3578,6 +5125,12 @@ pub fn verify_activation_audit_log_with_tip(
                     rec.proven_continue_upper_bound,
                     &ob_digest,
                 ),
+                (_, ActivationMode::RiskFallbackToDeductive) => {
+                    return Err(format!(
+                        "activation {} risk_fallback_to_deductive must not carry v2 obligation",
+                        rec.label
+                    ));
+                }
             };
             if expected_cert != rec.cert_digest {
                 return Err(format!(
@@ -3592,12 +5145,14 @@ pub fn verify_activation_audit_log_with_tip(
                     rec.label
                 )
             })?;
-            let checked = obligation.verify(core).map_err(|e| {
-                format!(
-                    "activation {} failed exact obligation verification: {e}",
-                    rec.label
-                )
-            })?;
+            let checked = obligation
+                .verify_with_probabilistic_theorems(core, &replayed_prob_thms)
+                .map_err(|e| {
+                    format!(
+                        "activation {} failed exact obligation verification: {e}",
+                        rec.label
+                    )
+                })?;
 
             if persisted.expected_thm_hash != checked.primary_thm_hash
                 || persisted.expected_implements_thm_hash != checked.implements_thm_hash
@@ -3655,27 +5210,51 @@ pub fn verify_activation_audit_log_with_tip(
                 }
             }
         } else {
-            let expected_cert = match &rec.pinned_utility_anchor {
-                Some(anchor) => SwitchCertificate::compute_digest_with_anchor(
+            let expected_cert = if rec.activation_mode == ActivationMode::RiskFallbackToDeductive {
+                let risk = rec.risk_audit.as_ref().ok_or_else(|| {
+                    format!(
+                        "activation {} risk_fallback_to_deductive missing risk_audit",
+                        rec.label
+                    )
+                })?;
+                let job = risk.escalation_job.as_ref().ok_or_else(|| {
+                    format!(
+                        "activation {} risk_fallback_to_deductive missing escalation_job",
+                        rec.label
+                    )
+                })?;
+                SwitchCertificate::compute_risk_fallback_digest(
                     &rec.prev_snapshot_id,
                     rec.search_cursor,
                     rec.remaining_horizon,
                     &rec.patch_hash,
                     rec.migration_tag,
-                    rec.proven_install_lower_bound,
-                    rec.proven_continue_upper_bound,
-                    &anchor.anchor_digest,
-                    None,
-                ),
-                None => SwitchCertificate::compute_digest(
-                    &rec.prev_snapshot_id,
-                    rec.search_cursor,
-                    rec.remaining_horizon,
-                    &rec.patch_hash,
-                    rec.migration_tag,
-                    rec.proven_install_lower_bound,
-                    rec.proven_continue_upper_bound,
-                ),
+                    &risk.policy.risk_policy_hash,
+                    &job.job_id,
+                )
+            } else {
+                match &rec.pinned_utility_anchor {
+                    Some(anchor) => SwitchCertificate::compute_digest_with_anchor(
+                        &rec.prev_snapshot_id,
+                        rec.search_cursor,
+                        rec.remaining_horizon,
+                        &rec.patch_hash,
+                        rec.migration_tag,
+                        rec.proven_install_lower_bound,
+                        rec.proven_continue_upper_bound,
+                        &anchor.anchor_digest,
+                        None,
+                    ),
+                    None => SwitchCertificate::compute_digest(
+                        &rec.prev_snapshot_id,
+                        rec.search_cursor,
+                        rec.remaining_horizon,
+                        &rec.patch_hash,
+                        rec.migration_tag,
+                        rec.proven_install_lower_bound,
+                        rec.proven_continue_upper_bound,
+                    ),
+                }
             };
             if expected_cert != rec.cert_digest {
                 return Err(format!(
@@ -3750,6 +5329,460 @@ pub fn verify_activation_audit_log_with_tip(
             }
         }
 
+        // PR-36 Deductive RefThm isolation on non-probabilistic theorem references!
+        if rec.activation_mode != ActivationMode::ProbabilisticPromotion
+            && !replayed_prob_thms.is_empty()
+        {
+            for h in [
+                rec.refines_thm_hash,
+                rec.migration_thm_hash,
+                rec.switch_thm_hash,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                verify_deductive_thm_isolation(core, h, &replayed_prob_thms).map_err(|e| {
+                    format!(
+                        "activation {} failed deductive RefThm isolation on replay: {e}",
+                        rec.label
+                    )
+                })?;
+            }
+        }
+
+        // PR-36 Risk-Ledger State Machine Replay Verification!
+        match rec.activation_mode {
+            ActivationMode::ColdInstall => {
+                replayed_last_deductive = Some(rec.new_module_hash);
+                let scope = rec
+                    .verified_scope()
+                    .unwrap_or(ProofScope::FiniteDomain);
+                replayed_last_deductive_scope = scope;
+                deployed_artifacts.push(DeployedArtifactRiskView {
+                    seq: seq_idx,
+                    label: rec.label.clone(),
+                    module_hash: rec.new_module_hash,
+                    activation_mode: rec.activation_mode.tag().to_owned(),
+                    proof_scope: scope,
+                    proved_eps: DyadicRisk::zero(),
+                    blast_radius: 0,
+                    is_active: false,
+                });
+            }
+            ActivationMode::ProvedUpgrade => {
+                if rec.kind_tag == PatchKind::WorkerUpgrade.tag() {
+                    replayed_last_deductive = Some(rec.new_module_hash);
+                    let scope = rec
+                        .verified_scope()
+                        .unwrap_or(ProofScope::FiniteDomain);
+                    replayed_last_deductive_scope = scope;
+                    deployed_artifacts.push(DeployedArtifactRiskView {
+                        seq: seq_idx,
+                        label: rec.label.clone(),
+                        module_hash: rec.new_module_hash,
+                        activation_mode: rec.activation_mode.tag().to_owned(),
+                        proof_scope: scope,
+                        proved_eps: DyadicRisk::zero(),
+                        blast_radius: 0,
+                        is_active: false,
+                    });
+                }
+            }
+            ActivationMode::ProbabilisticPromotion => {
+                let risk = rec.risk_audit.as_ref().ok_or_else(|| {
+                    format!(
+                        "activation {} probabilistic_promotion missing risk_audit",
+                        rec.label
+                    )
+                })?;
+                let ch = rec.chain.as_ref().ok_or_else(|| {
+                    format!(
+                        "activation {} probabilistic_promotion missing chain",
+                        rec.label
+                    )
+                })?;
+                risk.policy.verify_invariants().map_err(|e| {
+                    format!("activation {} invalid risk policy: {e}", rec.label)
+                })?;
+                if let Some(ref prev_pol) = replayed_risk_policy {
+                    if risk.policy.risk_policy_hash != prev_pol.risk_policy_hash {
+                        return Err(format!(
+                            "activation {} mutated pinned risk_policy_hash ({} != {})",
+                            rec.label,
+                            to_hex(&risk.policy.risk_policy_hash),
+                            to_hex(&prev_pol.risk_policy_hash)
+                        ));
+                    }
+                } else {
+                    replayed_risk_policy = Some(risk.policy.clone());
+                }
+
+                if let Some(prev_ded) = replayed_last_deductive {
+                    if risk.last_deductive_incumbent != prev_ded {
+                        return Err(format!(
+                            "activation {} last_deductive_incumbent mismatch",
+                            rec.label
+                        ));
+                    }
+                } else {
+                    core.get_wasm(&risk.last_deductive_incumbent).map_err(|e| {
+                        format!(
+                            "activation {} last_deductive_incumbent missing from CAS: {e}",
+                            rec.label
+                        )
+                    })?;
+                    replayed_last_deductive = Some(risk.last_deductive_incumbent);
+                }
+
+                let persisted = rec.obligation.as_ref().ok_or_else(|| {
+                    format!(
+                        "activation {} probabilistic_promotion missing obligation",
+                        rec.label
+                    )
+                })?;
+                let ProofScope::ProbabilisticBound { max_eps_neg_log2 } = persisted.scope else {
+                    return Err(format!(
+                        "activation {} probabilistic_promotion scope must be ProbabilisticBound",
+                        rec.label
+                    ));
+                };
+                if max_eps_neg_log2 < risk.policy.min_eps_neg_log2 {
+                    return Err(format!(
+                        "activation {} eps=2^-{max_eps_neg_log2} weaker than pinned floor 2^-{}",
+                        rec.label, risk.policy.min_eps_neg_log2
+                    ));
+                }
+                let expected_eps = DyadicRisk::from_neg_log2(max_eps_neg_log2);
+                if risk.entry_eps != expected_eps {
+                    return Err(format!(
+                        "activation {} entry_eps {} != 2^-{max_eps_neg_log2}",
+                        rec.label, risk.entry_eps
+                    ));
+                }
+                if risk.blast_radius > risk.policy.max_blast_radius {
+                    return Err(format!(
+                        "activation {} blast_radius {} > max_blast_radius {}",
+                        rec.label, risk.blast_radius, risk.policy.max_blast_radius
+                    ));
+                }
+
+                // Verify commit-then-challenge receipt & non-predictable entropy!
+                let receipt = risk.challenge_receipt.as_ref().ok_or_else(|| {
+                    format!(
+                        "activation {} probabilistic_promotion missing challenge_receipt",
+                        rec.label
+                    )
+                })?;
+                if receipt.commitment.candidate_hash != rec.new_module_hash {
+                    return Err(format!(
+                        "activation {} commitment candidate mismatch",
+                        rec.label
+                    ));
+                }
+                if receipt.commitment.prev_audit_hash != ch.prev_record_hash {
+                    return Err(format!(
+                        "activation {} commitment prev_audit_hash != chain prev_record_hash",
+                        rec.label
+                    ));
+                }
+                receipt
+                    .verify(&replayed_used_nonces)
+                    .map_err(|e| format!("activation {} challenge receipt invalid: {e}", rec.label))?;
+
+                let checker_kind = risk.checker_kind.ok_or_else(|| {
+                    format!("activation {} missing checker_kind", rec.label)
+                })?;
+                let snd_thm = risk.soundness_thm_hash.ok_or_else(|| {
+                    format!("activation {} missing soundness_thm_hash", rec.label)
+                })?;
+                let bnd_thm = risk.target_bound_thm_hash.ok_or_else(|| {
+                    format!("activation {} missing target_bound_thm_hash", rec.label)
+                })?;
+                let eval_thm = risk.wasm_eval_thm_hash.ok_or_else(|| {
+                    format!("activation {} missing wasm_eval_thm_hash", rec.label)
+                })?;
+                let chk_wasm = risk.checker_wasm_hash.ok_or_else(|| {
+                    format!("activation {} missing checker_wasm_hash", rec.label)
+                })?;
+                verify_probabilistic_checker_binding(
+                    core,
+                    checker_kind,
+                    chk_wasm,
+                    snd_thm,
+                    bnd_thm,
+                    eval_thm,
+                    &receipt.challenge_digest,
+                )
+                .map_err(|e| {
+                    format!(
+                        "activation {} PR-35 checker challenge binding failed on replay: {e}",
+                        rec.label
+                    )
+                })?;
+
+                // Verify exact expected continuation utility inequality!
+                let ok_point = expected_continuation_utility_dominates_u64(
+                    rec.install_now_value,
+                    rec.continue_current_value,
+                    risk.policy.l_bug,
+                    &risk.entry_eps,
+                )
+                .map_err(|e| format!("activation {} expected utility error: {e}", rec.label))?;
+                let ok_bounds = expected_continuation_utility_dominates_u64(
+                    rec.proven_install_lower_bound,
+                    rec.proven_continue_upper_bound,
+                    risk.policy.l_bug,
+                    &risk.entry_eps,
+                )
+                .map_err(|e| format!("activation {} expected utility error: {e}", rec.label))?;
+                if !ok_point || !ok_bounds {
+                    return Err(format!(
+                        "activation {} failed exact expected continuation utility inequality (1 - eps)*V_fast - eps*L_bug > V_continue",
+                        rec.label
+                    ));
+                }
+
+                // Verify exact cumulative union bound `sum eps_i <= eps_budget`!
+                if risk.cumulative_risk_before != replayed_cum_risk {
+                    return Err(format!(
+                        "activation {} cumulative_risk_before {} != replayed {}",
+                        rec.label, risk.cumulative_risk_before, replayed_cum_risk
+                    ));
+                }
+                let expected_after = replayed_cum_risk
+                    .checked_add(&risk.entry_eps)
+                    .ok_or_else(|| format!("activation {} cumulative risk overflow", rec.label))?;
+                if risk.cumulative_risk_after != expected_after {
+                    return Err(format!(
+                        "activation {} cumulative_risk_after {} != expected {}",
+                        rec.label, risk.cumulative_risk_after, expected_after
+                    ));
+                }
+                if expected_after > risk.policy.eps_budget {
+                    return Err(format!(
+                        "activation {} cumulative risk {} exceeds pinned eps_budget {}",
+                        rec.label, expected_after, risk.policy.eps_budget
+                    ));
+                }
+
+                replayed_used_nonces.insert(receipt.raw_host_entropy);
+                replayed_cum_risk = expected_after;
+                replayed_prob_thms.insert(snd_thm);
+                replayed_prob_thms.insert(bnd_thm);
+                replayed_prob_thms.insert(eval_thm);
+                replayed_prob_thms.insert(persisted.expected_thm_hash);
+                replayed_prob_thms.insert(persisted.expected_implements_thm_hash);
+                replayed_allocs.insert(
+                    rec.new_module_hash,
+                    RiskAllocation {
+                        candidate_module_hash: rec.new_module_hash,
+                        eps: risk.entry_eps.clone(),
+                        max_eps_neg_log2,
+                        blast_radius: risk.blast_radius,
+                        admitted_at_seq: seq_idx,
+                        checker_kind,
+                        soundness_thm_hash: snd_thm,
+                        target_bound_thm_hash: bnd_thm,
+                        wasm_eval_thm_hash: eval_thm,
+                        checker_wasm_hash: chk_wasm,
+                        challenge_digest: receipt.challenge_digest,
+                    },
+                );
+                deployed_artifacts.push(DeployedArtifactRiskView {
+                    seq: seq_idx,
+                    label: rec.label.clone(),
+                    module_hash: rec.new_module_hash,
+                    activation_mode: rec.activation_mode.tag().to_owned(),
+                    proof_scope: persisted.scope,
+                    proved_eps: risk.entry_eps.clone(),
+                    blast_radius: risk.blast_radius,
+                    is_active: false,
+                });
+            }
+            ActivationMode::RiskFallbackToDeductive => {
+                let risk = rec.risk_audit.as_ref().ok_or_else(|| {
+                    format!(
+                        "activation {} risk_fallback_to_deductive missing risk_audit",
+                        rec.label
+                    )
+                })?;
+                risk.policy.verify_invariants().map_err(|e| {
+                    format!("activation {} invalid risk policy: {e}", rec.label)
+                })?;
+                if let Some(ref prev_pol) = replayed_risk_policy {
+                    if risk.policy.risk_policy_hash != prev_pol.risk_policy_hash {
+                        return Err(format!(
+                            "activation {} mutated pinned risk_policy_hash",
+                            rec.label
+                        ));
+                    }
+                } else {
+                    replayed_risk_policy = Some(risk.policy.clone());
+                }
+                let expected_ded = replayed_last_deductive.ok_or_else(|| {
+                    format!(
+                        "activation {} fallback has no prior verified deductive incumbent",
+                        rec.label
+                    )
+                })?;
+                if rec.new_module_hash != expected_ded
+                    || risk.last_deductive_incumbent != expected_ded
+                {
+                    return Err(format!(
+                        "activation {} fallback did not restore verified eps=0 incumbent {}",
+                        rec.label,
+                        to_hex(&expected_ded)
+                    ));
+                }
+                if !risk.entry_eps.is_zero()
+                    || risk.cumulative_risk_before != replayed_cum_risk
+                    || risk.cumulative_risk_after != replayed_cum_risk
+                {
+                    return Err(format!(
+                        "activation {} fallback altered cumulative risk unexpectedly",
+                        rec.label
+                    ));
+                }
+                let job = risk.escalation_job.as_ref().ok_or_else(|| {
+                    format!(
+                        "activation {} risk_fallback_to_deductive missing escalation_job",
+                        rec.label
+                    )
+                })?;
+                job.verify_job_id()
+                    .map_err(|e| format!("activation {} invalid escalation job: {e}", rec.label))?;
+                if job.status != EscalationJobStatus::Queued {
+                    return Err(format!(
+                        "activation {} fallback escalation job must have Queued status",
+                        rec.label
+                    ));
+                }
+                if job.candidate_module_hash != rec.prev_module_hash || job.queued_at_seq != seq_idx
+                {
+                    return Err(format!(
+                        "activation {} fallback escalation job candidate/seq mismatch",
+                        rec.label
+                    ));
+                }
+                replayed_escalations.push(job.clone());
+                deployed_artifacts.push(DeployedArtifactRiskView {
+                    seq: seq_idx,
+                    label: rec.label.clone(),
+                    module_hash: rec.new_module_hash,
+                    activation_mode: rec.activation_mode.tag().to_owned(),
+                    proof_scope: replayed_last_deductive_scope,
+                    proved_eps: DyadicRisk::zero(),
+                    blast_radius: risk.blast_radius,
+                    is_active: false,
+                });
+            }
+            ActivationMode::DeductiveEscalationRepromote => {
+                let risk = rec.risk_audit.as_ref().ok_or_else(|| {
+                    format!(
+                        "activation {} deductive_escalation_repromote missing risk_audit",
+                        rec.label
+                    )
+                })?;
+                let persisted = rec.obligation.as_ref().ok_or_else(|| {
+                    format!(
+                        "activation {} deductive_escalation_repromote missing obligation",
+                        rec.label
+                    )
+                })?;
+                risk.policy.verify_invariants().map_err(|e| {
+                    format!("activation {} invalid risk policy: {e}", rec.label)
+                })?;
+                if let Some(ref prev_pol) = replayed_risk_policy {
+                    if risk.policy.risk_policy_hash != prev_pol.risk_policy_hash {
+                        return Err(format!(
+                            "activation {} mutated pinned risk_policy_hash",
+                            rec.label
+                        ));
+                    }
+                } else {
+                    replayed_risk_policy = Some(risk.policy.clone());
+                }
+                let discharged = risk.escalation_job.as_ref().ok_or_else(|| {
+                    format!(
+                        "activation {} deductive_escalation_repromote missing escalation_job",
+                        rec.label
+                    )
+                })?;
+                discharged
+                    .verify_job_id()
+                    .map_err(|e| format!("activation {} invalid escalation job: {e}", rec.label))?;
+                let EscalationJobStatus::Discharged { deductive_thm_hash } = discharged.status
+                else {
+                    return Err(format!(
+                        "activation {} deductive_escalation_repromote job status must be Discharged",
+                        rec.label
+                    ));
+                };
+                if deductive_thm_hash != persisted.expected_thm_hash {
+                    return Err(format!(
+                        "activation {} discharged deductive_thm_hash != obligation theorem",
+                        rec.label
+                    ));
+                }
+                if !proof_scope_satisfies_minimum(persisted.scope, discharged.target_scope) {
+                    return Err(format!(
+                        "activation {} deductive scope {} does not satisfy escalation target {}",
+                        rec.label, persisted.scope, discharged.target_scope
+                    ));
+                }
+                let Some(queued_slot) = replayed_escalations
+                    .iter_mut()
+                    .find(|j| j.job_id == discharged.job_id)
+                else {
+                    return Err(format!(
+                        "activation {} references unknown escalation job {}",
+                        rec.label,
+                        to_hex(&discharged.job_id)
+                    ));
+                };
+                if queued_slot.status != EscalationJobStatus::Queued
+                    || queued_slot.candidate_module_hash != rec.new_module_hash
+                {
+                    return Err(format!(
+                        "activation {} escalation job state or candidate mismatch",
+                        rec.label
+                    ));
+                }
+                if risk.cumulative_risk_before != replayed_cum_risk {
+                    return Err(format!(
+                        "activation {} cumulative_risk_before {} != replayed {}",
+                        rec.label, risk.cumulative_risk_before, replayed_cum_risk
+                    ));
+                }
+                let freed = replayed_allocs
+                    .remove(&rec.new_module_hash)
+                    .map_or_else(DyadicRisk::zero, |a| a.eps);
+                let expected_after = replayed_cum_risk
+                    .checked_sub(&freed)
+                    .ok_or_else(|| format!("activation {} cumulative risk underflow", rec.label))?;
+                if risk.cumulative_risk_after != expected_after || !risk.entry_eps.is_zero() {
+                    return Err(format!(
+                        "activation {} cumulative_risk_after {} != expected {}",
+                        rec.label, risk.cumulative_risk_after, expected_after
+                    ));
+                }
+                replayed_cum_risk = expected_after;
+                queued_slot.status = EscalationJobStatus::Discharged { deductive_thm_hash };
+                replayed_last_deductive = Some(rec.new_module_hash);
+                replayed_last_deductive_scope = persisted.scope;
+                deployed_artifacts.push(DeployedArtifactRiskView {
+                    seq: seq_idx,
+                    label: rec.label.clone(),
+                    module_hash: rec.new_module_hash,
+                    activation_mode: rec.activation_mode.tag().to_owned(),
+                    proof_scope: persisted.scope,
+                    proved_eps: DyadicRisk::zero(),
+                    blast_radius: 0,
+                    is_active: false,
+                });
+            }
+        }
+
         verified.push(rec);
     }
 
@@ -3767,7 +5800,47 @@ pub fn verify_activation_audit_log_with_tip(
         }
     }
 
-    Ok(verified)
+    if let Some(last_art) = deployed_artifacts.last_mut() {
+        last_art.is_active = true;
+    }
+    let remaining_risk_budget = replayed_risk_policy.as_ref().map(|p| {
+        p.eps_budget
+            .checked_sub(&replayed_cum_risk)
+            .unwrap_or_else(DyadicRisk::zero)
+    });
+    let risk_budget_ok = replayed_risk_policy
+        .as_ref()
+        .is_none_or(|p| replayed_cum_risk <= p.eps_budget);
+    let active_art = deployed_artifacts.last();
+    let queued_escalation_jobs = replayed_escalations
+        .iter()
+        .filter(|j| matches!(j.status, EscalationJobStatus::Queued))
+        .cloned()
+        .collect();
+    let discharged_escalation_jobs = replayed_escalations
+        .iter()
+        .filter(|j| matches!(j.status, EscalationJobStatus::Discharged { .. }))
+        .cloned()
+        .collect();
+
+    let summary = RiskLedgerReplaySummary {
+        has_risk_ledger: replayed_risk_policy.is_some(),
+        risk_policy: replayed_risk_policy,
+        active_module_hash: active_art.map(|a| a.module_hash),
+        active_proof_scope: active_art.map(|a| a.proof_scope),
+        active_proved_eps: active_art.map_or_else(DyadicRisk::zero, |a| a.proved_eps.clone()),
+        active_incumbent_mode: active_art
+            .map_or_else(|| "none".to_owned(), |a| a.activation_mode.clone()),
+        last_deductive_incumbent: replayed_last_deductive,
+        cumulative_risk_used: replayed_cum_risk,
+        remaining_risk_budget,
+        risk_budget_ok,
+        queued_escalation_jobs,
+        discharged_escalation_jobs,
+        deployed_artifacts,
+    };
+
+    Ok((verified, summary))
 }
 
 /// Dedicated score split for audited PR-39 composite checker registrations
