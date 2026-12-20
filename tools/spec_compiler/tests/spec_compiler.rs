@@ -42,11 +42,14 @@ fn compiles_eq_checker_deterministically_and_replays_zero_axioms() {
         "same_eval",
         "pair_same_eval",
         "eq_checker_accepts_equiv",
-        "eq_checker_sound_all",
         "eq_checker_spec",
     ] {
         assert!(names.contains(&expected), "missing def {expected} in {names:?}");
     }
+    assert!(
+        !names.contains(&"eq_checker_sound_all"),
+        "unsound unbound universal eq_checker_sound_all must not appear in archive/specs/eq_checker.rs"
+    );
 
     let mut kernel = Kernel::new();
     let (verified_hash, thm) = kernel.verify_holb(&first.holb).expect("kernel verify_holb");

@@ -40,13 +40,6 @@ fn eq_checker_accepts_equiv(checker: Hash, lhs: Hash, rhs: Hash, inp: Bytes, fue
     )
 }
 
-#[spec_fn]
-fn eq_checker_sound_all(checker: Hash) -> bool {
-    forall(|lhs: Hash, rhs: Hash, inp: Bytes, fuel: u64| {
-        eq_checker_accepts_equiv(checker, lhs, rhs, inp, fuel)
-    })
-}
-
 #[intent]
 fn eq_checker_spec(checker: Hash, lhs: Hash, rhs: Hash, inp: Bytes, fuel: u64) -> bool {
     requires!(eval_wasm(checker, inp, fuel) == ok_i32(1));

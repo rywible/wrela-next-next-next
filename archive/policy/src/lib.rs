@@ -185,6 +185,42 @@ mod tests {
             "corpus-only overfitter must fail on disjoint held-out equivalences"
         );
         assert!(!overfit_held.is_perfect());
+
+        let first_equiv = train
+            .iter()
+            .find(|p| p.expected_equiv)
+            .expect("at least one equivalent training pair");
+        let single_case_src = format!(
+            "#![no_std]\npub fn check(packed: u32) -> u32 {{\n    if (packed & 65535) == {} {{ return 1; }}\n    0\n}}\n",
+            first_equiv.packed16()
+        );
+        let single_case_wasm =
+            compile_source_to_wasm(&single_case_src).expect("compile single-case checker");
+        let single_case_hash = core
+            .put_wasm(&single_case_wasm)
+            .expect("put single-case checker");
+        let lh0 = prepared.prog_wasms[&first_equiv.lhs].1;
+        let rh0 = prepared.prog_wasms[&first_equiv.rhs].1;
+        let partial_holb = prove_single_eq_checker_obligation(
+            &spec,
+            single_case_hash,
+            lh0,
+            rh0,
+            &first_equiv.input_word(0).to_le_bytes(),
+            CHECKER_FUEL,
+        )
+        .expect("encode partial 1-case holb");
+        let partial_err = certify_and_admit_checker(
+            &mut core,
+            &ctx,
+            "partial_cert_only".into(),
+            single_case_wasm,
+            Some(partial_holb),
+        );
+        assert!(
+            partial_err.is_err(),
+            "certify_and_admit_checker must reject a partial SoundChecker certificate that omits requested domain cases"
+        );
     }
 
     #[test]
@@ -528,6 +564,114 @@ mod tests {
             assert!(
                 cand_med < inc_med,
                 "challenger must be faster than incumbent in wall time on disjoint held-out"
+            );
+        }
+    }
+
+    #[test]
+    fn all_32_compiled_checkers_conform_to_lean_narrow_det_wasm() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let metatheory_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../metatheory");
+        let cli = metatheory_dir.join(".lake/build/bin/conformance_cli");
+        if !cli.is_file() {
+            let mut path_env = std::env::var("PATH").unwrap_or_default();
+            if let Ok(home) = std::env::var("HOME") {
+                let elan = format!("{home}/.elan/bin");
+                if !path_env.split(':').any(|p| p == elan) {
+                    path_env = format!("{elan}:{path_env}");
+                }
+            }
+            let out = Command::new("lake")
+                .arg("build")
+                .arg("conformance_cli")
+                .current_dir(&metatheory_dir)
+                .env("PATH", path_env)
+                .output()
+                .expect("build Lean conformance_cli");
+            assert!(
+                out.status.success(),
+                "lake build conformance_cli failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let hex = |bytes: &[u8]| -> String {
+            let mut s = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+            }
+            s
+        };
+
+        let mut pairs = training_pairs();
+        pairs.extend(held_out_pairs());
+        assert_eq!(pairs.len(), 48);
+
+        let mut checkers = Vec::with_capacity(32);
+        checkers.push((
+            "baseline_v0".to_owned(),
+            compile_file_to_wasm(&repo_v0_path()).expect("compile eq_checker_v0"),
+        ));
+        for mask in 1u8..32u8 {
+            let rules = crate::RuleSet::from_mask(mask);
+            let src = crate::render_candidate_source(rules);
+            let wasm = compile_source_to_wasm(&src).expect("compile candidate");
+            checkers.push((rules.label(), wasm));
+        }
+
+        let mut payload = String::new();
+        let mut expected_lines = Vec::with_capacity(checkers.len() * pairs.len());
+        for (label, wasm) in &checkers {
+            let wasm_hex = hex(wasm);
+            let module = parse_det_wasm(wasm).expect("parse checker");
+            for pair in &pairs {
+                let inp = pair.packed16().to_le_bytes();
+                let run = eval_module_bytes(&module, &inp, CHECKER_FUEL);
+                let expected_val = u32::from(pair.expected_equiv);
+                assert_eq!(
+                    run.outcome,
+                    VmOutcome::Ok(Some(Val::I32(expected_val))),
+                    "checker {label} disagreed on {}",
+                    pair.name
+                );
+                expected_lines.push((
+                    label.clone(),
+                    pair.name.clone(),
+                    format!("OK_I32 {expected_val} {}", run.fuel_used),
+                ));
+                use std::fmt::Write as _;
+                let _ = writeln!(payload, "{wasm_hex} {} {CHECKER_FUEL}", hex(&inp));
+            }
+        }
+
+        let mut child = Command::new(&cli)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn conformance_cli");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(payload.as_bytes())
+            .expect("write payload");
+        let output = child.wait_with_output().expect("wait conformance_cli");
+        assert!(
+            output.status.success(),
+            "conformance_cli failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("utf8");
+        let lean_lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lean_lines.len(), expected_lines.len());
+        for ((label, pair_name, rust_line), lean_line) in expected_lines.iter().zip(lean_lines) {
+            assert_eq!(
+                rust_line, lean_line,
+                "Lean vs Rust mismatch for checker {label} on {pair_name}"
             );
         }
     }

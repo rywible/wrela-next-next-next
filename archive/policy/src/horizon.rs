@@ -5,12 +5,12 @@ use holw_core::core::{Core, CoreError};
 use holw_core::hol::HolArena;
 use holw_core::holb::decode_holb;
 use holw_core::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{sha256, Hash};
+use holw_core::sha256::{sha256, to_hex, Hash};
 use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use mini_rust_to_wasm::{
-    precheck_checker_soundness, prove_checker_refines, prove_checker_resource_bound,
-    prove_sound_checker_domain, CertError, CheckerDomain, DomainCheckInput, EqCheckerSpec,
-    RefinesPair,
+    expected_checker_domain_thm_hash, precheck_checker_soundness, prove_checker_refines,
+    prove_checker_resource_bound, prove_sound_checker_domain, CertError, CheckerDomain,
+    DomainCheckInput, EqCheckerSpec, RefinesPair,
 };
 
 use crate::domain::{PairTask, Prog2, CHECKER_FUEL};
@@ -358,6 +358,14 @@ pub fn certify_and_admit_checker(
         .put_wasm(&checker_wasm)
         .map_err(|e| format!("put checker wasm: {e}"))?;
 
+    let expected_sound_thm_hash = expected_checker_domain_thm_hash(
+        ctx.spec,
+        module_hash,
+        &ctx.prepared.domain,
+        CHECKER_FUEL,
+    )
+    .map_err(|e| format!("expected_checker_domain_thm_hash: {e:?}"))?;
+
     let sound_holb = match override_sound_holb {
         Some(bytes) => bytes,
         None => {
@@ -384,6 +392,13 @@ pub fn certify_and_admit_checker(
         )
         .map_err(|e: CoreError| format!("admit SoundChecker: {e}"))?;
     assert_foundational_only(&sound_entry)?;
+    if sound_entry.thm_hash != expected_sound_thm_hash {
+        return Err(format!(
+            "soundness certificate hash {} does not match requested domain hash {}",
+            to_hex(&sound_entry.thm_hash),
+            to_hex(&expected_sound_thm_hash),
+        ));
+    }
 
     let rb_holb = prove_checker_resource_bound(
         &ctx.prelude.refs,

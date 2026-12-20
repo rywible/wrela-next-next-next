@@ -4,10 +4,11 @@ pub mod certify;
 pub mod compile;
 
 pub use certify::{
-    admit_eq_checker_spec, checker_domain_formula, load_eq_checker_spec,
-    precheck_checker_soundness, prove_checker_refines, prove_checker_resource_bound,
-    prove_single_eq_checker_obligation, prove_sound_checker_domain, CertError, CheckerDomain,
-    DomainCheckInput, EqCheckerSpec, EquivObligation, RefinesPair, RejectObligation,
+    admit_eq_checker_spec, checker_domain_formula, expected_checker_domain_thm_hash,
+    load_eq_checker_spec, precheck_checker_soundness, prove_checker_refines,
+    prove_checker_resource_bound, prove_single_eq_checker_obligation, prove_sound_checker_domain,
+    CertError, CheckerDomain, DomainCheckInput, EqCheckerSpec, EquivObligation, RefinesPair,
+    RejectObligation,
 };
 pub use compile::{compile_file_to_wasm, compile_source_to_wasm, CompileError};
 
@@ -323,6 +324,59 @@ mod tests {
             "expected baseline v0 to run all 16 iterations, spent {}",
             run_neq.fuel_used
         );
+    }
+
+    #[test]
+    fn compiler_lowers_le_and_gt_inside_narrow_fragment_and_preserves_eval_order() {
+        let src = r#"
+            #![no_std]
+            pub fn check(packed: u32) -> u32 {
+                let a: u32 = packed & 15;
+                let b: u32 = (packed >> 4) & 15;
+                let mode: u32 = (packed >> 8) & 3;
+                if mode == 0 {
+                    if a <= b { 1 } else { 0 }
+                } else if mode == 1 {
+                    if a > b { 1 } else { 0 }
+                } else if mode == 2 {
+                    let mut x: u32 = a;
+                    let lhs_first: bool = { x = x + 1; x } <= x;
+                    if lhs_first { 1 } else { 0 }
+                } else {
+                    let mut x: u32 = a;
+                    let lhs_first: bool = { x = x + 1; x } > x;
+                    if lhs_first { 1 } else { 0 }
+                }
+            }
+        "#;
+        let wasm = compile_source_to_wasm(src).expect("compile le/gt test");
+        assert!(
+            !wasm.contains(&0x4d) && !wasm.contains(&0x4b),
+            "narrow profile must not emit i32.le_u (0x4d) or i32.gt_u (0x4b)"
+        );
+        let module = parse_det_wasm(&wasm).expect("valid DetWasm");
+        for a in [0u32, 1, 7, 15] {
+            for b in [0u32, 1, 7, 15] {
+                let w_le = a | (b << 4);
+                let r_le = eval_module_bytes(&module, &w_le.to_le_bytes(), 512);
+                assert_eq!(
+                    r_le.outcome,
+                    VmOutcome::Ok(Some(Val::I32(u32::from(a <= b))))
+                );
+                let w_gt = a | (b << 4) | (1 << 8);
+                let r_gt = eval_module_bytes(&module, &w_gt.to_le_bytes(), 512);
+                assert_eq!(
+                    r_gt.outcome,
+                    VmOutcome::Ok(Some(Val::I32(u32::from(a > b))))
+                );
+            }
+            let w_ord_le = a | (2 << 8);
+            let r_ord_le = eval_module_bytes(&module, &w_ord_le.to_le_bytes(), 512);
+            assert_eq!(r_ord_le.outcome, VmOutcome::Ok(Some(Val::I32(1))));
+            let w_ord_gt = a | (3 << 8);
+            let r_ord_gt = eval_module_bytes(&module, &w_ord_gt.to_le_bytes(), 512);
+            assert_eq!(r_ord_gt.outcome, VmOutcome::Ok(Some(Val::I32(0))));
+        }
     }
 
     #[test]

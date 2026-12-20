@@ -314,6 +314,50 @@ fn stmts_have_return(stmts: &[Stmt]) -> bool {
     })
 }
 
+fn expr_has_effects(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) | Expr::Path(_) => false,
+        Expr::Paren(p) => expr_has_effects(&p.expr),
+        Expr::Group(g) => expr_has_effects(&g.expr),
+        Expr::Unary(u) => expr_has_effects(&u.expr),
+        Expr::Binary(b) => {
+            let is_compound = matches!(
+                b.op,
+                BinOp::AddAssign(_)
+                    | BinOp::SubAssign(_)
+                    | BinOp::MulAssign(_)
+                    | BinOp::DivAssign(_)
+                    | BinOp::RemAssign(_)
+                    | BinOp::BitXorAssign(_)
+                    | BinOp::BitAndAssign(_)
+                    | BinOp::BitOrAssign(_)
+                    | BinOp::ShlAssign(_)
+                    | BinOp::ShrAssign(_)
+            );
+            is_compound || expr_has_effects(&b.left) || expr_has_effects(&b.right)
+        }
+        Expr::Call(c) => c.args.iter().any(expr_has_effects),
+        Expr::If(i) => {
+            expr_has_effects(&i.cond)
+                || stmts_have_effects(&i.then_branch.stmts)
+                || i.else_branch
+                    .as_ref()
+                    .is_some_and(|(_, e)| expr_has_effects(e))
+        }
+        Expr::Block(b) => stmts_have_effects(&b.block.stmts),
+        Expr::While(w) => expr_has_effects(&w.cond) || stmts_have_effects(&w.body.stmts),
+        _ => true,
+    }
+}
+
+fn stmts_have_effects(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Local(l) => l.init.as_ref().is_some_and(|i| expr_has_effects(&i.expr)),
+        Stmt::Expr(e, _) => expr_has_effects(e),
+        _ => true,
+    })
+}
+
 fn fn_body_needs_return_block(block: &Block) -> bool {
     if block.stmts.is_empty() {
         return false;
@@ -873,7 +917,7 @@ impl<'a> Compiler<'a> {
                 }
                 Ok(ValTy::Bool)
             }
-            BinOp::Lt(_) | BinOp::Le(_) | BinOp::Gt(_) | BinOp::Ge(_) => {
+            BinOp::Lt(_) | BinOp::Ge(_) => {
                 let lt = self.compile_expr(&b.left)?;
                 let rt = self.compile_expr(&b.right)?;
                 if lt != ValTy::U32 || rt != ValTy::U32 {
@@ -881,9 +925,36 @@ impl<'a> Compiler<'a> {
                 }
                 match b.op {
                     BinOp::Lt(_) => self.wb.i32_lt_u(),
-                    BinOp::Le(_) => self.wb.i32_le_u(),
-                    BinOp::Gt(_) => self.wb.i32_gt_u(),
                     BinOp::Ge(_) => self.wb.i32_ge_u(),
+                    _ => unreachable!(),
+                };
+                Ok(ValTy::Bool)
+            }
+            BinOp::Le(_) | BinOp::Gt(_) => {
+                if !expr_has_effects(&b.left) && !expr_has_effects(&b.right) {
+                    let rt = self.compile_expr(&b.right)?;
+                    let lt = self.compile_expr(&b.left)?;
+                    if lt != ValTy::U32 || rt != ValTy::U32 {
+                        return Err(CompileError::TypeError("comparison expects u32".into()));
+                    }
+                } else {
+                    let lt = self.compile_expr(&b.left)?;
+                    if lt != ValTy::U32 {
+                        return Err(CompileError::TypeError("comparison expects u32".into()));
+                    }
+                    let saved_locals = self.cur_locals;
+                    let tmp_l = self.alloc_local();
+                    self.wb.local_set(tmp_l);
+                    let rt = self.compile_expr(&b.right)?;
+                    if rt != ValTy::U32 {
+                        return Err(CompileError::TypeError("comparison expects u32".into()));
+                    }
+                    self.wb.local_get(tmp_l);
+                    self.cur_locals = saved_locals;
+                }
+                match b.op {
+                    BinOp::Le(_) => self.wb.i32_ge_u(),
+                    BinOp::Gt(_) => self.wb.i32_lt_u(),
                     _ => unreachable!(),
                 };
                 Ok(ValTy::Bool)
@@ -1177,7 +1248,7 @@ pub fn compile_source_to_wasm(source: &str) -> Result<Vec<u8>, CompileError> {
     compiler.wb.local_i32s(extra_locals);
     compiler
         .wb
-        .finish_verified()
+        .finish_narrow_verified()
         .map_err(|e| CompileError::WasmVerify(format!("{e:?}")))
 }
 

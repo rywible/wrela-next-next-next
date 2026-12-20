@@ -493,6 +493,17 @@ pub fn checker_domain_formula(
     mk_conj_list(arena, &terms)
 }
 
+pub fn expected_checker_domain_thm_hash(
+    spec: &EqCheckerSpec,
+    checker_hash: Hash,
+    domain: &CheckerDomain,
+    fuel: u64,
+) -> Result<Hash, HolError> {
+    let mut arena = HolArena::new();
+    let concl = checker_domain_formula(&mut arena, spec.spec_const_id, checker_hash, domain, fuel)?;
+    holw_core::holb::hash_thm_concl(&arena, concl)
+}
+
 pub fn prove_sound_checker_domain(
     prelude: &PreludeRefs,
     spec: &EqCheckerSpec,

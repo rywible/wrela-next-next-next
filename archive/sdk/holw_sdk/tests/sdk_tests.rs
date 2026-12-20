@@ -318,3 +318,28 @@ fn zero_axiom_implements_resource_policy_refines_and_checker_proofs() {
     );
     assert_eq!(chk_entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS, 0);
 }
+
+#[test]
+fn wasm_builder_narrow_profile_rejects_non_narrow_opcodes() {
+    use holw_core::wasm::ParseError;
+
+    let mut wb_le = WasmBuilder::new();
+    wb_le.local_get(0).i32_const(8).i32_le_u();
+    assert!(wb_le.finish_verified().is_ok());
+    assert_eq!(
+        wb_le.finish_narrow_verified(),
+        Err(ParseError::UnsupportedOpcode(0x4d))
+    );
+
+    let mut wb_gt = WasmBuilder::new();
+    wb_gt.local_get(0).i32_const(8).i32_gt_u();
+    assert!(wb_gt.finish_verified().is_ok());
+    assert_eq!(
+        wb_gt.finish_narrow_verified(),
+        Err(ParseError::UnsupportedOpcode(0x4b))
+    );
+
+    let mut wb_ok = WasmBuilder::new();
+    wb_ok.i32_const(8).local_get(0).i32_ge_u();
+    assert!(wb_ok.finish_narrow_verified().is_ok());
+}

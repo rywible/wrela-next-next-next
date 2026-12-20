@@ -10,6 +10,7 @@ pub struct WasmBuilder {
     export_name: String,
     extra_i32_locals: u32,
     body: Vec<u8>,
+    first_non_narrow_op: Option<u8>,
 }
 
 impl Default for WasmBuilder {
@@ -28,6 +29,13 @@ impl WasmBuilder {
             export_name: name.to_owned(),
             extra_i32_locals: 0,
             body: Vec::with_capacity(64),
+            first_non_narrow_op: None,
+        }
+    }
+
+    fn mark_non_narrow(&mut self, op: u8) {
+        if self.first_non_narrow_op.is_none() {
+            self.first_non_narrow_op = Some(op);
         }
     }
 
@@ -94,6 +102,7 @@ impl WasmBuilder {
     }
 
     pub fn br_table(&mut self, targets: &[u32], default: u32) -> &mut Self {
+        self.mark_non_narrow(0x0e);
         self.body.push(0x0e);
         write_u32_leb(&mut self.body, targets.len() as u32);
         for &t in targets {
@@ -163,11 +172,13 @@ impl WasmBuilder {
     }
 
     pub fn i32_gt_u(&mut self) -> &mut Self {
+        self.mark_non_narrow(0x4b);
         self.body.push(0x4b);
         self
     }
 
     pub fn i32_le_u(&mut self) -> &mut Self {
+        self.mark_non_narrow(0x4d);
         self.body.push(0x4d);
         self
     }
@@ -218,11 +229,13 @@ impl WasmBuilder {
     }
 
     pub fn i32_rotl(&mut self) -> &mut Self {
+        self.mark_non_narrow(0x77);
         self.body.push(0x77);
         self
     }
 
     pub fn i32_rotr(&mut self) -> &mut Self {
+        self.mark_non_narrow(0x78);
         self.body.push(0x78);
         self
     }
@@ -266,6 +279,13 @@ impl WasmBuilder {
         let bytes = self.finish();
         parse_det_wasm(&bytes)?;
         Ok(bytes)
+    }
+
+    pub fn finish_narrow_verified(&self) -> Result<Vec<u8>, ParseError> {
+        if let Some(op) = self.first_non_narrow_op {
+            return Err(ParseError::UnsupportedOpcode(op));
+        }
+        self.finish_verified()
     }
 }
 

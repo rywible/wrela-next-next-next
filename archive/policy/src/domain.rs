@@ -185,8 +185,8 @@ impl Prog2 {
             .i32_and();
         self.op0.emit_wasm(&mut wb, 1);
         self.op1.emit_wasm(&mut wb, 1);
-        wb.finish_verified()
-            .expect("compiled 2-op 4-bit program is valid DetWasm")
+        wb.finish_narrow_verified()
+            .expect("compiled 2-op 4-bit program is valid narrow DetWasm")
     }
 }
 

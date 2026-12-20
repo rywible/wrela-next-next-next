@@ -588,7 +588,7 @@ pub fn format_report(r: &SubmitReport) -> String {
     );
     let _ = writeln!(
         out,
-        "Proof scope (v1)     : Archive SoundChecker proves bounded finite-domain agreement on 24 training pairs (204 concrete packed words; inspect thm.concl for coverage, as Core checks structural witness binding to multi-arg eq_checker_spec). Universal soundness over all 2^20 pairs (eq_checker_sound_all) remains unproved in v1."
+        "Proof scope (v1)     : Archive SoundChecker proves bounded finite-domain agreement on 24 training pairs (204 concrete packed words; archive-policy checks exact domain conclusion hash against eq_checker_spec, while Core checks structural witness binding). Universal correctness over all 2^16 Prog2 pairs / 2^20 (p,q,x) words (Metatheory.EqCheckerSpec.EqCheckerCorrectAll) remains unproved in v1."
     );
     let _ = writeln!(
         out,
@@ -791,7 +791,7 @@ mod tests {
             .contains("Bounded finite-horizon switch-policy experiment (not a Gödel machine)"));
         assert!(report_txt.contains("zero fixture axioms"));
         assert!(report_txt.contains("204 concrete packed words"));
-        assert!(report_txt.contains("eq_checker_sound_all"));
+        assert!(report_txt.contains("EqCheckerCorrectAll"));
         assert!(report_txt.contains("counterfactual_only"));
         println!("{report_txt}");
 
