@@ -1,0 +1,17 @@
+[package]
+name = "archive-discovery"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "wrela-discover"
+path = "src/main.rs"
+
+[dependencies]
+holw-core = { path = "../../core" }
+archive-prelude = { path = "../prelude" }
+archive-theories = { path = "../theories" }
+archive-provers = { path = "../provers" }
+
+[dev-dependencies]
+holw_sdk = { path = "../sdk/holw_sdk" }

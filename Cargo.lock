@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "archive-discovery"
+version = "0.1.0"
+dependencies = [
+ "archive-prelude",
+ "archive-provers",
+ "archive-theories",
+ "holw-core",
+ "holw_sdk",
+]
+
+[[package]]
 name = "archive-experiment"
 version = "0.1.0"
 dependencies = [

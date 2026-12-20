@@ -11,6 +11,7 @@ members = [
     "archive/theories",
     "archive/provers",
     "archive/optimizers",
+    "archive/discovery",
     "archive/experiment",
     "archive/compilers/mini_rust_to_wasm",
     "archive/policy",
