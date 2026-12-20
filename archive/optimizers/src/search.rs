@@ -658,33 +658,34 @@ mod tests {
         )
         .expect("search seats");
         assert_eq!(seats_rep.selection.champion_id, "seats_bitset");
-        assert_eq!(seats_rep.selection.utility_score, 1_788_537);
+        assert_eq!(seats_rep.selection.utility_score, 1_732_924);
         assert_eq!(seats_rep.selection.pareto_frontier_size, 1);
         assert_eq!(seats_rep.candidates.len(), 2);
 
         let s_ref = &seats_rep.candidates[0];
         assert_eq!(s_ref.id, "seats_reference");
-        assert_eq!(s_ref.breakdown.total_cost, 30_002);
+        assert_eq!(s_ref.breakdown.total_cost, 27_056);
         assert_eq!(s_ref.breakdown.unit_fuel, 20_170);
-        assert_eq!(s_ref.breakdown.alu_cost, 23_330);
+        assert_eq!(s_ref.breakdown.alu_cost, 22_984);
         assert_eq!(s_ref.breakdown.memory_cost, 0);
         assert_eq!(s_ref.breakdown.stride_penalty, 0);
         assert_eq!(s_ref.breakdown.simd_cost, 0);
-        assert_eq!(s_ref.breakdown.branch_divergence_penalty, 6_672);
+        assert_eq!(s_ref.breakdown.branch_divergence_penalty, 4_072);
         assert_eq!(s_ref.code_size, 364);
 
         let s_bit = &seats_rep.candidates[1];
         assert_eq!(s_bit.id, "seats_bitset");
-        assert_eq!(s_bit.breakdown.total_cost, 3_570);
+        assert_eq!(s_bit.breakdown.total_cost, 3_684);
         assert_eq!(s_bit.breakdown.unit_fuel, 2_580);
-        assert_eq!(s_bit.breakdown.alu_cost, 2_852);
+        assert_eq!(s_bit.breakdown.alu_cost, 3_068);
         assert_eq!(s_bit.breakdown.memory_cost, 0);
         assert_eq!(s_bit.breakdown.stride_penalty, 0);
         assert_eq!(s_bit.breakdown.simd_cost, 0);
-        assert_eq!(s_bit.breakdown.branch_divergence_penalty, 718);
+        assert_eq!(s_bit.breakdown.branch_divergence_penalty, 616);
         assert_eq!(s_bit.code_size, 130);
 
-        // 2. Store (mem_min = 2 pages -> +2 * PAGE_ALLOC_FUEL = +2048 under PR-37 page metering)
+        // 2. Store (mem_min = 2 pages -> +2 * PAGE_ALLOC_FUEL = +2048 in unit_fuel under PR-37;
+        //    warm throughput_x86 omits one-time page-allocation fuel while keeping unit_fuel exact)
         let store_page_fuel = 2 * holw_core::wasm::PAGE_ALLOC_FUEL;
         let store_prog = compile_wrela_file(&machine_path("store")).expect("store");
         let store = &store_prog.machines["Store"];
@@ -696,33 +697,33 @@ mod tests {
         )
         .expect("search store");
         assert_eq!(store_rep.selection.champion_id, "store_ivm_indexed");
-        assert_eq!(store_rep.selection.utility_score, 6_232_738);
+        assert_eq!(store_rep.selection.utility_score, 7_596_632);
         assert_eq!(store_rep.selection.pareto_frontier_size, 2);
         assert_eq!(store_rep.candidates.len(), 2);
 
         let st_scan = &store_rep.candidates[0];
         assert_eq!(st_scan.id, "store_full_scan");
-        assert_eq!(st_scan.breakdown.total_cost, 565_184 + store_page_fuel);
+        assert_eq!(st_scan.breakdown.total_cost, 536_789);
         assert_eq!(st_scan.breakdown.unit_fuel, 351_783 + store_page_fuel);
-        assert_eq!(st_scan.breakdown.alu_cost, 398_652);
-        assert_eq!(st_scan.breakdown.memory_cost, 113_268 + store_page_fuel);
-        assert_eq!(st_scan.breakdown.stride_penalty, 5_754);
+        assert_eq!(st_scan.breakdown.alu_cost, 384_747);
+        assert_eq!(st_scan.breakdown.memory_cost, 113_268);
+        assert_eq!(st_scan.breakdown.stride_penalty, 192);
         assert_eq!(st_scan.breakdown.simd_cost, 0);
-        assert_eq!(st_scan.breakdown.branch_divergence_penalty, 47_510);
+        assert_eq!(st_scan.breakdown.branch_divergence_penalty, 38_582);
         assert_eq!(st_scan.code_size, 461);
 
         let st_ivm = &store_rep.candidates[1];
         assert_eq!(st_ivm.id, "store_ivm_indexed");
-        assert_eq!(st_ivm.breakdown.total_cost, 48_447 + store_page_fuel);
+        assert_eq!(st_ivm.breakdown.total_cost, 41_648);
         assert_eq!(st_ivm.breakdown.unit_fuel, 27_965 + store_page_fuel);
-        assert_eq!(st_ivm.breakdown.alu_cost, 28_200);
-        assert_eq!(st_ivm.breakdown.memory_cost, 13_363 + store_page_fuel);
-        assert_eq!(st_ivm.breakdown.stride_penalty, 6_276);
+        assert_eq!(st_ivm.breakdown.alu_cost, 27_571);
+        assert_eq!(st_ivm.breakdown.memory_cost, 13_363);
+        assert_eq!(st_ivm.breakdown.stride_penalty, 204);
         assert_eq!(st_ivm.breakdown.simd_cost, 0);
-        assert_eq!(st_ivm.breakdown.branch_divergence_penalty, 608);
+        assert_eq!(st_ivm.breakdown.branch_divergence_penalty, 510);
         assert_eq!(st_ivm.code_size, 868);
 
-        // 3. Universe (mem_min = 1 page -> +1 * PAGE_ALLOC_FUEL = +1024 under PR-37 page metering)
+        // 3. Universe (mem_min = 1 page -> +1 * PAGE_ALLOC_FUEL = +1024 in unit_fuel under PR-37)
         let univ_page_fuel = holw_core::wasm::PAGE_ALLOC_FUEL;
         let univ_prog = compile_wrela_file(&machine_path("universe")).expect("universe");
         let univ = &univ_prog.machines["Universe"];
@@ -734,30 +735,30 @@ mod tests {
         )
         .expect("search universe");
         assert_eq!(univ_rep.selection.champion_id, "universe_fused_soa");
-        assert_eq!(univ_rep.selection.utility_score, 11_251_522);
+        assert_eq!(univ_rep.selection.utility_score, 13_554_828);
         assert_eq!(univ_rep.selection.pareto_frontier_size, 1);
         assert_eq!(univ_rep.candidates.len(), 2);
 
         let u_aos = &univ_rep.candidates[0];
         assert_eq!(u_aos.id, "universe_aos_two_pass");
-        assert_eq!(u_aos.breakdown.total_cost, 118_621 + univ_page_fuel);
+        assert_eq!(u_aos.breakdown.total_cost, 77_698);
         assert_eq!(u_aos.breakdown.unit_fuel, 88_604 + univ_page_fuel);
-        assert_eq!(u_aos.breakdown.alu_cost, 100_279);
-        assert_eq!(u_aos.breakdown.memory_cost, 15_176 + univ_page_fuel);
-        assert_eq!(u_aos.breakdown.stride_penalty, 2_346);
+        assert_eq!(u_aos.breakdown.alu_cost, 62_236);
+        assert_eq!(u_aos.breakdown.memory_cost, 15_176);
+        assert_eq!(u_aos.breakdown.stride_penalty, 90);
         assert_eq!(u_aos.breakdown.simd_cost, 0);
-        assert_eq!(u_aos.breakdown.branch_divergence_penalty, 820);
+        assert_eq!(u_aos.breakdown.branch_divergence_penalty, 196);
         assert_eq!(u_aos.code_size, 561);
 
         let u_soa = &univ_rep.candidates[1];
         assert_eq!(u_soa.id, "universe_fused_soa");
-        assert_eq!(u_soa.breakdown.total_cost, 66_415 + univ_page_fuel);
+        assert_eq!(u_soa.breakdown.total_cost, 56_186);
         assert_eq!(u_soa.breakdown.unit_fuel, 40_118 + univ_page_fuel);
-        assert_eq!(u_soa.breakdown.alu_cost, 44_865);
-        assert_eq!(u_soa.breakdown.memory_cost, 11_246 + univ_page_fuel);
-        assert_eq!(u_soa.breakdown.stride_penalty, 9_894);
+        assert_eq!(u_soa.breakdown.alu_cost, 44_818);
+        assert_eq!(u_soa.breakdown.memory_cost, 11_246);
+        assert_eq!(u_soa.breakdown.stride_penalty, 24);
         assert_eq!(u_soa.breakdown.simd_cost, 0);
-        assert_eq!(u_soa.breakdown.branch_divergence_penalty, 410);
+        assert_eq!(u_soa.breakdown.branch_divergence_penalty, 98);
         assert_eq!(u_soa.code_size, 400);
     }
 

@@ -280,6 +280,12 @@ static void json_skip_value(JsonCursor *c) {
 
 /* ---------- Manifest and runtime case structures ---------- */
 
+typedef enum {
+    BATCH_NONE = 0,
+    BATCH_SCALAR = 1,
+    BATCH_MEM = 2
+} BatchKind;
+
 typedef struct {
     uint8_t *bytes;
     size_t len;
@@ -291,11 +297,20 @@ typedef struct {
     char *export_name;
     uint32_t arity;
     bool has_memory;
+    bool has_needs_mem_reset;
+    bool needs_mem_reset;
+    size_t dirty_lo;
+    size_t dirty_len;
     size_t iters;
     char **input_paths;
     size_t n_inputs;
 
-    /* Prepared runtime state */
+    char *batch_wasm_path;
+    char *batch_export_name;
+    BatchKind batch_kind;
+    size_t batch_count;
+
+    /* Prepared runtime state (original module for parity + cold_flush memory cases) */
     wasmtime_store_t *store;
     wasmtime_context_t *ctx;
     wasmtime_instance_t instance;
@@ -305,7 +320,17 @@ typedef struct {
     wasmtime_memory_t memory;
     uint8_t *init_mem;
     size_t init_mem_len;
+    uint8_t *prepared_mem;
     InputBuf *inputs;
+
+    /* Prepared runtime state (optional deterministic in-Wasm batch wrapper) */
+    wasmtime_store_t *batch_store;
+    wasmtime_context_t *batch_ctx;
+    wasmtime_instance_t batch_instance;
+    wasmtime_func_t batch_func;
+    bool has_batch_func;
+    bool has_batch_mem;
+    wasmtime_memory_t batch_memory;
 
     size_t eff_iters;
     double *round_ms;
@@ -325,6 +350,7 @@ typedef struct {
 static void parse_case_spec(JsonCursor *c, CaseSpec *out) {
     memset(out, 0, sizeof(*out));
     out->iters = 1;
+    out->batch_kind = BATCH_NONE;
     json_expect(c, '{');
     if (json_peek(c) == '}') {
         c->pos++;
@@ -343,6 +369,27 @@ static void parse_case_spec(JsonCursor *c, CaseSpec *out) {
             out->arity = (uint32_t)json_parse_u64(c);
         } else if (strcmp(key, "has_memory") == 0) {
             out->has_memory = json_parse_bool(c);
+        } else if (strcmp(key, "needs_mem_reset") == 0) {
+            out->has_needs_mem_reset = true;
+            out->needs_mem_reset = json_parse_bool(c);
+        } else if (strcmp(key, "dirty_lo") == 0) {
+            out->dirty_lo = (size_t)json_parse_u64(c);
+        } else if (strcmp(key, "dirty_len") == 0) {
+            out->dirty_len = (size_t)json_parse_u64(c);
+        } else if (strcmp(key, "batch_wasm") == 0) {
+            free(out->batch_wasm_path);
+            out->batch_wasm_path = json_parse_string(c);
+        } else if (strcmp(key, "batch_export") == 0) {
+            free(out->batch_export_name);
+            out->batch_export_name = json_parse_string(c);
+        } else if (strcmp(key, "batch_kind") == 0) {
+            char *bk = json_parse_string(c);
+            if (strcmp(bk, "scalar") == 0) out->batch_kind = BATCH_SCALAR;
+            else if (strcmp(bk, "mem") == 0) out->batch_kind = BATCH_MEM;
+            else out->batch_kind = BATCH_NONE;
+            free(bk);
+        } else if (strcmp(key, "batch_count") == 0) {
+            out->batch_count = (size_t)json_parse_u64(c);
         } else if (strcmp(key, "iters") == 0) {
             out->iters = (size_t)json_parse_u64(c);
             if (out->iters == 0) out->iters = 1;
@@ -382,6 +429,9 @@ static void parse_case_spec(JsonCursor *c, CaseSpec *out) {
         } else {
             die("expected ',' or '}' in case object");
         }
+    }
+    if (!out->has_needs_mem_reset) {
+        out->needs_mem_reset = out->has_memory;
     }
     if (!out->wasm_path || !out->export_name) {
         die("case missing required 'wasm' or 'export' field");
@@ -477,16 +527,158 @@ static uint32_t xorshift32(uint32_t *state) {
     return x;
 }
 
-static uint8_t flush_l2_l3(uint8_t *scratch, size_t scratch_len, uint8_t salt) {
+static uint8_t flush_l2_l3(const uint8_t *scratch, size_t scratch_len, uint8_t salt) {
     if (!scratch || scratch_len == 0) return 0;
-    uint8_t acc = salt;
-    for (size_t off = 0; off < scratch_len; off += 64) {
-        uint8_t v = (uint8_t)(scratch[off] + acc + 1u);
-        scratch[off] = v;
-        acc ^= v;
+    uint32_t a0 = salt;
+    uint32_t a1 = (uint32_t)salt + 17u;
+    uint32_t a2 = (uint32_t)salt + 31u;
+    uint32_t a3 = (uint32_t)salt + 53u;
+    size_t off = 0;
+    for (; off + 255u < scratch_len; off += 256u) {
+        a0 += scratch[off];
+        a1 += scratch[off + 64u];
+        a2 += scratch[off + 128u];
+        a3 += scratch[off + 192u];
     }
+    for (; off < scratch_len; off += 64u) {
+        a0 += scratch[off];
+    }
+    uint8_t acc = (uint8_t)(a0 ^ a1 ^ a2 ^ a3);
     g_flush_sink ^= acc;
     return acc;
+}
+
+static int cmp_dbl_asc(const void *a, const void *b) {
+    double x = *(const double *)a;
+    double y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static double interquartile_mean(double *vals, size_t n) {
+    if (n == 0) return 0.0;
+    qsort(vals, n, sizeof(double), cmp_dbl_asc);
+    size_t lo = n / 4u;
+    size_t hi = n - lo;
+    if (hi <= lo) {
+        lo = 0;
+        hi = n;
+    }
+    double sum = 0.0;
+    for (size_t i = lo; i < hi; i++) {
+        sum += vals[i];
+    }
+    return sum / (double)(hi - lo);
+}
+
+/* Separate zero-memory noop module exporting noop0/noop1/noop2/noop4 (all returning i32)
+ * used in cold_flush mode to pre-warm Wasmtime's shared runtime trampoline and clock_gettime
+ * vDSO after the 32 MiB cache flush while keeping target JIT code and linear memory 100% cold. */
+static const uint8_t k_noop_wasm[99] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x18, 0x04, 0x60, 0x00, 0x01, 0x7f,
+    0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x04, 0x7f, 0x7f,
+    0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x05, 0x04, 0x00, 0x01, 0x02, 0x03, 0x07, 0x21, 0x04, 0x05,
+    0x6e, 0x6f, 0x6f, 0x70, 0x30, 0x00, 0x00, 0x05, 0x6e, 0x6f, 0x6f, 0x70, 0x31, 0x00, 0x01,
+    0x05, 0x6e, 0x6f, 0x6f, 0x70, 0x32, 0x00, 0x02, 0x05, 0x6e, 0x6f, 0x6f, 0x70, 0x34, 0x00,
+    0x03, 0x0a, 0x15, 0x04, 0x04, 0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x20, 0x00, 0x0b, 0x04,
+    0x00, 0x20, 0x00, 0x0b, 0x04, 0x00, 0x20, 0x00, 0x0b
+};
+
+typedef struct {
+    wasmtime_store_t *store;
+    wasmtime_context_t *ctx;
+    wasmtime_instance_t instance;
+    wasmtime_func_t fn0;
+    wasmtime_func_t fn1;
+    wasmtime_func_t fn2;
+    wasmtime_func_t fn4;
+    double timer_floor_ns;
+    double floor0_ns;
+    double floor1_ns;
+    double floor2_ns;
+    double floor4_ns;
+} NoopHarness;
+
+static uint32_t call_noop_arity(NoopHarness *nh, uint32_t arity, int32_t salt) {
+    wasmtime_val_raw_t raw[4];
+    size_t nvals = 1;
+    wasmtime_func_t *fn = &nh->fn1;
+    raw[0].i32 = salt;
+    raw[1].i32 = 1;
+    raw[2].i32 = 1;
+    raw[3].i32 = salt;
+    if (arity == 0) {
+        fn = &nh->fn0;
+        nvals = 1;
+    } else if (arity == 2) {
+        fn = &nh->fn2;
+        nvals = 2;
+    } else if (arity == 4) {
+        fn = &nh->fn4;
+        nvals = 4;
+    }
+    wasm_trap_t *trap = NULL;
+    wasmtime_error_t *err = wasmtime_func_call_unchecked(nh->ctx, fn, raw, nvals, &trap);
+    if (err != NULL || trap != NULL) {
+        die_wasmtime("noop call failed", err, trap);
+    }
+    return (uint32_t)raw[0].i32;
+}
+
+static double measure_noop_floor_ns(NoopHarness *nh, uint32_t arity, bool call_wasm, uint32_t *sink) {
+    enum { N_SAMPLES = 256 };
+    double samples[N_SAMPLES];
+    for (size_t i = 0; i < N_SAMPLES; i++) {
+        uint64_t a = monotonic_ns();
+        if (call_wasm) {
+            *sink ^= call_noop_arity(nh, arity, (int32_t)i);
+        }
+        uint64_t b = monotonic_ns();
+        samples[i] = (b >= a) ? (double)(b - a) : 0.0;
+    }
+    return interquartile_mean(samples, N_SAMPLES);
+}
+
+static void init_noop_harness(wasm_engine_t *engine, NoopHarness *nh, bool cold_mode, uint32_t *sink) {
+    memset(nh, 0, sizeof(*nh));
+    nh->timer_floor_ns = measure_noop_floor_ns(nh, 0, false, sink);
+    if (!cold_mode) {
+        return;
+    }
+    wasmtime_module_t *mod = NULL;
+    wasmtime_error_t *err = wasmtime_module_new(engine, k_noop_wasm, sizeof(k_noop_wasm), &mod);
+    if (err != NULL) die_wasmtime("noop module_new failed", err, NULL);
+    nh->store = wasmtime_store_new(engine, NULL, NULL);
+    if (!nh->store) die("noop store_new failed");
+    nh->ctx = wasmtime_store_context(nh->store);
+    wasm_trap_t *trap = NULL;
+    err = wasmtime_instance_new(nh->ctx, mod, NULL, 0, &nh->instance, &trap);
+    wasmtime_module_delete(mod);
+    if (err != NULL || trap != NULL) die_wasmtime("noop instance_new failed", err, trap);
+
+    wasmtime_extern_t ext;
+    if (!wasmtime_instance_export_get(nh->ctx, &nh->instance, "noop0", 5, &ext) || ext.kind != WASMTIME_EXTERN_FUNC)
+        die("missing noop0");
+    nh->fn0 = ext.of.func;
+    if (!wasmtime_instance_export_get(nh->ctx, &nh->instance, "noop1", 5, &ext) || ext.kind != WASMTIME_EXTERN_FUNC)
+        die("missing noop1");
+    nh->fn1 = ext.of.func;
+    if (!wasmtime_instance_export_get(nh->ctx, &nh->instance, "noop2", 5, &ext) || ext.kind != WASMTIME_EXTERN_FUNC)
+        die("missing noop2");
+    nh->fn2 = ext.of.func;
+    if (!wasmtime_instance_export_get(nh->ctx, &nh->instance, "noop4", 5, &ext) || ext.kind != WASMTIME_EXTERN_FUNC)
+        die("missing noop4");
+    nh->fn4 = ext.of.func;
+
+    for (int i = 0; i < 1000; i++) {
+        *sink ^= call_noop_arity(nh, 0, i);
+        *sink ^= call_noop_arity(nh, 1, i);
+        *sink ^= call_noop_arity(nh, 2, i);
+        *sink ^= call_noop_arity(nh, 4, i);
+    }
+    nh->floor0_ns = measure_noop_floor_ns(nh, 0, true, sink);
+    nh->floor1_ns = measure_noop_floor_ns(nh, 1, true, sink);
+    nh->floor2_ns = measure_noop_floor_ns(nh, 2, true, sink);
+    nh->floor4_ns = measure_noop_floor_ns(nh, 4, true, sink);
 }
 
 /* ---------- Wasmtime execution helpers ---------- */
@@ -551,6 +743,56 @@ static void prepare_case(wasm_engine_t *engine, CaseSpec *cs, const Manifest *m)
         }
     }
 
+    if (cs->has_memory && cs->has_mem_export && cs->n_inputs == 1 && cs->init_mem_len > 0) {
+        cs->prepared_mem = (uint8_t *)xmalloc(cs->init_mem_len);
+        memcpy(cs->prepared_mem, cs->init_mem, cs->init_mem_len);
+        if (cs->inputs[0].len > cs->init_mem_len) {
+            die("input exceeds linear memory size");
+        }
+        if (cs->inputs[0].len > 0) {
+            memcpy(cs->prepared_mem, cs->inputs[0].bytes, cs->inputs[0].len);
+        }
+    }
+
+    if (cs->batch_wasm_path && cs->batch_export_name && cs->batch_kind != BATCH_NONE) {
+        size_t bw_len = 0;
+        uint8_t *bw_bytes = read_entire_file(cs->batch_wasm_path, &bw_len);
+        wasmtime_module_t *bmod = NULL;
+        err = wasmtime_module_new(engine, bw_bytes, bw_len, &bmod);
+        free(bw_bytes);
+        if (err != NULL) die_wasmtime("batch wasmtime_module_new failed", err, NULL);
+
+        cs->batch_store = wasmtime_store_new(engine, NULL, NULL);
+        if (!cs->batch_store) die("batch wasmtime_store_new failed");
+        cs->batch_ctx = wasmtime_store_context(cs->batch_store);
+        wasm_trap_t *btrap = NULL;
+        err = wasmtime_instance_new(cs->batch_ctx, bmod, NULL, 0, &cs->batch_instance, &btrap);
+        wasmtime_module_delete(bmod);
+        if (err != NULL || btrap != NULL) die_wasmtime("batch wasmtime_instance_new failed", err, btrap);
+
+        wasmtime_extern_t bext;
+        if (!wasmtime_instance_export_get(cs->batch_ctx, &cs->batch_instance,
+                                          cs->batch_export_name, strlen(cs->batch_export_name), &bext) ||
+            bext.kind != WASMTIME_EXTERN_FUNC) {
+            die("missing batch export in batch wasm");
+        }
+        cs->batch_func = bext.of.func;
+        cs->has_batch_func = true;
+
+        wasmtime_extern_t bmext;
+        if (wasmtime_instance_export_get(cs->batch_ctx, &cs->batch_instance, "memory", 6, &bmext) &&
+            bmext.kind == WASMTIME_EXTERN_MEMORY) {
+            cs->has_batch_mem = true;
+            cs->batch_memory = bmext.of.memory;
+            if (cs->batch_kind == BATCH_MEM && cs->prepared_mem != NULL) {
+                uint8_t *bmdata = wasmtime_memory_data(cs->batch_ctx, &cs->batch_memory);
+                size_t bmsz = wasmtime_memory_data_size(cs->batch_ctx, &cs->batch_memory);
+                size_t clen = cs->init_mem_len <= bmsz ? cs->init_mem_len : bmsz;
+                memcpy(bmdata, cs->prepared_mem, clen);
+            }
+        }
+    }
+
     cs->eff_iters = m->cold_mode ? m->cold_batches : cs->iters;
     cs->round_ms = (double *)xcalloc(m->rounds, sizeof(double));
     cs->outputs = (uint32_t *)xcalloc(cs->n_inputs, sizeof(uint32_t));
@@ -571,6 +813,31 @@ static void restore_and_write_mem(CaseSpec *cs, const InputBuf *inp) {
     }
     if (inp->len > 0) {
         memcpy(mdata, inp->bytes, inp->len);
+    }
+}
+
+static void prep_single_mem_full(CaseSpec *cs) {
+    if (!cs->has_memory || !cs->has_mem_export || !cs->prepared_mem) return;
+    uint8_t *mdata = wasmtime_memory_data(cs->ctx, &cs->memory);
+    size_t msz = wasmtime_memory_data_size(cs->ctx, &cs->memory);
+    size_t copy_len = cs->init_mem_len <= msz ? cs->init_mem_len : msz;
+    memcpy(mdata, cs->prepared_mem, copy_len);
+    if (msz > copy_len) {
+        memset(mdata + copy_len, 0, msz - copy_len);
+    }
+}
+
+static void restore_single_mem_dirty(CaseSpec *cs) {
+    if (!cs->has_memory || !cs->has_mem_export || !cs->needs_mem_reset) return;
+    uint8_t *mdata = wasmtime_memory_data(cs->ctx, &cs->memory);
+    size_t msz = wasmtime_memory_data_size(cs->ctx, &cs->memory);
+    if (cs->prepared_mem && cs->dirty_len > 0 && cs->dirty_lo + cs->dirty_len <= msz &&
+        cs->dirty_lo + cs->dirty_len <= cs->init_mem_len) {
+        memcpy(mdata + cs->dirty_lo, cs->prepared_mem + cs->dirty_lo, cs->dirty_len);
+    } else if (cs->prepared_mem) {
+        prep_single_mem_full(cs);
+    } else if (cs->n_inputs > 0) {
+        restore_and_write_mem(cs, &cs->inputs[0]);
     }
 }
 
@@ -596,6 +863,34 @@ static uint32_t invoke_single_mem_prepared(CaseSpec *cs, const InputBuf *inp) {
         die_wasmtime("wasmtime_func_call_unchecked failed (memory module)", err, trap);
     }
     return cs->n_results > 0 ? (uint32_t)raw[0].i32 : 0u;
+}
+
+static uint32_t invoke_scalar_batch(CaseSpec *cs, size_t reps) {
+    wasmtime_val_raw_t raw[4];
+    raw[0].i32 = 0;
+    raw[1].i32 = (int32_t)cs->batch_count;
+    raw[2].i32 = (int32_t)reps;
+    raw[3].i32 = (int32_t)(cs->batch_count * 4u);
+    wasm_trap_t *trap = NULL;
+    wasmtime_error_t *err = wasmtime_func_call_unchecked(
+        cs->batch_ctx, &cs->batch_func, raw, 4, &trap);
+    if (err != NULL || trap != NULL) {
+        die_wasmtime("wasmtime_func_call_unchecked failed (scalar batch)", err, trap);
+    }
+    return (uint32_t)raw[0].i32;
+}
+
+static uint32_t invoke_mem_batch(CaseSpec *cs, size_t reps) {
+    wasmtime_val_raw_t raw[2];
+    raw[0].i32 = (int32_t)cs->inputs[0].len;
+    raw[1].i32 = (int32_t)reps;
+    wasm_trap_t *trap = NULL;
+    wasmtime_error_t *err = wasmtime_func_call_unchecked(
+        cs->batch_ctx, &cs->batch_func, raw, 2, &trap);
+    if (err != NULL || trap != NULL) {
+        die_wasmtime("wasmtime_func_call_unchecked failed (mem batch)", err, trap);
+    }
+    return (uint32_t)raw[0].i32;
 }
 
 static uint32_t run_case_once(CaseSpec *cs, bool collect_outputs) {
@@ -630,6 +925,26 @@ static uint32_t run_case_once(CaseSpec *cs, bool collect_outputs) {
     return acc;
 }
 
+static uint32_t noop_arity_for_case(const CaseSpec *cs) {
+    if (cs->has_batch_func && cs->batch_kind == BATCH_SCALAR) {
+        return 4u;
+    }
+    if (cs->arity == 0u) return 0u;
+    if (cs->arity == 2u) return 2u;
+    return 1u;
+}
+
+static double noop_floor_for_arity(const NoopHarness *nh, uint32_t arity) {
+    if (arity == 0u) return nh->floor0_ns;
+    if (arity == 2u) return nh->floor2_ns;
+    if (arity == 4u) return nh->floor4_ns;
+    return nh->floor1_ns;
+}
+
+static void prewarm_noop_for_case(NoopHarness *nh, uint32_t arity, int32_t salt, uint32_t *sink) {
+    *sink ^= call_noop_arity(nh, arity, salt);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <manifest.json>\n", argv[0]);
@@ -650,24 +965,55 @@ int main(int argc, char **argv) {
     }
 
     uint8_t *cold_scratch = NULL;
+    double *batch_ns = NULL;
     if (m.cold_mode) {
-        cold_scratch = (uint8_t *)xcalloc(m.cold_scratch_bytes, 1);
+        cold_scratch = (uint8_t *)xmalloc(m.cold_scratch_bytes);
+        /* Fault in distinct physical RAM pages once at startup so read-only 32 MiB
+         * eviction sweeps touch real physical lines without dirty writeback stalls. */
+        for (size_t off = 0; off < m.cold_scratch_bytes; off += 64u) {
+            cold_scratch[off] = (uint8_t)(((off >> 6) * 131u) ^ 0x5au);
+        }
+        batch_ns = (double *)xcalloc(m.cold_batches, sizeof(double));
     }
 
-    /* Parity collection + Cranelift warmup */
     uint32_t sink = 0;
+    NoopHarness nh;
+    init_noop_harness(engine, &nh, m.cold_mode, &sink);
+
+    /* Parity collection on original unmodified module + Cranelift warmup */
     for (size_t i = 0; i < m.n_cases; i++) {
         CaseSpec *cs = &m.cases[i];
         sink ^= run_case_once(cs, true);
-        size_t warm = cs->iters / 4;
-        if (warm < 5) warm = 5;
-        if (warm > 200) warm = 200;
-        for (size_t k = 0; k < warm; k++) {
-            sink ^= run_case_once(cs, false);
+        if (cs->has_batch_func && cs->batch_kind == BATCH_SCALAR) {
+            size_t burst = cs->iters / 4;
+            if (burst < 50) burst = 50;
+            if (burst > 500) burst = 500;
+            for (size_t k = 0; k < 2; k++) {
+                sink ^= invoke_scalar_batch(cs, burst);
+            }
+        } else if (cs->has_batch_func && cs->batch_kind == BATCH_MEM) {
+            size_t burst = cs->iters / 4;
+            if (burst < 20) burst = 20;
+            if (burst > 200) burst = 200;
+            sink ^= invoke_mem_batch(cs, burst);
+            prep_single_mem_full(cs);
+            for (size_t k = 0; k < 32; k++) {
+                restore_single_mem_dirty(cs);
+                sink ^= invoke_single_mem_prepared(cs, &cs->inputs[0]);
+            }
+        } else {
+            size_t warm = cs->iters / 4;
+            if (warm < 5) warm = 5;
+            if (warm > 200) warm = 200;
+            for (size_t k = 0; k < warm; k++) {
+                sink ^= run_case_once(cs, false);
+            }
         }
     }
     if (m.cold_mode) {
-        sink ^= flush_l2_l3(cold_scratch, m.cold_scratch_bytes, 1u);
+        for (uint8_t w = 1; w <= 2; w++) {
+            sink ^= flush_l2_l3(cold_scratch, m.cold_scratch_bytes, w);
+        }
     }
 
     /* Counterbalanced randomized interleaved A/B rounds:
@@ -698,30 +1044,79 @@ int main(int argc, char **argv) {
         for (size_t pos = 0; pos < m.n_cases; pos++) {
             size_t idx = indices[pos];
             CaseSpec *cs = &m.cases[idx];
+            bool single_mem = cs->has_memory && cs->has_mem_export && cs->n_inputs == 1;
             if (m.cold_mode) {
-                uint64_t total_ns = 0;
-                bool single_mem = cs->has_memory && cs->has_mem_export && cs->n_inputs == 1;
+                if (single_mem) {
+                    prep_single_mem_full(cs);
+                }
+                uint32_t na = noop_arity_for_case(cs);
+                double floor_ns = noop_floor_for_arity(&nh, na);
                 for (size_t b = 0; b < m.cold_batches; b++) {
                     if (single_mem) {
-                        restore_and_write_mem(cs, &cs->inputs[0]);
+                        restore_single_mem_dirty(cs);
                     }
                     uint8_t salt = (uint8_t)((r * 31u + idx * 7u + b + 1u) & 0xffu);
                     sink ^= flush_l2_l3(cold_scratch, m.cold_scratch_bytes, salt);
+                    prewarm_noop_for_case(&nh, na, (int32_t)b, &sink);
+                    volatile uint64_t warm_t = monotonic_ns();
+                    (void)warm_t;
                     uint64_t t0 = monotonic_ns();
-                    sink ^= single_mem
-                        ? invoke_single_mem_prepared(cs, &cs->inputs[0])
-                        : run_case_once(cs, false);
+                    if (cs->has_batch_func && cs->batch_kind == BATCH_SCALAR) {
+                        sink ^= invoke_scalar_batch(cs, 1);
+                    } else if (single_mem) {
+                        sink ^= invoke_single_mem_prepared(cs, &cs->inputs[0]);
+                    } else {
+                        sink ^= run_case_once(cs, false);
+                    }
                     uint64_t t1 = monotonic_ns();
-                    total_ns += (t1 - t0);
+                    uint64_t raw_dt = (t1 >= t0) ? (t1 - t0) : 0u;
+                    double v = (double)raw_dt - floor_ns;
+                    batch_ns[b] = v > 1.0 ? v : 1.0;
                 }
-                cs->round_ms[r] = (double)total_ns / 1e6;
+                double iqm_ns = interquartile_mean(batch_ns, m.cold_batches);
+                cs->round_ms[r] = (iqm_ns * (double)m.cold_batches) / 1e6;
+            } else if (cs->has_batch_func && cs->batch_kind == BATCH_SCALAR) {
+                uint64_t t0 = monotonic_ns();
+                sink ^= invoke_scalar_batch(cs, cs->iters);
+                uint64_t t1 = monotonic_ns();
+                uint64_t raw_dt = (t1 >= t0) ? (t1 - t0) : 0u;
+                double dt = ((double)raw_dt > nh.timer_floor_ns) ? ((double)raw_dt - nh.timer_floor_ns) : 1.0;
+                cs->round_ms[r] = dt / 1e6;
+            } else if (cs->has_batch_func && cs->batch_kind == BATCH_MEM) {
+                if (cs->has_batch_mem && cs->prepared_mem) {
+                    uint8_t *bmdata = wasmtime_memory_data(cs->batch_ctx, &cs->batch_memory);
+                    size_t bmsz = wasmtime_memory_data_size(cs->batch_ctx, &cs->batch_memory);
+                    size_t clen = cs->init_mem_len <= bmsz ? cs->init_mem_len : bmsz;
+                    memcpy(bmdata, cs->prepared_mem, clen);
+                }
+                uint64_t t0 = monotonic_ns();
+                sink ^= invoke_mem_batch(cs, cs->iters);
+                uint64_t t1 = monotonic_ns();
+                uint64_t raw_dt = (t1 >= t0) ? (t1 - t0) : 0u;
+                double dt = ((double)raw_dt > nh.timer_floor_ns) ? ((double)raw_dt - nh.timer_floor_ns) : 1.0;
+                cs->round_ms[r] = dt / 1e6;
+            } else if (single_mem) {
+                prep_single_mem_full(cs);
+                uint64_t t0 = monotonic_ns();
+                for (size_t k = 0; k < cs->iters; k++) {
+                    if (cs->needs_mem_reset) {
+                        restore_single_mem_dirty(cs);
+                    }
+                    sink ^= invoke_single_mem_prepared(cs, &cs->inputs[0]);
+                }
+                uint64_t t1 = monotonic_ns();
+                uint64_t raw_dt = (t1 >= t0) ? (t1 - t0) : 0u;
+                double dt = ((double)raw_dt > nh.timer_floor_ns) ? ((double)raw_dt - nh.timer_floor_ns) : 1.0;
+                cs->round_ms[r] = dt / 1e6;
             } else {
                 uint64_t t0 = monotonic_ns();
                 for (size_t k = 0; k < cs->iters; k++) {
                     sink ^= run_case_once(cs, false);
                 }
                 uint64_t t1 = monotonic_ns();
-                cs->round_ms[r] = (double)(t1 - t0) / 1e6;
+                uint64_t raw_dt = (t1 >= t0) ? (t1 - t0) : 0u;
+                double dt = ((double)raw_dt > nh.timer_floor_ns) ? ((double)raw_dt - nh.timer_floor_ns) : 1.0;
+                cs->round_ms[r] = dt / 1e6;
             }
         }
     }
@@ -744,15 +1139,21 @@ int main(int argc, char **argv) {
         fputs("", stderr);
     }
 
+    if (nh.store) wasmtime_store_delete(nh.store);
     free(indices);
     free(last_order);
     free(cold_scratch);
+    free(batch_ns);
     for (size_t i = 0; i < m.n_cases; i++) {
         CaseSpec *cs = &m.cases[i];
         if (cs->store) wasmtime_store_delete(cs->store);
+        if (cs->batch_store) wasmtime_store_delete(cs->batch_store);
         free(cs->wasm_path);
         free(cs->export_name);
+        free(cs->batch_wasm_path);
+        free(cs->batch_export_name);
         free(cs->init_mem);
+        free(cs->prepared_mem);
         free(cs->round_ms);
         free(cs->outputs);
         for (size_t j = 0; j < cs->n_inputs; j++) {
