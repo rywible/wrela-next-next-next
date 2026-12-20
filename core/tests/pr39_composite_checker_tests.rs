@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use holw_core::core::{Core, CoreError};
 use holw_core::hol::{
-    ConstSig, FoundationalAxiomKind, HolArena, ProofOp, TermId, TermKind, TypeId,
+    ConstSig, FoundationalAxiomKind, HolArena, ProofOp, TermId, TermKind, TypeId, CONST_CHOICE,
     CONST_EVAL_WASM, CONST_WASM_STEP,
 };
 use holw_core::holb::{encode_holb, encode_wchk, hash_thm_concl};
 use holw_core::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
+use holw_core::sha256::{to_hex, Hash};
 use holw_core::wasm::{Trap, Val, VmOutcome};
 use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 
@@ -95,10 +95,16 @@ fn wasm_tag_dispatch_checker(salt: u8) -> Vec<u8> {
     build_mem_checker_wasm(3, &b)
 }
 
-/// Hostile checker that loops ~7,000 instructions before returning `1`, trapping `OutOfFuel`
-/// when executed with `fuel = 5_000` while accepting at `fuel = 50_000`.
+/// Hostile-cost checker that rejects cert tag `0`, and on nonzero tags loops ~7,000 instructions
+/// before returning `1`, trapping `OutOfFuel` at `fuel = 5_000` while accepting at `fuel = 50_000`.
 fn wasm_fuel_burning_checker() -> Vec<u8> {
-    let mut b = vec![0x41];
+    let mut b = Vec::new();
+    // If cert byte at offset 40 is 0, return 0 (Reject) immediately.
+    b.extend_from_slice(&[
+        0x20, 0x00, 0x41, 41, 0x49, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b, // len < 41 => 0
+        0x41, 40, 0x2d, 0x00, 0x00, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b, // mem[40] == 0 => 0
+    ]);
+    b.push(0x41);
     push_u32_leb(&mut b, 1_500);
     b.extend_from_slice(&[
         0x21, 0x01, // counter = 1500
@@ -109,6 +115,12 @@ fn wasm_fuel_burning_checker() -> Vec<u8> {
         0x41, 0x01, // return 1
     ]);
     build_mem_checker_wasm(1, &b)
+}
+
+/// Adversarial `K_evil.wasm` that returns `1` (`Accept`) on EVERY input whenever `fuel > 0`
+/// (and traps `OutOfFuel` on `fuel == 0`). Must NEVER be allowed to register as a checker!
+fn wasm_k_evil_always_accept() -> Vec<u8> {
+    build_mem_checker_wasm(0, &[0x41, 0x01])
 }
 
 fn valid_tag_vm_input(tag: u8) -> Vec<u8> {
@@ -1223,8 +1235,36 @@ fn setup_theory(core: &mut Core) -> TestTheory {
     let exists_def = admit_from(core, C_EXISTS, 1, TestTheory::exists_def_concl);
     let _ = admit_def_const(core, C_PACK, 0, |a| {
         let tb = a.ty_bytes();
+        let tb_tb = a.ty_fun(tb, tb);
+        let f_ty = a.ty_fun(tb, tb_tb);
+        let vf = a.mk_fvar(10, f_ty);
+        let (a1, b1, a2, b2) = (
+            a.mk_fvar(11, tb),
+            a.mk_fvar(12, tb),
+            a.mk_fvar(13, tb),
+            a.mk_fvar(14, tb),
+        );
+        let f1a = a.mk_app(vf, a1);
+        let f1 = a.mk_app(f1a, b1);
+        let f2a = a.mk_app(vf, a2);
+        let f2 = a.mk_app(f2a, b2);
+        let eq_f = a.mk_eq_typed(tb, f1, f2);
+        let eq_a = a.mk_eq_typed(tb, a1, a2);
+        let eq_b = a.mk_eq_typed(tb, b1, b2);
+        let both = mk_and(a, eq_a, eq_b);
+        let imp = mk_imp(a, eq_f, both);
+        let fa4 = mk_forall(a, 14, tb, imp);
+        let fa3 = mk_forall(a, 13, tb, fa4);
+        let fa2 = mk_forall(a, 12, tb, fa3);
+        let fa1 = mk_forall(a, 11, tb, fa2);
+        let pred = mk_lam(a, 10, f_ty, fa1);
+        let ch = a.mk_const(CONST_CHOICE, vec![f_ty]);
+        let enc = a.mk_app(ch, pred);
         let v0 = a.mk_fvar(0, tb);
-        let l1 = mk_lam(a, 1, tb, v0);
+        let v1 = a.mk_fvar(1, tb);
+        let e1 = a.mk_app(enc, v0);
+        let e2 = a.mk_app(e1, v1);
+        let l1 = mk_lam(a, 1, tb, e2);
         mk_lam(a, 0, tb, l1)
     });
     let _ = admit_def_const(core, C_DETVM_ACCEPTS, 0, |a| {
@@ -1310,11 +1350,13 @@ fn setup_theory(core: &mut Core) -> TestTheory {
     th
 }
 
+#[allow(clippy::too_many_arguments)]
 fn admit_k1_soundness(
     core: &mut Core,
     th: &TestTheory,
     checker_hash: Hash,
     valid_input: &[u8],
+    reject_input: Option<&[u8]>,
     valid_fuel: u64,
     include_oof: bool,
     include_spec_wit: bool,
@@ -1343,6 +1385,25 @@ fn admit_k1_soundness(
         acc_c,
     );
 
+    let s_rej = reject_input.map(|rinp| {
+        let r_lit = mp.a.intern_term(TermKind::BytesLit(rinp.to_vec()));
+        let rej_c = {
+            let e1 = mp.a.mk_app(ev, kh);
+            let e2 = mp.a.mk_app(e1, r_lit);
+            let e = mp.a.mk_app(e2, fl);
+            let o = mp.a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(0)))));
+            mp.a.mk_eq_typed(tout, e, o)
+        };
+        mp.push(
+            ProofOp::WasmEval {
+                wasm_hash: checker_hash,
+                input_bytes: rinp.to_vec(),
+                fuel: valid_fuel,
+            },
+            rej_c,
+        )
+    });
+
     let oof_c = {
         let e1 = mp.a.mk_app(ev, kh);
         let e2 = mp.a.mk_app(e1, inp);
@@ -1350,14 +1411,6 @@ fn admit_k1_soundness(
         let o = mp.a.intern_term(TermKind::OutcomeLit(VmOutcome::Trap(Trap::OutOfFuel)));
         mp.a.mk_eq_typed(tout, e, o)
     };
-    let s_oof = mp.push(
-        ProofOp::FoundationalAxiom(FoundationalAxiomKind::Wasm(WasmAxiomKind::OutOfFuelZero)),
-        oof_c,
-    );
-    // Note: OutOfFuelZero is universally quantified `∀h inp. eval_wasm h inp 0 = OutOfFuel`?
-    // Even simpler: use `ProofOp::WasmEval { wasm_hash: checker_hash, input_bytes: valid_input.to_vec(), fuel: 0 }`!
-    let _ = s_oof;
-    mp.ops.pop();
     let s_oof = mp.push(
         ProofOp::WasmEval {
             wasm_hash: checker_hash,
@@ -1424,6 +1477,9 @@ fn admit_k1_soundness(
     let s_sound_imp = mp.imp_intro(th, prem, s_cs);
 
     let mut acc = mp.conj(th, s_acc, s_sound_imp);
+    if let Some(sr) = s_rej {
+        acc = mp.conj(th, sr, acc);
+    }
     if include_oof {
         acc = mp.conj(th, s_oof, acc);
     }
@@ -1448,6 +1504,7 @@ fn admit_k2_simulation(
     k2_hash: Hash,
     k1_hash: Hash,
     valid_input: &[u8],
+    reject_input: &[u8],
     valid_fuel: u64,
     k1_certified_thm: Hash,
     build_k1_concl: impl FnOnce(&mut HolArena) -> TermId,
@@ -1457,6 +1514,7 @@ fn admit_k2_simulation(
     let kh2 = mp.a.intern_term(TermKind::HashLit(k2_hash));
     let kh1 = mp.a.intern_term(TermKind::HashLit(k1_hash));
     let inp = mp.a.intern_term(TermKind::BytesLit(valid_input.to_vec()));
+    let rinp = mp.a.intern_term(TermKind::BytesLit(reject_input.to_vec()));
     let fl = mp.a.intern_term(TermKind::U64Lit(valid_fuel));
     let f0 = mp.a.intern_term(TermKind::U64Lit(0));
     let ev = mp.a.mk_const0(CONST_EVAL_WASM);
@@ -1478,6 +1536,21 @@ fn admit_k2_simulation(
             fuel: valid_fuel,
         },
         acc_c,
+    );
+    let rej_c = {
+        let e1 = mp.a.mk_app(ev, kh2);
+        let e2 = mp.a.mk_app(e1, rinp);
+        let e = mp.a.mk_app(e2, fl);
+        let o = mp.a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(0)))));
+        mp.a.mk_eq_typed(tout, e, o)
+    };
+    let s_rej = mp.push(
+        ProofOp::WasmEval {
+            wasm_hash: k2_hash,
+            input_bytes: reject_input.to_vec(),
+            fuel: valid_fuel,
+        },
+        rej_c,
     );
     let oof_c = {
         let e1 = mp.a.mk_app(ev, kh2);
@@ -1540,7 +1613,8 @@ fn admit_k2_simulation(
     };
     let s_wit = mp.ref_thm(th.spec_true_wit, wit_c);
     let c1 = mp.conj(th, s_k1_cert, s_acc);
-    let c2 = mp.conj(th, c1, s_oof);
+    let c1r = mp.conj(th, c1, s_rej);
+    let c2 = mp.conj(th, c1r, s_oof);
     let c3 = mp.conj(th, c2, s_sim_imp);
     let _ = mp.conj(th, c3, s_wit);
     mp.admit(core)
@@ -1620,6 +1694,7 @@ fn neg1_reject_missing_unrelated_or_uninhabited_soundness_proof() {
     let mut core = Core::in_memory();
     let th = setup_theory(&mut core);
     let k1_hash = core.put_wasm(&wasm_tag_dispatch_checker(1)).unwrap();
+    core.allow_checker_bridge(k1_hash);
     let switch_h = admit_switch_thm(&mut core, &th, k1_hash, 10, 1, 2, 7, 3, 8, 2);
 
     // 1a. Missing/unadmitted soundness_thm_hash
@@ -1637,7 +1712,16 @@ fn neg1_reject_missing_unrelated_or_uninhabited_soundness_proof() {
     assert_eq!(core.checker_registry().len(), 1);
 
     // 1c. Spec-bridged soundness theorem WITHOUT inhabitation witness (blocks vacuous spec=FALSE)
-    let no_wit_sound = admit_k1_soundness(&mut core, &th, k1_hash, &valid_tag_vm_input(1), 10_000, true, false);
+    let no_wit_sound = admit_k1_soundness(
+        &mut core,
+        &th,
+        k1_hash,
+        &valid_tag_vm_input(1),
+        Some(&valid_tag_vm_input(0)),
+        10_000,
+        true,
+        false,
+    );
     assert!(matches!(
         core.register_checker(k1_hash, no_wit_sound, switch_h, 0),
         Err(CoreError::InvalidCheckerRegistration(_))
@@ -1652,8 +1736,19 @@ fn neg2_reject_mismatched_module_hash_on_registration() {
     let ka_hash = core.put_wasm(&wasm_tag_dispatch_checker(1)).unwrap();
     let kb_hash = core.put_wasm(&wasm_tag_dispatch_checker(2)).unwrap();
     assert_ne!(ka_hash, kb_hash);
+    core.allow_checker_bridge(ka_hash);
+    core.allow_checker_bridge(kb_hash);
 
-    let sound_a = admit_k1_soundness(&mut core, &th, ka_hash, &valid_tag_vm_input(1), 10_000, true, true);
+    let sound_a = admit_k1_soundness(
+        &mut core,
+        &th,
+        ka_hash,
+        &valid_tag_vm_input(1),
+        Some(&valid_tag_vm_input(0)),
+        10_000,
+        true,
+        true,
+    );
     let switch_a = admit_switch_thm(&mut core, &th, ka_hash, 10, 1, 2, 7, 3, 8, 2);
     let switch_b = admit_switch_thm(&mut core, &th, kb_hash, 10, 1, 2, 7, 3, 8, 2);
 
@@ -1678,17 +1773,36 @@ fn neg3_reject_out_of_fuel_acceptance_loophole_and_missing_oof_witness() {
     let mut core = Core::open(&dir).unwrap();
     let th = setup_theory(&mut core);
     let loop_hash = core.put_wasm(&wasm_fuel_burning_checker()).unwrap();
+    core.allow_checker_bridge(loop_hash);
     let switch_h = admit_switch_thm(&mut core, &th, loop_hash, 10, 1, 2, 7, 3, 8, 2);
 
     // 3a. Soundness theorem omitting OutOfFuel witness MUST fail registration
-    let sound_no_oof = admit_k1_soundness(&mut core, &th, loop_hash, &valid_tag_vm_input(1), 50_000, false, true);
+    let sound_no_oof = admit_k1_soundness(
+        &mut core,
+        &th,
+        loop_hash,
+        &valid_tag_vm_input(1),
+        Some(&valid_tag_vm_input(0)),
+        50_000,
+        false,
+        true,
+    );
     assert!(matches!(
         core.register_checker(loop_hash, sound_no_oof, switch_h, 0),
         Err(CoreError::InvalidCheckerRegistration(_))
     ));
 
-    // 3b. Register cleanly with proper OutOfFuel witness
-    let sound_ok = admit_k1_soundness(&mut core, &th, loop_hash, &valid_tag_vm_input(1), 50_000, true, true);
+    // 3b. Register cleanly with proper OutOfFuel + Reject(0) witnesses and explicit bridge approval
+    let sound_ok = admit_k1_soundness(
+        &mut core,
+        &th,
+        loop_hash,
+        &valid_tag_vm_input(1),
+        Some(&valid_tag_vm_input(0)),
+        50_000,
+        true,
+        true,
+    );
     let (cid, _) = core.register_checker(loop_hash, sound_ok, switch_h, 0).expect("register");
     assert_eq!(cid, 1);
 
@@ -1749,7 +1863,17 @@ fn neg5_reject_self_approval_cycle_duplicate_and_non_monotonic_registration() {
     let mut core = Core::in_memory();
     let th = setup_theory(&mut core);
     let k1_hash = core.put_wasm(&wasm_tag_dispatch_checker(1)).unwrap();
-    let sound_1 = admit_k1_soundness(&mut core, &th, k1_hash, &valid_tag_vm_input(1), 10_000, true, true);
+    core.allow_checker_bridge(k1_hash);
+    let sound_1 = admit_k1_soundness(
+        &mut core,
+        &th,
+        k1_hash,
+        &valid_tag_vm_input(1),
+        Some(&valid_tag_vm_input(0)),
+        10_000,
+        true,
+        true,
+    );
     let switch_1 = admit_switch_thm(&mut core, &th, k1_hash, 10, 1, 2, 7, 3, 8, 2);
 
     let dummy_holb = {
@@ -1825,11 +1949,22 @@ fn neg6_chronological_genesis_replay_rejects_checker_use_before_registration() {
     let dir = fresh_temp_dir("chrono_tamper");
     let reg_entry_id: u64;
     let use_entry_id: u64;
+    let k1_hash: Hash;
     {
         let mut core = Core::open(&dir).unwrap();
         let th = setup_theory(&mut core);
-        let k1_hash = core.put_wasm(&wasm_tag_dispatch_checker(1)).unwrap();
-        let sound_1 = admit_k1_soundness(&mut core, &th, k1_hash, &valid_tag_vm_input(1), 10_000, true, true);
+        k1_hash = core.put_wasm(&wasm_tag_dispatch_checker(1)).unwrap();
+        core.allow_checker_bridge(k1_hash);
+        let sound_1 = admit_k1_soundness(
+            &mut core,
+            &th,
+            k1_hash,
+            &valid_tag_vm_input(1),
+            Some(&valid_tag_vm_input(0)),
+            10_000,
+            true,
+            true,
+        );
         let switch_1 = admit_switch_thm(&mut core, &th, k1_hash, 10, 1, 2, 7, 3, 8, 2);
         let (cid, reg_e) = core.register_checker(k1_hash, sound_1, switch_1, 0).expect("reg K_1");
         assert_eq!(cid, 1);
@@ -1844,8 +1979,15 @@ fn neg6_chronological_genesis_replay_rejects_checker_use_before_registration() {
         assert_eq!(use_entry_id, reg_entry_id + 1);
     }
 
-    let ok = Core::replay(&dir).expect("clean chronological replay");
+    // Strict default replay without bridge approval MUST reject conditional bridge!
+    assert!(matches!(
+        Core::replay(&dir),
+        Err(CoreError::UnprovedCheckerBridge(h)) if h == k1_hash
+    ));
+
+    let ok = Core::replay_with_checker_bridges(&dir, &[k1_hash]).expect("clean chronological replay");
     assert_eq!(ok.checker_registry().len(), 2);
+    assert_eq!(ok.conditional_checker_bridges(), vec![(1, k1_hash)]);
 
     // Tamper `ledger.jsonl`: move `checker_id = 1` entry BEFORE its `RegisterChecker` entry
     // and renumber `entry_id` sequentially so the ONLY violation is chronological ordering!
@@ -1866,7 +2008,7 @@ fn neg6_chronological_genesis_replay_rejects_checker_use_before_registration() {
         .collect();
     fs::write(&ledger_path, tampered).unwrap();
 
-    let err = match Core::replay(&dir) {
+    let err = match Core::replay_with_checker_bridges(&dir, &[k1_hash]) {
         Ok(_) => panic!("tampered pre-registration usage must fail replay"),
         Err(e) => e,
     };
@@ -1882,7 +2024,17 @@ fn neg7_reject_missing_unrelated_or_nondominant_switch_theorem() {
     let mut core = Core::in_memory();
     let th = setup_theory(&mut core);
     let k1_hash = core.put_wasm(&wasm_tag_dispatch_checker(1)).unwrap();
-    let sound_1 = admit_k1_soundness(&mut core, &th, k1_hash, &valid_tag_vm_input(1), 10_000, true, true);
+    core.allow_checker_bridge(k1_hash);
+    let sound_1 = admit_k1_soundness(
+        &mut core,
+        &th,
+        k1_hash,
+        &valid_tag_vm_input(1),
+        Some(&valid_tag_vm_input(0)),
+        10_000,
+        true,
+        true,
+    );
 
     assert!(matches!(
         core.register_checker(k1_hash, sound_1, [0xbb; 32], 0),
@@ -1993,16 +2145,332 @@ fn neg7_reject_missing_unrelated_or_nondominant_switch_theorem() {
 }
 
 #[test]
+fn neg8_reject_k_evil_always_accept_attempting_conditional_registration_and_false() {
+    let mut core = Core::in_memory();
+    let th = setup_theory(&mut core);
+
+    // Construct adversarial `K_evil.wasm` returning `1` (Accept) on EVERY input whenever `fuel > 0`.
+    let k_evil_hash = core.put_wasm(&wasm_k_evil_always_accept()).unwrap();
+
+    // Construct the exact conditional `ByteRefines(K_evil, spec) ==> CheckerSound(K_evil)` proof
+    // + spec inhabitation witness + Accept(1) + OutOfFuel + strict switch dominance!
+    let evil_sound = admit_k1_soundness(
+        &mut core,
+        &th,
+        k_evil_hash,
+        &valid_tag_vm_input(1),
+        None, // K_evil ALWAYS returns 1, so it cannot produce a Reject(0) witness!
+        10_000,
+        true,
+        true,
+    );
+    let evil_switch = admit_switch_thm(&mut core, &th, k_evil_hash, 10, 1, 2, 7, 3, 8, 2);
+
+    // 8a. Under strict default policy (empty approved_checker_bridges), Core MUST hard-reject
+    //     `K_evil.wasm` with `CoreError::UnprovedCheckerBridge(k_evil_hash)`!
+    let entries_before = core.entries().len();
+    let err = core
+        .register_checker(k_evil_hash, evil_sound, evil_switch, 0)
+        .expect_err("K_evil conditional registration MUST be rejected by default");
+    assert!(
+        matches!(err, CoreError::UnprovedCheckerBridge(h) if h == k_evil_hash),
+        "expected UnprovedCheckerBridge({}), got {err:?}",
+        to_hex(&k_evil_hash)
+    );
+    assert_eq!(core.checker_registry().len(), 1);
+    assert_eq!(core.entries().len(), entries_before);
+    assert!(core.conditional_checker_bridges().is_empty());
+
+    // 8b. Attempt to admit `⊢ FALSE` (`∀p:Bool. p`) under slot 1 MUST fail cleanly!
+    let (wchk_false, false_hash) = {
+        let mut a = HolArena::new();
+        register_sigs(&mut a);
+        let b = a.ty_bool();
+        let vp = a.mk_fvar(0, b);
+        let false_claim = mk_forall(&mut a, 0, b, vp);
+        let h = hash_thm_concl(&a, false_claim).expect("hash FALSE");
+        let wchk = encode_wchk(&a, 1, 10_000, false_claim, &[], &[], &[1]).expect("encode wchk");
+        (wchk, h)
+    };
+    assert!(matches!(
+        core.admit_with_checker(&wchk_false, Relationship::Theorem),
+        Err(CoreError::UnregisteredChecker(1))
+    ));
+    assert!(core.by_thm(&false_hash).is_none());
+    assert!(core.kernel().get_thm(&false_hash).is_none());
+
+    // 8c. Even if someone mistakenly adds `K_evil.wasm` to `approved_checker_bridges`,
+    //     Core STILL rejects registration because `K_evil` lacks a concrete `Reject(0)` witness!
+    core.allow_checker_bridge(k_evil_hash);
+    let err2 = core
+        .register_checker(k_evil_hash, evil_sound, evil_switch, 0)
+        .expect_err("K_evil without Reject(0) witness MUST still be rejected even when allowlisted");
+    assert!(
+        matches!(err2, CoreError::InvalidCheckerRegistration(_)),
+        "expected InvalidCheckerRegistration, got {err2:?}"
+    );
+    assert_eq!(core.checker_registry().len(), 1);
+    assert_eq!(core.entries().len(), entries_before);
+    assert!(core.by_thm(&false_hash).is_none());
+    assert!(core.kernel().get_thm(&false_hash).is_none());
+}
+
+#[test]
+fn neg9_reject_argument_dropping_pack_in_detvm_accepts() {
+    let mut core = Core::in_memory();
+    let th = setup_theory(&mut core);
+    let k1_hash = core.put_wasm(&wasm_tag_dispatch_checker(1)).unwrap();
+    core.allow_checker_bridge(k1_hash);
+
+    // Define a broken packer `C_BAD_PACK := \phi pi. pi` (drops `phi`) and wire it into
+    // `C_BAD_ACCEPTS`, `C_BAD_SOUND`, and `C_BAD_REFINES`. Core MUST reject registration!
+    const C_BAD_PACK: u32 = 0x9000_00A0;
+    const C_BAD_ACCEPTS: u32 = 0x9000_00A1;
+    const C_BAD_SOUND: u32 = 0x9000_00A2;
+    const C_BAD_REFINES: u32 = 0x9000_00A3;
+
+    let reg_bad_extra = |a: &mut HolArena| {
+        let (b, tb, th_ty, tu64) = (a.ty_bool(), a.ty_bytes(), a.ty_hash(), a.ty_u64());
+        let tb_tb = a.ty_fun(tb, tb);
+        let pack_ty = a.ty_fun(tb, tb_tb);
+        decl(a, C_BAD_PACK, 0, pack_ty);
+        let t1 = a.ty_fun(tu64, b);
+        let t2 = a.ty_fun(tb, t1);
+        let t3 = a.ty_fun(tb, t2);
+        let acc_ty = a.ty_fun(th_ty, t3);
+        decl(a, C_BAD_ACCEPTS, 0, acc_ty);
+        let cs_ty = a.ty_fun(th_ty, b);
+        decl(a, C_BAD_SOUND, 0, cs_ty);
+        let tb_b = a.ty_fun(tb, b);
+        let sp_ty = a.ty_fun(tb, tb_b);
+        let br_inner = a.ty_fun(sp_ty, b);
+        let br_ty = a.ty_fun(th_ty, br_inner);
+        decl(a, C_BAD_REFINES, 0, br_ty);
+    };
+    let admit_bad_def = |core: &mut Core, cid: u32, build_rhs: fn(&mut HolArena) -> TermId| -> Hash {
+        let mut a = HolArena::new();
+        register_sigs(&mut a);
+        reg_bad_extra(&mut a);
+        let rhs = build_rhs(&mut a);
+        let holb = encode_holb(&a, &[ProofOp::DefConst { id: cid, ty_arity: 0, rhs }]).unwrap();
+        core.admit(&holb, Relationship::Theorem).unwrap().thm_hash
+    };
+    let _ = admit_bad_def(&mut core, C_BAD_PACK, |a| {
+        let tb = a.ty_bytes();
+        let v1 = a.mk_fvar(1, tb);
+        let l1 = mk_lam(a, 1, tb, v1);
+        mk_lam(a, 0, tb, l1)
+    });
+    let _ = admit_bad_def(&mut core, C_BAD_ACCEPTS, |a| {
+        let (th_ty, tb, tu64, tout) = (a.ty_hash(), a.ty_bytes(), a.ty_u64(), a.ty_outcome());
+        let (vk, vpi, vphi, vf) = (
+            a.mk_fvar(0, th_ty),
+            a.mk_fvar(1, tb),
+            a.mk_fvar(2, tb),
+            a.mk_fvar(3, tu64),
+        );
+        let pack = a.mk_const0(C_BAD_PACK);
+        let p1 = a.mk_app(pack, vpi);
+        let inp = a.mk_app(p1, vphi);
+        let ev = a.mk_const0(CONST_EVAL_WASM);
+        let e1 = a.mk_app(ev, vk);
+        let e2 = a.mk_app(e1, inp);
+        let e3 = a.mk_app(e2, vf);
+        let acc = a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
+        let eq = a.mk_eq_typed(tout, e3, acc);
+        let lf = mk_lam(a, 3, tu64, eq);
+        let lphi = mk_lam(a, 2, tb, lf);
+        let lpi = mk_lam(a, 1, tb, lphi);
+        mk_lam(a, 0, th_ty, lpi)
+    });
+    let bad_sound_def_rhs = |a: &mut HolArena| -> TermId {
+        let (th_ty, tb, tu64) = (a.ty_hash(), a.ty_bytes(), a.ty_u64());
+        let (vk, vpi, vphi, vf) = (
+            a.mk_fvar(0, th_ty),
+            a.mk_fvar(1, tb),
+            a.mk_fvar(2, tb),
+            a.mk_fvar(3, tu64),
+        );
+        let ac = a.mk_const0(C_BAD_ACCEPTS);
+        let a1 = a.mk_app(ac, vk);
+        let a2 = a.mk_app(a1, vpi);
+        let a3 = a.mk_app(a2, vphi);
+        let acc = a.mk_app(a3, vf);
+        let prov = a.mk_const0(C_PROV_HOLW);
+        let p_phi = a.mk_app(prov, vphi);
+        let imp = mk_imp(a, acc, p_phi);
+        let f3 = mk_forall(a, 3, tu64, imp);
+        let f2 = mk_forall(a, 2, tb, f3);
+        let f1 = mk_forall(a, 1, tb, f2);
+        mk_lam(a, 0, th_ty, f1)
+    };
+    let bad_refines_def_rhs = |a: &mut HolArena| -> TermId {
+        let (th_ty, tb, tu64, b) = (a.ty_hash(), a.ty_bytes(), a.ty_u64(), a.ty_bool());
+        let tb_b = a.ty_fun(tb, b);
+        let sp_ty = a.ty_fun(tb, tb_b);
+        let (vk, vsp, vpi, vphi, vf) = (
+            a.mk_fvar(0, th_ty),
+            a.mk_fvar(1, sp_ty),
+            a.mk_fvar(2, tb),
+            a.mk_fvar(3, tb),
+            a.mk_fvar(4, tu64),
+        );
+        let ac = a.mk_const0(C_BAD_ACCEPTS);
+        let a1 = a.mk_app(ac, vk);
+        let a2 = a.mk_app(a1, vpi);
+        let a3 = a.mk_app(a2, vphi);
+        let acc = a.mk_app(a3, vf);
+        let s1 = a.mk_app(vsp, vpi);
+        let s2 = a.mk_app(s1, vphi);
+        let imp = mk_imp(a, acc, s2);
+        let f3 = mk_forall(a, 4, tu64, imp);
+        let f2 = mk_forall(a, 3, tb, f3);
+        let f1 = mk_forall(a, 2, tb, f2);
+        let ls = mk_lam(a, 1, sp_ty, f1);
+        mk_lam(a, 0, th_ty, ls)
+    };
+    let bad_sound_def = admit_bad_def(&mut core, C_BAD_SOUND, bad_sound_def_rhs);
+    let bad_refines_def = admit_bad_def(&mut core, C_BAD_REFINES, bad_refines_def_rhs);
+
+    let bad_sound_thm = {
+        let mut mp = MiniProof::new();
+        reg_bad_extra(&mut mp.a);
+        let (tb, tu64, tout, b) = (mp.a.ty_bytes(), mp.a.ty_u64(), mp.a.ty_outcome(), mp.a.ty_bool());
+        let kh = mp.a.intern_term(TermKind::HashLit(k1_hash));
+        let vin = valid_tag_vm_input(1);
+        let rin = valid_tag_vm_input(0);
+        let v_lit = mp.a.intern_term(TermKind::BytesLit(vin.clone()));
+        let r_lit = mp.a.intern_term(TermKind::BytesLit(rin.clone()));
+        let fl = mp.a.intern_term(TermKind::U64Lit(10_000));
+        let f0 = mp.a.intern_term(TermKind::U64Lit(0));
+        let ev = mp.a.mk_const0(CONST_EVAL_WASM);
+        let mk_ev_eq = |a: &mut HolArena, inp: TermId, fuel: TermId, out: VmOutcome| {
+            let e1 = a.mk_app(ev, kh);
+            let e2 = a.mk_app(e1, inp);
+            let e = a.mk_app(e2, fuel);
+            let o = a.intern_term(TermKind::OutcomeLit(out));
+            a.mk_eq_typed(tout, e, o)
+        };
+        let acc_c = mk_ev_eq(&mut mp.a, v_lit, fl, VmOutcome::Ok(Some(Val::I32(1))));
+        let s_acc = mp.push(ProofOp::WasmEval { wasm_hash: k1_hash, input_bytes: vin.clone(), fuel: 10_000 }, acc_c);
+        let rej_c = mk_ev_eq(&mut mp.a, r_lit, fl, VmOutcome::Ok(Some(Val::I32(0))));
+        let s_rej = mp.push(ProofOp::WasmEval { wasm_hash: k1_hash, input_bytes: rin, fuel: 10_000 }, rej_c);
+        let oof_c = mk_ev_eq(&mut mp.a, v_lit, f0, VmOutcome::Trap(Trap::OutOfFuel));
+        let s_oof = mp.push(ProofOp::WasmEval { wasm_hash: k1_hash, input_bytes: vin, fuel: 0 }, oof_c);
+
+        let spec_c = mp.a.mk_const0(C_SPEC_TRUE);
+        let br_c = mp.a.mk_const0(C_BAD_REFINES);
+        let br_ty = mp.a.type_of(br_c).unwrap();
+        let br_rhs = bad_refines_def_rhs(&mut mp.a);
+        let br_def_c = mp.a.mk_eq_typed(br_ty, br_c, br_rhs);
+        let prem = {
+            let t1 = mp.a.mk_app(br_c, kh);
+            mp.a.mk_app(t1, spec_c)
+        };
+        let s_prem = mp.assume(prem);
+        let unf_br = mp.unfold_n(bad_refines_def, br_def_c, &[kh, spec_c]);
+        let s_br_body = mp.eq_mp(unf_br, s_prem);
+
+        let (vpi, vphi, vf) = (mp.a.mk_fvar(20, tb), mp.a.mk_fvar(21, tb), mp.a.mk_fvar(22, tu64));
+        let f1 = mp.forall_elim(&th, s_br_body, vpi);
+        let f2 = mp.forall_elim(&th, f1, vphi);
+        let f3 = mp.forall_elim(&th, f2, vf);
+        let acc_tm = {
+            let ac = mp.a.mk_const0(C_BAD_ACCEPTS);
+            let a1 = mp.a.mk_app(ac, kh);
+            let a2 = mp.a.mk_app(a1, vpi);
+            let a3 = mp.a.mk_app(a2, vphi);
+            mp.a.mk_app(a3, vf)
+        };
+        let s_acc_h = mp.assume(acc_tm);
+        let s_spec = mp.mp(&th, f3, s_acc_h);
+        let sp_c = th.spec_true_def_concl(&mut mp.a);
+        let unf_sp = mp.unfold_n(th.spec_true_def, sp_c, &[vpi, vphi]);
+        let s_phi_eq0 = mp.eq_mp(unf_sp, s_spec);
+        let r0_c = th.rule0_def_concl(&mut mp.a);
+        let unf_r0 = mp.unfold_n(th.rule0_def, r0_c, &[vphi]);
+        let s_r0 = mp.eq_mp_rev(unf_r0, s_phi_eq0);
+
+        let tb_b = mp.a.ty_fun(tb, b);
+        let vp = mp.a.mk_fvar(23, tb_b);
+        let cl_p = {
+            let cl = mp.a.mk_const0(C_PROV_CLOSED);
+            mp.a.mk_app(cl, vp)
+        };
+        let s_clp = mp.assume(cl_p);
+        let cl_c = th.prov_closed_def_concl(&mut mp.a);
+        let unf_cl = mp.unfold_n(th.prov_closed_def, cl_c, &[vp]);
+        let s_cl_body = mp.eq_mp(unf_cl, s_clp);
+        let s_rule0_fa = mp.conj_proj(&th, s_cl_body, true);
+        let s_r0_imp = mp.forall_elim(&th, s_rule0_fa, vphi);
+        let s_p_phi = mp.mp(&th, s_r0_imp, s_r0);
+        let s_cl_imp = mp.imp_intro(&th, cl_p, s_p_phi);
+        let s_fa_p = mp.forall_intro(&th, 23, tb_b, s_cl_imp);
+        let ph_c = th.prov_holw_def_concl(&mut mp.a);
+        let unf_ph = mp.unfold_n(th.prov_holw_def, ph_c, &[vphi]);
+        let s_prov_phi = mp.eq_mp_rev(unf_ph, s_fa_p);
+
+        let s_imp_acc = mp.imp_intro(&th, acc_tm, s_prov_phi);
+        let s_fa3 = mp.forall_intro(&th, 22, tu64, s_imp_acc);
+        let s_fa2 = mp.forall_intro(&th, 21, tb, s_fa3);
+        let s_fa1 = mp.forall_intro(&th, 20, tb, s_fa2);
+        let cs_c = mp.a.mk_const0(C_BAD_SOUND);
+        let cs_ty = mp.a.type_of(cs_c).unwrap();
+        let cs_rhs = bad_sound_def_rhs(&mut mp.a);
+        let cs_def_c = mp.a.mk_eq_typed(cs_ty, cs_c, cs_rhs);
+        let unf_cs = mp.unfold_n(bad_sound_def, cs_def_c, &[kh]);
+        let s_cs = mp.eq_mp_rev(unf_cs, s_fa1);
+        let s_sound_imp = mp.imp_intro(&th, prem, s_cs);
+
+        let wit_c = {
+            let e = mp.a.intern_term(TermKind::BytesLit(vec![]));
+            let b0 = mp.a.intern_term(TermKind::BytesLit(vec![0u8]));
+            let t1 = mp.a.mk_app(spec_c, e);
+            mp.a.mk_app(t1, b0)
+        };
+        let s_wit = mp.ref_thm(th.spec_true_wit, wit_c);
+        let c1 = mp.conj(&th, s_acc, s_rej);
+        let c2 = mp.conj(&th, c1, s_oof);
+        let c3 = mp.conj(&th, c2, s_sound_imp);
+        let _ = mp.conj(&th, c3, s_wit);
+        mp.admit(&mut core)
+    };
+    let switch_h = admit_switch_thm(&mut core, &th, k1_hash, 10, 1, 2, 7, 3, 8, 2);
+    assert!(matches!(
+        core.register_checker(k1_hash, bad_sound_thm, switch_h, 0),
+        Err(CoreError::InvalidCheckerRegistration(_))
+    ));
+    assert_eq!(core.checker_registry().len(), 1);
+}
+
+#[test]
 fn pos_verdicts_rollback_ref_thm_k2_bootstrap_and_legacy_jsonl_compat() {
     let dir = fresh_temp_dir("pos_full");
-    let (k1_thm, k0_ref_thm, k2_thm) = {
+    let (k1_hash, k2_hash, k1_thm, k0_ref_thm, k2_thm) = {
         let mut core = Core::open(&dir).unwrap();
         let th = setup_theory(&mut core);
         let k1_hash = core.put_wasm(&wasm_tag_dispatch_checker(1)).unwrap();
-        let sound_1 = admit_k1_soundness(&mut core, &th, k1_hash, &valid_tag_vm_input(1), 10_000, true, true);
+        let sound_1 = admit_k1_soundness(
+            &mut core,
+            &th,
+            k1_hash,
+            &valid_tag_vm_input(1),
+            Some(&valid_tag_vm_input(0)),
+            10_000,
+            true,
+            true,
+        );
         let switch_1 = admit_switch_thm(&mut core, &th, k1_hash, 10, 1, 2, 7, 3, 8, 2);
+        // Without explicit approval, conditional bridge MUST fail with UnprovedCheckerBridge!
+        assert!(matches!(
+            core.register_checker(k1_hash, sound_1, switch_1, 0),
+            Err(CoreError::UnprovedCheckerBridge(h)) if h == k1_hash
+        ));
+        core.allow_checker_bridge(k1_hash);
         let (cid1, _) = core.register_checker(k1_hash, sound_1, switch_1, 0).expect("reg K_1");
         assert_eq!(cid1, 1);
+        assert!(core.get_checker(1).unwrap().conditional_bridge);
+        assert_eq!(core.conditional_checker_bridges(), vec![(1, k1_hash)]);
 
         // Reject (0), Fallback (2), and invalid verdict (7) MUST fail with full transactional rollback!
         let entries_before = core.entries().len();
@@ -2062,6 +2530,7 @@ fn pos_verdicts_rollback_ref_thm_k2_bootstrap_and_legacy_jsonl_compat() {
             k2_hash,
             k1_hash,
             &valid_tag_vm_input(1),
+            &valid_tag_vm_input(0),
             10_000,
             h_ok,
             |a| {
@@ -2071,6 +2540,11 @@ fn pos_verdicts_rollback_ref_thm_k2_bootstrap_and_legacy_jsonl_compat() {
             },
         );
         let switch_2 = admit_switch_thm(&mut core, &th, k2_hash, 10, 1, 2, 8, 4, 9, 3);
+        assert!(matches!(
+            core.register_checker(k2_hash, sound_2, switch_2, cid1),
+            Err(CoreError::UnprovedCheckerBridge(h)) if h == k2_hash
+        ));
+        core.allow_checker_bridge(k2_hash);
         let (cid2, _) = core
             .register_checker(k2_hash, sound_2, switch_2, cid1)
             .expect("register K_2 via K_1");
@@ -2091,14 +2565,65 @@ fn pos_verdicts_rollback_ref_thm_k2_bootstrap_and_legacy_jsonl_compat() {
         assert!(lines.iter().any(|l| l.contains("\"checker_id\":1")));
         assert!(lines.iter().any(|l| l.contains("\"checker_id\":2")));
 
-        (h_ok, k0_consumer_hash, h_k2)
+        (k1_hash, k2_hash, h_ok, k0_consumer_hash, h_k2)
     };
 
-    // Clean-slate genesis replay from disk
-    let replayed = Core::replay(&dir).expect("genesis replay");
+    // Strict default replay MUST reject conditional bridge checkers unless explicitly approved!
+    assert!(matches!(
+        Core::replay(&dir),
+        Err(CoreError::UnprovedCheckerBridge(h)) if h == k1_hash
+    ));
+    assert!(matches!(
+        Core::replay_with_checker_bridges(&dir, &[k1_hash]),
+        Err(CoreError::UnprovedCheckerBridge(h)) if h == k2_hash
+    ));
+
+    // Clean-slate genesis replay succeeds when both conditional bridge hashes are explicitly approved!
+    let replayed = Core::replay_with_checker_bridges(&dir, &[k1_hash, k2_hash]).expect("genesis replay");
     assert_eq!(replayed.checker_registry().len(), 3);
+    assert_eq!(
+        replayed.conditional_checker_bridges(),
+        vec![(1, k1_hash), (2, k2_hash)]
+    );
     assert_eq!(replayed.by_thm(&k1_thm).unwrap().checker_id, 1);
     assert_eq!(replayed.by_thm(&k0_ref_thm).unwrap().checker_id, 0);
     assert_eq!(replayed.by_thm(&k2_thm).unwrap().checker_id, 2);
+
+    // Live CLI `holw-core replay` MUST reject without `--allow-checker-bridge` and print
+    // `conditional_bridges=2` when both bridge hashes are explicitly supplied!
+    let bin = env!("CARGO_BIN_EXE_holw-core");
+    let out_denied = std::process::Command::new(bin)
+        .args(["replay", "--cas", dir.to_str().unwrap()])
+        .output()
+        .expect("run holw-core replay denied");
+    assert!(!out_denied.status.success(), "CLI replay without --allow-checker-bridge MUST fail");
+    let stderr_denied = String::from_utf8_lossy(&out_denied.stderr);
+    assert!(
+        stderr_denied.contains("unproved conditional checker bridge"),
+        "unexpected stderr: {stderr_denied}"
+    );
+
+    let out_ok = std::process::Command::new(bin)
+        .args([
+            "replay",
+            "--cas",
+            dir.to_str().unwrap(),
+            "--allow-checker-bridge",
+            &to_hex(&k1_hash),
+            "--allow-checker-bridge",
+            &to_hex(&k2_hash),
+        ])
+        .output()
+        .expect("run holw-core replay approved");
+    assert!(
+        out_ok.status.success(),
+        "CLI replay with --allow-checker-bridge failed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let stdout_ok = String::from_utf8_lossy(&out_ok.stdout);
+    assert!(
+        stdout_ok.contains("conditional_bridges=2"),
+        "expected conditional_bridges=2 in CLI stdout, got: {stdout_ok}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

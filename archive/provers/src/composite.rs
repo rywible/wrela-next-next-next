@@ -683,11 +683,26 @@ mod tests {
     #[test]
     fn full_k0_k1_k2_bootstrap_ref_thm_fallback_and_genesis_replay() {
         let dir = temp_dir("bootstrap");
-        let (k1_poly_thm, k0_consumer_thm, k2_poly_thm, fb_thm) = {
+        let (k1_hash, k2_hash, k1_poly_thm, k0_consumer_thm, k2_poly_thm, fb_thm) = {
             let mut core = Core::open(&dir).expect("open cas");
             let h = admit_prov_holw(&mut core).expect("admit Prov_HOLW");
+            let k1_expected = holw_core::sha256::sha256(
+                &emit_k1_poly34_checker_wasm().expect("emit K_1"),
+            );
+            let k2_expected = holw_core::sha256::sha256(
+                &emit_k2_fast_horner_checker_wasm().expect("emit K_2"),
+            );
+
+            // Conditional bridge registration MUST fail until operator explicitly approves K_1!
+            assert!(
+                register_k1_poly34_checker(&mut core, &h).is_err(),
+                "unapproved K_1 conditional bridge MUST fail registration"
+            );
+            core.allow_checker_bridge(k1_expected);
             let k1 = register_k1_poly34_checker(&mut core, &h).expect("register K_1");
             assert_eq!(k1.checker_id, 1);
+            assert_eq!(k1.checker_hash, k1_expected);
+            assert_eq!(core.conditional_checker_bridges(), vec![(1, k1.checker_hash)]);
 
             // Admit degree-12 polynomial equivalence theorem via K_1 (checker_id = 1)
             let corpus = generate_poly34_benchmark_corpus(3, 12);
@@ -714,7 +729,20 @@ mod tests {
             assert!(consumer_entry.used_thms.contains(&k1.soundness_thm_hash));
             assert!(consumer_entry.used_modules.contains(&k1.checker_hash));
 
-            // Register K_2 (checker_id = 2) via K_1 (citing K_1-certified theorem)!
+            // Register K_2 (checker_id = 2) via K_1 (must also require explicit bridge approval)!
+            assert!(
+                register_k2_fast_horner_checker(
+                    &mut core,
+                    &h,
+                    &k1,
+                    k1_out.entry.thm_hash,
+                    p0,
+                    q0,
+                )
+                .is_err(),
+                "unapproved K_2 conditional bridge MUST fail registration"
+            );
+            core.allow_checker_bridge(k2_expected);
             let k2 = register_k2_fast_horner_checker(
                 &mut core,
                 &h,
@@ -725,6 +753,7 @@ mod tests {
             )
             .expect("register K_2 via K_1");
             assert_eq!(k2.checker_id, 2);
+            assert_eq!(k2.checker_hash, k2_expected);
 
             // Admit polynomial theorem under K_2 (checker_id = 2)
             let (p1, q1) = &corpus[1];
@@ -761,6 +790,8 @@ mod tests {
             ));
 
             (
+                k1.checker_hash,
+                k2.checker_hash,
                 k1_out.entry.thm_hash,
                 consumer_entry.thm_hash,
                 k2_out.entry.thm_hash,
@@ -768,9 +799,24 @@ mod tests {
             )
         };
 
-        // Clean-slate chronological genesis replay from disk!
-        let replayed = Core::replay(&dir).expect("genesis replay");
+        // Strict default replay MUST reject conditional bridge checkers!
+        assert!(matches!(
+            Core::replay(&dir),
+            Err(CoreError::UnprovedCheckerBridge(h)) if h == k1_hash
+        ));
+        assert!(matches!(
+            Core::replay_with_checker_bridges(&dir, &[k1_hash]),
+            Err(CoreError::UnprovedCheckerBridge(h)) if h == k2_hash
+        ));
+
+        // Clean-slate chronological genesis replay from disk with explicit bridge approvals!
+        let replayed = Core::replay_with_checker_bridges(&dir, &[k1_hash, k2_hash])
+            .expect("genesis replay");
         assert_eq!(replayed.checker_registry().len(), 3); // K_0, K_1, K_2
+        assert_eq!(
+            replayed.conditional_checker_bridges(),
+            vec![(1, k1_hash), (2, k2_hash)]
+        );
         assert_eq!(replayed.by_thm(&k1_poly_thm).unwrap().checker_id, 1);
         assert_eq!(replayed.by_thm(&k0_consumer_thm).unwrap().checker_id, 0);
         assert_eq!(replayed.by_thm(&k2_poly_thm).unwrap().checker_id, 2);
@@ -801,9 +847,10 @@ mod tests {
         let snap = ActivationSnapshot::new([0u8; 32], [0u8; 32], 0, 10_000, core.entries().len(), [0u8; 32]);
         let mut activator = Activator::new(snap, vec![1, 2, 3]);
 
-        // 1. Register K_1 via Activator::authorize_and_register_checker
+        // 1. Register K_1 via Activator::authorize_and_register_checker (explicit bridge approval)
         let k1_wasm = emit_k1_poly34_checker_wasm().expect("emit K_1");
         let k1_hash = core.put_wasm(&k1_wasm).expect("put K_1");
+        core.allow_checker_bridge(k1_hash);
         let wits = build_witness_vm_inputs().expect("witnesses");
         let k1_sound_holb = build_k1_relative_soundness_holb(
             &h,
@@ -858,9 +905,10 @@ mod tests {
         assert_eq!(cons_e.thm_hash, cons_h);
         assert_eq!(cons_e.checker_id, 0);
 
-        // 4. Register K_2 via K_1 + Activator::authorize_and_register_checker
+        // 4. Register K_2 via K_1 + Activator::authorize_and_register_checker (explicit bridge approval)
         let k2_wasm = emit_k2_fast_horner_checker_wasm().expect("emit K_2");
         let k2_hash = core.put_wasm(&k2_wasm).expect("put K_2");
+        core.allow_checker_bridge(k2_hash);
         let k2_sound_holb = build_k2_relative_soundness_via_k1_holb(
             &h,
             k2_hash,
@@ -920,7 +968,16 @@ mod tests {
         let audit_ok = verify_checker_registration_audit_log(&core).expect("verify audit log");
         assert_eq!(audit_ok, vec![k1_audit.clone(), k2_audit.clone()]);
 
-        let replayed = Core::replay(&dir).expect("replay e2e cas");
+        assert!(matches!(
+            Core::replay(&dir),
+            Err(CoreError::UnprovedCheckerBridge(h)) if h == k1_hash
+        ));
+        let replayed = Core::replay_with_checker_bridges(&dir, &[k1_hash, k2_hash])
+            .expect("replay e2e cas");
+        assert_eq!(
+            replayed.conditional_checker_bridges(),
+            vec![(1, k1_hash), (2, k2_hash)]
+        );
         let audit_replayed =
             verify_checker_registration_audit_log(&replayed).expect("verify replayed audit log");
         assert_eq!(audit_replayed, vec![k1_audit, k2_audit]);
@@ -1004,6 +1061,9 @@ mod tests {
         let h_init = admit_prov_holw(&mut core_init).expect("prov_holw");
         let k1_wasm = emit_k1_poly34_checker_wasm().expect("k1 wasm");
         let k2_wasm = emit_k2_fast_horner_checker_wasm().expect("k2 wasm");
+        let k1_hash = holw_core::sha256::sha256(&k1_wasm);
+        let k2_hash = holw_core::sha256::sha256(&k2_wasm);
+        let bridges = [k1_hash, k2_hash];
 
         let mut k0_blobs = Vec::with_capacity(CORPUS_N);
         let mut k1_blobs = Vec::with_capacity(CORPUS_N);
@@ -1050,6 +1110,8 @@ mod tests {
 
         // Populate identical-base CAS stores for K_0, K_1, and K_2 (Prov_HOLW + K_1 + K_2 registered)
         let setup_base_core = |c: &mut Core| {
+            c.allow_checker_bridge(k1_hash);
+            c.allow_checker_bridge(k2_hash);
             let h = admit_prov_holw(c).expect("prov_holw");
             let k1 = register_k1_poly34_checker(c, &h).expect("reg k1");
             // Small witness theorem admitted under K_1 for K_2 bootstrap
@@ -1095,9 +1157,9 @@ mod tests {
 
         // Warmup 1 pass
         let _ = Core::replay(&d_k0_pure).expect("warm k0 pure");
-        let _ = Core::replay(&d_k0).expect("warm k0");
-        let _ = Core::replay(&d_k1).expect("warm k1");
-        let _ = Core::replay(&d_k2).expect("warm k2");
+        let _ = Core::replay_with_checker_bridges(&d_k0, &bridges).expect("warm k0");
+        let _ = Core::replay_with_checker_bridges(&d_k1, &bridges).expect("warm k1");
+        let _ = Core::replay_with_checker_bridges(&d_k2, &bridges).expect("warm k2");
 
         for _ in 0..RUNS {
             let t = Instant::now();
@@ -1106,15 +1168,15 @@ mod tests {
             replay_k0_pure_ms.push(t.elapsed().as_secs_f64() * 1e3);
 
             let t = Instant::now();
-            let _ = Core::replay(&d_k0).expect("replay k0");
+            let _ = Core::replay_with_checker_bridges(&d_k0, &bridges).expect("replay k0");
             replay_k0_ms.push(t.elapsed().as_secs_f64() * 1e3);
 
             let t = Instant::now();
-            let _ = Core::replay(&d_k1).expect("replay k1");
+            let _ = Core::replay_with_checker_bridges(&d_k1, &bridges).expect("replay k1");
             replay_k1_ms.push(t.elapsed().as_secs_f64() * 1e3);
 
             let t = Instant::now();
-            let _ = Core::replay(&d_k2).expect("replay k2");
+            let _ = Core::replay_with_checker_bridges(&d_k2, &bridges).expect("replay k2");
             replay_k2_ms.push(t.elapsed().as_secs_f64() * 1e3);
 
             // Pure CPU checking of ONLY the 30 corpus proofs in memory (no disk fsync!)
