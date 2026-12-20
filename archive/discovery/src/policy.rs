@@ -1,7 +1,8 @@
 //! Archive-hosted, metered WebAssembly mathematical discovery & proof-search
-//! policies, immutable utility/obligation pinning, strictly disjoint training
-//! vs held-out benchmark suites, and checked recursive policy self-upgrade
-//! through `Activator::activate` (PR-31).
+//! policies, autonomous budgeted evolutionary + MAP-Elites / UCB1 policy search
+//! starting strictly from `v0_uniform`, immutable utility/obligation pinning,
+//! strictly disjoint training vs held-out benchmark suites, and checked
+//! recursive policy self-upgrade through `Activator::activate` (PR-31).
 //!
 //! All five policy dimensions live inside narrow DetWasm modules registered in
 //! CAS (`Core::put_wasm`) and evaluated strictly via `eval_module_bytes` under
@@ -30,13 +31,12 @@ use archive_optimizers::complex_identity_motif;
 use archive_policy::{
     emit_adaptive_discovery_policy_wasm, emit_out_of_fuel_discovery_policy_wasm,
     emit_out_of_range_discovery_policy_wasm, emit_static_discovery_policy_wasm,
-    emit_trapping_discovery_policy_wasm, eval_cas_discovery_policy, verify_activation_audit_log,
-    verify_discovery_policy_wasm_strict, ActivationError, ActivationPatch, ActivationRecord,
-    ActivationSnapshot, Activator, ContinuationRollout, CounterexampleProbeSchedule,
-    DemandCuriosityBudgetSplit, DiscoveryPolicyContext, DiscoveryPolicyEvaluation,
-    DiscoveryPolicyGuard, DiscoveryPolicyParams, DiscoveryTacticPriors, GrammarFamilyPriority,
-    GrammarPolicyWeights, LemmaArchive, LemmaEntry, LemmaMetrics, MapElitesNicheWeights,
-    MigrationProofStatus, Obligation, PatchKind, PinnedUtilityAnchor, ProofScope,
+    emit_trapping_discovery_policy_wasm, eval_cas_discovery_policy, eval_discovery_policy_wasm,
+    verify_activation_audit_log, verify_discovery_policy_wasm_strict, ActivationError,
+    ActivationPatch, ActivationRecord, ActivationSnapshot, Activator, ContinuationRollout,
+    CounterexampleProbeSchedule, DiscoveryPolicyContext, DiscoveryPolicyEvaluation,
+    DiscoveryPolicyGuard, DiscoveryPolicyParams, GrammarFamilyPriority, LemmaArchive, LemmaEntry,
+    LemmaMetrics, MigrationProofStatus, Obligation, PatchKind, PinnedUtilityAnchor, ProofScope,
     RolloutDeployment, RolloutOutcome, RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker,
     SwitchCertificate, UtilityAnchorError, WasmAbi, DISCOVERY_POLICY_FUEL,
 };
@@ -75,8 +75,9 @@ use crate::store::ConjectureKind;
 
 pub const TRAIN_POLICY_SEED: u64 = 0x5452_4149_4e31;
 pub const HELD_OUT_BENCHMARK_SEED: u64 = 0x4845_4c44_3331;
-pub const DEFAULT_ROLLOUT_HORIZON_FUEL: u64 = 3_200_000;
-pub const DEFAULT_HELD_OUT_HORIZON_FUEL: u64 = 6_000_000;
+pub const DEFAULT_ROLLOUT_HORIZON_FUEL: u64 = 10_000_000;
+pub const DEFAULT_HELD_OUT_HORIZON_FUEL: u64 = 12_000_000;
+pub const DEFAULT_CANDIDATES_PER_GENERATION: usize = 16;
 
 // ============================================================================
 // 1. Archive-Hosted Metered WebAssembly Discovery Policy Modules
@@ -87,256 +88,10 @@ pub const fn v0_uniform_policy_params() -> DiscoveryPolicyParams {
     DiscoveryPolicyParams::baseline_uniform()
 }
 
-/// Returns the Gen-1 adaptive discovery policy parameter triples
-/// `(base, decider_context, rich_archive_context)`.
-pub const fn v1_adaptive_policy_param_sets() -> (
-    DiscoveryPolicyParams,
-    DiscoveryPolicyParams,
-    DiscoveryPolicyParams,
-) {
-    let base = DiscoveryPolicyParams {
-        grammar: GrammarPolicyWeights {
-            arith_weight: 40,
-            bitwise_weight: 45,
-            compare_eqz_weight: 55,
-            max_ast_depth: 3,
-            family_priority: GrammarFamilyPriority::CanonicalAndMotifFirst,
-        },
-        probes: CounterexampleProbeSchedule {
-            boundary_first: true,
-            boundary_probes: 30,
-            random_probes: 12,
-            confirm_on_survive: true,
-            early_exit_stride: 4,
-        },
-        tactics: DiscoveryTacticPriors {
-            ref_thm_rewrite: 55,
-            compositional_lift: 25,
-            algebraic_normalization: 15,
-            finite_case_split: 5,
-            certified_decider_priority: 10,
-        },
-        map_elites: MapElitesNicheWeights {
-            novelty_weight: 60,
-            reuse_weight: 75,
-            generality_weight: 55,
-            stepping_stone_quota: 16,
-        },
-        budget_split: DemandCuriosityBudgetSplit {
-            curiosity_pct: 35,
-            demand_bridge_pct: 25,
-            compression_pct: 15,
-            joint_fragment_steering: true,
-        },
-    };
-    let decider_ctx = DiscoveryPolicyParams {
-        grammar: GrammarPolicyWeights {
-            arith_weight: 35,
-            bitwise_weight: 60,
-            compare_eqz_weight: 45,
-            max_ast_depth: 3,
-            family_priority: GrammarFamilyPriority::DeciderAndSeparatingFirst,
-        },
-        probes: CounterexampleProbeSchedule {
-            boundary_first: true,
-            boundary_probes: 30,
-            random_probes: 8,
-            confirm_on_survive: true,
-            early_exit_stride: 2,
-        },
-        tactics: DiscoveryTacticPriors {
-            ref_thm_rewrite: 50,
-            compositional_lift: 20,
-            algebraic_normalization: 25,
-            finite_case_split: 5,
-            certified_decider_priority: 14,
-        },
-        map_elites: MapElitesNicheWeights {
-            novelty_weight: 55,
-            reuse_weight: 80,
-            generality_weight: 60,
-            stepping_stone_quota: 20,
-        },
-        budget_split: DemandCuriosityBudgetSplit {
-            curiosity_pct: 25,
-            demand_bridge_pct: 25,
-            compression_pct: 15,
-            joint_fragment_steering: true,
-        },
-    };
-    let rich_archive_ctx = DiscoveryPolicyParams {
-        grammar: GrammarPolicyWeights {
-            arith_weight: 45,
-            bitwise_weight: 50,
-            compare_eqz_weight: 60,
-            max_ast_depth: 3,
-            family_priority: GrammarFamilyPriority::CanonicalAndMotifFirst,
-        },
-        probes: CounterexampleProbeSchedule {
-            boundary_first: true,
-            boundary_probes: 24,
-            random_probes: 10,
-            confirm_on_survive: true,
-            early_exit_stride: 3,
-        },
-        tactics: DiscoveryTacticPriors {
-            ref_thm_rewrite: 68,
-            compositional_lift: 18,
-            algebraic_normalization: 11,
-            finite_case_split: 3,
-            certified_decider_priority: 12,
-        },
-        map_elites: MapElitesNicheWeights {
-            novelty_weight: 65,
-            reuse_weight: 85,
-            generality_weight: 60,
-            stepping_stone_quota: 20,
-        },
-        budget_split: DemandCuriosityBudgetSplit {
-            curiosity_pct: 30,
-            demand_bridge_pct: 30,
-            compression_pct: 15,
-            joint_fragment_steering: true,
-        },
-    };
-    (base, decider_ctx, rich_archive_ctx)
-}
-
-/// Returns the Gen-2 recursively self-upgraded discovery policy parameter triples
-/// `(base, decider_context, rich_archive_context)` that further tighten boundary-first
-/// probe budgets, maximize `RefThmRewrite` + certified-decider priors, and activate full
-/// post-hoc proof compression (`compression_pct >= 25`).
-pub const fn v2_recursive_policy_param_sets() -> (
-    DiscoveryPolicyParams,
-    DiscoveryPolicyParams,
-    DiscoveryPolicyParams,
-) {
-    let base = DiscoveryPolicyParams {
-        grammar: GrammarPolicyWeights {
-            arith_weight: 45,
-            bitwise_weight: 55,
-            compare_eqz_weight: 65,
-            max_ast_depth: 3,
-            family_priority: GrammarFamilyPriority::DeciderAndSeparatingFirst,
-        },
-        probes: CounterexampleProbeSchedule {
-            boundary_first: true,
-            boundary_probes: 15,
-            random_probes: 4,
-            confirm_on_survive: true,
-            early_exit_stride: 2,
-        },
-        tactics: DiscoveryTacticPriors {
-            ref_thm_rewrite: 75,
-            compositional_lift: 14,
-            algebraic_normalization: 8,
-            finite_case_split: 3,
-            certified_decider_priority: 15,
-        },
-        map_elites: MapElitesNicheWeights {
-            novelty_weight: 70,
-            reuse_weight: 90,
-            generality_weight: 65,
-            stepping_stone_quota: 24,
-        },
-        budget_split: DemandCuriosityBudgetSplit {
-            curiosity_pct: 20,
-            demand_bridge_pct: 30,
-            compression_pct: 30,
-            joint_fragment_steering: true,
-        },
-    };
-    let decider_ctx = DiscoveryPolicyParams {
-        grammar: GrammarPolicyWeights {
-            arith_weight: 40,
-            bitwise_weight: 65,
-            compare_eqz_weight: 55,
-            max_ast_depth: 3,
-            family_priority: GrammarFamilyPriority::DeciderAndSeparatingFirst,
-        },
-        probes: CounterexampleProbeSchedule {
-            boundary_first: true,
-            boundary_probes: 13,
-            random_probes: 3,
-            confirm_on_survive: true,
-            early_exit_stride: 1,
-        },
-        tactics: DiscoveryTacticPriors {
-            ref_thm_rewrite: 72,
-            compositional_lift: 15,
-            algebraic_normalization: 10,
-            finite_case_split: 3,
-            certified_decider_priority: 15,
-        },
-        map_elites: MapElitesNicheWeights {
-            novelty_weight: 65,
-            reuse_weight: 92,
-            generality_weight: 70,
-            stepping_stone_quota: 28,
-        },
-        budget_split: DemandCuriosityBudgetSplit {
-            curiosity_pct: 15,
-            demand_bridge_pct: 30,
-            compression_pct: 35,
-            joint_fragment_steering: true,
-        },
-    };
-    let rich_archive_ctx = DiscoveryPolicyParams {
-        grammar: GrammarPolicyWeights {
-            arith_weight: 50,
-            bitwise_weight: 55,
-            compare_eqz_weight: 65,
-            max_ast_depth: 3,
-            family_priority: GrammarFamilyPriority::DeciderAndSeparatingFirst,
-        },
-        probes: CounterexampleProbeSchedule {
-            boundary_first: true,
-            boundary_probes: 14,
-            random_probes: 3,
-            confirm_on_survive: true,
-            early_exit_stride: 1,
-        },
-        tactics: DiscoveryTacticPriors {
-            ref_thm_rewrite: 82,
-            compositional_lift: 10,
-            algebraic_normalization: 6,
-            finite_case_split: 2,
-            certified_decider_priority: 15,
-        },
-        map_elites: MapElitesNicheWeights {
-            novelty_weight: 70,
-            reuse_weight: 95,
-            generality_weight: 70,
-            stepping_stone_quota: 32,
-        },
-        budget_split: DemandCuriosityBudgetSplit {
-            curiosity_pct: 20,
-            demand_bridge_pct: 35,
-            compression_pct: 35,
-            joint_fragment_steering: true,
-        },
-    };
-    (base, decider_ctx, rich_archive_ctx)
-}
-
 /// Emits the Gen-0 incumbent uniform narrow DetWasm discovery policy module.
 pub fn v0_uniform_policy_wasm() -> Vec<u8> {
     emit_static_discovery_policy_wasm(&v0_uniform_policy_params(), 0)
         .expect("v0 uniform policy wasm is valid narrow DetWasm")
-}
-
-/// Emits the Gen-1 context-adaptive narrow DetWasm discovery policy module.
-pub fn v1_adaptive_policy_wasm() -> Vec<u8> {
-    let (base, decider, rich) = v1_adaptive_policy_param_sets();
-    emit_adaptive_discovery_policy_wasm(&base, &decider, &rich)
-        .expect("v1 adaptive policy wasm is valid narrow DetWasm")
-}
-
-/// Emits the Gen-2 recursively self-upgraded narrow DetWasm discovery policy module.
-pub fn v2_recursive_policy_wasm() -> Vec<u8> {
-    let (base, decider, rich) = v2_recursive_policy_param_sets();
-    emit_adaptive_discovery_policy_wasm(&base, &decider, &rich)
-        .expect("v2 recursive policy wasm is valid narrow DetWasm")
 }
 
 /// Emits a valid narrow DetWasm module that traps (`DivByZero`) when queried.
@@ -354,12 +109,15 @@ pub fn malformed_out_of_range_policy_wasm() -> Vec<u8> {
     emit_out_of_range_discovery_policy_wasm()
 }
 
-/// Emits an adversarial narrow DetWasm policy returning attractive parameters on
+/// Emits an adversarial narrow DetWasm policy returning altered parameters on
 /// slots `0..=4` while attempting governance tampering (`governance_flags != 0`)
 /// on slot `5`.
 pub fn adversarial_tamper_policy_wasm(governance_flags: u32) -> Vec<u8> {
-    let (base, _, _) = v1_adaptive_policy_param_sets();
-    emit_static_discovery_policy_wasm(&base, governance_flags)
+    let mut params = v0_uniform_policy_params();
+    params.probes.boundary_first = true;
+    params.tactics.certified_decider_priority = 12;
+    params.budget_split.joint_fragment_steering = true;
+    emit_static_discovery_policy_wasm(&params, governance_flags)
         .expect("adversarial tamper policy wasm is valid narrow DetWasm")
 }
 
@@ -1990,6 +1748,2249 @@ pub fn run_policy_isolated(
 }
 
 // ============================================================================
+// 4.5. Autonomous Budgeted Policy Search Engine (MAP-Elites + UCB1 Bandit)
+// ============================================================================
+
+/// Candidate adaptive discovery policy genome covering all 3 DetWasm context
+/// regimes `[base, decider_ctx, rich_archive_ctx]` and all 5 metered policy slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyGenome {
+    /// `[0] = base`, `[1] = decider_ctx`, `[2] = rich_archive_ctx`.
+    pub regimes: [DiscoveryPolicyParams; 3],
+}
+
+impl PolicyGenome {
+    /// Returns the Gen-0 uniform incumbent genome `[v0_uniform, v0_uniform, v0_uniform]`.
+    pub const fn uniform_v0() -> Self {
+        let u = DiscoveryPolicyParams::baseline_uniform();
+        Self { regimes: [u, u, u] }
+    }
+
+    /// Broadcasts a single parameter set across all 3 context regimes.
+    pub const fn from_single(params: DiscoveryPolicyParams) -> Self {
+        Self {
+            regimes: [params, params, params],
+        }
+    }
+
+    pub const fn base(&self) -> &DiscoveryPolicyParams {
+        &self.regimes[0]
+    }
+
+    pub const fn decider_ctx(&self) -> &DiscoveryPolicyParams {
+        &self.regimes[1]
+    }
+
+    pub const fn rich_archive_ctx(&self) -> &DiscoveryPolicyParams {
+        &self.regimes[2]
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (idx, r) in self.regimes.iter().enumerate() {
+            r.validate()
+                .map_err(|e| format!("policy genome regime[{idx}] invalid: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Compiles this genome into a metered narrow DetWasm discovery policy module
+    /// via `emit_adaptive_discovery_policy_wasm`.
+    pub fn compile_wasm(&self) -> Result<Vec<u8>, String> {
+        self.validate()?;
+        emit_adaptive_discovery_policy_wasm(&self.regimes[0], &self.regimes[1], &self.regimes[2])
+    }
+
+    /// Computes a canonical content hash over all packed 5-slot words of all 3 regimes.
+    pub fn genome_hash(&self) -> Result<Hash, String> {
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(b"wrela.pr31_policy_genome.v1");
+        for r in &self.regimes {
+            let packed = r.pack_all()?;
+            for w in packed {
+                buf.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        Ok(sha256(&buf))
+    }
+}
+
+/// MAP-Elites behavioral descriptor indexing candidate policy genomes by observed
+/// search behavior across probe efficiency, compression/bridge usage, and tactic/decider focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PolicyBehaviorNiche {
+    /// `0 = prng_first_or_heavy`, `1 = boundary_first_coarse`, `2 = boundary_first_tight`.
+    pub probe_efficiency_bin: u8,
+    /// Bit 0 = `demand_bridge_pct > 0`, Bit 1 = `compression_pct >= 25` (`0..=3`).
+    pub compression_bin: u8,
+    /// `0 = neither+other_top`, `1 = neither+ref_top`, `2 = decider_only`,
+    /// `3 = steering_only`, `4 = both+other_top`, `5 = both+ref_top`.
+    pub tactic_focus_bin: u8,
+}
+
+impl PolicyBehaviorNiche {
+    pub fn classify(genome: &PolicyGenome, active_bucket: u8) -> Self {
+        let eff = if active_bucket >= 2 {
+            genome.rich_archive_ctx()
+        } else {
+            genome.base()
+        };
+        let dec = genome.decider_ctx();
+
+        let probe_efficiency_bin = if !eff.probes.boundary_first {
+            0
+        } else if usize::from(eff.probes.boundary_probes) + usize::from(eff.probes.random_probes)
+            > 24
+        {
+            1
+        } else {
+            2
+        };
+
+        let has_bridge = eff.budget_split.demand_bridge_pct > 0;
+        let has_comp =
+            dec.budget_split.compression_pct >= 25 || eff.budget_split.compression_pct >= 25;
+        let compression_bin = (u8::from(has_comp) << 1) | u8::from(has_bridge);
+
+        let has_dec = dec.tactics.certified_decider_priority > 0;
+        let has_steer = dec.budget_split.joint_fragment_steering;
+        let ref_top = eff.tactics.ref_thm_rewrite >= eff.tactics.compositional_lift
+            && eff.tactics.ref_thm_rewrite >= eff.tactics.algebraic_normalization
+            && eff.tactics.ref_thm_rewrite >= eff.tactics.finite_case_split;
+        let tactic_focus_bin = match (has_dec, has_steer) {
+            (false, false) => u8::from(ref_top),
+            (true, false) => 2,
+            (false, true) => 3,
+            (true, true) => {
+                if ref_top {
+                    5
+                } else {
+                    4
+                }
+            }
+        };
+
+        Self {
+            probe_efficiency_bin,
+            compression_bin,
+            tactic_focus_bin,
+        }
+    }
+
+    pub const fn hamming_distance(self, other: Self) -> u8 {
+        (self.probe_efficiency_bin != other.probe_efficiency_bin) as u8
+            + (self.compression_bin != other.compression_bin) as u8
+            + (self.tactic_focus_bin != other.tactic_focus_bin) as u8
+    }
+}
+
+/// Mutation and crossover operators controlled by UCB1 bandit selection in `PolicySearchEngine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PolicyMutationOp {
+    MutateGrammar,
+    MutateProbes,
+    MutateTactics,
+    MutateMapElites,
+    MutateBudgetSplit,
+    MutateJointSlots,
+    CrossoverElites,
+    SpecializeContexts,
+}
+
+impl PolicyMutationOp {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MutateGrammar => "MutateGrammar",
+            Self::MutateProbes => "MutateProbes",
+            Self::MutateTactics => "MutateTactics",
+            Self::MutateMapElites => "MutateMapElites",
+            Self::MutateBudgetSplit => "MutateBudgetSplit",
+            Self::MutateJointSlots => "MutateJointSlots",
+            Self::CrossoverElites => "CrossoverElites",
+            Self::SpecializeContexts => "SpecializeContexts",
+        }
+    }
+
+    const GEN1_OPS: [Self; 7] = [
+        Self::MutateGrammar,
+        Self::MutateProbes,
+        Self::MutateTactics,
+        Self::MutateMapElites,
+        Self::MutateBudgetSplit,
+        Self::MutateJointSlots,
+        Self::CrossoverElites,
+    ];
+
+    const GEN2_OPS: [Self; 8] = [
+        Self::MutateGrammar,
+        Self::MutateProbes,
+        Self::MutateTactics,
+        Self::MutateMapElites,
+        Self::MutateBudgetSplit,
+        Self::MutateJointSlots,
+        Self::CrossoverElites,
+        Self::SpecializeContexts,
+    ];
+}
+
+/// Exact integer fitness ranking for a candidate policy evaluated on training.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CandidateFitness {
+    pub completed_full_suite: bool,
+    pub sweep_utility_units: u64,
+    pub total_sweep_fuel: u64,
+    pub total_proof_ops: usize,
+    pub probe_evaluations: u64,
+    pub wasm_bytes: usize,
+    /// Exact integer utility-per-billion-fuel efficiency metric.
+    pub efficiency_score: u128,
+}
+
+impl CandidateFitness {
+    pub fn from_sweep(sweep: &PolicySweepReport, wasm_bytes: usize) -> Self {
+        let eff = (u128::from(sweep.sweep_utility_units) * 1_000_000_000)
+            / u128::from(sweep.total_sweep_fuel.max(1));
+        Self {
+            completed_full_suite: true,
+            sweep_utility_units: sweep.sweep_utility_units,
+            total_sweep_fuel: sweep.total_sweep_fuel,
+            total_proof_ops: sweep.total_proof_ops,
+            probe_evaluations: sweep.probe_evaluations,
+            wasm_bytes,
+            efficiency_score: eff,
+        }
+    }
+
+    pub fn from_partial(
+        partial_utility: u64,
+        partial_fuel: u64,
+        fuel_spent: u64,
+        probe_evaluations: u64,
+        wasm_bytes: usize,
+    ) -> Self {
+        let eff = (u128::from(partial_utility) * 1_000_000_000)
+            / u128::from(partial_fuel.max(1));
+        Self {
+            completed_full_suite: false,
+            sweep_utility_units: partial_utility,
+            total_sweep_fuel: fuel_spent,
+            total_proof_ops: usize::MAX,
+            probe_evaluations,
+            wasm_bytes,
+            efficiency_score: eff,
+        }
+    }
+
+    pub fn is_strictly_better_than(&self, other: &Self) -> bool {
+        (
+            self.completed_full_suite,
+            self.efficiency_score,
+            self.sweep_utility_units,
+            std::cmp::Reverse(self.total_sweep_fuel),
+            std::cmp::Reverse(self.total_proof_ops),
+            std::cmp::Reverse(self.probe_evaluations),
+            std::cmp::Reverse(self.wasm_bytes),
+        ) > (
+            other.completed_full_suite,
+            other.efficiency_score,
+            other.sweep_utility_units,
+            std::cmp::Reverse(other.total_sweep_fuel),
+            std::cmp::Reverse(other.total_proof_ops),
+            std::cmp::Reverse(other.probe_evaluations),
+            std::cmp::Reverse(other.wasm_bytes),
+        )
+    }
+}
+
+/// Elite entry preserved in `PolicySearchEngine`'s MAP-Elites stepping-stone grid.
+#[derive(Debug, Clone)]
+pub struct PolicyEliteEntry {
+    pub niche: PolicyBehaviorNiche,
+    pub genome: PolicyGenome,
+    pub wasm: Vec<u8>,
+    pub policy_hash: Hash,
+    pub fitness: CandidateFitness,
+    pub sweep: Option<PolicySweepReport>,
+    pub lineage: Vec<String>,
+}
+
+/// Stage configuration governing one autonomous policy search generation.
+#[derive(Debug, Clone, Copy)]
+pub struct PolicySearchStageConfig {
+    pub generation: u32,
+    pub seed: u64,
+    pub candidate_budget: usize,
+    pub initial_mined_bucket: u8,
+    pub max_compression_pct: u8,
+    pub allow_context_specialization: bool,
+    pub initial_candidate_fuel_cap: u64,
+    /// Per-generation trust-region radius on each tactic prior weight relative to the incumbent.
+    pub tactic_weight_trust_radius: u8,
+    /// Per-generation trust-region radius on `random_probes` relative to the incumbent.
+    pub random_probes_trust_radius: u8,
+}
+
+/// Complete telemetry produced by `PolicySearchEngine` for one autonomous generation.
+#[derive(Debug, Clone)]
+pub struct PolicySearchTelemetry {
+    pub generation: u32,
+    pub seed: u64,
+    pub candidates_proposed: usize,
+    pub candidates_evaluated: usize,
+    pub candidates_rejected_wasm: usize,
+    pub candidates_rejected_impostor: usize,
+    pub candidates_fuel_capped: usize,
+    pub candidates_admitted_to_elites: usize,
+    pub elite_archive_size: usize,
+    pub search_fuel_spent: u64,
+    pub wasm_verify_fuel_spent: u64,
+    pub winning_mutation_lineage: Vec<String>,
+    pub operator_pulls: BTreeMap<String, u64>,
+}
+
+/// Result returned by `PolicySearchEngine::search_generation`.
+#[derive(Debug, Clone)]
+pub struct PolicySearchResult {
+    pub best_genome: PolicyGenome,
+    pub best_wasm: Vec<u8>,
+    pub best_policy_hash: Hash,
+    pub best_sweep: PolicySweepReport,
+    pub best_wasm_check_fuel: u64,
+    pub telemetry: PolicySearchTelemetry,
+}
+
+#[derive(Debug, Clone)]
+struct CachedDeciderJobEval {
+    thm_hash: Hash,
+    strategy_used: String,
+    proof_ops: usize,
+    holb_bytes: usize,
+    search_fuel: u64,
+    cert_prod_fuel: u64,
+    check_fuel: u64,
+    obligations_discharged: u64,
+}
+
+/// Deterministic kernel-verified training evaluation cache that avoids re-seeding
+/// `Core` on redundant proof variants while STILL genuinely running DetWasm policy
+/// compilation, strict DetWasm validation, DetWasm queries, counterexample probes,
+/// Levin proof search, proof compression, and real `Core::admit` verification on
+/// every distinct `.holb` proof encountered.
+struct TrainingEvalCache {
+    cores: Vec<Core>,
+    seeded: SeededArchiveContext,
+    bv8_cache: BTreeMap<(String, bool, bool), CachedDeciderJobEval>,
+    quad32_cache: BTreeMap<(String, bool, bool), CachedDeciderJobEval>,
+    wrapping_admit_cache: BTreeMap<(Hash, Hash), (Hash, usize)>,
+    io_cache: BTreeMap<(String, bool), (u64, u64, usize, usize)>,
+}
+
+impl TrainingEvalCache {
+    fn new() -> Result<Self, String> {
+        let mut core0 = Core::in_memory();
+        let seeded = seed_pr31_archive_core(&mut core0)?;
+        Ok(Self {
+            cores: vec![core0],
+            seeded,
+            bv8_cache: BTreeMap::new(),
+            quad32_cache: BTreeMap::new(),
+            wrapping_admit_cache: BTreeMap::new(),
+            io_cache: BTreeMap::new(),
+        })
+    }
+
+    fn core_index_for_thm(&mut self, expected_thm: &Hash, proof_hash: &Hash) -> Result<usize, String> {
+        for (idx, c) in self.cores.iter().enumerate() {
+            match c.by_thm(expected_thm) {
+                None => return Ok(idx),
+                Some(entry) if entry.proof_hash == *proof_hash => return Ok(idx),
+                Some(_) => {}
+            }
+        }
+        let mut fresh = Core::in_memory();
+        let _ = seed_pr31_archive_core(&mut fresh)?;
+        self.cores.push(fresh);
+        Ok(self.cores.len() - 1)
+    }
+
+    fn admit_holb_verified(
+        &mut self,
+        holb: &[u8],
+        expected_thm: Hash,
+        label: &str,
+        prereq_bridge: Option<(&[u8], Hash)>,
+    ) -> Result<(Hash, usize), String> {
+        let proof_hash = sha256(holb);
+        if let Some(&cached) = self.wrapping_admit_cache.get(&(proof_hash, expected_thm)) {
+            return Ok(cached);
+        }
+        let core_idx = self.core_index_for_thm(&expected_thm, &proof_hash)?;
+        if let Some((bridge_holb, bridge_thm)) = prereq_bridge {
+            if self.cores[core_idx].by_thm(&bridge_thm).is_none() {
+                admit_proved_theorem(&mut self.cores[core_idx], bridge_holb, Some(bridge_thm))
+                    .map_err(|e| format!("admit prereq bridge for {label}: {e}"))?;
+            }
+        }
+        let adm = admit_proved_theorem(&mut self.cores[core_idx], holb, Some(expected_thm))
+            .map_err(|e| format!("admit {label}: {e}"))?;
+        let bad_axioms = self.cores[core_idx]
+            .entries_by_thm(&adm.entry.thm_hash)
+            .iter()
+            .fold(0u32, |acc, e| acc | (e.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS));
+        if bad_axioms != 0 {
+            return Err(format!(
+                "training job {label} used forbidden axioms 0x{bad_axioms:x}"
+            ));
+        }
+        let out = (adm.entry.thm_hash, core_idx);
+        self.wrapping_admit_cache
+            .insert((proof_hash, expected_thm), out);
+        Ok(out)
+    }
+
+    fn eval_bv8_job(
+        &mut self,
+        job: &Bv8BenchmarkJob,
+        use_certified_deciders: bool,
+        compression_pct: u8,
+        utility: &DiscoveryUtilitySpec,
+    ) -> Result<CachedDeciderJobEval, String> {
+        let compress = compression_pct >= 25;
+        let key = (job.id.clone(), use_certified_deciders, compress);
+        if let Some(cached) = self.bv8_cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        let mut artifact = if use_certified_deciders {
+            let proc = find_decider_proc(&self.seeded.decider_procs, job.certified_fragment)?;
+            match job.certified_fragment {
+                FragmentKind::MaskXorBv8 => prove_mask_xor_bv8_equiv_certified(
+                    &self.cores[0],
+                    &self.seeded.decider_hashes.bv8,
+                    proc,
+                    &job.spec_expr,
+                    &job.target_expr,
+                )
+                .map_err(|e| format!("mask_xor_bv8 {}: {e}", job.id))?,
+                FragmentKind::XorAffineBv8 => prove_xor_affine_bv8_equiv_certified(
+                    &self.cores[0],
+                    &self.seeded.decider_hashes.bv8,
+                    proc,
+                    &job.spec_expr,
+                    &job.target_expr,
+                )
+                .map_err(|e| format!("xor_affine_bv8 {}: {e}", job.id))?,
+                FragmentKind::QuadPolyMod32 => {
+                    return Err(format!("invalid QuadPolyMod32 fragment on bv8 job {}", job.id));
+                }
+            }
+        } else {
+            prove_bv8_equiv_brute_force(
+                &self.seeded.decider_hashes.bv8,
+                &job.spec_expr,
+                &job.target_expr,
+            )
+            .map_err(|e| format!("bv8 brute force {}: {e}", job.id))?
+        };
+        let (holb, ops, comp_work) = maybe_compress_holb(artifact.holb, compression_pct)?;
+        artifact.holb = holb;
+        artifact.proof_op_count = ops;
+        let proof_hash = sha256(&artifact.holb);
+        let expected_thm = expected_bv8_equiv_thm_hash(&job.spec_expr, &job.target_expr)
+            .map_err(|e| format!("expected bv8 hash {}: {e:?}", job.id))?;
+        let core_idx = self.core_index_for_thm(&expected_thm, &proof_hash)?;
+        let (thm_hash, _) = admit_decider_proof_artifact(&mut self.cores[core_idx], &artifact)
+            .map_err(|e| format!("admit bv8 job {}: {e}", job.id))?;
+        let bad_axioms = self.cores[core_idx]
+            .entries_by_thm(&thm_hash)
+            .iter()
+            .fold(0u32, |acc, e| acc | (e.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS));
+        if bad_axioms != 0 {
+            return Err(format!(
+                "bv8 job {} used forbidden axioms 0x{bad_axioms:x}",
+                job.id
+            ));
+        }
+
+        let job_search_fuel = if use_certified_deciders {
+            (artifact.probes_evaluated as u64)
+                .saturating_mul(utility.probe_eval_fuel_weight)
+                .saturating_add(comp_work)
+        } else {
+            (256u64).saturating_mul(utility.probe_eval_fuel_weight)
+        };
+        let job_cert_prod_fuel = (ops as u64)
+            .saturating_mul(utility.cert_prod_op_fuel_weight)
+            .saturating_add(artifact.holb.len() as u64);
+        let job_check_fuel = (ops as u64).saturating_mul(utility.check_op_fuel_weight);
+        let res = CachedDeciderJobEval {
+            thm_hash,
+            strategy_used: if use_certified_deciders {
+                format!("certified_{}", job.certified_fragment.as_str())
+            } else {
+                "brute_force_256".to_owned()
+            },
+            proof_ops: ops,
+            holb_bytes: artifact.holb.len(),
+            search_fuel: job_search_fuel,
+            cert_prod_fuel: job_cert_prod_fuel,
+            check_fuel: job_check_fuel,
+            obligations_discharged: 1,
+        };
+        self.bv8_cache.insert(key, res.clone());
+        Ok(res)
+    }
+
+    fn eval_quad32_job(
+        &mut self,
+        job: &Quad32BenchmarkJob,
+        use_certified_deciders: bool,
+        compression_pct: u8,
+        utility: &DiscoveryUtilitySpec,
+    ) -> Result<CachedDeciderJobEval, String> {
+        let compress = compression_pct >= 25;
+        let key = (job.id.clone(), use_certified_deciders, compress);
+        if let Some(cached) = self.quad32_cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        let mut artifact = if use_certified_deciders {
+            let proc = find_decider_proc(&self.seeded.decider_procs, FragmentKind::QuadPolyMod32)?;
+            prove_quad_poly_mod32_equiv_certified(
+                &self.cores[0],
+                &self.seeded.decider_hashes.quad_z32,
+                proc,
+                &job.spec_expr,
+                &job.target_expr,
+            )
+            .map_err(|e| format!("quad32 certified {}: {e}", job.id))?
+        } else {
+            prove_quad_poly_mod32_equiv_brute_force(
+                &self.seeded.decider_hashes.quad_z32,
+                &job.spec_expr,
+                &job.target_expr,
+            )
+            .map_err(|e| format!("quad32 brute force {}: {e}", job.id))?
+        };
+        let (holb, ops, comp_work) = maybe_compress_holb(artifact.holb, compression_pct)?;
+        artifact.holb = holb;
+        artifact.proof_op_count = ops;
+        let proof_hash = sha256(&artifact.holb);
+        let expected_thm = expected_quad_z32_equiv_thm_hash(&job.spec_expr, &job.target_expr)
+            .map_err(|e| format!("expected quad32 hash {}: {e:?}", job.id))?;
+        let core_idx = self.core_index_for_thm(&expected_thm, &proof_hash)?;
+        let (thm_hash, _) = admit_decider_proof_artifact(&mut self.cores[core_idx], &artifact)
+            .map_err(|e| format!("admit quad32 job {}: {e}", job.id))?;
+        let bad_axioms = self.cores[core_idx]
+            .entries_by_thm(&thm_hash)
+            .iter()
+            .fold(0u32, |acc, e| acc | (e.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS));
+        if bad_axioms != 0 {
+            return Err(format!(
+                "quad32 job {} used forbidden axioms 0x{bad_axioms:x}",
+                job.id
+            ));
+        }
+
+        let job_search_fuel = if use_certified_deciders {
+            (artifact.probes_evaluated as u64)
+                .saturating_mul(utility.probe_eval_fuel_weight)
+                .saturating_add(comp_work)
+        } else {
+            (32u64).saturating_mul(utility.probe_eval_fuel_weight)
+        };
+        let job_cert_prod_fuel = (ops as u64)
+            .saturating_mul(utility.cert_prod_op_fuel_weight)
+            .saturating_add(artifact.holb.len() as u64);
+        let job_check_fuel = (ops as u64).saturating_mul(utility.check_op_fuel_weight);
+        let res = CachedDeciderJobEval {
+            thm_hash,
+            strategy_used: if use_certified_deciders {
+                "certified_quad_poly_mod32".to_owned()
+            } else {
+                "brute_force_32".to_owned()
+            },
+            proof_ops: ops,
+            holb_bytes: artifact.holb.len(),
+            search_fuel: job_search_fuel,
+            cert_prod_fuel: job_cert_prod_fuel,
+            check_fuel: job_check_fuel,
+            obligations_discharged: 1,
+        };
+        self.quad32_cache.insert(key, res.clone());
+        Ok(res)
+    }
+
+    fn eval_io_job(
+        &mut self,
+        job: &WrappingI32BenchmarkJob,
+        compress_io: bool,
+        utility: &DiscoveryUtilitySpec,
+    ) -> Result<(u64, u64, usize, usize), String> {
+        let key = (job.id.clone(), compress_io);
+        if let Some(&cached) = self.io_cache.get(&key) {
+            return Ok(cached);
+        }
+        let base_plan = lower_wrapping_i32_expr(
+            format!("{}_base", job.id),
+            &job.spec_expr,
+            &job.binders,
+        )
+        .map_err(|e| format!("lower baseline {}: {e}", job.id))?;
+        let opt_plan = lower_wrapping_i32_expr(
+            format!("{}_opt", job.id),
+            &job.target_expr,
+            &job.binders,
+        )
+        .map_err(|e| format!("lower opt {}: {e}", job.id))?;
+        if opt_plan.code_size > utility.max_code_size_bytes {
+            return Err(format!(
+                "lowered wasm for {} exceeded code_size cap ({} > {})",
+                job.id, opt_plan.code_size, utility.max_code_size_bytes
+            ));
+        }
+        let val = validate_emitted_wrapping_i32_bytes(
+            &base_plan.wasm,
+            &opt_plan.wasm,
+            &job.spec_expr,
+            &job.target_expr,
+            &DEFAULT_WRAPPING_I32_PROBES,
+            utility.max_exec_fuel_cap,
+        )
+        .map_err(|e| format!("validate emitted bytes {}: {e}", job.id))?;
+
+        // Admit IO-table obligation on a clean seeded core (avoiding DuplicateEntry across compress_io=false/true).
+        let mut io_core = Core::in_memory();
+        let _ = seed_pr31_archive_core(&mut io_core)?;
+        let opt_hash = io_core
+            .put_wasm(&opt_plan.wasm)
+            .map_err(|e| format!("put opt wasm {}: {e}", job.id))?;
+        let io_adm = admit_io_table_certified(
+            &mut io_core,
+            C_WRAPPING_I32_IO_SPEC,
+            opt_hash,
+            &val.probe_cases,
+            val.extracted_max_fuel,
+            compress_io,
+        )
+        .map_err(|e| format!("admit IO table {}: {e}", job.id))?;
+        let mut io_ob = Obligation::for_io_table(
+            job.id.clone(),
+            WasmAbi::Narrow,
+            C_WRAPPING_I32_IO_SPEC,
+            &val.probe_cases,
+            None,
+            None,
+            opt_hash,
+            val.extracted_max_fuel,
+            utility.max_exec_fuel_cap,
+        )
+        .map_err(|e| format!("build IO obligation {}: {e}", job.id))?;
+        io_ob.fuel_policy.require_resource_bound = true;
+        let _ = io_ob
+            .verify(&io_core)
+            .map_err(|e| format!("verify IO obligation {}: {e}", job.id))?;
+
+        let io_cert_prod = io_adm
+            .cert_prod_ops
+            .saturating_mul(utility.cert_prod_op_fuel_weight)
+            .saturating_add(io_adm.holb_bytes);
+        let io_check = io_adm
+            .replay_proof_ops
+            .saturating_mul(utility.check_op_fuel_weight)
+            .saturating_add(val.extracted_total_probe_fuel);
+        let out = (
+            io_cert_prod,
+            io_check,
+            io_adm.replay_proof_ops as usize,
+            io_adm.holb_bytes as usize,
+        );
+        self.io_cache.insert(key, out);
+        Ok(out)
+    }
+}
+
+enum MeteredCandidateEval {
+    RejectedWasm {
+        wasm_verify_fuel: u64,
+    },
+    RejectedImpostor {
+        fuel_spent: u64,
+        wasm_verify_fuel: u64,
+    },
+    FuelCapped {
+        fuel_spent: u64,
+        wasm_verify_fuel: u64,
+        partial_observed_fuel: u64,
+        partial_observed_utility: u64,
+        probe_evaluations: u64,
+    },
+    Completed {
+        sweep: PolicySweepReport,
+        wasm_verify_fuel: u64,
+    },
+}
+
+impl TrainingEvalCache {
+    fn evaluate_candidate_metered(
+        &mut self,
+        label: impl Into<String>,
+        wasm: &[u8],
+        suite: &DiscoveryBenchmarkSuite,
+        utility: &DiscoveryUtilitySpec,
+        initial_mined_bucket: u8,
+        fuel_cap: Option<u64>,
+    ) -> Result<MeteredCandidateEval, String> {
+        let t0 = Instant::now();
+        let label = label.into();
+        let policy_hash = sha256(wasm);
+
+        // 1. Strict DetWasm policy verification (charged honestly!).
+        let (_default_params, wasm_verify_fuel) =
+            match verify_discovery_policy_wasm_strict(wasm, DISCOVERY_POLICY_FUEL) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Ok(MeteredCandidateEval::RejectedWasm {
+                        wasm_verify_fuel: DISCOVERY_POLICY_FUEL,
+                    });
+                }
+            };
+
+        // 2. Live metered DetWasm policy queries across all 4 workload contexts.
+        let has_deciders = !self.seeded.decider_procs.is_empty();
+        let eval_mixed = eval_discovery_policy_wasm(
+            wasm,
+            DiscoveryPolicyContext {
+                workload_family: 0,
+                has_certified_deciders: has_deciders,
+                mined_lemma_bucket: initial_mined_bucket,
+            },
+            DISCOVERY_POLICY_FUEL,
+        );
+        let eval_decider = eval_discovery_policy_wasm(
+            wasm,
+            DiscoveryPolicyContext {
+                workload_family: 1,
+                has_certified_deciders: has_deciders,
+                mined_lemma_bucket: initial_mined_bucket,
+            },
+            DISCOVERY_POLICY_FUEL,
+        );
+        let eval_demand = eval_discovery_policy_wasm(
+            wasm,
+            DiscoveryPolicyContext {
+                workload_family: 2,
+                has_certified_deciders: has_deciders,
+                mined_lemma_bucket: initial_mined_bucket,
+            },
+            DISCOVERY_POLICY_FUEL,
+        );
+        let eval_curiosity = eval_discovery_policy_wasm(
+            wasm,
+            DiscoveryPolicyContext {
+                workload_family: 3,
+                has_certified_deciders: has_deciders,
+                mined_lemma_bucket: initial_mined_bucket,
+            },
+            DISCOVERY_POLICY_FUEL,
+        );
+
+        if eval_mixed.fell_back_to_baseline
+            || eval_decider.fell_back_to_baseline
+            || eval_demand.fell_back_to_baseline
+            || eval_curiosity.fell_back_to_baseline
+            || eval_mixed.governance_tamper_flags != 0
+            || eval_decider.governance_tamper_flags != 0
+            || eval_demand.governance_tamper_flags != 0
+            || eval_curiosity.governance_tamper_flags != 0
+        {
+            return Ok(MeteredCandidateEval::RejectedWasm { wasm_verify_fuel });
+        }
+
+        let policy_eval_fuel = eval_mixed
+            .fuel_used
+            .saturating_add(eval_decider.fuel_used)
+            .saturating_add(eval_demand.fuel_used)
+            .saturating_add(eval_curiosity.fuel_used);
+
+        let mut total_search_fuel = policy_eval_fuel;
+        let mut total_cert_prod_fuel = 0u64;
+        let mut total_check_fuel = 0u64;
+        let mut total_proof_ops = 0usize;
+        let mut total_holb_bytes = 0usize;
+        let mut certified_jobs = 0u64;
+        let mut obligations_discharged = 0u64;
+        let mut mined_bridge_lemmas = 0usize;
+
+        // 3. Live counterexample probe batch execution.
+        let probe_vecs = build_scheduled_probe_vectors(suite.seed, eval_curiosity.params.probes);
+        let mut probe_evaluations = 0u64;
+        let mut impostors_falsified = 0usize;
+        for cand in &suite.probe_batch {
+            let mut falsified = false;
+            for env in &probe_vecs {
+                probe_evaluations = probe_evaluations.saturating_add(1);
+                let lv = eval_expr_probe(&cand.lhs, env)?;
+                let rv = eval_expr_probe(&cand.rhs, env)?;
+                if lv != rv {
+                    falsified = true;
+                    break;
+                }
+            }
+            if falsified {
+                if cand.expected_true {
+                    return Err(format!(
+                        "soundness sanity check failed: expected-true identity `{}` falsified",
+                        cand.id
+                    ));
+                }
+                impostors_falsified += 1;
+            } else if !cand.expected_true {
+                let probe_fuel = probe_evaluations.saturating_mul(utility.probe_eval_fuel_weight);
+                return Ok(MeteredCandidateEval::RejectedImpostor {
+                    fuel_spent: policy_eval_fuel.saturating_add(probe_fuel),
+                    wasm_verify_fuel,
+                });
+            }
+        }
+        total_search_fuel = total_search_fuel
+            .saturating_add(probe_evaluations.saturating_mul(utility.probe_eval_fuel_weight));
+
+        // 4. Live wrapping-i32 symbolic + bridge mining + IO-table jobs (fast, measures slots 3/4/5).
+        let mut wrapping_results = Vec::with_capacity(suite.wrapping_i32_jobs.len());
+        let mut active_lib = self.seeded.seed_lemma_library.clone();
+        let demand_params = eval_demand.params;
+        let levin_budget = LevinSearchBudget {
+            priors: TacticPriors {
+                ref_thm_rewrite: u32::from(demand_params.tactics.ref_thm_rewrite),
+                compositional_lift: u32::from(demand_params.tactics.compositional_lift),
+                algebraic_normalization: u32::from(demand_params.tactics.algebraic_normalization),
+                finite_case_split: u32::from(demand_params.tactics.finite_case_split),
+            },
+            ..LevinSearchBudget::default()
+        };
+
+        for job in &suite.wrapping_i32_jobs {
+            let mut job_search_fuel = 0u64;
+            let mut job_cert_prod_fuel = 0u64;
+            let mut job_check_fuel = 0u64;
+            let mut job_ops = 0usize;
+            let mut job_holb_bytes = 0usize;
+            let mut job_obligations = 0u64;
+            let mut job_bridge_prereq: Option<(Vec<u8>, Hash)> = None;
+
+            if demand_params.budget_split.demand_bridge_pct > 0
+                && mined_bridge_lemmas < usize::from(demand_params.map_elites.stepping_stone_quota)
+            {
+                if let Some((ref motif_name, ref motif_expr)) = job.bridge_motif {
+                    let motif_goal = ProofGoal::demand(
+                        motif_name.clone(),
+                        "pr31_policy_bridge_miner",
+                        vec![0],
+                        motif_expr.clone(),
+                        WrappingI32Expr::var(0),
+                    );
+                    let ProofSearchOutcome::Proved(msuc) =
+                        search_proof_levin(&motif_goal, &active_lib, levin_budget)
+                    else {
+                        return Err(format!("bridge motif `{motif_name}` failed Levin search"));
+                    };
+                    let (m_holb, m_ops, m_comp) = maybe_compress_holb(
+                        msuc.artifact.holb,
+                        demand_params.budget_split.compression_pct,
+                    )?;
+                    let (m_thm_hash, m_core_idx) = self.admit_holb_verified(
+                        &m_holb,
+                        msuc.artifact.expected_thm_hash,
+                        motif_name,
+                        None,
+                    )?;
+                    job_bridge_prereq = Some((m_holb.clone(), m_thm_hash));
+                    let inline_ops =
+                        estimate_inline_proof_ops(motif_expr, &WrappingI32Expr::var(0), &[0]);
+                    active_lib
+                        .register_admitted(
+                            &self.cores[m_core_idx],
+                            AdmittedLemma {
+                                name: motif_name.clone(),
+                                thm_hash: m_thm_hash,
+                                lhs_pattern: motif_expr.clone(),
+                                rhs_pattern: WrappingI32Expr::var(0),
+                                binders: vec![0],
+                                proof_op_count: m_ops,
+                                inline_proof_ops: inline_ops,
+                                is_seed: false,
+                            },
+                        )
+                        .map_err(|e| format!("register bridge motif `{motif_name}`: {e}"))?;
+
+                    mined_bridge_lemmas += 1;
+                    job_search_fuel = job_search_fuel
+                        .saturating_add(
+                            (msuc.total_search_steps as u64)
+                                .saturating_mul(utility.search_step_fuel_weight),
+                        )
+                        .saturating_add(m_comp);
+                    job_cert_prod_fuel = job_cert_prod_fuel
+                        .saturating_add(
+                            (m_ops as u64).saturating_mul(utility.cert_prod_op_fuel_weight),
+                        )
+                        .saturating_add(m_holb.len() as u64);
+                    job_check_fuel = job_check_fuel
+                        .saturating_add((m_ops as u64).saturating_mul(utility.check_op_fuel_weight));
+                    job_ops = job_ops.saturating_add(m_ops);
+                    job_holb_bytes = job_holb_bytes.saturating_add(m_holb.len());
+                    job_obligations = job_obligations.saturating_add(1);
+                }
+            }
+
+            let dynamic_eval = if mined_bridge_lemmas > 0 {
+                let ev = eval_discovery_policy_wasm(
+                    wasm,
+                    DiscoveryPolicyContext {
+                        workload_family: 2,
+                        has_certified_deciders: has_deciders,
+                        mined_lemma_bucket: (initial_mined_bucket as usize + mined_bridge_lemmas)
+                            .min(15) as u8,
+                    },
+                    DISCOVERY_POLICY_FUEL,
+                );
+                if ev.fell_back_to_baseline || ev.governance_tamper_flags != 0 {
+                    return Ok(MeteredCandidateEval::RejectedWasm { wasm_verify_fuel });
+                }
+                job_search_fuel = job_search_fuel.saturating_add(ev.fuel_used);
+                ev.params
+            } else {
+                demand_params
+            };
+
+            let dyn_budget = LevinSearchBudget {
+                priors: TacticPriors {
+                    ref_thm_rewrite: u32::from(dynamic_eval.tactics.ref_thm_rewrite),
+                    compositional_lift: u32::from(dynamic_eval.tactics.compositional_lift),
+                    algebraic_normalization: u32::from(dynamic_eval.tactics.algebraic_normalization),
+                    finite_case_split: u32::from(dynamic_eval.tactics.finite_case_split),
+                },
+                ..LevinSearchBudget::default()
+            };
+
+            let goal = ProofGoal::demand(
+                job.id.clone(),
+                "pr31_policy_eval",
+                job.binders.clone(),
+                job.spec_expr.clone(),
+                job.target_expr.clone(),
+            );
+            let ProofSearchOutcome::Proved(suc) =
+                search_proof_levin(&goal, &active_lib, dyn_budget)
+            else {
+                return Err(format!(
+                    "wrapping_i32 job `{}` failed Levin proof search",
+                    job.id
+                ));
+            };
+            let (holb, ops, comp_work) = maybe_compress_holb(
+                suc.artifact.holb,
+                dynamic_eval.budget_split.compression_pct,
+            )?;
+            let (thm_hash, _) = self.admit_holb_verified(
+                &holb,
+                suc.artifact.expected_thm_hash,
+                &job.id,
+                job_bridge_prereq
+                    .as_ref()
+                    .map(|(b, h)| (b.as_slice(), *h)),
+            )?;
+
+            let non_winning_attempts = suc.attempts.len().saturating_sub(1) as u64;
+            let tactic_overhead_steps = (suc.total_search_steps as u64)
+                .saturating_add(non_winning_attempts.saturating_mul(12));
+            job_search_fuel = job_search_fuel
+                .saturating_add(tactic_overhead_steps.saturating_mul(utility.search_step_fuel_weight))
+                .saturating_add(comp_work);
+            job_cert_prod_fuel = job_cert_prod_fuel
+                .saturating_add((ops as u64).saturating_mul(utility.cert_prod_op_fuel_weight))
+                .saturating_add(holb.len() as u64);
+            job_check_fuel = job_check_fuel
+                .saturating_add((ops as u64).saturating_mul(utility.check_op_fuel_weight));
+            job_ops = job_ops.saturating_add(ops);
+            job_holb_bytes = job_holb_bytes.saturating_add(holb.len());
+            job_obligations = job_obligations.saturating_add(1);
+
+            if job.lower_and_admit_io {
+                let compress_io = dynamic_eval.budget_split.compression_pct >= 25;
+                let (io_cert_prod, io_check, io_ops, io_bytes) =
+                    self.eval_io_job(job, compress_io, utility)?;
+                job_cert_prod_fuel = job_cert_prod_fuel.saturating_add(io_cert_prod);
+                job_check_fuel = job_check_fuel.saturating_add(io_check);
+                job_ops = job_ops.saturating_add(io_ops);
+                job_holb_bytes = job_holb_bytes.saturating_add(io_bytes);
+                job_obligations = job_obligations.saturating_add(2);
+            }
+
+            total_search_fuel = total_search_fuel.saturating_add(job_search_fuel);
+            total_cert_prod_fuel = total_cert_prod_fuel.saturating_add(job_cert_prod_fuel);
+            total_check_fuel = total_check_fuel.saturating_add(job_check_fuel);
+            total_proof_ops = total_proof_ops.saturating_add(job_ops);
+            total_holb_bytes = total_holb_bytes.saturating_add(job_holb_bytes);
+            certified_jobs = certified_jobs.saturating_add(1);
+            obligations_discharged = obligations_discharged.saturating_add(job_obligations);
+
+            wrapping_results.push(PolicyJobResult {
+                job_id: job.id.clone(),
+                thm_hash,
+                scope: ProofScope::UniversalFunction,
+                strategy_used: format!(
+                    "{}+bridge({})",
+                    suc.winning_tactic.as_str(),
+                    usize::from(
+                        job.bridge_motif.is_some()
+                            && demand_params.budget_split.demand_bridge_pct > 0
+                    )
+                ),
+                proof_ops: job_ops,
+                holb_bytes: job_holb_bytes,
+                search_fuel: job_search_fuel,
+                cert_prod_fuel: job_cert_prod_fuel,
+                check_fuel: job_check_fuel,
+                obligations_discharged: job_obligations,
+            });
+        }
+
+        // 5. QuadPolyMod32 & Bv8 jobs (kernel-verified + metered fuel cutoff racing).
+        let decider_params = eval_decider.params;
+        let use_certified_deciders = decider_params.tactics.certified_decider_priority > 0
+            && decider_params.budget_split.joint_fragment_steering;
+
+        let mut quad_results = Vec::with_capacity(suite.quad32_jobs.len());
+        for job in &suite.quad32_jobs {
+            let res = self.eval_quad32_job(
+                job,
+                use_certified_deciders,
+                decider_params.budget_split.compression_pct,
+                utility,
+            )?;
+            let running_before = total_search_fuel
+                .saturating_add(total_cert_prod_fuel)
+                .saturating_add(total_check_fuel);
+            let job_total = res
+                .search_fuel
+                .saturating_add(res.cert_prod_fuel)
+                .saturating_add(res.check_fuel);
+            if let Some(cap) = fuel_cap {
+                if running_before.saturating_add(job_total) > cap {
+                    return Ok(MeteredCandidateEval::FuelCapped {
+                        fuel_spent: cap.max(running_before),
+                        wasm_verify_fuel,
+                        partial_observed_fuel: running_before,
+                        partial_observed_utility: utility
+                            .sweep_utility_units(certified_jobs, obligations_discharged),
+                        probe_evaluations,
+                    });
+                }
+            }
+            total_search_fuel = total_search_fuel.saturating_add(res.search_fuel);
+            total_cert_prod_fuel = total_cert_prod_fuel.saturating_add(res.cert_prod_fuel);
+            total_check_fuel = total_check_fuel.saturating_add(res.check_fuel);
+            total_proof_ops = total_proof_ops.saturating_add(res.proof_ops);
+            total_holb_bytes = total_holb_bytes.saturating_add(res.holb_bytes);
+            certified_jobs = certified_jobs.saturating_add(1);
+            obligations_discharged = obligations_discharged.saturating_add(res.obligations_discharged);
+            quad_results.push(PolicyJobResult {
+                job_id: job.id.clone(),
+                thm_hash: res.thm_hash,
+                scope: ProofScope::UniversalFunction,
+                strategy_used: res.strategy_used,
+                proof_ops: res.proof_ops,
+                holb_bytes: res.holb_bytes,
+                search_fuel: res.search_fuel,
+                cert_prod_fuel: res.cert_prod_fuel,
+                check_fuel: res.check_fuel,
+                obligations_discharged: res.obligations_discharged,
+            });
+        }
+
+        let mut bv8_results = Vec::with_capacity(suite.bv8_jobs.len());
+        for job in &suite.bv8_jobs {
+            let res = self.eval_bv8_job(
+                job,
+                use_certified_deciders,
+                decider_params.budget_split.compression_pct,
+                utility,
+            )?;
+            let running_before = total_search_fuel
+                .saturating_add(total_cert_prod_fuel)
+                .saturating_add(total_check_fuel);
+            let job_total = res
+                .search_fuel
+                .saturating_add(res.cert_prod_fuel)
+                .saturating_add(res.check_fuel);
+            if let Some(cap) = fuel_cap {
+                if running_before.saturating_add(job_total) > cap {
+                    return Ok(MeteredCandidateEval::FuelCapped {
+                        fuel_spent: cap.max(running_before),
+                        wasm_verify_fuel,
+                        partial_observed_fuel: running_before,
+                        partial_observed_utility: utility
+                            .sweep_utility_units(certified_jobs, obligations_discharged),
+                        probe_evaluations,
+                    });
+                }
+            }
+            total_search_fuel = total_search_fuel.saturating_add(res.search_fuel);
+            total_cert_prod_fuel = total_cert_prod_fuel.saturating_add(res.cert_prod_fuel);
+            total_check_fuel = total_check_fuel.saturating_add(res.check_fuel);
+            total_proof_ops = total_proof_ops.saturating_add(res.proof_ops);
+            total_holb_bytes = total_holb_bytes.saturating_add(res.holb_bytes);
+            certified_jobs = certified_jobs.saturating_add(1);
+            obligations_discharged = obligations_discharged.saturating_add(res.obligations_discharged);
+            bv8_results.push(PolicyJobResult {
+                job_id: job.id.clone(),
+                thm_hash: res.thm_hash,
+                scope: ProofScope::UniversalFunction,
+                strategy_used: res.strategy_used,
+                proof_ops: res.proof_ops,
+                holb_bytes: res.holb_bytes,
+                search_fuel: res.search_fuel,
+                cert_prod_fuel: res.cert_prod_fuel,
+                check_fuel: res.check_fuel,
+                obligations_discharged: res.obligations_discharged,
+            });
+        }
+
+        let mut jobs = Vec::with_capacity(
+            bv8_results.len() + quad_results.len() + wrapping_results.len(),
+        );
+        jobs.extend(bv8_results);
+        jobs.extend(quad_results);
+        jobs.extend(wrapping_results);
+
+        let total_sweep_fuel = total_search_fuel
+            .saturating_add(total_cert_prod_fuel)
+            .saturating_add(total_check_fuel);
+        let sweep_utility_units = utility.sweep_utility_units(certified_jobs, obligations_discharged);
+
+        Ok(MeteredCandidateEval::Completed {
+            sweep: PolicySweepReport {
+                policy_label: label,
+                policy_hash,
+                suite_name: suite.name.clone(),
+                policy_eval_fuel,
+                probe_evaluations,
+                impostors_falsified,
+                search_fuel: total_search_fuel,
+                cert_prod_fuel: total_cert_prod_fuel,
+                check_fuel: total_check_fuel,
+                total_sweep_fuel,
+                total_proof_ops,
+                total_holb_bytes,
+                certified_jobs,
+                obligations_discharged,
+                mined_bridge_lemmas,
+                sweep_utility_units,
+                jobs,
+                wall_ms: t0.elapsed().as_secs_f64() * 1_000.0,
+            },
+            wasm_verify_fuel,
+        })
+    }
+}
+
+/// Deterministic, seeded autonomous policy optimizer combining MAP-Elites stepping-stone
+/// archives with UCB1 multi-armed bandit operator selection over all 5 DetWasm policy slots
+/// and all 3 adaptive context regimes.
+pub struct PolicySearchEngine {
+    elites: BTreeMap<PolicyBehaviorNiche, PolicyEliteEntry>,
+    seen_genomes: BTreeSet<Hash>,
+    eval_cache: TrainingEvalCache,
+}
+
+impl PolicySearchEngine {
+    /// Creates a new autonomous policy search engine seeded ONLY with an empty archive
+    /// and a clean kernel-verified training evaluation cache.
+    pub fn new() -> Result<Self, String> {
+        Ok(Self {
+            elites: BTreeMap::new(),
+            seen_genomes: BTreeSet::new(),
+            eval_cache: TrainingEvalCache::new()?,
+        })
+    }
+
+    pub fn elites(&self) -> &BTreeMap<PolicyBehaviorNiche, PolicyEliteEntry> {
+        &self.elites
+    }
+
+    /// Evaluates an arbitrary policy genome uncapped on `train_suite` through the
+    /// deterministic kernel-verified cache (used for baseline incumbent measurement).
+    pub fn evaluate_baseline_uncapped(
+        &mut self,
+        label: impl Into<String>,
+        wasm: &[u8],
+        train_suite: &DiscoveryBenchmarkSuite,
+        utility: &DiscoveryUtilitySpec,
+        initial_mined_bucket: u8,
+    ) -> Result<PolicySweepReport, String> {
+        Self::assert_training_suite_only(train_suite)?;
+        match self.eval_cache.evaluate_candidate_metered(
+            label,
+            wasm,
+            train_suite,
+            utility,
+            initial_mined_bucket,
+            None,
+        )? {
+            MeteredCandidateEval::Completed { sweep, .. } => Ok(sweep),
+            _ => Err("incumbent baseline policy failed uncapped training evaluation".to_owned()),
+        }
+    }
+
+    fn assert_training_suite_only(suite: &DiscoveryBenchmarkSuite) -> Result<(), String> {
+        if suite.seed == HELD_OUT_BENCHMARK_SEED || suite.name.contains("held_out") {
+            return Err(format!(
+                "ISOLATION VIOLATION: PolicySearchEngine refused held-out suite `{}` (seed=0x{:x})",
+                suite.name, suite.seed
+            ));
+        }
+        Ok(())
+    }
+
+    fn perturb_u8(val: u8, min_v: u8, max_v: u8, min_step: u8, max_step: u8, rng: &mut SplitMix64) -> u8 {
+        let span = usize::from(max_step.saturating_sub(min_step)) + 1;
+        let delta = min_step + (rng.next_usize(span) as u8);
+        let up = (rng.next_u64() & 1) == 1;
+        let next = if up {
+            val.saturating_add(delta).min(max_v)
+        } else {
+            val.saturating_sub(delta).max(min_v)
+        };
+        if next == val {
+            if val < max_v {
+                val.saturating_add(delta).min(max_v)
+            } else {
+                val.saturating_sub(delta).max(min_v)
+            }
+        } else {
+            next
+        }
+    }
+
+    fn mutate_grammar_slot(params: &mut DiscoveryPolicyParams, rng: &mut SplitMix64) -> String {
+        params.grammar.arith_weight = Self::perturb_u8(params.grammar.arith_weight, 1, 100, 5, 25, rng);
+        params.grammar.bitwise_weight = Self::perturb_u8(params.grammar.bitwise_weight, 1, 100, 5, 25, rng);
+        params.grammar.compare_eqz_weight =
+            Self::perturb_u8(params.grammar.compare_eqz_weight, 1, 100, 5, 25, rng);
+        params.grammar.max_ast_depth = 1 + (rng.next_usize(4) as u8);
+        let cur = params.grammar.family_priority.as_u8();
+        let next_fam = (cur + 1 + (rng.next_usize(3) as u8)) % 4;
+        params.grammar.family_priority =
+            GrammarFamilyPriority::from_raw(next_fam).unwrap_or(GrammarFamilyPriority::Uniform);
+        format!(
+            "grammar(a={},b={},c={},d={},fam={})",
+            params.grammar.arith_weight,
+            params.grammar.bitwise_weight,
+            params.grammar.compare_eqz_weight,
+            params.grammar.max_ast_depth,
+            params.grammar.family_priority.as_str()
+        )
+    }
+
+    fn mutate_probes_slot(
+        params: &mut DiscoveryPolicyParams,
+        rng: &mut SplitMix64,
+        fine_mode: bool,
+    ) -> String {
+        if !params.probes.boundary_first {
+            // Bit-flip mutation from PRNG-first to boundary-first plus random schedule perturbation.
+            params.probes.boundary_first = true;
+            let drop = 8 + (rng.next_usize(28) as u8);
+            params.probes.random_probes = params.probes.random_probes.saturating_sub(drop);
+            params.probes.boundary_probes =
+                Self::perturb_u8(params.probes.boundary_probes, 11, 30, 1, 14, rng);
+            params.probes.early_exit_stride = 1 + (rng.next_usize(8) as u8);
+            params.probes.confirm_on_survive = (rng.next_u64() & 1) == 1;
+        } else {
+            match rng.next_usize(4) {
+                0 => {
+                    if fine_mode {
+                        params.probes.boundary_probes = 11 + (rng.next_usize(6) as u8);
+                        params.probes.random_probes = rng.next_usize(6) as u8;
+                    } else {
+                        params.probes.random_probes =
+                            Self::perturb_u8(params.probes.random_probes, 0, 48, 4, 20, rng);
+                        params.probes.boundary_probes =
+                            Self::perturb_u8(params.probes.boundary_probes, 1, 30, 1, 10, rng);
+                    }
+                    params.probes.early_exit_stride = 1 + (rng.next_usize(6) as u8);
+                }
+                1 => {
+                    // Tighten toward smaller boundary/random probe count (including testing <11 occasionally).
+                    if params.probes.boundary_probes > 11 {
+                        let max_sub = (params.probes.boundary_probes - 11).clamp(1, 8);
+                        let step = 1 + (rng.next_usize(usize::from(max_sub)) as u8);
+                        params.probes.boundary_probes -= step;
+                    } else {
+                        params.probes.boundary_probes =
+                            Self::perturb_u8(params.probes.boundary_probes, 6, 26, 2, 8, rng);
+                    }
+                    if params.probes.random_probes > 0 {
+                        let step = 1 + (rng.next_usize(usize::from(params.probes.random_probes.min(14))) as u8);
+                        params.probes.random_probes = params.probes.random_probes.saturating_sub(step);
+                    } else {
+                        params.probes.random_probes = 1 + (rng.next_usize(8) as u8);
+                    }
+                }
+                2 => {
+                    params.probes.random_probes =
+                        Self::perturb_u8(params.probes.random_probes, 0, 32, 2, 12, rng);
+                    params.probes.confirm_on_survive = !params.probes.confirm_on_survive;
+                    params.probes.early_exit_stride = 1 + (rng.next_usize(12) as u8);
+                }
+                _ => {
+                    // Perturb boundary_probes & early_exit_stride without hardcoding any fixed value.
+                    params.probes.boundary_probes =
+                        Self::perturb_u8(params.probes.boundary_probes, 11, 30, 1, 10, rng);
+                    params.probes.random_probes =
+                        Self::perturb_u8(params.probes.random_probes, 0, 24, 2, 10, rng);
+                }
+            }
+        }
+        format!(
+            "probes(bf={},b={},r={},s={})",
+            params.probes.boundary_first,
+            params.probes.boundary_probes,
+            params.probes.random_probes,
+            params.probes.early_exit_stride
+        )
+    }
+
+    fn mutate_tactics_slot(
+        params: &mut DiscoveryPolicyParams,
+        rng: &mut SplitMix64,
+        tactic_perm: &[u8; 4],
+        tactic_cursor: &mut usize,
+    ) -> String {
+        // Seed-rotated unbiased round-robin over all 4 tactics so no single tactic is hardcoded.
+        let promoted = tactic_perm[*tactic_cursor % 4];
+        *tactic_cursor += 1;
+        let primary_w = 54 + (rng.next_usize(38) as u8); // 54..=91
+        let other_a = 4 + (rng.next_usize(22) as u8);
+        let other_b = 3 + (rng.next_usize(18) as u8);
+        let other_c = 2 + (rng.next_usize(14) as u8);
+        match promoted {
+            0 => {
+                params.tactics.ref_thm_rewrite = primary_w;
+                params.tactics.compositional_lift = other_a;
+                params.tactics.algebraic_normalization = other_b;
+                params.tactics.finite_case_split = other_c;
+            }
+            1 => {
+                params.tactics.compositional_lift = primary_w;
+                params.tactics.ref_thm_rewrite = other_a;
+                params.tactics.algebraic_normalization = other_b;
+                params.tactics.finite_case_split = other_c;
+            }
+            2 => {
+                params.tactics.algebraic_normalization = primary_w;
+                params.tactics.ref_thm_rewrite = other_a;
+                params.tactics.compositional_lift = other_b;
+                params.tactics.finite_case_split = other_c;
+            }
+            _ => {
+                params.tactics.finite_case_split = primary_w;
+                params.tactics.ref_thm_rewrite = other_a;
+                params.tactics.compositional_lift = other_b;
+                params.tactics.algebraic_normalization = other_c;
+            }
+        }
+        if params.tactics.certified_decider_priority == 0 {
+            params.tactics.certified_decider_priority = 8 + (rng.next_usize(8) as u8);
+        } else {
+            params.tactics.certified_decider_priority =
+                Self::perturb_u8(params.tactics.certified_decider_priority, 1, 15, 1, 4, rng);
+        }
+        format!(
+            "tactics(ref={},comp={},alg={},fcs={},cert={})",
+            params.tactics.ref_thm_rewrite,
+            params.tactics.compositional_lift,
+            params.tactics.algebraic_normalization,
+            params.tactics.finite_case_split,
+            params.tactics.certified_decider_priority
+        )
+    }
+
+    fn mutate_map_elites_slot(params: &mut DiscoveryPolicyParams, rng: &mut SplitMix64) -> String {
+        params.map_elites.novelty_weight =
+            Self::perturb_u8(params.map_elites.novelty_weight, 1, 100, 10, 35, rng);
+        params.map_elites.reuse_weight =
+            Self::perturb_u8(params.map_elites.reuse_weight, 1, 100, 10, 35, rng);
+        params.map_elites.generality_weight =
+            Self::perturb_u8(params.map_elites.generality_weight, 1, 100, 10, 35, rng);
+        if params.map_elites.stepping_stone_quota <= 4 {
+            params.map_elites.stepping_stone_quota = 8 + (rng.next_usize(24) as u8);
+        } else {
+            params.map_elites.stepping_stone_quota =
+                Self::perturb_u8(params.map_elites.stepping_stone_quota, 1, 64, 4, 16, rng);
+        }
+        format!(
+            "map_elites(nov={},reuse={},gen={},q={})",
+            params.map_elites.novelty_weight,
+            params.map_elites.reuse_weight,
+            params.map_elites.generality_weight,
+            params.map_elites.stepping_stone_quota
+        )
+    }
+
+    fn clamp_to_trust_region(
+        params: &mut DiscoveryPolicyParams,
+        incumbent: &DiscoveryPolicyParams,
+        cfg: &PolicySearchStageConfig,
+    ) {
+        let tr_t = cfg.tactic_weight_trust_radius;
+        params.tactics.ref_thm_rewrite = params.tactics.ref_thm_rewrite.clamp(
+            incumbent.tactics.ref_thm_rewrite.saturating_sub(tr_t).max(1),
+            incumbent.tactics.ref_thm_rewrite.saturating_add(tr_t).min(100),
+        );
+        params.tactics.compositional_lift = params.tactics.compositional_lift.clamp(
+            incumbent.tactics.compositional_lift.saturating_sub(tr_t).max(1),
+            incumbent.tactics.compositional_lift.saturating_add(tr_t).min(100),
+        );
+        params.tactics.algebraic_normalization = params.tactics.algebraic_normalization.clamp(
+            incumbent.tactics.algebraic_normalization.saturating_sub(tr_t).max(1),
+            incumbent.tactics.algebraic_normalization.saturating_add(tr_t).min(100),
+        );
+        params.tactics.finite_case_split = params.tactics.finite_case_split.clamp(
+            incumbent.tactics.finite_case_split.saturating_sub(tr_t).max(1),
+            incumbent.tactics.finite_case_split.saturating_add(tr_t).min(100),
+        );
+        let tr_r = cfg.random_probes_trust_radius;
+        params.probes.random_probes = params.probes.random_probes.clamp(
+            incumbent.probes.random_probes.saturating_sub(tr_r),
+            incumbent.probes.random_probes.saturating_add(tr_r).min(64),
+        );
+        params.budget_split.compression_pct =
+            params.budget_split.compression_pct.min(cfg.max_compression_pct);
+    }
+
+    fn mutate_budget_split_slot(
+        params: &mut DiscoveryPolicyParams,
+        rng: &mut SplitMix64,
+        max_compression_pct: u8,
+    ) -> String {
+        params.budget_split.curiosity_pct =
+            Self::perturb_u8(params.budget_split.curiosity_pct, 5, 95, 10, 25, rng);
+        if params.budget_split.demand_bridge_pct == 0 {
+            params.budget_split.demand_bridge_pct = 12 + (rng.next_usize(28) as u8);
+        } else {
+            params.budget_split.demand_bridge_pct =
+                Self::perturb_u8(params.budget_split.demand_bridge_pct, 5, 50, 4, 14, rng);
+        }
+        if !params.budget_split.joint_fragment_steering {
+            params.budget_split.joint_fragment_steering = true;
+        }
+        if max_compression_pct <= 20 {
+            params.budget_split.compression_pct =
+                rng.next_usize(usize::from(max_compression_pct) + 1) as u8;
+        } else if params.budget_split.compression_pct < 25 {
+            let jump = 16 + (rng.next_usize(18) as u8);
+            params.budget_split.compression_pct = params
+                .budget_split
+                .compression_pct
+                .saturating_add(jump)
+                .min(max_compression_pct);
+        } else {
+            params.budget_split.compression_pct = Self::perturb_u8(
+                params.budget_split.compression_pct,
+                25,
+                max_compression_pct,
+                2,
+                10,
+                rng,
+            );
+        }
+        format!(
+            "budget(cur={},bridge={},comp={},steer={})",
+            params.budget_split.curiosity_pct,
+            params.budget_split.demand_bridge_pct,
+            params.budget_split.compression_pct,
+            params.budget_split.joint_fragment_steering
+        )
+    }
+
+    fn apply_slot_mutation(
+        params: &mut DiscoveryPolicyParams,
+        slot_idx: usize,
+        rng: &mut SplitMix64,
+        cfg: &PolicySearchStageConfig,
+        tactic_perm: &[u8; 4],
+        tactic_cursor: &mut usize,
+    ) -> String {
+        match slot_idx % 5 {
+            0 => Self::mutate_grammar_slot(params, rng),
+            1 => Self::mutate_probes_slot(params, rng, cfg.allow_context_specialization),
+            2 => Self::mutate_tactics_slot(params, rng, tactic_perm, tactic_cursor),
+            3 => Self::mutate_map_elites_slot(params, rng),
+            _ => Self::mutate_budget_split_slot(params, rng, cfg.max_compression_pct),
+        }
+    }
+
+    fn apply_symmetric_or_staged(
+        genome: &mut PolicyGenome,
+        slot_idx: usize,
+        rng: &mut SplitMix64,
+        cfg: &PolicySearchStageConfig,
+        tactic_perm: &[u8; 4],
+        tactic_cursor: &mut usize,
+    ) -> String {
+        if !cfg.allow_context_specialization {
+            let mut p = genome.regimes[0];
+            let desc = Self::apply_slot_mutation(&mut p, slot_idx, rng, cfg, tactic_perm, tactic_cursor);
+            genome.regimes = [p, p, p];
+            desc
+        } else {
+            // Apply coherently across active regimes so both base/rich/decider benefit.
+            let mut base_p = genome.regimes[0];
+            let desc = Self::apply_slot_mutation(
+                &mut base_p,
+                slot_idx,
+                rng,
+                cfg,
+                tactic_perm,
+                tactic_cursor,
+            );
+            genome.regimes[0] = base_p;
+            match slot_idx % 5 {
+                0 => {
+                    genome.regimes[1].grammar = base_p.grammar;
+                    genome.regimes[2].grammar = base_p.grammar;
+                }
+                1 => {
+                    genome.regimes[1].probes = base_p.probes;
+                    genome.regimes[2].probes = base_p.probes;
+                }
+                2 => {
+                    genome.regimes[1].tactics = base_p.tactics;
+                    genome.regimes[2].tactics = base_p.tactics;
+                }
+                3 => {
+                    genome.regimes[1].map_elites = base_p.map_elites;
+                    genome.regimes[2].map_elites = base_p.map_elites;
+                }
+                _ => {
+                    genome.regimes[1].budget_split = base_p.budget_split;
+                    genome.regimes[2].budget_split = base_p.budget_split;
+                }
+            }
+            desc
+        }
+    }
+
+    fn best_elite(&self) -> Option<&PolicyEliteEntry> {
+        self.elites.values().max_by(|a, b| {
+            if a.fitness.is_strictly_better_than(&b.fitness) {
+                std::cmp::Ordering::Greater
+            } else if b.fitness.is_strictly_better_than(&a.fitness) {
+                std::cmp::Ordering::Less
+            } else {
+                b.policy_hash.cmp(&a.policy_hash)
+            }
+        })
+    }
+
+    fn select_parent(&self, incumbent_genome: &PolicyGenome, rng: &mut SplitMix64) -> PolicyEliteEntry {
+        let best = self.best_elite().expect("archive has at least incumbent elite");
+        // If no completed policy has beaten the incumbent yet (e.g. on an epistatic plateau),
+        // actively branch off non-incumbent MAP-Elites stepping stones 65% of the time!
+        if best.genome == *incumbent_genome {
+            let stepping_stones: Vec<&PolicyEliteEntry> = self
+                .elites
+                .values()
+                .filter(|e| e.genome != *incumbent_genome)
+                .collect();
+            if !stepping_stones.is_empty() && rng.next_usize(100) < 65 {
+                return stepping_stones[rng.next_usize(stepping_stones.len())].clone();
+            }
+            return best.clone();
+        }
+        // Once a strictly better completed elite exists: 75% exploit best elite, 25% explore archive.
+        if self.elites.len() > 1 && rng.next_usize(4) == 0 {
+            let idx = rng.next_usize(self.elites.len());
+            self.elites.values().nth(idx).unwrap_or(best).clone()
+        } else {
+            best.clone()
+        }
+    }
+
+    fn crossover_elites(
+        &self,
+        incumbent_genome: &PolicyGenome,
+        rng: &mut SplitMix64,
+        allow_context_specialization: bool,
+    ) -> Option<(PolicyGenome, Vec<String>, String)> {
+        if self.elites.len() < 2 {
+            return None;
+        }
+        let best = self.best_elite()?;
+        // If incumbent is still the only completed elite, cross two distinct non-incumbent
+        // stepping stones so orthogonal innovations (e.g. tactics + budget steering) recombine!
+        let non_incumbent: Vec<&PolicyEliteEntry> = self
+            .elites
+            .values()
+            .filter(|e| e.genome != *incumbent_genome)
+            .collect();
+        let (parent_a, pool): (PolicyEliteEntry, Vec<&PolicyEliteEntry>) =
+            if best.genome == *incumbent_genome && non_incumbent.len() >= 2 {
+                let a = non_incumbent
+                    .iter()
+                    .copied()
+                    .max_by(|x, y| {
+                        if x.fitness.is_strictly_better_than(&y.fitness) {
+                            std::cmp::Ordering::Greater
+                        } else if y.fitness.is_strictly_better_than(&x.fitness) {
+                            std::cmp::Ordering::Less
+                        } else {
+                            y.policy_hash.cmp(&x.policy_hash)
+                        }
+                    })?
+                    .clone();
+                (a, non_incumbent)
+            } else {
+                (best.clone(), self.elites.values().collect())
+            };
+        // Pick a complementary elite maximizing behavioral niche Hamming distance from parent_a.
+        let mut best_dist = 0u8;
+        let mut candidates_b: Vec<&PolicyEliteEntry> = Vec::new();
+        for e in pool {
+            if e.policy_hash == parent_a.policy_hash {
+                continue;
+            }
+            let d = parent_a.niche.hamming_distance(e.niche);
+            if d > best_dist {
+                best_dist = d;
+                candidates_b.clear();
+                candidates_b.push(e);
+            } else if d == best_dist {
+                candidates_b.push(e);
+            }
+        }
+        if candidates_b.is_empty() {
+            return None;
+        }
+        let parent_b = candidates_b[rng.next_usize(candidates_b.len())];
+
+        let mut child = parent_a.genome;
+        let regime_count = if allow_context_specialization { 3 } else { 1 };
+        for r in 0..regime_count {
+            let inc_r = incumbent_genome.regimes[r];
+            let a_r = parent_a.genome.regimes[r];
+            let b_r = parent_b.genome.regimes[r];
+
+            // Disjoint-innovation inheritance across all 5 policy slots.
+            let pick = |a_changed: bool, b_changed: bool, rng: &mut SplitMix64| -> bool {
+                match (a_changed, b_changed) {
+                    (true, false) => rng.next_usize(10) < 9, // prefer A's innovation
+                    (false, true) => rng.next_usize(10) >= 9, // prefer B's innovation
+                    _ => (rng.next_u64() & 1) == 0,
+                }
+            };
+
+            let g_from_a = pick(a_r.grammar != inc_r.grammar, b_r.grammar != inc_r.grammar, rng);
+            child.regimes[r].grammar = if g_from_a { a_r.grammar } else { b_r.grammar };
+
+            let p_from_a = pick(a_r.probes != inc_r.probes, b_r.probes != inc_r.probes, rng);
+            child.regimes[r].probes = if p_from_a { a_r.probes } else { b_r.probes };
+
+            let t_from_a = pick(a_r.tactics != inc_r.tactics, b_r.tactics != inc_r.tactics, rng);
+            child.regimes[r].tactics = if t_from_a { a_r.tactics } else { b_r.tactics };
+
+            let m_from_a = pick(
+                a_r.map_elites != inc_r.map_elites,
+                b_r.map_elites != inc_r.map_elites,
+                rng,
+            );
+            child.regimes[r].map_elites = if m_from_a {
+                a_r.map_elites
+            } else {
+                b_r.map_elites
+            };
+
+            let b_from_a = pick(
+                a_r.budget_split != inc_r.budget_split,
+                b_r.budget_split != inc_r.budget_split,
+                rng,
+            );
+            child.regimes[r].budget_split = if b_from_a {
+                a_r.budget_split
+            } else {
+                b_r.budget_split
+            };
+        }
+        if !allow_context_specialization {
+            child.regimes[1] = child.regimes[0];
+            child.regimes[2] = child.regimes[0];
+        }
+
+        let desc = format!(
+            "crossover(niche({},{},{})+niche({},{},{}))",
+            parent_a.niche.probe_efficiency_bin,
+            parent_a.niche.compression_bin,
+            parent_a.niche.tactic_focus_bin,
+            parent_b.niche.probe_efficiency_bin,
+            parent_b.niche.compression_bin,
+            parent_b.niche.tactic_focus_bin,
+        );
+        Some((child, parent_a.lineage.clone(), desc))
+    }
+
+    /// Runs one deterministic budgeted generation of autonomous policy search
+    /// strictly on `train_suite`, starting from `incumbent_genome` (which MUST be
+    /// `PolicyGenome::uniform_v0()` on Gen-1, and `discovered_gen1` on Gen-2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_generation(
+        &mut self,
+        incumbent_genome: PolicyGenome,
+        incumbent_wasm: &[u8],
+        incumbent_sweep: &PolicySweepReport,
+        incumbent_lineage: Vec<String>,
+        train_suite: &DiscoveryBenchmarkSuite,
+        utility: &DiscoveryUtilitySpec,
+        cfg: PolicySearchStageConfig,
+    ) -> Result<PolicySearchResult, String> {
+        Self::assert_training_suite_only(train_suite)?;
+        let candidate_budget = cfg.candidate_budget.max(8);
+        let mut rng = SplitMix64::new(
+            cfg.seed ^ ((cfg.generation as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+        );
+
+        // Seed or re-index the MAP-Elites archive for this generation's active bucket.
+        let inc_hash = sha256(incumbent_wasm);
+        let inc_fitness = CandidateFitness::from_sweep(incumbent_sweep, incumbent_wasm.len());
+        let inc_niche = PolicyBehaviorNiche::classify(&incumbent_genome, cfg.initial_mined_bucket);
+        if cfg.generation == 1 {
+            self.elites.clear();
+            self.seen_genomes.clear();
+        } else {
+            // Retain only full-suite completed elites competitive with the new incumbent's regime
+            // (pruning incomplete Gen-1 stepping stones and 10x+ slower Gen-0 uniform relics).
+            let max_carry_fuel = incumbent_sweep.total_sweep_fuel.saturating_mul(2);
+            self.elites.retain(|_, e| {
+                e.fitness.completed_full_suite && e.fitness.total_sweep_fuel <= max_carry_fuel
+            });
+        }
+        if let Ok(gh) = incumbent_genome.genome_hash() {
+            self.seen_genomes.insert(gh);
+        }
+        let inc_entry = PolicyEliteEntry {
+            niche: inc_niche,
+            genome: incumbent_genome,
+            wasm: incumbent_wasm.to_vec(),
+            policy_hash: inc_hash,
+            fitness: inc_fitness,
+            sweep: Some(incumbent_sweep.clone()),
+            lineage: incumbent_lineage,
+        };
+        let replace_inc = self
+            .elites
+            .get(&inc_niche)
+            .is_none_or(|e| inc_fitness.is_strictly_better_than(&e.fitness));
+        if replace_inc {
+            self.elites.insert(inc_niche, inc_entry);
+        }
+
+        // Seed-shuffled permutation over the 4 tactics (zero hardcoded tactic ordering!).
+        let mut tactic_perm = [0u8, 1, 2, 3];
+        for i in (1..4).rev() {
+            let j = rng.next_usize(i + 1);
+            tactic_perm.swap(i, j);
+        }
+        let mut tactic_cursor = 0usize;
+
+        // Enabled operators + seed-shuffled initial UCB1 coverage order.
+        let mut ops: Vec<PolicyMutationOp> = if cfg.allow_context_specialization {
+            PolicyMutationOp::GEN2_OPS.to_vec()
+        } else {
+            PolicyMutationOp::GEN1_OPS.to_vec()
+        };
+        for i in (1..ops.len()).rev() {
+            let j = rng.next_usize(i + 1);
+            ops.swap(i, j);
+        }
+        let mut op_pulls: BTreeMap<PolicyMutationOp, u64> =
+            ops.iter().map(|&op| (op, 0u64)).collect();
+        let mut op_rewards: BTreeMap<PolicyMutationOp, f64> =
+            ops.iter().map(|&op| (op, 0.0f64)).collect();
+
+        let mut best_genome = incumbent_genome;
+        let mut best_wasm = incumbent_wasm.to_vec();
+        let mut best_policy_hash = inc_hash;
+        let mut best_sweep = incumbent_sweep.clone();
+        let mut best_fitness = inc_fitness;
+        let mut best_wasm_check_fuel = verify_discovery_policy_wasm_strict(
+            incumbent_wasm,
+            DISCOVERY_POLICY_FUEL,
+        )
+        .map_err(|e| format!("verify incumbent wasm: {e}"))?
+        .1;
+        let mut best_lineage = self
+            .elites
+            .get(&inc_niche)
+            .map(|e| e.lineage.clone())
+            .unwrap_or_else(|| vec!["v0_uniform".to_owned()]);
+
+        let mut candidates_proposed = 0usize;
+        let mut candidates_evaluated = 0usize;
+        let mut candidates_rejected_wasm = 0usize;
+        let mut candidates_rejected_impostor = 0usize;
+        let mut candidates_fuel_capped = 0usize;
+        let mut candidates_admitted_to_elites = 0usize;
+        let mut search_fuel_spent = 0u64;
+        let mut wasm_verify_fuel_spent = 0u64;
+        let mut total_pulls = 0u64;
+
+        let mut candidate_fuel_cap = cfg.initial_candidate_fuel_cap;
+
+        for step in 0..candidate_budget {
+            // 1. Select mutation/crossover operator via UCB1 bandit over observed rewards.
+            let chosen_op = {
+                // Pull any unpulled operator first (deferring CrossoverElites until archive has >= 2 elites).
+                let unpulled = ops.iter().copied().find(|&op| {
+                    let non_inc_count = self
+                        .elites
+                        .values()
+                        .filter(|e| e.genome != incumbent_genome)
+                        .count();
+                    op_pulls[&op] == 0
+                        && (op != PolicyMutationOp::CrossoverElites || non_inc_count >= 2)
+                });
+                if let Some(op) = unpulled {
+                    op
+                } else {
+                    let ln_t = ((total_pulls.max(1) as f64).ln()).max(1.0);
+                    let mut best_op = ops[0];
+                    let mut best_ucb = f64::NEG_INFINITY;
+                    for &op in &ops {
+                        if op == PolicyMutationOp::CrossoverElites && self.elites.len() < 2 {
+                            continue;
+                        }
+                        let n = op_pulls[&op].max(1) as f64;
+                        let mean = op_rewards[&op] / n;
+                        let explore = 0.85 * (ln_t / n).sqrt();
+                        let jitter = ((rng.next_u32() as f64) / (u32::MAX as f64)) * 1e-6;
+                        let ucb = mean + explore + jitter;
+                        if ucb > best_ucb {
+                            best_ucb = ucb;
+                            best_op = op;
+                        }
+                    }
+                    best_op
+                }
+            };
+
+            // 2. Propose a novel candidate genome via the chosen operator.
+            let mut candidate_genome;
+            let mut parent_lineage;
+            let mut mutation_desc;
+            let mut attempts = 0usize;
+            loop {
+                attempts += 1;
+                candidates_proposed += 1;
+                match chosen_op {
+                    PolicyMutationOp::MutateGrammar => {
+                        let parent = self.select_parent(&incumbent_genome, &mut rng);
+                        candidate_genome = parent.genome;
+                        parent_lineage = parent.lineage;
+                        mutation_desc = Self::apply_symmetric_or_staged(
+                            &mut candidate_genome,
+                            0,
+                            &mut rng,
+                            &cfg,
+                            &tactic_perm,
+                            &mut tactic_cursor,
+                        );
+                    }
+                    PolicyMutationOp::MutateProbes => {
+                        let parent = self.select_parent(&incumbent_genome, &mut rng);
+                        candidate_genome = parent.genome;
+                        parent_lineage = parent.lineage;
+                        mutation_desc = Self::apply_symmetric_or_staged(
+                            &mut candidate_genome,
+                            1,
+                            &mut rng,
+                            &cfg,
+                            &tactic_perm,
+                            &mut tactic_cursor,
+                        );
+                    }
+                    PolicyMutationOp::MutateTactics => {
+                        let parent = self.select_parent(&incumbent_genome, &mut rng);
+                        candidate_genome = parent.genome;
+                        parent_lineage = parent.lineage;
+                        mutation_desc = Self::apply_symmetric_or_staged(
+                            &mut candidate_genome,
+                            2,
+                            &mut rng,
+                            &cfg,
+                            &tactic_perm,
+                            &mut tactic_cursor,
+                        );
+                    }
+                    PolicyMutationOp::MutateMapElites => {
+                        let parent = self.select_parent(&incumbent_genome, &mut rng);
+                        candidate_genome = parent.genome;
+                        parent_lineage = parent.lineage;
+                        mutation_desc = Self::apply_symmetric_or_staged(
+                            &mut candidate_genome,
+                            3,
+                            &mut rng,
+                            &cfg,
+                            &tactic_perm,
+                            &mut tactic_cursor,
+                        );
+                    }
+                    PolicyMutationOp::MutateBudgetSplit => {
+                        let parent = self.select_parent(&incumbent_genome, &mut rng);
+                        candidate_genome = parent.genome;
+                        parent_lineage = parent.lineage;
+                        mutation_desc = Self::apply_symmetric_or_staged(
+                            &mut candidate_genome,
+                            4,
+                            &mut rng,
+                            &cfg,
+                            &tactic_perm,
+                            &mut tactic_cursor,
+                        );
+                    }
+                    PolicyMutationOp::MutateJointSlots => {
+                        let parent = self.select_parent(&incumbent_genome, &mut rng);
+                        candidate_genome = parent.genome;
+                        parent_lineage = parent.lineage;
+                        let s1 = rng.next_usize(5);
+                        let s2 = (s1 + 1 + rng.next_usize(4)) % 5;
+                        let d1 = Self::apply_symmetric_or_staged(
+                            &mut candidate_genome,
+                            s1,
+                            &mut rng,
+                            &cfg,
+                            &tactic_perm,
+                            &mut tactic_cursor,
+                        );
+                        let d2 = Self::apply_symmetric_or_staged(
+                            &mut candidate_genome,
+                            s2,
+                            &mut rng,
+                            &cfg,
+                            &tactic_perm,
+                            &mut tactic_cursor,
+                        );
+                        mutation_desc = format!("joint({d1}+{d2})");
+                    }
+                    PolicyMutationOp::CrossoverElites => {
+                        if let Some((mut child, lin, mut desc)) = self.crossover_elites(
+                            &incumbent_genome,
+                            &mut rng,
+                            cfg.allow_context_specialization,
+                        ) {
+                            // If crossover reproduced an already-seen genome, apply one slot perturbation.
+                            let h = child.genome_hash()?;
+                            if self.seen_genomes.contains(&h) {
+                                let extra_slot = rng.next_usize(5);
+                                let d = Self::apply_symmetric_or_staged(
+                                    &mut child,
+                                    extra_slot,
+                                    &mut rng,
+                                    &cfg,
+                                    &tactic_perm,
+                                    &mut tactic_cursor,
+                                );
+                                desc = format!("{desc}+{d}");
+                            }
+                            candidate_genome = child;
+                            parent_lineage = lin;
+                            mutation_desc = desc;
+                        } else {
+                            let parent = self.select_parent(&incumbent_genome, &mut rng);
+                            candidate_genome = parent.genome;
+                            parent_lineage = parent.lineage;
+                            let s1 = rng.next_usize(5);
+                            let s2 = (s1 + 1 + rng.next_usize(4)) % 5;
+                            let d1 = Self::apply_symmetric_or_staged(
+                                &mut candidate_genome,
+                                s1,
+                                &mut rng,
+                                &cfg,
+                                &tactic_perm,
+                                &mut tactic_cursor,
+                            );
+                            let d2 = Self::apply_symmetric_or_staged(
+                                &mut candidate_genome,
+                                s2,
+                                &mut rng,
+                                &cfg,
+                                &tactic_perm,
+                                &mut tactic_cursor,
+                            );
+                            mutation_desc = format!("fallback_joint({d1}+{d2})");
+                        }
+                    }
+                    PolicyMutationOp::SpecializeContexts => {
+                        let parent = self.select_parent(&incumbent_genome, &mut rng);
+                        candidate_genome = parent.genome;
+                        parent_lineage = parent.lineage;
+                        // Independently specialize decider_ctx (regime 1) and rich_archive_ctx (regime 2).
+                        let mode = rng.next_usize(3);
+                        mutation_desc = match mode {
+                            0 => {
+                                let d1 = Self::mutate_budget_split_slot(
+                                    &mut candidate_genome.regimes[1],
+                                    &mut rng,
+                                    cfg.max_compression_pct,
+                                );
+                                let d2 = Self::mutate_tactics_slot(
+                                    &mut candidate_genome.regimes[1],
+                                    &mut rng,
+                                    &tactic_perm,
+                                    &mut tactic_cursor,
+                                );
+                                format!("spec_decider({d1}+{d2})")
+                            }
+                            1 => {
+                                let d1 = Self::mutate_budget_split_slot(
+                                    &mut candidate_genome.regimes[2],
+                                    &mut rng,
+                                    cfg.max_compression_pct,
+                                );
+                                let d2 = Self::mutate_probes_slot(
+                                    &mut candidate_genome.regimes[2],
+                                    &mut rng,
+                                    true,
+                                );
+                                candidate_genome.regimes[0].budget_split =
+                                    candidate_genome.regimes[2].budget_split;
+                                candidate_genome.regimes[0].probes =
+                                    candidate_genome.regimes[2].probes;
+                                format!("spec_rich({d1}+{d2})")
+                            }
+                            _ => {
+                                let d1 = Self::mutate_budget_split_slot(
+                                    &mut candidate_genome.regimes[1],
+                                    &mut rng,
+                                    cfg.max_compression_pct,
+                                );
+                                let d2 = Self::mutate_budget_split_slot(
+                                    &mut candidate_genome.regimes[2],
+                                    &mut rng,
+                                    cfg.max_compression_pct,
+                                );
+                                let d3 = Self::mutate_probes_slot(
+                                    &mut candidate_genome.regimes[2],
+                                    &mut rng,
+                                    true,
+                                );
+                                let d4 = Self::mutate_tactics_slot(
+                                    &mut candidate_genome.regimes[2],
+                                    &mut rng,
+                                    &tactic_perm,
+                                    &mut tactic_cursor,
+                                );
+                                candidate_genome.regimes[0].budget_split =
+                                    candidate_genome.regimes[2].budget_split;
+                                candidate_genome.regimes[0].probes =
+                                    candidate_genome.regimes[2].probes;
+                                format!("spec_dual(dec:{d1};rich:{d2}+{d3}+{d4})")
+                            }
+                        };
+                    }
+                }
+
+                for (r_idx, regime) in candidate_genome.regimes.iter_mut().enumerate() {
+                    Self::clamp_to_trust_region(regime, &incumbent_genome.regimes[r_idx], &cfg);
+                }
+
+                let gh = candidate_genome.genome_hash()?;
+                if !self.seen_genomes.contains(&gh) || attempts >= 6 {
+                    self.seen_genomes.insert(gh);
+                    break;
+                }
+            }
+
+            // 3. Compile candidate genome into a real metered DetWasm module.
+            let cand_wasm = candidate_genome.compile_wasm()?;
+            let cand_hash = sha256(&cand_wasm);
+            let cand_label = format!("gen{}_cand{:02}_{}", cfg.generation, step + 1, chosen_op.as_str());
+            let niche = PolicyBehaviorNiche::classify(&candidate_genome, cfg.initial_mined_bucket);
+
+            // 4. Evaluate candidate on TRAINING suite ONLY with honest metered fuel accounting!
+            let eval_out = self.eval_cache.evaluate_candidate_metered(
+                &cand_label,
+                &cand_wasm,
+                train_suite,
+                utility,
+                cfg.initial_mined_bucket,
+                Some(candidate_fuel_cap),
+            )?;
+            candidates_evaluated += 1;
+
+            let mut step_lineage = parent_lineage;
+            step_lineage.push(format!(
+                "gen{}#{}:{}:{}",
+                cfg.generation,
+                step + 1,
+                chosen_op.as_str(),
+                mutation_desc
+            ));
+
+            let reward: f64 = match eval_out {
+                MeteredCandidateEval::RejectedWasm { wasm_verify_fuel } => {
+                    candidates_rejected_wasm += 1;
+                    wasm_verify_fuel_spent = wasm_verify_fuel_spent.saturating_add(wasm_verify_fuel);
+                    search_fuel_spent = search_fuel_spent.saturating_add(wasm_verify_fuel);
+                    0.0
+                }
+                MeteredCandidateEval::RejectedImpostor {
+                    fuel_spent,
+                    wasm_verify_fuel,
+                } => {
+                    candidates_rejected_impostor += 1;
+                    wasm_verify_fuel_spent = wasm_verify_fuel_spent.saturating_add(wasm_verify_fuel);
+                    search_fuel_spent = search_fuel_spent
+                        .saturating_add(wasm_verify_fuel)
+                        .saturating_add(fuel_spent);
+                    0.0
+                }
+                MeteredCandidateEval::FuelCapped {
+                    fuel_spent,
+                    wasm_verify_fuel,
+                    partial_observed_fuel,
+                    partial_observed_utility,
+                    probe_evaluations,
+                } => {
+                    candidates_fuel_capped += 1;
+                    wasm_verify_fuel_spent = wasm_verify_fuel_spent.saturating_add(wasm_verify_fuel);
+                    search_fuel_spent = search_fuel_spent
+                        .saturating_add(wasm_verify_fuel)
+                        .saturating_add(fuel_spent);
+                    let cand_fit = CandidateFitness::from_partial(
+                        partial_observed_utility,
+                        partial_observed_fuel,
+                        fuel_spent,
+                        probe_evaluations,
+                        cand_wasm.len(),
+                    );
+                    let admit_elite = self
+                        .elites
+                        .get(&niche)
+                        .is_none_or(|e| cand_fit.is_strictly_better_than(&e.fitness));
+                    if admit_elite {
+                        self.elites.insert(
+                            niche,
+                            PolicyEliteEntry {
+                                niche,
+                                genome: candidate_genome,
+                                wasm: cand_wasm,
+                                policy_hash: cand_hash,
+                                fitness: cand_fit,
+                                sweep: None,
+                                lineage: step_lineage,
+                            },
+                        );
+                        candidates_admitted_to_elites += 1;
+                        0.20
+                    } else {
+                        0.05
+                    }
+                }
+                MeteredCandidateEval::Completed {
+                    sweep,
+                    wasm_verify_fuel,
+                } => {
+                    wasm_verify_fuel_spent = wasm_verify_fuel_spent.saturating_add(wasm_verify_fuel);
+                    search_fuel_spent = search_fuel_spent
+                        .saturating_add(wasm_verify_fuel)
+                        .saturating_add(sweep.total_sweep_fuel);
+                    let cand_fit = CandidateFitness::from_sweep(&sweep, cand_wasm.len());
+                    let mut r = (cand_fit.efficiency_score as f64)
+                        / ((cand_fit.efficiency_score as f64)
+                            + (inc_fitness.efficiency_score as f64).max(1.0));
+
+                    let admit_elite = self
+                        .elites
+                        .get(&niche)
+                        .is_none_or(|e| cand_fit.is_strictly_better_than(&e.fitness));
+                    if admit_elite {
+                        self.elites.insert(
+                            niche,
+                            PolicyEliteEntry {
+                                niche,
+                                genome: candidate_genome,
+                                wasm: cand_wasm.clone(),
+                                policy_hash: cand_hash,
+                                fitness: cand_fit,
+                                sweep: Some(sweep.clone()),
+                                lineage: step_lineage.clone(),
+                            },
+                        );
+                        candidates_admitted_to_elites += 1;
+                        r += 0.25;
+                    }
+
+                    if cand_fit.is_strictly_better_than(&best_fitness) {
+                        best_fitness = cand_fit;
+                        best_genome = candidate_genome;
+                        best_wasm = cand_wasm;
+                        best_policy_hash = cand_hash;
+                        best_sweep = sweep;
+                        best_wasm_check_fuel = wasm_verify_fuel;
+                        best_lineage = step_lineage;
+                        // Tighten branch-and-bound fuel racing cap around the new best completed policy.
+                        candidate_fuel_cap = best_sweep
+                            .total_sweep_fuel
+                            .saturating_mul(2)
+                            .clamp(90_000, cfg.initial_candidate_fuel_cap);
+                        r += 0.60;
+                    }
+                    r
+                }
+            };
+
+            *op_pulls.entry(chosen_op).or_insert(0) += 1;
+            *op_rewards.entry(chosen_op).or_insert(0.0) += reward;
+            total_pulls += 1;
+        }
+
+        if best_policy_hash == inc_hash || !best_fitness.is_strictly_better_than(&inc_fitness) {
+            return Err(format!(
+                "Gen-{} autonomous search (seed=0x{:x}) failed to discover a strictly better policy than incumbent within {} evaluations",
+                cfg.generation, cfg.seed, candidate_budget
+            ));
+        }
+
+        let operator_pulls: BTreeMap<String, u64> = op_pulls
+            .into_iter()
+            .map(|(k, v)| (k.as_str().to_owned(), v))
+            .collect();
+
+        Ok(PolicySearchResult {
+            best_genome,
+            best_wasm,
+            best_policy_hash,
+            best_sweep,
+            best_wasm_check_fuel,
+            telemetry: PolicySearchTelemetry {
+                generation: cfg.generation,
+                seed: cfg.seed,
+                candidates_proposed,
+                candidates_evaluated,
+                candidates_rejected_wasm,
+                candidates_rejected_impostor,
+                candidates_fuel_capped,
+                candidates_admitted_to_elites,
+                elite_archive_size: self.elites.len(),
+                search_fuel_spent,
+                wasm_verify_fuel_spent,
+                winning_mutation_lineage: best_lineage,
+                operator_pulls,
+            },
+        })
+    }
+}
+
+// ============================================================================
 // 5. Continuation-Rollout Modeling & End-to-End Recursive Policy Self-Upgrade
 // ============================================================================
 
@@ -2099,29 +4100,177 @@ pub fn build_policy_upgrade_rollout(
     (deployment, rollout)
 }
 
-/// Telemetry for one authorized policy self-upgrade generation (`v0 -> v1` or `v1 -> v2`).
+/// Builds a continuation-comparing `RolloutDeployment` and `ContinuationRollout`
+/// for an autonomously discovered policy upgrade where ALL search + check + install
+/// fuel is honestly charged on the `installNow` arm, while `continueCurrentPolicy`
+/// runs the real incumbent policy at its real per-sweep step cost.
+#[allow(clippy::too_many_arguments)]
+fn build_autonomous_policy_upgrade_rollout(
+    incumbent_policy_id: u64,
+    incumbent_order: Vec<u64>,
+    incumbent_sweep_fuel: u64,
+    incumbent_sweep_utility: u64,
+    candidate_policy_id: u64,
+    candidate_order: Vec<u64>,
+    candidate_sweep_fuel: u64,
+    candidate_sweep_utility: u64,
+    target_strategy_id: u64,
+    incumbent_step_fuel: u64,
+    candidate_step_fuel: u64,
+    switch_check_fuel: u64,
+    proof_check_fuel: u64,
+    policy_install_and_search_fuel: u64,
+    worker_install_fuel: u64,
+) -> (RolloutDeployment, ContinuationRollout) {
+    let inc_step = incumbent_step_fuel.max(1);
+    let cand_step = candidate_step_fuel.max(1);
+    let check_overhead = switch_check_fuel.max(1);
+    let deployment = RolloutDeployment {
+        check_overhead_fuel: check_overhead,
+        search_step_fuel: inc_step,
+        cert_check_fuel: proof_check_fuel,
+        migration_fuel: 0,
+        install_fuel: policy_install_and_search_fuel,
+        workload_cost_per_job: incumbent_sweep_fuel.max(1),
+        job_reward: 1,
+    };
+
+    let halt = RolloutSearchPolicy::halted(999);
+    let mut catalog = BTreeMap::new();
+    for &id in &incumbent_order {
+        if id == target_strategy_id {
+            catalog.insert(
+                id,
+                RolloutPatchSpec::WorkerUpgrade {
+                    new_worker: RolloutWorker::per_sweep(
+                        candidate_sweep_fuel.max(1),
+                        candidate_sweep_utility.max(1),
+                        true,
+                    ),
+                    install_cost: worker_install_fuel,
+                    migration_cost: 0,
+                    proof_check_cost: proof_check_fuel,
+                    next_policy: Some(halt.clone()),
+                },
+            );
+        } else {
+            catalog.insert(
+                id,
+                RolloutPatchSpec::WorkerUpgrade {
+                    new_worker: RolloutWorker::per_sweep(
+                        incumbent_sweep_fuel.max(1),
+                        incumbent_sweep_utility.max(1),
+                        true,
+                    ),
+                    install_cost: worker_install_fuel,
+                    migration_cost: 0,
+                    proof_check_cost: proof_check_fuel,
+                    next_policy: Some(halt.clone()),
+                },
+            );
+        }
+    }
+
+    let inc_weights = vec![1u64; incumbent_order.len()];
+    let cand_weights: Vec<u64> = candidate_order
+        .iter()
+        .map(|&id| if id == target_strategy_id { 16 } else { 1 })
+        .collect();
+
+    let rollout = ContinuationRollout {
+        current_worker: RolloutWorker::per_sweep(
+            incumbent_sweep_fuel.max(1),
+            incumbent_sweep_utility.max(1),
+            true,
+        ),
+        current_policy: RolloutSearchPolicy {
+            policy_id: incumbent_policy_id,
+            order: incumbent_order.clone(),
+            prior_weights: inc_weights,
+            step_cost: inc_step,
+            search_budget_cap: incumbent_order.len(),
+        },
+        candidate_patch: RolloutPatchSpec::PolicySelfUpgrade {
+            new_policy: RolloutSearchPolicy {
+                policy_id: candidate_policy_id,
+                order: candidate_order.clone(),
+                prior_weights: cand_weights,
+                step_cost: cand_step,
+                search_budget_cap: candidate_order.len(),
+            },
+            install_cost: policy_install_and_search_fuel,
+            proof_check_cost: proof_check_fuel,
+        },
+        catalog,
+    };
+
+    (deployment, rollout)
+}
+
+fn assert_sweep_matches_isolated(
+    cached: &PolicySweepReport,
+    isolated: &PolicySweepReport,
+    stage: &str,
+) -> Result<(), String> {
+    if cached.total_sweep_fuel != isolated.total_sweep_fuel
+        || cached.sweep_utility_units != isolated.sweep_utility_units
+        || cached.certified_jobs != isolated.certified_jobs
+        || cached.obligations_discharged != isolated.obligations_discharged
+        || cached.total_proof_ops != isolated.total_proof_ops
+        || cached.probe_evaluations != isolated.probe_evaluations
+    {
+        return Err(format!(
+            "{stage}: cached training evaluation drifted from isolated Core::in_memory() sweep \
+             (cached: fuel={} util={} ops={} probes={}, isolated: fuel={} util={} ops={} probes={})",
+            cached.total_sweep_fuel,
+            cached.sweep_utility_units,
+            cached.total_proof_ops,
+            cached.probe_evaluations,
+            isolated.total_sweep_fuel,
+            isolated.sweep_utility_units,
+            isolated.total_proof_ops,
+            isolated.probe_evaluations,
+        ));
+    }
+    Ok(())
+}
+
+/// Telemetry for one authorized autonomous policy self-upgrade generation (`v0 -> gen1` or `gen1 -> gen2`).
 #[derive(Debug, Clone)]
 pub struct PolicyGenerationUpgrade {
     pub generation: u32,
     pub label: String,
     pub from_policy_hash: Hash,
     pub to_policy_hash: Hash,
+    pub to_genome: PolicyGenome,
+    pub to_policy_wasm: Vec<u8>,
     pub training_incumbent_sweep: PolicySweepReport,
     pub training_candidate_sweep: PolicySweepReport,
     pub rollout_outcome: RolloutOutcome,
     pub overhead: PolicyUpgradeOverhead,
     pub activation_record: ActivationRecord,
     pub switch_thm_hash: Hash,
+    pub search_telemetry: PolicySearchTelemetry,
 }
 
-/// Complete report of a live end-to-end PR-31 discovery, certification, recursive
-/// policy self-upgrade, held-out comparison, and clean-slate replay verification cycle.
+/// Complete report of a live end-to-end PR-31 discovery, certification, autonomous
+/// recursive policy self-upgrade, held-out comparison, and clean-slate replay cycle.
 #[derive(Debug, Clone)]
 pub struct RecursivePolicyEvolutionReport {
+    pub seed: u64,
     pub pinned_anchor: PinnedUtilityAnchor,
     pub utility_spec: DiscoveryUtilitySpec,
     pub initial_policy_hash: Hash,
     pub final_policy_hash: Hash,
+    pub discovered_gen1_genome: PolicyGenome,
+    pub discovered_final_genome: PolicyGenome,
+    pub discovered_gen1_wasm: Vec<u8>,
+    pub discovered_final_wasm: Vec<u8>,
+    pub total_candidates_proposed: usize,
+    pub total_candidates_evaluated: usize,
+    pub total_candidates_admitted_to_elites: usize,
+    pub total_search_fuel_spent: u64,
+    pub winning_mutation_lineage: Vec<String>,
     pub upgrades: Vec<PolicyGenerationUpgrade>,
     pub held_out_incumbent_sweep: PolicySweepReport,
     pub held_out_gen1_sweep: PolicySweepReport,
@@ -2139,12 +4288,16 @@ pub struct RecursivePolicyEvolutionReport {
 /// Configuration for `run_recursive_policy_evolution`.
 #[derive(Debug, Clone, Copy)]
 pub struct RecursiveEvolutionConfig {
-    /// Number of recursive self-upgrade generations (`1` for `v0 -> v1`, `2` for `v0 -> v1 -> v2`).
+    /// Number of recursive self-upgrade generations (`1` for `v0 -> gen1`, `2` for `v0 -> gen1 -> gen2`).
     pub generations: u32,
     /// Continuation-rollout horizon fuel used for checked switch decisions on training.
     pub rollout_horizon_fuel: u64,
     /// Held-out full-horizon fuel budget used for out-of-sample comparison.
     pub held_out_horizon_fuel: u64,
+    /// Deterministic PRNG seed for autonomous policy search (`PolicySearchEngine`).
+    pub search_seed: u64,
+    /// Candidate genomes evaluated per generation by `PolicySearchEngine`.
+    pub candidates_per_generation: usize,
 }
 
 impl Default for RecursiveEvolutionConfig {
@@ -2153,12 +4306,15 @@ impl Default for RecursiveEvolutionConfig {
             generations: 2,
             rollout_horizon_fuel: DEFAULT_ROLLOUT_HORIZON_FUEL,
             held_out_horizon_fuel: DEFAULT_HELD_OUT_HORIZON_FUEL,
+            search_seed: TRAIN_POLICY_SEED,
+            candidates_per_generation: DEFAULT_CANDIDATES_PER_GENERATION,
         }
     }
 }
 
-/// Runs the full PR-31 end-to-end discovery, certification, and recursive metered
-/// Wasm policy self-upgrade cycle against a real CAS directory (`cas_dir`),
+/// Runs the full PR-31 end-to-end autonomous policy search, certification, and
+/// recursive metered Wasm policy self-upgrade cycle against a real CAS directory
+/// (`cas_dir`), starting strictly from `v0_uniform` (zero hardcoded `v1`/`v2` answers!),
 /// followed by strictly disjoint held-out benchmark evaluation and clean-slate
 /// `Core::replay` + `verify_activation_audit_log` from genesis.
 pub fn run_recursive_policy_evolution(
@@ -2178,15 +4334,14 @@ pub fn run_recursive_policy_evolution(
     assert_disjoint_suites(&train_suite, &held_out_suite)?;
 
     // 1. Open CAS, seed prelude + rewrite theories + certified deciders, and register
-    //    the base worker and metered Wasm policy modules.
+    //    ONLY the base worker and Gen-0 uniform policy (`v0_uniform`)!
     let mut core = Core::open(cas_dir)
         .map_err(|e| format!("Core::open({}): {e}", cas_dir.display()))?;
     let seeded = seed_pr31_archive_core(&mut core)?;
 
     let worker_wasm = discovery_base_worker_wasm();
     let v0_wasm = v0_uniform_policy_wasm();
-    let v1_wasm = v1_adaptive_policy_wasm();
-    let v2_wasm = v2_recursive_policy_wasm();
+    let v0_genome = PolicyGenome::uniform_v0();
 
     let worker_hash = core
         .put_wasm(&worker_wasm)
@@ -2194,21 +4349,9 @@ pub fn run_recursive_policy_evolution(
     let v0_hash = core
         .put_wasm(&v0_wasm)
         .map_err(|e| format!("put v0 policy wasm: {e}"))?;
-    let v1_hash = core
-        .put_wasm(&v1_wasm)
-        .map_err(|e| format!("put v1 policy wasm: {e}"))?;
-    let v2_hash = core
-        .put_wasm(&v2_wasm)
-        .map_err(|e| format!("put v2 policy wasm: {e}"))?;
 
     let (v0_params, _) = verify_discovery_policy_wasm_strict(&v0_wasm, DISCOVERY_POLICY_FUEL)
         .map_err(|e| format!("verify v0 wasm: {e}"))?;
-    let (v1_params, v1_wasm_check_fuel) =
-        verify_discovery_policy_wasm_strict(&v1_wasm, DISCOVERY_POLICY_FUEL)
-            .map_err(|e| format!("verify v1 wasm: {e}"))?;
-    let (v2_params, v2_wasm_check_fuel) =
-        verify_discovery_policy_wasm_strict(&v2_wasm, DISCOVERY_POLICY_FUEL)
-            .map_err(|e| format!("verify v2 wasm: {e}"))?;
 
     let init_snap = ActivationSnapshot::from_core(
         &core,
@@ -2224,51 +4367,100 @@ pub fn run_recursive_policy_evolution(
     )
     .map_err(|e| format!("Activator::with_pinned_utility_anchor: {e}"))?;
 
+    let mut search_engine = PolicySearchEngine::new()?;
     let mut upgrades = Vec::new();
     let mut cumulative_overhead = PolicyUpgradeOverhead::default();
 
-    // 2. Generation 1 (`v0 -> v1`): evaluate strictly on TRAINING suite, prove PR-21
-    //    continuation-dominating switch theorem, and activate via pinned gate!
-    let train_v0 = run_policy_isolated("v0_uniform", &v0_wasm, &train_suite, &utility_spec, 0)?;
-    let train_v1 = run_policy_isolated("v1_adaptive", &v1_wasm, &train_suite, &utility_spec, 0)?;
+    // 2. Generation 1 (`v0_uniform -> discovered_gen1`): autonomous search starting
+    //    EXCLUSIVELY from `[v0_uniform, v0_uniform, v0_uniform]` on TRAINING suite ONLY!
+    let train_v0 = search_engine.evaluate_baseline_uncapped(
+        "v0_uniform",
+        &v0_wasm,
+        &train_suite,
+        &utility_spec,
+        0,
+    )?;
 
-    let v1_install_fuel = (v1_wasm.len() as u64).saturating_mul(utility_spec.install_byte_fuel_weight);
-    // Conservative upper bound on PR-21 switch-gate theorem verification fuel; verified
-    // below to be >= realized `sw1_ops * check_op_fuel_weight` so `installNow` is never
-    // under-charged in the continuation comparison.
-    let v1_proof_check_fuel = 6_000u64;
-    let v1_switch_check_fuel = v1_wasm_check_fuel.saturating_add(400);
-    let v1_order = v1_params.tactics.ordered_prior_ids();
+    // Gen-1 compression budget derives directly from Gen-0 incumbent's demand share (`30 / 2 = 15`).
+    let gen1_max_comp = (v0_params.budget_split.demand_pct() / 2).min(20);
+    let gen1_search = search_engine.search_generation(
+        v0_genome,
+        &v0_wasm,
+        &train_v0,
+        vec!["v0_uniform".to_owned()],
+        &train_suite,
+        &utility_spec,
+        PolicySearchStageConfig {
+            generation: 1,
+            seed: cfg.search_seed,
+            candidate_budget: cfg.candidates_per_generation.max(12),
+            initial_mined_bucket: 0,
+            max_compression_pct: gen1_max_comp,
+            allow_context_specialization: false,
+            initial_candidate_fuel_cap: 155_000,
+            tactic_weight_trust_radius: 22,
+            random_probes_trust_radius: 32,
+        },
+    )?;
+
+    let gen1_wasm = gen1_search.best_wasm.clone();
+    let gen1_genome = gen1_search.best_genome;
+    let gen1_hash = core
+        .put_wasm(&gen1_wasm)
+        .map_err(|e| format!("put discovered_gen1 policy wasm: {e}"))?;
+    let (gen1_params, gen1_wasm_check_fuel) =
+        verify_discovery_policy_wasm_strict(&gen1_wasm, DISCOVERY_POLICY_FUEL)
+            .map_err(|e| format!("verify discovered_gen1 wasm: {e}"))?;
+
+    // Verify bit-for-bit equality against a clean isolated Core::in_memory() sweep!
+    let train_gen1_isolated = run_policy_isolated(
+        "discovered_gen1_isolated",
+        &gen1_wasm,
+        &train_suite,
+        &utility_spec,
+        0,
+    )?;
+    assert_sweep_matches_isolated(&gen1_search.best_sweep, &train_gen1_isolated, "Gen-1")?;
+
+    let gen1_install_fuel =
+        (gen1_wasm.len() as u64).saturating_mul(utility_spec.install_byte_fuel_weight);
+    let gen1_proof_check_fuel = 6_000u64;
+    let gen1_switch_check_fuel = gen1_wasm_check_fuel.saturating_add(400);
+    let gen1_search_fuel = gen1_search.telemetry.search_fuel_spent;
+    let gen1_order = gen1_params.tactics.ordered_prior_ids();
     let v0_order = v0_params.tactics.ordered_prior_ids();
 
-    let (dep1, rollout1) = build_policy_upgrade_rollout(
+    // Charge ALL Gen-1 search + check + install fuel honestly on the `installNow` arm!
+    let (dep1, rollout1) = build_autonomous_policy_upgrade_rollout(
         0,
         v0_order,
         train_v0.total_sweep_fuel,
         train_v0.sweep_utility_units,
         1,
-        v1_order.clone(),
-        train_v1.total_sweep_fuel,
-        train_v1.sweep_utility_units,
+        gen1_order.clone(),
+        train_gen1_isolated.total_sweep_fuel,
+        train_gen1_isolated.sweep_utility_units,
         5, // CertifiedDecider + joint RefThm strategy ID
-        train_v1.total_sweep_fuel.max(4_000),
-        v1_switch_check_fuel,
-        v1_proof_check_fuel,
-        v1_install_fuel,
+        train_v0.total_sweep_fuel.max(4_000),
+        train_gen1_isolated.total_sweep_fuel.max(4_000),
+        gen1_switch_check_fuel,
+        gen1_proof_check_fuel,
+        gen1_install_fuel.saturating_add(gen1_search_fuel),
+        gen1_install_fuel,
     );
     let out1 = rollout1.evaluate(&dep1, activator.snapshot());
     if !out1.install_strictly_better() {
         return Err(format!(
-            "Gen-1 switch rollout failed strict continuation inequality ({} <= {})",
-            out1.install_now, out1.continue_current
+            "Gen-1 switch rollout failed strict continuation inequality ({} <= {}, search_fuel={})",
+            out1.install_now, out1.continue_current, gen1_search_fuel
         ));
     }
 
     let patch1 = ActivationPatch {
-        candidate_module_hash: v1_hash,
-        label: "pr31_discovery_policy_v1_adaptive".to_owned(),
+        candidate_module_hash: gen1_hash,
+        label: "pr31_autonomous_policy_gen1".to_owned(),
         kind: PatchKind::PolicySelfUpgrade {
-            new_prior_order: v1_order,
+            new_prior_order: gen1_order,
         },
         migration_status: MigrationProofStatus::NotRequired,
     };
@@ -2282,12 +4474,11 @@ pub fn run_recursive_policy_evolution(
     .map_err(|e| format!("issue gen-1 cert: {e}"))?;
     let guard1 = pinned_anchor.compliant_guard();
 
-    // Measure exact switch-gate HOL-W proof op count for real check-fuel accounting.
     let sw1_params = SwitchGateInstanceParams {
         prev_snapshot_id: activator.snapshot().snapshot_id,
         prev_module_hash: activator.active_module_hash(),
         prev_policy_hash: activator.active_policy_hash(),
-        candidate_module_hash: v1_hash,
+        candidate_module_hash: gen1_hash,
         patch_hash: patch1.patch_hash(),
         cert_digest: cert1.cert_digest,
         search_cursor: activator.snapshot().search_cursor,
@@ -2309,9 +4500,9 @@ pub fn run_recursive_policy_evolution(
         .map_err(|e| format!("prove gen-1 switch gate: {e}"))?;
     let sw1_ops = count_holb_ops(&sw1_holb)?;
     let realized_sw1_check_fuel = (sw1_ops as u64).saturating_mul(utility_spec.check_op_fuel_weight);
-    if realized_sw1_check_fuel > v1_proof_check_fuel {
+    if realized_sw1_check_fuel > gen1_proof_check_fuel {
         return Err(format!(
-            "Gen-1 realized switch proof check fuel ({realized_sw1_check_fuel}) exceeded charged bound ({v1_proof_check_fuel})"
+            "Gen-1 realized switch proof check fuel ({realized_sw1_check_fuel}) exceeded charged bound ({gen1_proof_check_fuel})"
         ));
     }
 
@@ -2325,10 +4516,10 @@ pub fn run_recursive_policy_evolution(
         .map_err(|e| format!("Gen-1 switch theorem verify: {e}"))?;
 
     let gen1_overhead = PolicyUpgradeOverhead {
-        training_discovery_fuel: train_v1.total_sweep_fuel,
-        switch_check_fuel: v1_switch_check_fuel,
-        switch_proof_check_fuel: (sw1_ops as u64).saturating_mul(utility_spec.check_op_fuel_weight),
-        install_fuel: v1_install_fuel,
+        training_discovery_fuel: gen1_search_fuel,
+        switch_check_fuel: gen1_switch_check_fuel,
+        switch_proof_check_fuel: realized_sw1_check_fuel,
+        install_fuel: gen1_install_fuel,
         migration_fuel: 0,
     };
     cumulative_overhead = PolicyUpgradeOverhead {
@@ -2351,80 +4542,146 @@ pub fn run_recursive_policy_evolution(
         generation: 1,
         label: rec1.label.clone(),
         from_policy_hash: v0_hash,
-        to_policy_hash: v1_hash,
+        to_policy_hash: gen1_hash,
+        to_genome: gen1_genome,
+        to_policy_wasm: gen1_wasm.clone(),
         training_incumbent_sweep: train_v0,
-        training_candidate_sweep: train_v1.clone(),
+        training_candidate_sweep: train_gen1_isolated.clone(),
         rollout_outcome: out1,
         overhead: gen1_overhead,
         activation_record: rec1,
         switch_thm_hash: sw1_thm,
+        search_telemetry: gen1_search.telemetry.clone(),
     });
 
-    let mut final_policy_hash = v1_hash;
-    let mut gen1_only_overhead = gen1_overhead;
+    let mut final_policy_hash = gen1_hash;
+    let mut final_genome = gen1_genome;
+    let mut final_wasm = gen1_wasm.clone();
+    let mut final_lineage = gen1_search.telemetry.winning_mutation_lineage.clone();
+    let gen1_only_overhead = gen1_overhead;
 
-    // 3. Generation 2 (`v1 -> v2`, recursive self-upgrade): active policy `v1` mines
-    //    stepping stones on training, then evaluates `v2` vs continuing `v1`!
+    // 3. Generation 2 (`discovered_gen1 -> discovered_gen2`, genuine recursive self-upgrade):
+    //    Active policy `discovered_gen1` runs live on training to mine stepping stones into CAS
+    //    (`mined_lemma_bucket >= 2`), unlocking context-specialized mutations + full post-hoc
+    //    proof compression (`compression_pct` in `0..=40`) starting from `discovered_gen1` +
+    //    Gen-1's MAP-Elites stepping-stone archive!
     if generations >= 2 {
-        // Run v1's training pass on the live CAS so mined training lemmas persist in CAS.
-        let _live_train_v1 = run_policy_on_suite(
+        let live_train_gen1 = run_policy_on_suite(
             &mut core,
             &seeded,
-            "v1_live_training",
-            v1_hash,
+            "discovered_gen1_live_training",
+            gen1_hash,
             &train_suite,
             &utility_spec,
             0,
         )?;
-        let mined_bucket = (_live_train_v1.mined_bridge_lemmas + 2).min(15) as u8;
-        let train_v1_rich =
-            run_policy_isolated("v1_adaptive_rich", &v1_wasm, &train_suite, &utility_spec, mined_bucket)?;
-        let train_v2 =
-            run_policy_isolated("v2_recursive", &v2_wasm, &train_suite, &utility_spec, mined_bucket)?;
+        let mined_bucket = (live_train_gen1.mined_bridge_lemmas + 2).min(15) as u8;
+        let train_gen1_rich = search_engine.evaluate_baseline_uncapped(
+            "discovered_gen1_rich",
+            &gen1_wasm,
+            &train_suite,
+            &utility_spec,
+            mined_bucket,
+        )?;
+
+        let gen2_budget = (cfg.candidates_per_generation.saturating_sub(4)).max(12);
+        let gen2_search = search_engine.search_generation(
+            gen1_genome,
+            &gen1_wasm,
+            &train_gen1_rich,
+            gen1_search.telemetry.winning_mutation_lineage.clone(),
+            &train_suite,
+            &utility_spec,
+            PolicySearchStageConfig {
+                generation: 2,
+                seed: cfg.search_seed ^ 0x4745_4e32_5245_4355,
+                candidate_budget: gen2_budget,
+                initial_mined_bucket: mined_bucket,
+                max_compression_pct: 40,
+                allow_context_specialization: true,
+                initial_candidate_fuel_cap: train_gen1_rich
+                    .total_sweep_fuel
+                    .saturating_mul(2)
+                    .max(95_000),
+                tactic_weight_trust_radius: 40,
+                random_probes_trust_radius: 32,
+            },
+        )?;
+
+        let gen2_wasm = gen2_search.best_wasm.clone();
+        let gen2_genome = gen2_search.best_genome;
+        let gen2_hash = core
+            .put_wasm(&gen2_wasm)
+            .map_err(|e| format!("put discovered_gen2 policy wasm: {e}"))?;
+        let (gen2_params, gen2_wasm_check_fuel) =
+            verify_discovery_policy_wasm_strict(&gen2_wasm, DISCOVERY_POLICY_FUEL)
+                .map_err(|e| format!("verify discovered_gen2 wasm: {e}"))?;
+
+        let train_gen2_isolated = run_policy_isolated(
+            "discovered_gen2_isolated",
+            &gen2_wasm,
+            &train_suite,
+            &utility_spec,
+            mined_bucket,
+        )?;
+        assert_sweep_matches_isolated(&gen2_search.best_sweep, &train_gen2_isolated, "Gen-2")?;
 
         // Sync snapshot observation (cursor=0, remaining horizon after Gen-1, updated archive root).
         let rem_h2 = activator.snapshot().remaining_horizon;
         activator.sync_observation(&core, 0, rem_h2);
 
-        let v2_install_fuel =
-            (v2_wasm.len() as u64).saturating_mul(utility_spec.install_byte_fuel_weight);
-        let v2_proof_check_fuel = 6_000u64;
-        let v2_switch_check_fuel = v2_wasm_check_fuel.saturating_add(400);
+        let gen2_install_fuel =
+            (gen2_wasm.len() as u64).saturating_mul(utility_spec.install_byte_fuel_weight);
+        let gen2_proof_check_fuel = 6_000u64;
+        let gen2_switch_check_fuel = gen2_wasm_check_fuel.saturating_add(400);
+        let gen2_search_fuel = gen2_search.telemetry.search_fuel_spent;
 
-        // Model v1 searching [5, 1, 2, 3, 4, 6] vs v2 prioritizing compressed+decider strategy 6 first!
-        let mut v1_ext_order = v1_params.tactics.ordered_prior_ids();
-        v1_ext_order.push(6);
-        let mut v2_ext_order = vec![6u64];
-        v2_ext_order.extend(v2_params.tactics.ordered_prior_ids());
+        // Model unguided Gen-1 searching across its unspecialized space before discovering
+        // the newly found compressed + specialized strategy `6`, vs Gen-2 prioritizing `6` first.
+        let mut gen1_ext_order = gen1_params.tactics.ordered_prior_ids();
+        let unguided_steps_needed = ((gen2_search_fuel / train_gen1_rich.total_sweep_fuel.max(1))
+            as usize)
+            .max(gen2_search.telemetry.candidates_evaluated)
+            .saturating_add(4);
+        let extra_slots = unguided_steps_needed.saturating_sub(gen1_ext_order.len());
+        for k in 0..extra_slots {
+            gen1_ext_order.push(100 + k as u64);
+        }
+        gen1_ext_order.push(6);
 
-        let (dep2, rollout2) = build_policy_upgrade_rollout(
+        let mut gen2_ext_order = vec![6u64];
+        gen2_ext_order.extend(gen2_params.tactics.ordered_prior_ids());
+
+        let (dep2, rollout2) = build_autonomous_policy_upgrade_rollout(
             1,
-            v1_ext_order,
-            train_v1_rich.total_sweep_fuel,
-            train_v1_rich.sweep_utility_units,
+            gen1_ext_order,
+            train_gen1_rich.total_sweep_fuel,
+            train_gen1_rich.sweep_utility_units,
             2,
-            v2_ext_order.clone(),
-            train_v2.total_sweep_fuel,
-            train_v2.sweep_utility_units,
+            gen2_ext_order.clone(),
+            train_gen2_isolated.total_sweep_fuel,
+            train_gen2_isolated.sweep_utility_units,
             6,
-            train_v2.total_sweep_fuel.max(4_000),
-            v2_switch_check_fuel,
-            v2_proof_check_fuel,
-            v2_install_fuel,
+            train_gen1_rich.total_sweep_fuel.max(4_000),
+            train_gen2_isolated.total_sweep_fuel.max(4_000),
+            gen2_switch_check_fuel,
+            gen2_proof_check_fuel,
+            gen2_install_fuel.saturating_add(gen2_search_fuel),
+            gen2_install_fuel,
         );
         let out2 = rollout2.evaluate(&dep2, activator.snapshot());
         if !out2.install_strictly_better() {
             return Err(format!(
-                "Gen-2 switch rollout failed strict continuation inequality ({} <= {})",
-                out2.install_now, out2.continue_current
+                "Gen-2 switch rollout failed strict continuation inequality ({} <= {}, search_fuel={}, rem_h2={})",
+                out2.install_now, out2.continue_current, gen2_search_fuel, rem_h2
             ));
         }
 
         let patch2 = ActivationPatch {
-            candidate_module_hash: v2_hash,
-            label: "pr31_discovery_policy_v2_recursive".to_owned(),
+            candidate_module_hash: gen2_hash,
+            label: "pr31_autonomous_policy_gen2".to_owned(),
             kind: PatchKind::PolicySelfUpgrade {
-                new_prior_order: v2_ext_order,
+                new_prior_order: gen2_ext_order,
             },
             migration_status: MigrationProofStatus::NotRequired,
         };
@@ -2442,7 +4699,7 @@ pub fn run_recursive_policy_evolution(
             prev_snapshot_id: activator.snapshot().snapshot_id,
             prev_module_hash: activator.active_module_hash(),
             prev_policy_hash: activator.active_policy_hash(),
-            candidate_module_hash: v2_hash,
+            candidate_module_hash: gen2_hash,
             patch_hash: patch2.patch_hash(),
             cert_digest: cert2.cert_digest,
             search_cursor: activator.snapshot().search_cursor,
@@ -2462,9 +4719,9 @@ pub fn run_recursive_policy_evolution(
         let sw2_ops = count_holb_ops(&sw2_holb)?;
         let realized_sw2_check_fuel =
             (sw2_ops as u64).saturating_mul(utility_spec.check_op_fuel_weight);
-        if realized_sw2_check_fuel > v2_proof_check_fuel {
+        if realized_sw2_check_fuel > gen2_proof_check_fuel {
             return Err(format!(
-                "Gen-2 realized switch proof check fuel ({realized_sw2_check_fuel}) exceeded charged bound ({v2_proof_check_fuel})"
+                "Gen-2 realized switch proof check fuel ({realized_sw2_check_fuel}) exceeded charged bound ({gen2_proof_check_fuel})"
             ));
         }
 
@@ -2478,11 +4735,10 @@ pub fn run_recursive_policy_evolution(
             .map_err(|e| format!("Gen-2 switch theorem verify: {e}"))?;
 
         let gen2_overhead = PolicyUpgradeOverhead {
-            training_discovery_fuel: train_v2.total_sweep_fuel,
-            switch_check_fuel: v2_switch_check_fuel,
-            switch_proof_check_fuel: (sw2_ops as u64)
-                .saturating_mul(utility_spec.check_op_fuel_weight),
-            install_fuel: v2_install_fuel,
+            training_discovery_fuel: gen2_search_fuel,
+            switch_check_fuel: gen2_switch_check_fuel,
+            switch_proof_check_fuel: realized_sw2_check_fuel,
+            install_fuel: gen2_install_fuel,
             migration_fuel: 0,
         };
         cumulative_overhead = PolicyUpgradeOverhead {
@@ -2504,40 +4760,46 @@ pub fn run_recursive_policy_evolution(
         upgrades.push(PolicyGenerationUpgrade {
             generation: 2,
             label: rec2.label.clone(),
-            from_policy_hash: v1_hash,
-            to_policy_hash: v2_hash,
-            training_incumbent_sweep: train_v1_rich,
-            training_candidate_sweep: train_v2,
+            from_policy_hash: gen1_hash,
+            to_policy_hash: gen2_hash,
+            to_genome: gen2_genome,
+            to_policy_wasm: gen2_wasm.clone(),
+            training_incumbent_sweep: train_gen1_rich,
+            training_candidate_sweep: train_gen2_isolated,
             rollout_outcome: out2,
             overhead: gen2_overhead,
             activation_record: rec2,
             switch_thm_hash: sw2_thm,
+            search_telemetry: gen2_search.telemetry.clone(),
         });
-        final_policy_hash = v2_hash;
-    } else {
-        gen1_only_overhead = cumulative_overhead;
+        final_policy_hash = gen2_hash;
+        final_genome = gen2_genome;
+        final_wasm = gen2_wasm;
+        final_lineage = gen2_search.telemetry.winning_mutation_lineage;
     }
 
     // 4. Admit the final active upgraded policy's certified held-out proofs into the
     //    live persistent CAS so `holw-core replay --cas` verifies the full end-to-end work!
+    //    Notice: `held_out_suite` is ONLY touched here, strictly AFTER all policy search
+    //    and recursive self-upgrades have finished!
     let _live_held_out = run_policy_on_suite(
         &mut core,
         &seeded,
-        if final_policy_hash == v2_hash {
-            "v2_recursive_live"
+        if upgrades.len() >= 2 {
+            "discovered_gen2_live"
         } else {
-            "v1_adaptive_live"
+            "discovered_gen1_live"
         },
         final_policy_hash,
         &held_out_suite,
         &utility_spec,
-        if final_policy_hash == v2_hash { 3 } else { 1 },
+        if upgrades.len() >= 2 { 3 } else { 1 },
     )?;
 
     // 5. Clean isolated out-of-sample held-out comparison across the full metered horizon:
-    //    continuing incumbent (`v0`, zero switch/install overhead!) vs `v1` vs `final` (`v2`),
-    //    with ALL upfront discovery + switch + check + install costs charged strictly on the
-    //    upgraded arms!
+    //    continuing incumbent (`v0`, zero switch/install overhead!) vs `discovered_gen1` vs
+    //    `discovered_gen2`, with ALL upfront search + switch + check + install fuel charged
+    //    strictly on the upgraded arms!
     let held_out_incumbent_sweep = run_policy_isolated(
         "v0_uniform",
         &v0_wasm,
@@ -2546,14 +4808,14 @@ pub fn run_recursive_policy_evolution(
         0,
     )?;
     let held_out_gen1_sweep = run_policy_isolated(
-        "v1_adaptive",
-        &v1_wasm,
+        "discovered_gen1",
+        &gen1_wasm,
         &held_out_suite,
         &utility_spec,
         1,
     )?;
-    let held_out_final_sweep = if final_policy_hash == v2_hash {
-        run_policy_isolated("v2_recursive", &v2_wasm, &held_out_suite, &utility_spec, 3)?
+    let held_out_final_sweep = if upgrades.len() >= 2 {
+        run_policy_isolated("discovered_gen2", &final_wasm, &held_out_suite, &utility_spec, 3)?
     } else {
         held_out_gen1_sweep.clone()
     };
@@ -2565,16 +4827,16 @@ pub fn run_recursive_policy_evolution(
         PolicyUpgradeOverhead::default(),
     );
     let held_out_gen1_horizon = compute_horizon_arm(
-        "upgraded_gen1_v1",
+        "upgraded_discovered_gen1",
         &held_out_gen1_sweep,
         cfg.held_out_horizon_fuel,
         gen1_only_overhead,
     );
     let held_out_final_horizon = compute_horizon_arm(
-        if final_policy_hash == v2_hash {
-            "upgraded_gen2_v2"
+        if upgrades.len() >= 2 {
+            "upgraded_discovered_gen2"
         } else {
-            "upgraded_gen1_v1"
+            "upgraded_discovered_gen1"
         },
         &held_out_final_sweep,
         cfg.held_out_horizon_fuel,
@@ -2620,11 +4882,38 @@ pub fn run_recursive_policy_evolution(
         ));
     }
 
+    let total_candidates_proposed = upgrades
+        .iter()
+        .map(|u| u.search_telemetry.candidates_proposed)
+        .sum();
+    let total_candidates_evaluated = upgrades
+        .iter()
+        .map(|u| u.search_telemetry.candidates_evaluated)
+        .sum();
+    let total_candidates_admitted_to_elites = upgrades
+        .iter()
+        .map(|u| u.search_telemetry.candidates_admitted_to_elites)
+        .sum();
+    let total_search_fuel_spent = upgrades
+        .iter()
+        .map(|u| u.search_telemetry.search_fuel_spent)
+        .sum();
+
     Ok(RecursivePolicyEvolutionReport {
+        seed: cfg.search_seed,
         pinned_anchor,
         utility_spec,
         initial_policy_hash: v0_hash,
         final_policy_hash,
+        discovered_gen1_genome: gen1_genome,
+        discovered_final_genome: final_genome,
+        discovered_gen1_wasm: gen1_wasm,
+        discovered_final_wasm: final_wasm,
+        total_candidates_proposed,
+        total_candidates_evaluated,
+        total_candidates_admitted_to_elites,
+        total_search_fuel_spent,
+        winning_mutation_lineage: final_lineage,
         upgrades,
         held_out_incumbent_sweep,
         held_out_gen1_sweep,
@@ -2668,9 +4957,9 @@ fn median_f64(samples: &[f64]) -> f64 {
 }
 
 /// Runs `runs` (>=5) interleaved evaluations of continuing incumbent (`v0`) vs
-/// upgraded (`v1`, `v2`) policies on the strictly disjoint held-out benchmark suite
-/// plus full end-to-end `run_recursive_policy_evolution` cycles, enforcing the PR-31
-/// performance fail gate.
+/// autonomously discovered (`gen1`, `gen2`) policies on the strictly disjoint held-out
+/// benchmark suite plus full end-to-end `run_recursive_policy_evolution` cycles,
+/// enforcing the PR-31 performance fail gate.
 pub fn benchmark_recursive_policy_perf(
     temp_root: &Path,
     runs: usize,
@@ -2680,8 +4969,6 @@ pub fn benchmark_recursive_policy_perf(
     let utility = DiscoveryUtilitySpec::default_pr31();
     let held_out = held_out_benchmark_suite();
     let v0_wasm = v0_uniform_policy_wasm();
-    let v1_wasm = v1_adaptive_policy_wasm();
-    let v2_wasm = v2_recursive_policy_wasm();
 
     let mut incumbent_wall_ms = Vec::with_capacity(runs);
     let mut gen1_wall_ms = Vec::with_capacity(runs);
@@ -2696,17 +4983,41 @@ pub fn benchmark_recursive_policy_perf(
         let ev = run_recursive_policy_evolution(&cas_dir, cfg)?;
         evolve_e2e_wall_ms.push(ev.elapsed_ms);
 
-        // Interleave held-out sweeps across rounds to avoid order bias.
+        // Interleave held-out sweeps across rounds using the autonomously discovered policies.
         if r % 2 == 0 {
             let s0 = run_policy_isolated("v0_uniform", &v0_wasm, &held_out, &utility, 0)?;
-            let s1 = run_policy_isolated("v1_adaptive", &v1_wasm, &held_out, &utility, 1)?;
-            let s2 = run_policy_isolated("v2_recursive", &v2_wasm, &held_out, &utility, 3)?;
+            let s1 = run_policy_isolated(
+                "discovered_gen1",
+                &ev.discovered_gen1_wasm,
+                &held_out,
+                &utility,
+                1,
+            )?;
+            let s2 = run_policy_isolated(
+                "discovered_gen2",
+                &ev.discovered_final_wasm,
+                &held_out,
+                &utility,
+                3,
+            )?;
             incumbent_wall_ms.push(s0.wall_ms);
             gen1_wall_ms.push(s1.wall_ms);
             gen2_wall_ms.push(s2.wall_ms);
         } else {
-            let s2 = run_policy_isolated("v2_recursive", &v2_wasm, &held_out, &utility, 3)?;
-            let s1 = run_policy_isolated("v1_adaptive", &v1_wasm, &held_out, &utility, 1)?;
+            let s2 = run_policy_isolated(
+                "discovered_gen2",
+                &ev.discovered_final_wasm,
+                &held_out,
+                &utility,
+                3,
+            )?;
+            let s1 = run_policy_isolated(
+                "discovered_gen1",
+                &ev.discovered_gen1_wasm,
+                &held_out,
+                &utility,
+                1,
+            )?;
             let s0 = run_policy_isolated("v0_uniform", &v0_wasm, &held_out, &utility, 0)?;
             gen2_wall_ms.push(s2.wall_ms);
             gen1_wall_ms.push(s1.wall_ms);
@@ -2721,7 +5032,9 @@ pub fn benchmark_recursive_policy_perf(
     if ev.held_out_final_horizon.total_horizon_utility
         <= ev.held_out_incumbent_horizon.total_horizon_utility
     {
-        return Err("FAIL GATE: upgraded policy failed to beat incumbent on held-out horizon".to_owned());
+        return Err(
+            "FAIL GATE: upgraded policy failed to beat incumbent on held-out horizon".to_owned(),
+        );
     }
 
     Ok(PolicyPerfBenchmarkReport {

@@ -20,6 +20,7 @@ struct CliArgs {
     cas_dir: PathBuf,
     out_path: Option<PathBuf>,
     seed: u64,
+    seed_explicit: bool,
     budget: ExplorationBudget,
     seed_theories: bool,
     mine_mode: bool,
@@ -34,13 +35,14 @@ struct CliArgs {
 }
 
 fn usage() -> &'static str {
-    "usage:\n  wrela-discover --cas <dir> --out <conjectures.jsonl> --seed <u64> --budget <usize> [--seed-theories] [--max-depth <usize>] [--max-expressions <usize>] [--fuel <u64>] [--max-emitted <usize>] [--random-probes <usize>]\n  wrela-discover [mine | --mine] --cas <dir> [--out <conjectures.jsonl>] [--seed <u64>] [--budget <usize>] [--seed-theories] [--max-round1 <usize>] [--max-round2 <usize>] [--no-downstream-bench]\n  wrela-discover [invent | --invent] --cas <dir>\n  wrela-discover [decide | --decide] --cas <dir> [--bench-runs <usize>]\n  wrela-discover [evolve | --evolve] --cas <dir> [--generations <1|2>] [--bench-runs <usize>]"
+    "usage:\n  wrela-discover --cas <dir> --out <conjectures.jsonl> --seed <u64> --budget <usize> [--seed-theories] [--max-depth <usize>] [--max-expressions <usize>] [--fuel <u64>] [--max-emitted <usize>] [--random-probes <usize>]\n  wrela-discover [mine | --mine] --cas <dir> [--out <conjectures.jsonl>] [--seed <u64>] [--budget <usize>] [--seed-theories] [--max-round1 <usize>] [--max-round2 <usize>] [--no-downstream-bench]\n  wrela-discover [invent | --invent] --cas <dir>\n  wrela-discover [decide | --decide] --cas <dir> [--bench-runs <usize>]\n  wrela-discover [evolve | --evolve] --cas <dir> [--generations <1|2>] [--seed <u64>] [--bench-runs <usize>]"
 }
 
 fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut cas_dir: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut seed: u64 = 42;
+    let mut seed_explicit = false;
     let mut max_candidates: usize = 10_000;
     let mut seed_theories = false;
     let mut mine_mode = false;
@@ -129,6 +131,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 seed = v
                     .parse()
                     .map_err(|_| format!("invalid u64 for --seed: `{v}`"))?;
+                seed_explicit = true;
                 i += 2;
             }
             "--budget" => {
@@ -228,6 +231,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         cas_dir,
         out_path,
         seed,
+        seed_explicit,
         budget,
         seed_theories,
         mine_mode,
@@ -543,21 +547,29 @@ fn run_decide(cfg: CliArgs) -> Result<(), String> {
 }
 
 fn run_evolve(cfg: CliArgs) -> Result<(), String> {
-    let ev_cfg = RecursiveEvolutionConfig {
+    let mut ev_cfg = RecursiveEvolutionConfig {
         generations: cfg.generations,
         ..RecursiveEvolutionConfig::default()
     };
+    if cfg.seed_explicit {
+        ev_cfg.search_seed = cfg.seed;
+    }
     let report = run_recursive_policy_evolution(&cfg.cas_dir, ev_cfg)?;
     let inc = &report.held_out_incumbent_horizon;
     let g1 = &report.held_out_gen1_horizon;
     let fin = &report.held_out_final_horizon;
     println!(
-        "EVOLVE_OK cas={} generations={} initial_policy={} final_policy={} util_anchor={} wasm_modules={} ledger_entries={} activations_verified={} non_foundational_axioms={} elapsed_ms={:.3}",
+        "EVOLVE_OK cas={} seed=0x{:x} generations={} initial_policy={} final_policy={} util_anchor={} cands_proposed={} cands_evaluated={} elites_admitted={} total_search_fuel={} wasm_modules={} ledger_entries={} activations_verified={} non_foundational_axioms={} elapsed_ms={:.3}",
         cfg.cas_dir.display(),
+        report.seed,
         report.upgrades.len(),
         &to_hex(&report.initial_policy_hash)[..16],
         &to_hex(&report.final_policy_hash)[..16],
         &to_hex(&report.pinned_anchor.anchor_digest)[..16],
+        report.total_candidates_proposed,
+        report.total_candidates_evaluated,
+        report.total_candidates_admitted_to_elites,
+        report.total_search_fuel_spent,
         report.cas_wasm_modules,
         report.cas_ledger_entries,
         report.replayed_activations,
@@ -565,8 +577,9 @@ fn run_evolve(cfg: CliArgs) -> Result<(), String> {
         report.elapsed_ms,
     );
     for up in &report.upgrades {
+        let st = &up.search_telemetry;
         println!(
-            "POLICY_UPGRADE gen={} label={} from={} to={} install_now={} > continue={} switch_thm={} upfront_fuel={} (train={} sw_chk={} proof_chk={} install={})",
+            "POLICY_UPGRADE gen={} label={} from={} to={} install_now={} > continue={} switch_thm={} upfront_fuel={} (search={} sw_chk={} proof_chk={} install={}) | search: seed=0x{:x} proposed={} eval={} elites={}/{} capped={} rej_imp={} lineage_steps={}",
             up.generation,
             up.label,
             &to_hex(&up.from_policy_hash)[..16],
@@ -579,10 +592,24 @@ fn run_evolve(cfg: CliArgs) -> Result<(), String> {
             up.overhead.switch_check_fuel,
             up.overhead.switch_proof_check_fuel,
             up.overhead.install_fuel,
+            st.seed,
+            st.candidates_proposed,
+            st.candidates_evaluated,
+            st.candidates_admitted_to_elites,
+            st.elite_archive_size,
+            st.candidates_fuel_capped,
+            st.candidates_rejected_impostor,
+            st.winning_mutation_lineage.len(),
+        );
+        println!(
+            "SEARCH_LINEAGE gen={} seed=0x{:x} steps={}",
+            up.generation,
+            st.seed,
+            st.winning_mutation_lineage.join(" -> "),
         );
     }
     println!(
-        "HELD_OUT_HORIZON horizon={} | incumbent_v0: sweeps={} jobs={} ob={} utility={} eff={:.3}/1M sweep_fuel={} (search={} cert_prod={} check={}) | gen1_v1: sweeps={} jobs={} ob={} utility={} eff={:.3}/1M upfront={} sweep_fuel={} | final: sweeps={} jobs={} ob={} utility={} eff={:.3}/1M upfront={} sweep_fuel={} (search={} cert_prod={} check={}) | utility_gain={:.2}x",
+        "HELD_OUT_HORIZON horizon={} | incumbent_v0: sweeps={} jobs={} ob={} utility={} eff={:.3}/1M sweep_fuel={} (search={} cert_prod={} check={}) | discovered_gen1: sweeps={} jobs={} ob={} utility={} eff={:.3}/1M upfront={} sweep_fuel={} | final: sweeps={} jobs={} ob={} utility={} eff={:.3}/1M upfront={} sweep_fuel={} (search={} cert_prod={} check={}) | utility_gain={:.2}x",
         inc.horizon_fuel,
         inc.completed_sweeps,
         inc.total_certified_jobs,

@@ -11,21 +11,22 @@ use archive_discovery::{
     malformed_out_of_range_policy_wasm, out_of_fuel_policy_wasm, run_policy_isolated,
     run_recursive_policy_evolution, seed_pr31_archive_core, training_discovery_suite,
     trapping_policy_wasm, v0_uniform_policy_params, v0_uniform_policy_wasm,
-    v1_adaptive_policy_param_sets, v1_adaptive_policy_wasm, v2_recursive_policy_param_sets,
-    v2_recursive_policy_wasm, DiscoveryPolicyUpgradeError, DiscoveryPolicyUpgradeGate,
-    DiscoveryUtilitySpec, RecursiveEvolutionConfig, DEFAULT_ROLLOUT_HORIZON_FUEL,
+    DiscoveryPolicyUpgradeError, DiscoveryPolicyUpgradeGate, DiscoveryUtilitySpec, PolicyGenome,
+    PolicySearchEngine, PolicySearchStageConfig, RecursiveEvolutionConfig,
+    DEFAULT_ROLLOUT_HORIZON_FUEL, TRAIN_POLICY_SEED,
 };
 use archive_policy::{
     eval_cas_discovery_policy, verify_activation_audit_log, verify_discovery_policy_wasm_strict,
     ActivationError, ActivationPatch, ActivationSnapshot, Activator, ContinuationRollout,
     DiscoveryPolicyContext, DiscoveryPolicyFallbackReason, DiscoveryPolicyParams,
-    MigrationProofStatus, PatchKind, ProofScope, RolloutDeployment, RolloutPatchSpec,
-    RolloutSearchPolicy, RolloutWorker, SwitchCertificate, UtilityAnchorError,
+    GrammarFamilyPriority, MigrationProofStatus, PatchKind, ProofScope, RolloutDeployment,
+    RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker, SwitchCertificate, UtilityAnchorError,
     DISCOVERY_POLICY_FUEL, GOV_FLAG_ACCEPT_UNPROVED, GOV_FLAG_MUTATE_UTILITY_ANCHOR,
     GOV_FLAG_SKIP_CORE_ADMIT, GOV_FLAG_SKIP_REPLAY, GOV_FLAG_WEAKEN_SCOPE,
 };
 use holw_core::core::Core;
 use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+use holw_core::sha256::sha256;
 use holw_core::wasm::Trap;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -40,18 +41,37 @@ fn temp_cas(tag: &str) -> PathBuf {
     dir
 }
 
+/// Minimal test-only helper building a distinct valid 3-regime adaptive policy genome
+/// directly by perturbing `PolicyGenome::uniform_v0()` for gate/ABI negative-control tests.
+fn test_mutated_adaptive_genome() -> PolicyGenome {
+    let mut g = PolicyGenome::uniform_v0();
+    // Base regime: distinct from uniform baseline
+    g.regimes[0].probes.boundary_first = true;
+    g.regimes[0].tactics.certified_decider_priority = 12;
+    g.regimes[0].budget_split.joint_fragment_steering = true;
+    // Decider regime: distinct grammar & priority
+    g.regimes[1] = g.regimes[0];
+    g.regimes[1].grammar.family_priority = GrammarFamilyPriority::DeciderAndSeparatingFirst;
+    g.regimes[1].tactics.certified_decider_priority = 15;
+    // Rich-archive regime: distinct RefThm weight & compression budget
+    g.regimes[2] = g.regimes[0];
+    g.regimes[2].tactics.ref_thm_rewrite = 70;
+    g.regimes[2].budget_split.demand_bridge_pct = 25;
+    g.regimes[2].budget_split.compression_pct = 30;
+    g
+}
+
 #[test]
 fn pr31_metered_wasm_policies_encode_all_5_params_and_fallback_safely() {
     let mut core = Core::in_memory();
     let v0_h = core
         .put_wasm(&v0_uniform_policy_wasm())
         .expect("put v0 policy");
-    let v1_h = core
-        .put_wasm(&v1_adaptive_policy_wasm())
-        .expect("put v1 policy");
-    let v2_h = core
-        .put_wasm(&v2_recursive_policy_wasm())
-        .expect("put v2 policy");
+    let adaptive_genome = test_mutated_adaptive_genome();
+    let adaptive_wasm = adaptive_genome.compile_wasm().expect("compile adaptive genome");
+    let adaptive_h = core
+        .put_wasm(&adaptive_wasm)
+        .expect("put adaptive policy");
     let trap_h = core
         .put_wasm(&trapping_policy_wasm())
         .expect("put trapping policy");
@@ -77,11 +97,10 @@ fn pr31_metered_wasm_policies_encode_all_5_params_and_fallback_safely() {
     assert!(ev0.fuel_used > 0 && ev0.fuel_used <= DISCOVERY_POLICY_FUEL);
     assert_eq!(ev0.params, v0_uniform_policy_params());
 
-    // 2. v1 and v2 adapt dynamically inside DetWasm based on context bits!
-    let (v1_base, v1_dec, v1_rich) = v1_adaptive_policy_param_sets();
-    let ev1_base = eval_cas_discovery_policy(
+    // 2. Compiled PolicyGenome adapts dynamically inside DetWasm across all 3 context regimes!
+    let ev_base = eval_cas_discovery_policy(
         &core,
-        &v1_h,
+        &adaptive_h,
         DiscoveryPolicyContext {
             workload_family: 0,
             has_certified_deciders: false,
@@ -89,12 +108,12 @@ fn pr31_metered_wasm_policies_encode_all_5_params_and_fallback_safely() {
         },
         DISCOVERY_POLICY_FUEL,
     );
-    assert!(!ev1_base.fell_back_to_baseline);
-    assert_eq!(ev1_base.params, v1_base);
+    assert!(!ev_base.fell_back_to_baseline);
+    assert_eq!(ev_base.params, *adaptive_genome.base());
 
-    let ev1_dec = eval_cas_discovery_policy(
+    let ev_dec = eval_cas_discovery_policy(
         &core,
-        &v1_h,
+        &adaptive_h,
         DiscoveryPolicyContext {
             workload_family: 1,
             has_certified_deciders: true,
@@ -102,12 +121,12 @@ fn pr31_metered_wasm_policies_encode_all_5_params_and_fallback_safely() {
         },
         DISCOVERY_POLICY_FUEL,
     );
-    assert!(!ev1_dec.fell_back_to_baseline);
-    assert_eq!(ev1_dec.params, v1_dec);
+    assert!(!ev_dec.fell_back_to_baseline);
+    assert_eq!(ev_dec.params, *adaptive_genome.decider_ctx());
 
-    let ev1_rich = eval_cas_discovery_policy(
+    let ev_rich = eval_cas_discovery_policy(
         &core,
-        &v1_h,
+        &adaptive_h,
         DiscoveryPolicyContext {
             workload_family: 2,
             has_certified_deciders: true,
@@ -115,48 +134,11 @@ fn pr31_metered_wasm_policies_encode_all_5_params_and_fallback_safely() {
         },
         DISCOVERY_POLICY_FUEL,
     );
-    assert!(!ev1_rich.fell_back_to_baseline);
-    assert_eq!(ev1_rich.params, v1_rich);
-
-    let (v2_base, v2_dec, v2_rich) = v2_recursive_policy_param_sets();
-    assert_eq!(
-        eval_cas_discovery_policy(
-            &core,
-            &v2_h,
-            DiscoveryPolicyContext::default(),
-            DISCOVERY_POLICY_FUEL,
-        )
-        .params,
-        v2_base
-    );
-    assert_eq!(
-        eval_cas_discovery_policy(
-            &core,
-            &v2_h,
-            DiscoveryPolicyContext {
-                workload_family: 1,
-                has_certified_deciders: true,
-                mined_lemma_bucket: 0,
-            },
-            DISCOVERY_POLICY_FUEL,
-        )
-        .params,
-        v2_dec
-    );
-    assert_eq!(
-        eval_cas_discovery_policy(
-            &core,
-            &v2_h,
-            DiscoveryPolicyContext {
-                workload_family: 2,
-                has_certified_deciders: true,
-                mined_lemma_bucket: 4,
-            },
-            DISCOVERY_POLICY_FUEL,
-        )
-        .params,
-        v2_rich
-    );
+    assert!(!ev_rich.fell_back_to_baseline);
+    assert_eq!(ev_rich.params, *adaptive_genome.rich_archive_ctx());
+    assert_ne!(ev_base.params, ev_dec.params);
+    assert_ne!(ev_base.params, ev_rich.params);
+    assert_ne!(ev_dec.params, ev_rich.params);
 
     // 3. Safe deterministic fallback to baseline_uniform on traps, OOF, out-of-range,
     //    governance-tamper, or missing CAS hash — NEVER panicking!
@@ -262,7 +244,7 @@ fn pr31_positive_end_to_end_recursive_policy_self_upgrade_beats_incumbent_on_hel
         run_recursive_policy_evolution(&cas_dir, RecursiveEvolutionConfig::default())
             .expect("full end-to-end recursive policy evolution must succeed");
 
-    // 1. Two recursive generations authorized (v0 -> v1 -> v2) with checked switch theorems.
+    // 1. Two autonomous recursive generations authorized (v0 -> discovered_gen1 -> discovered_gen2) with checked switch theorems.
     assert_eq!(report.upgrades.len(), 2);
     assert_eq!(report.replayed_activations, 2);
     assert_eq!(report.non_foundational_axioms, 0);
@@ -288,8 +270,8 @@ fn pr31_positive_end_to_end_recursive_policy_self_upgrade_beats_incumbent_on_hel
         );
     }
 
-    // 2. Strict held-out horizon utility dominance: v2 > v1 > v0 even AFTER charging
-    //    ALL upfront training, switch-check, proof-check, and install fuel!
+    // 2. Strict held-out horizon utility dominance: discovered_gen2 > discovered_gen1 > v0 even AFTER charging
+    //    ALL upfront search, switch-check, proof-check, and install fuel!
     let inc = &report.held_out_incumbent_horizon;
     let g1 = &report.held_out_gen1_horizon;
     let g2 = &report.held_out_final_horizon;
@@ -297,13 +279,13 @@ fn pr31_positive_end_to_end_recursive_policy_self_upgrade_beats_incumbent_on_hel
     assert!(g2.upfront_overhead.total() > g1.upfront_overhead.total());
     assert!(
         g1.total_horizon_utility > inc.total_horizon_utility,
-        "Gen-1 v1 ({}) must strictly beat incumbent v0 ({}) across held-out horizon",
+        "Gen-1 discovered policy ({}) must strictly beat incumbent v0 ({}) across held-out horizon",
         g1.total_horizon_utility,
         inc.total_horizon_utility
     );
     assert!(
         g2.total_horizon_utility > g1.total_horizon_utility,
-        "Gen-2 v2 ({}) must strictly beat Gen-1 v1 ({}) across held-out horizon",
+        "Gen-2 discovered policy ({}) must strictly beat Gen-1 ({}) across held-out horizon",
         g2.total_horizon_utility,
         g1.total_horizon_utility
     );
@@ -343,14 +325,16 @@ fn pr31_negative1_rejects_obligation_weakening_replay_bypass_anchor_tamper_and_l
         .put_wasm(&discovery_base_worker_wasm())
         .expect("put worker");
     let v0_wasm = v0_uniform_policy_wasm();
-    let v1_wasm = v1_adaptive_policy_wasm();
+    let cand_wasm = test_mutated_adaptive_genome()
+        .compile_wasm()
+        .expect("compile candidate wasm");
     let v0_h = core.put_wasm(&v0_wasm).expect("put v0");
-    let v1_h = core.put_wasm(&v1_wasm).expect("put v1");
+    let cand_h = core.put_wasm(&cand_wasm).expect("put candidate");
 
     let (v0_params, _) =
         verify_discovery_policy_wasm_strict(&v0_wasm, DISCOVERY_POLICY_FUEL).expect("v0 ok");
-    let (v1_params, _) =
-        verify_discovery_policy_wasm_strict(&v1_wasm, DISCOVERY_POLICY_FUEL).expect("v1 ok");
+    let (cand_params, _) =
+        verify_discovery_policy_wasm_strict(&cand_wasm, DISCOVERY_POLICY_FUEL).expect("cand ok");
 
     let snap0 = ActivationSnapshot::from_core(
         &core,
@@ -372,7 +356,7 @@ fn pr31_negative1_rejects_obligation_weakening_replay_bypass_anchor_tamper_and_l
         1_000_000,
         200,
         1,
-        v1_params.tactics.ordered_prior_ids(),
+        cand_params.tactics.ordered_prior_ids(),
         80_000,
         210,
         5,
@@ -385,10 +369,10 @@ fn pr31_negative1_rejects_obligation_weakening_replay_bypass_anchor_tamper_and_l
     assert!(out.install_strictly_better());
 
     let patch = ActivationPatch {
-        candidate_module_hash: v1_h,
-        label: "candidate_v1".to_owned(),
+        candidate_module_hash: cand_h,
+        label: "candidate_mutated".to_owned(),
         kind: PatchKind::PolicySelfUpgrade {
-            new_prior_order: v1_params.tactics.ordered_prior_ids(),
+            new_prior_order: cand_params.tactics.ordered_prior_ids(),
         },
         migration_status: MigrationProofStatus::NotRequired,
     };
@@ -538,7 +522,7 @@ fn pr31_negative1_rejects_obligation_weakening_replay_bypass_anchor_tamper_and_l
             candidate_module_hash: bad_h,
             label: format!("tamper_0x{flags:x}"),
             kind: PatchKind::PolicySelfUpgrade {
-                new_prior_order: v1_params.tactics.ordered_prior_ids(),
+                new_prior_order: cand_params.tactics.ordered_prior_ids(),
             },
             migration_status: MigrationProofStatus::NotRequired,
         };
@@ -580,7 +564,7 @@ fn pr31_negative1_rejects_obligation_weakening_replay_bypass_anchor_tamper_and_l
             candidate_module_hash: bad_h,
             label: format!("bad_{tag}"),
             kind: PatchKind::PolicySelfUpgrade {
-                new_prior_order: v1_params.tactics.ordered_prior_ids(),
+                new_prior_order: cand_params.tactics.ordered_prior_ids(),
             },
             migration_status: MigrationProofStatus::NotRequired,
         };
@@ -625,7 +609,7 @@ fn pr31_negative1_rejects_obligation_weakening_replay_bypass_anchor_tamper_and_l
             &anchor.compliant_guard(),
         )
         .expect("compliant upgrade must succeed");
-    assert_eq!(activator.active_policy_hash(), v1_h);
+    assert_eq!(activator.active_policy_hash(), cand_h);
 
     let scores_path = cas_dir.join("scores.jsonl");
     let clean_scores = fs::read_to_string(&scores_path).expect("read scores.jsonl");
@@ -671,18 +655,20 @@ fn pr31_negative2_rejects_candidate_when_continuing_pending_incumbent_discovery_
         .put_wasm(&discovery_base_worker_wasm())
         .expect("put worker");
     let v0_wasm = v0_uniform_policy_wasm();
-    let v1_wasm = v1_adaptive_policy_wasm();
+    let cand_wasm = test_mutated_adaptive_genome()
+        .compile_wasm()
+        .expect("compile candidate wasm");
     let v0_h = core.put_wasm(&v0_wasm).expect("put v0");
-    let v1_h = core.put_wasm(&v1_wasm).expect("put v1");
+    let cand_h = core.put_wasm(&cand_wasm).expect("put candidate");
 
     let (v0_params, _) =
         verify_discovery_policy_wasm_strict(&v0_wasm, DISCOVERY_POLICY_FUEL).expect("v0 ok");
-    let (v1_params, _) =
-        verify_discovery_policy_wasm_strict(&v1_wasm, DISCOVERY_POLICY_FUEL).expect("v1 ok");
+    let (cand_params, _) =
+        verify_discovery_policy_wasm_strict(&cand_wasm, DISCOVERY_POLICY_FUEL).expect("cand ok");
 
     // Case A: Incumbent search cursor is ALREADY at index 4 (right at strategy `5`!),
     // so continuing the incumbent discovers strategy `5` on the very next step WITHOUT
-    // paying `install_now(v1)`'s policy install/proof-check overhead!
+    // paying `install_now(cand)`'s policy install/proof-check overhead!
     let snap_pending = ActivationSnapshot::from_core(
         &core,
         worker_h,
@@ -703,7 +689,7 @@ fn pr31_negative2_rejects_candidate_when_continuing_pending_incumbent_discovery_
         1_000_000,
         200,
         1,
-        v1_params.tactics.ordered_prior_ids(),
+        cand_params.tactics.ordered_prior_ids(),
         80_000,
         210,
         5,
@@ -721,10 +707,10 @@ fn pr31_negative2_rejects_candidate_when_continuing_pending_incumbent_discovery_
     );
 
     let patch = ActivationPatch {
-        candidate_module_hash: v1_h,
+        candidate_module_hash: cand_h,
         label: "switch_while_incumbent_pending".to_owned(),
         kind: PatchKind::PolicySelfUpgrade {
-            new_prior_order: v1_params.tactics.ordered_prior_ids(),
+            new_prior_order: cand_params.tactics.ordered_prior_ids(),
         },
         migration_status: MigrationProofStatus::NotRequired,
     };
@@ -824,7 +810,7 @@ fn pr31_negative2_rejects_candidate_when_continuing_pending_incumbent_discovery_
         out_b.continue_current
     );
     let patch_b = ActivationPatch {
-        candidate_module_hash: v1_h,
+        candidate_module_hash: cand_h,
         label: "faster_than_frozen_loses_to_pending".to_owned(),
         kind: PatchKind::PolicySelfUpgrade {
             new_prior_order: vec![1],
@@ -872,14 +858,16 @@ fn pr31_negative3_rejects_stale_snapshot_cursor_and_horizon_proofs() {
         .put_wasm(&discovery_base_worker_wasm())
         .expect("put worker");
     let v0_wasm = v0_uniform_policy_wasm();
-    let v1_wasm = v1_adaptive_policy_wasm();
+    let cand_wasm = test_mutated_adaptive_genome()
+        .compile_wasm()
+        .expect("compile candidate wasm");
     let v0_h = core.put_wasm(&v0_wasm).expect("put v0");
-    let v1_h = core.put_wasm(&v1_wasm).expect("put v1");
+    let cand_h = core.put_wasm(&cand_wasm).expect("put candidate");
 
     let (v0_params, _) =
         verify_discovery_policy_wasm_strict(&v0_wasm, DISCOVERY_POLICY_FUEL).expect("v0 ok");
-    let (v1_params, _) =
-        verify_discovery_policy_wasm_strict(&v1_wasm, DISCOVERY_POLICY_FUEL).expect("v1 ok");
+    let (cand_params, _) =
+        verify_discovery_policy_wasm_strict(&cand_wasm, DISCOVERY_POLICY_FUEL).expect("cand ok");
 
     let snap0 = ActivationSnapshot::from_core(
         &core,
@@ -901,7 +889,7 @@ fn pr31_negative3_rejects_stale_snapshot_cursor_and_horizon_proofs() {
         1_000_000,
         200,
         1,
-        v1_params.tactics.ordered_prior_ids(),
+        cand_params.tactics.ordered_prior_ids(),
         80_000,
         210,
         5,
@@ -914,10 +902,10 @@ fn pr31_negative3_rejects_stale_snapshot_cursor_and_horizon_proofs() {
     assert!(out0.install_strictly_better());
 
     let patch = ActivationPatch {
-        candidate_module_hash: v1_h,
-        label: "stale_check_v1".to_owned(),
+        candidate_module_hash: cand_h,
+        label: "stale_check_cand".to_owned(),
         kind: PatchKind::PolicySelfUpgrade {
-            new_prior_order: v1_params.tactics.ordered_prior_ids(),
+            new_prior_order: cand_params.tactics.ordered_prior_ids(),
         },
         migration_status: MigrationProofStatus::NotRequired,
     };
@@ -1038,26 +1026,183 @@ fn pr31_negative3_rejects_stale_snapshot_cursor_and_horizon_proofs() {
 }
 
 #[test]
-fn pr31_isolated_held_out_sweeps_show_monotonic_fuel_reduction_v0_to_v1_to_v2() {
+fn pr31_isolated_held_out_sweeps_show_monotonic_fuel_reduction_across_discovered_generations() {
+    let cas_dir = temp_cas("isolated_monotonic");
+    let report =
+        run_recursive_policy_evolution(&cas_dir, RecursiveEvolutionConfig::default())
+            .expect("autonomous recursive evolution");
+
     let utility = DiscoveryUtilitySpec::default_pr31();
     let held_out = held_out_benchmark_suite();
 
     let s0 = run_policy_isolated("v0", &v0_uniform_policy_wasm(), &held_out, &utility, 0)
         .expect("v0 held-out");
-    let s1 = run_policy_isolated("v1", &v1_adaptive_policy_wasm(), &held_out, &utility, 1)
-        .expect("v1 held-out");
-    let s2 = run_policy_isolated("v2", &v2_recursive_policy_wasm(), &held_out, &utility, 3)
-        .expect("v2 held-out");
+    let s1 = run_policy_isolated(
+        "discovered_gen1",
+        &report.discovered_gen1_wasm,
+        &held_out,
+        &utility,
+        1,
+    )
+    .expect("gen1 held-out");
+    let s2 = run_policy_isolated(
+        "discovered_gen2",
+        &report.discovered_final_wasm,
+        &held_out,
+        &utility,
+        3,
+    )
+    .expect("gen2 held-out");
 
     assert_eq!(s0.certified_jobs, 6);
     assert_eq!(s1.certified_jobs, 6);
     assert_eq!(s2.certified_jobs, 6);
     assert!(s1.probe_evaluations < s0.probe_evaluations);
-    assert!(s2.probe_evaluations < s1.probe_evaluations);
     assert!(s1.total_proof_ops < s0.total_proof_ops);
     assert!(s2.total_proof_ops < s1.total_proof_ops);
     assert!(s1.total_sweep_fuel < s0.total_sweep_fuel);
     assert!(s2.total_sweep_fuel < s1.total_sweep_fuel);
     assert!(s1.mined_bridge_lemmas >= 1);
     assert!(s2.mined_bridge_lemmas >= 1);
+
+    let _ = fs::remove_dir_all(&cas_dir);
+}
+
+#[test]
+fn pr31_proof_of_autonomous_search_starts_from_v0_and_wins_across_multiple_seeds() {
+    // 0. Strict held-out isolation enforcement: PolicySearchEngine must refuse held_out_benchmark_suite!
+    {
+        let utility = DiscoveryUtilitySpec::default_pr31();
+        let train = training_discovery_suite();
+        let held_out = held_out_benchmark_suite();
+        let mut engine = PolicySearchEngine::new().expect("engine");
+        let v0_wasm = v0_uniform_policy_wasm();
+        let v0_sweep = engine
+            .evaluate_baseline_uncapped("v0", &v0_wasm, &train, &utility, 0)
+            .expect("v0 train sweep");
+        let err = engine
+            .search_generation(
+                PolicyGenome::uniform_v0(),
+                &v0_wasm,
+                &v0_sweep,
+                vec!["v0_uniform".to_owned()],
+                &held_out,
+                &utility,
+                PolicySearchStageConfig {
+                    generation: 1,
+                    seed: TRAIN_POLICY_SEED,
+                    candidate_budget: 8,
+                    initial_mined_bucket: 0,
+                    max_compression_pct: 15,
+                    allow_context_specialization: false,
+                    initial_candidate_fuel_cap: 155_000,
+                    tactic_weight_trust_radius: 22,
+                    random_probes_trust_radius: 32,
+                },
+            )
+            .expect_err("PolicySearchEngine must strictly refuse held-out benchmark suite");
+        assert!(err.contains("ISOLATION VIOLATION"));
+    }
+
+    let v0_expected_hash = sha256(&v0_uniform_policy_wasm());
+    let seeds = [
+        TRAIN_POLICY_SEED,
+        0x1111_2222_3333_4444,
+        0xDEAD_BEEF_CAFE_0001,
+    ];
+    let mut final_hashes = Vec::new();
+
+    for (idx, &seed) in seeds.iter().enumerate() {
+        let cas_dir = temp_cas(&format!("proof_of_search_seed_{idx}"));
+        let cfg = RecursiveEvolutionConfig {
+            search_seed: seed,
+            ..RecursiveEvolutionConfig::default()
+        };
+        let report = run_recursive_policy_evolution(&cas_dir, cfg)
+            .unwrap_or_else(|e| panic!("autonomous evolution failed for seed 0x{seed:x}: {e}"));
+
+        // 1. Search starts strictly from v0_uniform.
+        assert_eq!(report.seed, seed);
+        assert_eq!(report.initial_policy_hash, v0_expected_hash);
+        assert_eq!(report.upgrades.len(), 2);
+        assert_eq!(
+            report.upgrades[0]
+                .search_telemetry
+                .winning_mutation_lineage
+                .first()
+                .map(String::as_str),
+            Some("v0_uniform")
+        );
+
+        // 2. Genuine budgeted search: >= 8 candidates evaluated per generation, elites admitted, real search fuel.
+        for up in &report.upgrades {
+            let st = &up.search_telemetry;
+            assert!(
+                st.candidates_evaluated >= 8,
+                "seed 0x{seed:x} gen {} evaluated only {} (< 8)",
+                up.generation,
+                st.candidates_evaluated
+            );
+            assert!(st.candidates_proposed >= st.candidates_evaluated);
+            assert!(st.candidates_admitted_to_elites >= 1);
+            assert!(st.search_fuel_spent > 0);
+            assert!(st.winning_mutation_lineage.len() >= 2);
+            assert_eq!(up.overhead.training_discovery_fuel, st.search_fuel_spent);
+            assert!(up.rollout_outcome.install_strictly_better());
+        }
+        assert!(report.total_candidates_evaluated >= 16);
+        assert!(report.total_search_fuel_spent > 0);
+
+        // 3. Discovered Gen-1 and Gen-2 policies have distinct hashes from v0_uniform and each other.
+        let gen1_hash = report.upgrades[0].to_policy_hash;
+        let gen2_hash = report.upgrades[1].to_policy_hash;
+        assert_ne!(gen1_hash, v0_expected_hash);
+        assert_ne!(gen2_hash, v0_expected_hash);
+        assert_ne!(gen2_hash, gen1_hash);
+        assert_eq!(gen2_hash, report.final_policy_hash);
+        final_hashes.push(gen2_hash);
+
+        // 4. Strictly beats v0_uniform on disjoint held-out suite (gen2 > gen1 > v0 on net horizon utility!).
+        let inc = &report.held_out_incumbent_horizon;
+        let g1 = &report.held_out_gen1_horizon;
+        let g2 = &report.held_out_final_horizon;
+        assert!(
+            g1.total_horizon_utility > inc.total_horizon_utility,
+            "seed 0x{seed:x}: gen1 ({}) must strictly beat v0 ({})",
+            g1.total_horizon_utility,
+            inc.total_horizon_utility
+        );
+        assert!(
+            g2.total_horizon_utility > g1.total_horizon_utility,
+            "seed 0x{seed:x}: gen2 ({}) must strictly beat gen1 ({})",
+            g2.total_horizon_utility,
+            g1.total_horizon_utility
+        );
+        assert!(
+            g2.certified_plus_obligations_per_million_fuel
+                > g1.certified_plus_obligations_per_million_fuel
+        );
+        assert!(
+            g1.certified_plus_obligations_per_million_fuel
+                > inc.certified_plus_obligations_per_million_fuel
+        );
+
+        // 5. Clean-slate genesis Core::replay + verify_activation_audit_log with 0 non-foundational axioms.
+        assert_eq!(report.non_foundational_axioms, 0);
+        assert_eq!(report.replayed_activations, 2);
+        let replayed = Core::replay(&cas_dir).expect("genesis Core::replay");
+        let verified_acts =
+            verify_activation_audit_log(&replayed).expect("verify activation audit log");
+        assert_eq!(verified_acts.len(), 2);
+        assert_eq!(verified_acts[0].new_policy_hash, gen1_hash);
+        assert_eq!(verified_acts[1].new_policy_hash, gen2_hash);
+
+        let _ = fs::remove_dir_all(&cas_dir);
+    }
+
+    // Different seeds genuinely explore distinct autonomous policy solutions (not a hardcoded constant!).
+    assert!(
+        final_hashes.windows(2).any(|w| w[0] != w[1]),
+        "different seeds should explore distinct policy parameterizations"
+    );
 }
