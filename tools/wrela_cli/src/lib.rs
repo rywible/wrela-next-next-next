@@ -11,16 +11,18 @@ use archive_discovery::{
     benchmark_recursive_policy_perf, run_recursive_policy_evolution, RecursiveEvolutionConfig,
 };
 use archive_policy::{
-    calibrate_cost_model_native, certify_and_admit_checker, default_prog2_calibration_cases,
-    held_out_pairs, mine_all_families, prepare_verification_domain, run_levin_search,
-    score_module_trace, select_for_deployment_checked, training_pairs,
-    verify_activation_audit_log, ActivationError, ActivationMode, ActivationPatch,
-    ActivationRecord, ActivationSnapshot, Activator, ArchivePlanEntry, ArchivePrimitiveIndex,
-    CalibrationCase, CalibrationReport, CandidateFamily, CertContext, ContinuationRollout,
-    CoreAdmitObligation, CostModel, DeploymentSelection, DeploymentUtility, EmitterKind,
-    ExecutionFuelCost, LevinSearchConfig, MigrationObligation, MigrationProofStatus, Obligation,
+    calibrate_cost_model_native, calibrate_cost_model_native_with_mode, certify_and_admit_checker,
+    default_calibrated_band_for, default_prog2_calibration_cases, held_out_pairs,
+    mine_all_families, prepare_verification_domain, run_levin_search, score_module_trace,
+    select_for_deployment_checked, training_pairs, verify_activation_audit_log, ActivationError,
+    ActivationMode, ActivationPatch, ActivationRecord, ActivationSnapshot, Activator,
+    ArchivePlanEntry, ArchivePrimitiveIndex, CacheMode, CalibrationBandManifest, CalibrationCase,
+    CalibrationReport, CandidateFamily, CertContext, ContinuationRollout, CoreAdmitObligation,
+    CostModel, DeploymentSelection, DeploymentUtility, EmitterKind, ExecutionFuelCost,
+    GoodhartSanityCheck, LevinSearchConfig, MigrationObligation, MigrationProofStatus, Obligation,
     ParetoArchive, PatchKind, PlanMetrics, ProofCostWeights, ProofScope, RolloutDeployment,
     SeatsObligationSpec, SwitchCertificate, VerifiedObligation, WasmAbi,
+    DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS, DEFAULT_IQR_CUTOFF_BPS,
 };
 use archive_optimizers::{
     build_seats_trace_inputs, decoupled_compile, default_bv8_fragment_workload,
@@ -181,6 +183,7 @@ pub enum CliCommand {
         max_code_size: Option<usize>,
         cas_dir: Option<PathBuf>,
         optimizer: OptimizerMode,
+        band_path: Option<PathBuf>,
     },
     Deploy {
         machine_path: PathBuf,
@@ -188,6 +191,7 @@ pub enum CliCommand {
         cost_model: CostModel,
         max_code_size: Option<usize>,
         optimizer: OptimizerMode,
+        band_path: Option<PathBuf>,
     },
     Replay {
         cas_dir: PathBuf,
@@ -195,6 +199,16 @@ pub enum CliCommand {
     Calibrate {
         cost_model: CostModel,
         rounds: usize,
+        cache_mode: CacheMode,
+        cpu: Option<String>,
+        core_only: bool,
+        json_out: Option<PathBuf>,
+    },
+    CalibrateBand {
+        inputs: Vec<PathBuf>,
+        out_path: Option<PathBuf>,
+        iqr_cutoff_bps: u32,
+        goodhart_min_predicted_gain_bps: u32,
     },
     Theory(TheoryAction),
     Evolve {
@@ -206,7 +220,7 @@ pub enum CliCommand {
 
 pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let sub = args.get(1).map(String::as_str).ok_or_else(|| {
-        "usage: wrela <compile|mine|search|explain|deploy|replay|calibrate|theory|evolve> [options]"
+        "usage: wrela <compile|mine|search|explain|deploy|replay|calibrate|calibrate-band|theory|evolve> [options]"
             .to_owned()
     })?;
 
@@ -354,12 +368,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         }
         "explain" => {
             let machine_path = PathBuf::from(args.get(2).ok_or(
-                "usage: wrela explain <machine.wrela> [--cost-model <unit|throughput|locality|simd|compact>] [--max-code-size <bytes>] [--cas <dir>] [--optimizer <egraph|noop>]",
+                "usage: wrela explain <machine.wrela> [--cost-model <unit|throughput|locality|simd|compact>] [--max-code-size <bytes>] [--cas <dir>] [--optimizer <egraph|noop>] [--band <manifest.json>]",
             )?);
             let mut cost_model = CostModel::throughput_x86();
             let mut max_code_size = None;
             let mut cas_dir = None;
             let mut optimizer = OptimizerMode::EGraph;
+            let mut band_path = None;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -384,6 +399,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     "--optimizer" => {
                         let v = args.get(i + 1).ok_or("missing value for --optimizer")?;
                         optimizer = OptimizerMode::parse(v)?;
+                        i += 2;
+                    }
+                    "--band" => {
+                        let v = args.get(i + 1).ok_or("missing value for --band")?;
+                        band_path = Some(PathBuf::from(v));
                         i += 2;
                     }
                     other => return Err(format!("unexpected argument `{other}` for explain")),
@@ -395,16 +415,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 max_code_size,
                 cas_dir,
                 optimizer,
+                band_path,
             })
         }
         "deploy" => {
             let machine_path = PathBuf::from(args.get(2).ok_or(
-                "usage: wrela deploy <machine.wrela> --cas <dir> [--cost-model <...>] [--max-code-size <bytes>] [--optimizer <egraph|noop>]",
+                "usage: wrela deploy <machine.wrela> --cas <dir> [--cost-model <...>] [--max-code-size <bytes>] [--optimizer <egraph|noop>] [--band <manifest.json>]",
             )?);
             let mut cas_dir = None;
             let mut cost_model = CostModel::throughput_x86();
             let mut max_code_size = None;
             let mut optimizer = OptimizerMode::EGraph;
+            let mut band_path = None;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -429,6 +451,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     "--optimizer" => {
                         let v = args.get(i + 1).ok_or("missing value for --optimizer")?;
                         optimizer = OptimizerMode::parse(v)?;
+                        i += 2;
+                    }
+                    "--band" => {
+                        let v = args.get(i + 1).ok_or("missing value for --band")?;
+                        band_path = Some(PathBuf::from(v));
                         i += 2;
                     }
                     other => return Err(format!("unexpected argument `{other}` for deploy")),
@@ -441,6 +468,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 cost_model,
                 max_code_size,
                 optimizer,
+                band_path,
             })
         }
         "replay" => {
@@ -462,6 +490,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         "calibrate" => {
             let mut cost_model = CostModel::throughput_x86();
             let mut rounds = 7usize;
+            let mut cache_mode = CacheMode::Warm;
+            let mut cpu = None;
+            let mut core_only = false;
+            let mut json_out = None;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -475,10 +507,101 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         rounds = v.parse().map_err(|_| format!("invalid --rounds `{v}`"))?;
                         i += 2;
                     }
+                    "--cache-mode" => {
+                        let v = args.get(i + 1).ok_or("missing value for --cache-mode")?;
+                        cache_mode = CacheMode::parse(v)?;
+                        i += 2;
+                    }
+                    "--cpu" => {
+                        let v = args.get(i + 1).ok_or("missing value for --cpu")?;
+                        cpu = Some(v.clone());
+                        i += 2;
+                    }
+                    "--machines" => {
+                        let v = args.get(i + 1).ok_or("missing value for --machines")?;
+                        core_only = match v.as_str() {
+                            "core" => true,
+                            "all" => false,
+                            other => {
+                                return Err(format!(
+                                    "unknown --machines `{other}` (expected core|all)"
+                                ));
+                            }
+                        };
+                        i += 2;
+                    }
+                    "--json-out" => {
+                        let v = args.get(i + 1).ok_or("missing value for --json-out")?;
+                        json_out = Some(PathBuf::from(v));
+                        i += 2;
+                    }
                     other => return Err(format!("unexpected argument `{other}` for calibrate")),
                 }
             }
-            Ok(CliCommand::Calibrate { cost_model, rounds })
+            Ok(CliCommand::Calibrate {
+                cost_model,
+                rounds,
+                cache_mode,
+                cpu,
+                core_only,
+                json_out,
+            })
+        }
+        "calibrate-band" => {
+            let mut inputs = Vec::new();
+            let mut out_path = None;
+            let mut iqr_cutoff_bps = DEFAULT_IQR_CUTOFF_BPS;
+            let mut goodhart_min_predicted_gain_bps = DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--in" => {
+                        let v = args.get(i + 1).ok_or("missing value for --in")?;
+                        inputs.push(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--out" => {
+                        let v = args.get(i + 1).ok_or("missing value for --out")?;
+                        out_path = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--iqr-cutoff-bps" => {
+                        let v = args
+                            .get(i + 1)
+                            .ok_or("missing value for --iqr-cutoff-bps")?;
+                        iqr_cutoff_bps = v
+                            .parse()
+                            .map_err(|_| format!("invalid --iqr-cutoff-bps `{v}`"))?;
+                        i += 2;
+                    }
+                    "--goodhart-gain-bps" => {
+                        let v = args
+                            .get(i + 1)
+                            .ok_or("missing value for --goodhart-gain-bps")?;
+                        goodhart_min_predicted_gain_bps = v
+                            .parse()
+                            .map_err(|_| format!("invalid --goodhart-gain-bps `{v}`"))?;
+                        i += 2;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unexpected argument `{other}` for calibrate-band"
+                        ));
+                    }
+                }
+            }
+            if inputs.is_empty() {
+                return Err(
+                    "usage: wrela calibrate-band --in <json_or_dir>... [--out <manifest.json>] [--iqr-cutoff-bps <u32>] [--goodhart-gain-bps <u32>]"
+                        .to_owned(),
+                );
+            }
+            Ok(CliCommand::CalibrateBand {
+                inputs,
+                out_path,
+                iqr_cutoff_bps,
+                goodhart_min_predicted_gain_bps,
+            })
         }
         "theory" => {
             let action = args
@@ -728,12 +851,14 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             max_code_size,
             cas_dir,
             optimizer,
+            band_path,
         } => cmd_explain(
             machine_path,
             cost_model,
             *max_code_size,
             cas_dir.as_deref(),
             *optimizer,
+            band_path.as_deref(),
         ),
         CliCommand::Deploy {
             machine_path,
@@ -741,12 +866,56 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             cost_model,
             max_code_size,
             optimizer,
-        } => cmd_deploy(machine_path, cas_dir, cost_model, *max_code_size, *optimizer),
+            band_path,
+        } => cmd_deploy(
+            machine_path,
+            cas_dir,
+            cost_model,
+            *max_code_size,
+            *optimizer,
+            band_path.as_deref(),
+        ),
         CliCommand::Replay { cas_dir } => cmd_replay(cas_dir),
-        CliCommand::Calibrate { cost_model, rounds } => {
-            let report = run_full_calibration(cost_model, *rounds)?;
-            Ok(report.format_table())
+        CliCommand::Calibrate {
+            cost_model,
+            rounds,
+            cache_mode,
+            cpu,
+            core_only,
+            json_out,
+        } => {
+            let report = run_calibration_with_mode(
+                cost_model,
+                *rounds,
+                *cache_mode,
+                cpu.as_deref(),
+                *core_only,
+            )?;
+            let mut out = report.format_table();
+            if let Some(path) = json_out {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+                    }
+                }
+                fs::write(path, report.to_json())
+                    .map_err(|e| format!("write calibration JSON {}: {e}", path.display()))?;
+                let _ = writeln!(out, "wrote_calibration_json={}", path.display());
+            }
+            Ok(out)
         }
+        CliCommand::CalibrateBand {
+            inputs,
+            out_path,
+            iqr_cutoff_bps,
+            goodhart_min_predicted_gain_bps,
+        } => cmd_calibrate_band(
+            inputs,
+            out_path.as_deref(),
+            *iqr_cutoff_bps,
+            *goodhart_min_predicted_gain_bps,
+        ),
         CliCommand::Theory(action) => cmd_theory(action),
         CliCommand::Evolve {
             cas_dir,
@@ -2859,10 +3028,16 @@ fn cmd_explain(
     max_code_size: Option<usize>,
     cas_dir: Option<&Path>,
     optimizer: OptimizerMode,
+    band_path: Option<&Path>,
 ) -> Result<String, String> {
     let prog = compile_wrela_file(machine_path).map_err(|e| e.to_string())?;
     let (ir, deploy) = primary_machine(&prog)?;
-    let util = utility_from_deploy(ir, deploy, max_code_size);
+    let calibrated_band = match band_path {
+        Some(path) => CalibrationBandManifest::load_from_file(path)?.band(),
+        None => default_calibrated_band_for(cost_model),
+    };
+    let util = utility_from_deploy(ir, deploy, max_code_size)
+        .with_calibrated_band(calibrated_band);
     let report = match optimizer {
         OptimizerMode::EGraph => search_machine_plans(ir, cost_model, &util, false)?,
         OptimizerMode::NoOp => {
@@ -2916,6 +3091,25 @@ fn cmd_explain(
                 .map_err(|e| format!("verify CAS obligation: {e}"))?;
             format_verified_obligation_section(&mut out, &verified, persisted.trace_only_declared);
             out.push('\n');
+        }
+        if let Some(ref rec_band) = last.calibrated_band {
+            let _ = writeln!(out, "=== Verified Calibrated Error-Band Switch ===");
+            let _ = writeln!(
+                out,
+                "alpha: {:.4} ({}bps) | model: {} | alpha_snapshot_hash: {}",
+                rec_band.alpha_f64(),
+                rec_band.alpha_bps,
+                rec_band.cost_model_name,
+                to_hex(&rec_band.snapshot_hash),
+            );
+            let _ = writeln!(
+                out,
+                "switch_bounds: V_D_lower(installNow)={} > V_D_upper(continue)={} (point: {} > {})\n",
+                last.proven_install_lower_bound,
+                last.proven_continue_upper_bound,
+                last.install_now_value,
+                last.continue_current_value,
+            );
         }
     }
 
@@ -2976,10 +3170,28 @@ fn cmd_deploy(
     cost_model: &CostModel,
     max_code_size: Option<usize>,
     optimizer: OptimizerMode,
+    band_path: Option<&Path>,
 ) -> Result<String, String> {
     let prog = compile_wrela_file(machine_path).map_err(|e| e.to_string())?;
     let (ir, deploy) = primary_machine(&prog)?;
-    let util = utility_from_deploy(ir, deploy, max_code_size);
+    let explicit_manifest = match band_path {
+        Some(path) => {
+            let m = CalibrationBandManifest::load_from_file(path)?;
+            if m.has_goodhart_violation() {
+                return Err(format!(
+                    "calibration manifest {} has {} Goodhart violations",
+                    path.display(),
+                    m.goodhart_violations.len()
+                ));
+            }
+            Some(m)
+        }
+        None => None,
+    };
+    let mut util = utility_from_deploy(ir, deploy, max_code_size);
+    if let Some(ref m) = explicit_manifest {
+        util = util.with_calibrated_band(m.band());
+    }
 
     let mut core = Core::open(cas_dir).map_err(|e| format!("open cas: {e}"))?;
 
@@ -3031,6 +3243,9 @@ fn cmd_deploy(
     let init_snap =
         ActivationSnapshot::from_core(&core, prep.baseline_hash, policy_hash, 0, horizon);
     let mut activator = Activator::new(init_snap, vec![1, 2]);
+    if let Some(ref m) = explicit_manifest {
+        activator = activator.with_calibrated_band(m.band());
+    }
 
     let act_rec = if prep.is_upgrade_selected() {
         let opt_id = prep.opt_id.as_ref().expect("opt_id for upgrade");
@@ -3065,29 +3280,58 @@ fn cmd_deploy(
             workload_cost_per_job: prep.baseline_cost,
             job_reward: 1,
         };
-        let outcome = rollout.evaluate(&rollout_deploy, activator.snapshot());
-        let cert = SwitchCertificate::issue_with_obligation(
-            activator.snapshot(),
-            &patch,
-            &outcome,
-            upgrade_ob,
-        )
-        .map_err(|e| format!("issue v2 switch certificate: {e}"))?;
+        let cert = if let Some(ref m) = explicit_manifest {
+            let interval = rollout.evaluate_with_band(&rollout_deploy, activator.snapshot(), &m.band());
+            SwitchCertificate::issue_with_band_and_obligation(
+                activator.snapshot(),
+                &patch,
+                &interval,
+                upgrade_ob,
+            )
+            .map_err(|e| format!("issue calibrated v2 switch certificate: {e}"))?
+        } else {
+            let outcome = rollout.evaluate(&rollout_deploy, activator.snapshot());
+            SwitchCertificate::issue_with_obligation(
+                activator.snapshot(),
+                &patch,
+                &outcome,
+                upgrade_ob,
+            )
+            .map_err(|e| format!("issue v2 switch certificate: {e}"))?
+        };
         let admit_ob = CoreAdmitObligation {
             holb: refines_holb,
             relationship: upgrade_ob.expected_relationship(),
         };
-        activator
-            .activate_with_obligation(
-                &mut core,
-                &rollout_deploy,
-                &rollout,
-                &patch,
-                &cert,
-                Some(admit_ob),
-                upgrade_ob,
-            )
-            .map_err(|e| format!("activator rejected deployment: {e}"))?
+        if let Some(ref m) = explicit_manifest {
+            let gh_check = GoodhartSanityCheck::from_manifest(m, Some(opt_id.as_str()));
+            activator
+                .activate_with_goodhart_check(
+                    &mut core,
+                    &rollout_deploy,
+                    &rollout,
+                    &patch,
+                    &cert,
+                    Some(admit_ob),
+                    Some(upgrade_ob),
+                    None,
+                    None,
+                    Some(&gh_check),
+                )
+                .map_err(|e| format!("activator rejected deployment: {e}"))?
+        } else {
+            activator
+                .activate_with_obligation(
+                    &mut core,
+                    &rollout_deploy,
+                    &rollout,
+                    &patch,
+                    &cert,
+                    Some(admit_ob),
+                    upgrade_ob,
+                )
+                .map_err(|e| format!("activator rejected deployment: {e}"))?
+        }
     } else {
         let (bootstrap_ob, mig_status) = if Some(prep.selection.champion_hash) == prep.opt_hash {
             (
@@ -3244,9 +3488,13 @@ fn cmd_replay(cas_dir: &Path) -> Result<String, String> {
                     .pinned_utility_anchor
                     .as_ref()
                     .map_or_else(|| "none".to_owned(), |a| to_hex(&a.anchor_digest)[..16].to_owned());
+                let band_str = rec.calibrated_band.as_ref().map_or_else(
+                    || "none".to_owned(),
+                    |b| format!("{}bps:{}", b.alpha_bps, &to_hex(&b.snapshot_hash)[..16]),
+                );
                 let _ = writeln!(
                     out,
-                    "  activation: mode=proved_upgrade label={} kind={} policy_ver={} scope={} thm_hash={} active={} install_now={} > continue={} switch_thm={} refines={} migration={} util_anchor={}",
+                    "  activation: mode=proved_upgrade label={} kind={} policy_ver={} scope={} thm_hash={} active={} install_now={} > continue={} bounds=[lb={} > ub={}] switch_thm={} refines={} migration={} util_anchor={} alpha_band={}",
                     rec.label,
                     rec.kind_tag,
                     rec.policy_ver,
@@ -3255,6 +3503,8 @@ fn cmd_replay(cas_dir: &Path) -> Result<String, String> {
                     &to_hex(&rec.activated_hash())[..16],
                     rec.install_now_value,
                     rec.continue_current_value,
+                    rec.proven_install_lower_bound,
+                    rec.proven_continue_upper_bound,
                     rec.switch_thm_hash
                         .as_ref()
                         .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned()),
@@ -3264,7 +3514,8 @@ fn cmd_replay(cas_dir: &Path) -> Result<String, String> {
                     rec.migration_thm_hash
                         .as_ref()
                         .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned()),
-                    anchor_str
+                    anchor_str,
+                    band_str
                 );
             }
         }
@@ -3272,7 +3523,7 @@ fn cmd_replay(cas_dir: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-pub fn build_full_calibration_suite() -> Result<Vec<CalibrationCase>, String> {
+pub fn build_core_calibration_suite() -> Result<Vec<CalibrationCase>, String> {
     let mut cases = Vec::new();
 
     // 1. Seats (reference vs bitset on 64-step box_office_trace)
@@ -3311,7 +3562,7 @@ pub fn build_full_calibration_suite() -> Result<Vec<CalibrationCase>, String> {
         wasm: store_scan.wasm,
         inputs: store_enc.clone(),
         fuel_cap: 10_000_000,
-        native_iters_per_round: 200,
+        native_iters_per_round: 600,
     });
     cases.push(CalibrationCase {
         name: store_ivm.name,
@@ -3319,7 +3570,7 @@ pub fn build_full_calibration_suite() -> Result<Vec<CalibrationCase>, String> {
         wasm: store_ivm.wasm,
         inputs: store_enc,
         fuel_cap: 10_000_000,
-        native_iters_per_round: 200,
+        native_iters_per_round: 600,
     });
 
     // 3. Universe (AoS two-pass vs fused SoA on particle_batch_trace)
@@ -3335,7 +3586,7 @@ pub fn build_full_calibration_suite() -> Result<Vec<CalibrationCase>, String> {
         wasm: univ_aos.wasm,
         inputs: univ_enc.clone(),
         fuel_cap: 10_000_000,
-        native_iters_per_round: 200,
+        native_iters_per_round: 600,
     });
     cases.push(CalibrationCase {
         name: univ_soa.name,
@@ -3343,13 +3594,33 @@ pub fn build_full_calibration_suite() -> Result<Vec<CalibrationCase>, String> {
         wasm: univ_soa.wasm,
         inputs: univ_enc,
         fuel_cap: 10_000_000,
-        native_iters_per_round: 200,
+        native_iters_per_round: 600,
     });
 
+    Ok(cases)
+}
+
+pub fn build_full_calibration_suite() -> Result<Vec<CalibrationCase>, String> {
+    let mut cases = build_core_calibration_suite()?;
     // 4. Prog2 (v0 vs unrolled_sep3 vs swar3 vs singleton_lut6 vs class_lut64)
     cases.extend(default_prog2_calibration_cases()?);
-
     Ok(cases)
+}
+
+pub fn run_calibration_with_mode(
+    cost_model: &CostModel,
+    rounds: usize,
+    cache_mode: CacheMode,
+    cpu_label: Option<&str>,
+    core_only: bool,
+) -> Result<CalibrationReport, String> {
+    let cases = if core_only {
+        build_core_calibration_suite()?
+    } else {
+        build_full_calibration_suite()?
+    };
+    calibrate_cost_model_native_with_mode(&cases, cost_model, rounds, cache_mode, cpu_label)
+        .map_err(|e| e.to_string())
 }
 
 pub fn run_full_calibration(
@@ -3358,6 +3629,87 @@ pub fn run_full_calibration(
 ) -> Result<CalibrationReport, String> {
     let cases = build_full_calibration_suite()?;
     calibrate_cost_model_native(&cases, cost_model, rounds).map_err(|e| e.to_string())
+}
+
+fn collect_json_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    if path.is_dir() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(path)
+            .map_err(|e| format!("read dir {}: {e}", path.display()))?
+            .map(|res| res.map(|e| e.path()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("iterate dir {}: {e}", path.display()))?;
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                collect_json_files(&p, out)?;
+            } else if p.extension().is_some_and(|ext| ext == "json") {
+                out.push(p);
+            }
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "calibration input path does not exist: {}",
+        path.display()
+    ))
+}
+
+fn cmd_calibrate_band(
+    inputs: &[PathBuf],
+    out_path: Option<&Path>,
+    iqr_cutoff_bps: u32,
+    goodhart_min_predicted_gain_bps: u32,
+) -> Result<String, String> {
+    let mut files = Vec::new();
+    for inp in inputs {
+        collect_json_files(inp, &mut files)?;
+    }
+    files.sort();
+    files.dedup();
+    if files.is_empty() {
+        return Err("no JSON calibration cell reports found in --in paths".to_owned());
+    }
+
+    let mut reports = Vec::with_capacity(files.len());
+    for file in &files {
+        let raw = fs::read_to_string(file)
+            .map_err(|e| format!("read cell report {}: {e}", file.display()))?;
+        let rep = CalibrationReport::from_json(&raw)
+            .map_err(|e| format!("parse cell report {}: {e}", file.display()))?;
+        reports.push(rep);
+    }
+
+    let manifest = CalibrationBandManifest::aggregate(
+        &reports,
+        iqr_cutoff_bps,
+        goodhart_min_predicted_gain_bps,
+    )?;
+
+    if manifest.has_goodhart_violation() {
+        return Err(format!(
+            "GOODHART_VIOLATION_DETECTED ({} violations)\n{}",
+            manifest.goodhart_violations.len(),
+            manifest.format_summary()
+        ));
+    }
+
+    let mut out = manifest.format_summary();
+    if let Some(dest) = out_path {
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+            }
+        }
+        fs::write(dest, manifest.to_json())
+            .map_err(|e| format!("write manifest {}: {e}", dest.display()))?;
+        let _ = writeln!(out, "wrote_manifest={}", dest.display());
+    }
+    Ok(out)
 }
 
 fn cmd_theory(action: &TheoryAction) -> Result<String, String> {
@@ -4804,5 +5156,194 @@ mod tests {
 
         let _ = fs::remove_dir_all(&cas_ev);
         let _ = fs::remove_dir_all(&cas_mine);
+    }
+
+    #[test]
+    fn pr32_cli_calibrate_band_iqr_goodhart_explain_and_deploy_replay() {
+        use archive_policy::{
+            compute_round_stats, default_calibration_band_manifest, CacheMode,
+            CalibrationBandManifest, CalibrationEntry, CalibrationReport, CostScoreBreakdown,
+        };
+        use holw_core::sha256::to_hex;
+
+        let work_dir = temp_dir("pr32_cli_band");
+        fs::create_dir_all(&work_dir).expect("create work dir");
+
+        let mk_entry = |name: &str, family: &str, cost: u64, rounds: Vec<f64>| {
+            let (med, min_v, max_v, iqr, iqr_bps) = compute_round_stats(&rounds);
+            CalibrationEntry {
+                name: name.to_owned(),
+                family: family.to_owned(),
+                code_size_bytes: 256,
+                unit_fuel: cost,
+                cost_model_score: cost,
+                breakdown: CostScoreBreakdown {
+                    total_cost: cost,
+                    unit_fuel: cost,
+                    ..CostScoreBreakdown::default()
+                },
+                native_median_ms: med,
+                native_min_ms: min_v,
+                native_max_ms: max_v,
+                native_iqr_ms: iqr,
+                iqr_ratio_bps: iqr_bps,
+                native_ns_per_workload: med * 1e6,
+                native_iters_per_round: 1,
+                round_ms: rounds,
+                parity_errors: 0,
+            }
+        };
+
+        let cell_a = CalibrationReport {
+            cpu: "c3-standard-4".to_owned(),
+            backend: "wasmtime".to_owned(),
+            cache_mode: CacheMode::Warm,
+            cost_model_name: "throughput_x86".to_owned(),
+            rounds: 7,
+            entries: vec![
+                mk_entry("seats_reference", "seats", 1_000, vec![10.0; 7]),
+                mk_entry("seats_bitset", "seats", 500, vec![7.2; 7]), // distortion=1.44 -> alpha=0.2000
+                mk_entry(
+                    "seats_noisy_outlier",
+                    "seats",
+                    500,
+                    vec![1.0, 3.0, 5.0, 10.0, 15.0, 18.0, 22.0], // IQR=12/10=120% > 5% -> discarded
+                ),
+            ],
+            total_parity_errors: 0,
+            pearson_r: 1.0,
+            spearman_rho: 1.0,
+        };
+        let cell_b = CalibrationReport {
+            cpu: "n1-standard-4".to_owned(),
+            backend: "node-v8-wasm-jit".to_owned(),
+            cache_mode: CacheMode::ColdFlush,
+            cost_model_name: "throughput_x86".to_owned(),
+            rounds: 7,
+            entries: vec![
+                mk_entry("store_full_scan", "store", 2_000, vec![20.0; 7]),
+                mk_entry("store_ivm_indexed", "store", 1_000, vec![15.625; 7]), // distortion=1.5625 -> alpha=0.2500
+            ],
+            total_parity_errors: 0,
+            pearson_r: 1.0,
+            spearman_rho: 1.0,
+        };
+
+        let cell_a_path = work_dir.join("cell_a.json");
+        let cell_b_path = work_dir.join("cell_b.json");
+        let out_m1 = work_dir.join("band_1.json");
+        let out_m2 = work_dir.join("band_2.json");
+        fs::write(&cell_a_path, cell_a.to_json()).expect("write cell a");
+        fs::write(&cell_b_path, cell_b.to_json()).expect("write cell b");
+
+        let a_s = cell_a_path.to_string_lossy().into_owned();
+        let b_s = cell_b_path.to_string_lossy().into_owned();
+        let m1_s = out_m1.to_string_lossy().into_owned();
+        let m2_s = out_m2.to_string_lossy().into_owned();
+
+        let out1 = run_args(&["wrela", "calibrate-band", "--in", &a_s, "--in", &b_s, "--out", &m1_s]);
+        let out2 = run_args(&["wrela", "calibrate-band", "--in", &b_s, "--in", &a_s, "--out", &m2_s]);
+        assert!(out1.contains("CALIBRATE_BAND_OK"));
+        assert!(out1.contains("alpha=0.2500 (2500bps)"));
+        assert!(out1.contains("discarded_noisy_pairs=2"));
+        assert!(out1.contains("goodhart_violations=0"));
+        assert_eq!(
+            fs::read_to_string(&out_m1).expect("read m1"),
+            fs::read_to_string(&out_m2).expect("read m2"),
+            "wrela calibrate-band output must be byte-identical regardless of --in order"
+        );
+        assert!(out2.contains("CALIBRATE_BAND_OK"));
+
+        let parsed_manifest =
+            CalibrationBandManifest::load_from_file(&out_m1).expect("load generated manifest");
+        assert_eq!(parsed_manifest.alpha_bps, 2_500);
+
+        // Synthetic Goodhart cell must fail with non-zero error and NOT write --out!
+        let gh_cell = CalibrationReport {
+            cpu: "n1-standard-4".to_owned(),
+            backend: "wasmtime".to_owned(),
+            cache_mode: CacheMode::ColdFlush,
+            cost_model_name: "throughput_x86".to_owned(),
+            rounds: 7,
+            entries: vec![
+                mk_entry("baseline", "synth", 1_000, vec![10.0; 7]),
+                mk_entry("goodhart_cand", "synth", 400, vec![14.0; 7]), // predicted 2.5x faster, real 1.4x slower
+            ],
+            total_parity_errors: 0,
+            pearson_r: -1.0,
+            spearman_rho: -1.0,
+        };
+        let gh_path = work_dir.join("goodhart.json");
+        let gh_out = work_dir.join("should_not_exist.json");
+        fs::write(&gh_path, gh_cell.to_json()).expect("write gh cell");
+        let gh_cmd = parse_cli_args(&[
+            "wrela".to_owned(),
+            "calibrate-band".to_owned(),
+            "--in".to_owned(),
+            gh_path.to_string_lossy().into_owned(),
+            "--out".to_owned(),
+            gh_out.to_string_lossy().into_owned(),
+        ])
+        .expect("parse goodhart cmd");
+        let gh_err = execute_command(&gh_cmd).expect_err("Goodhart regression must fail CLI");
+        assert!(gh_err.contains("GOODHART_VIOLATION_DETECTED"));
+        assert!(gh_err.contains("goodhart_cand"));
+        assert!(!gh_out.exists(), "Goodhart failure must not write manifest");
+
+        // `wrela explain` displays conservative interval bounds and pinned alpha snapshot hash!
+        let seats_file = machine_file("seats");
+        let explain_default = run_args(&["wrela", "explain", &seats_file, "--cost-model", "throughput"]);
+        let pinned = default_calibration_band_manifest().expect("default pinned manifest valid");
+        assert!(explain_default.contains("calibrated_error_band:"));
+        assert!(explain_default.contains(&to_hex(&pinned.snapshot_hash)));
+        assert!(explain_default.contains("cost_interval:"));
+        assert!(explain_default.contains("utility_interval:"));
+
+        let explain_custom = run_args(&[
+            "wrela",
+            "explain",
+            &seats_file,
+            "--cost-model",
+            "throughput",
+            "--band",
+            &m1_s,
+        ]);
+        assert!(explain_custom.contains("alpha=0.2500 (2500bps)"));
+        assert!(explain_custom.contains(&to_hex(&parsed_manifest.snapshot_hash)));
+
+        // `wrela deploy --band <m1>` + `wrela replay` + `wrela explain --cas` end-to-end!
+        let cas_dir = temp_dir("pr32_cli_deploy_band");
+        let cas_s = cas_dir.to_string_lossy().into_owned();
+        let dep = run_args(&[
+            "wrela",
+            "deploy",
+            &seats_file,
+            "--cas",
+            &cas_s,
+            "--cost-model",
+            "throughput",
+            "--band",
+            &m1_s,
+        ]);
+        assert!(dep.contains("DEPLOYED machine=Seats champion=seats_bitset"));
+        let rep = run_args(&["wrela", "replay", "--cas", &cas_s]);
+        assert!(rep.contains("REPLAY_OK"));
+        assert!(rep.contains("alpha_band=2500bps:"));
+        let exp_cas = run_args(&[
+            "wrela",
+            "explain",
+            &seats_file,
+            "--cost-model",
+            "throughput",
+            "--cas",
+            &cas_s,
+            "--band",
+            &m1_s,
+        ]);
+        assert!(exp_cas.contains("=== Verified Calibrated Error-Band Switch ==="));
+        assert!(exp_cas.contains(&to_hex(&parsed_manifest.snapshot_hash)));
+
+        let _ = fs::remove_dir_all(&work_dir);
+        let _ = fs::remove_dir_all(&cas_dir);
     }
 }

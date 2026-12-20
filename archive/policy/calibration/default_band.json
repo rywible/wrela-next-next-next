@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "cost_model_name": "throughput_x86",
+  "alpha": 1.0943,
+  "alpha_bps": 10943,
+  "iqr_cutoff_bps": 500,
+  "goodhart_min_predicted_gain_bps": 5000,
+  "total_cells": 2,
+  "total_pairs_evaluated": 3,
+  "discarded_noisy_pairs": 3,
+  "cells": [
+    {
+      "cpu": "x86_64-linux",
+      "jit": "node-v8-wasm-jit",
+      "cache_mode": "warm",
+      "entries_total": 6,
+      "entries_kept": 6,
+      "entries_rejected_iqr": 0,
+      "pairs_evaluated": 3,
+      "pairs_discarded_iqr": 0,
+      "cell_p99_alpha_bps": 10943,
+      "goodhart_violations": 0
+    },
+    {
+      "cpu": "x86_64-linux",
+      "jit": "node-v8-wasm-jit",
+      "cache_mode": "cold_flush",
+      "entries_total": 6,
+      "entries_kept": 0,
+      "entries_rejected_iqr": 6,
+      "pairs_evaluated": 0,
+      "pairs_discarded_iqr": 3,
+      "cell_p99_alpha_bps": 0,
+      "goodhart_violations": 0
+    }
+  ],
+  "goodhart_violations": [
+  ],
+  "snapshot_hash": "1f5cbf67a643a6a4c0ba610ad1ac689a02a4ff3a3acbb4c66a2eb97f5af475cc"
+}
