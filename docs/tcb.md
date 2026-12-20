@@ -98,6 +98,15 @@ PR-21 ports the bounded `GodelSwitch` continuation-comparison formalization into
 
 Optimizers (`archive/optimizers/`), lowerers (`tools/wrela_lower/`, `archive/compilers/mini_rust_to_wasm/`), proof producers (`archive/provers/`, `archive/discovery/`, `archive/sdk/holw_sdk/`, `archive/experiment/`, `archive/submit/`), archive search/scoring (`archive/policy/src/{frontier,miner,search,cost_model,utility,horizon}.rs`), and unproved checkers cannot forge a theorem in `core/`.
 
+### PR-33: Out-of-loop multi-silicon GCP calibration
+
+Scheduled multi-silicon cost calibration (`.github/workflows/cost-calibration.yml`, `scripts/calibrate-gcp-batch.sh`, `scripts/wasmtime_calib_runner.c`) runs strictly outside the TCB and never touches `core/` or `docs/tcb.lock`.
+
+- **Architecture.** On a weekly schedule or `workflow_dispatch`, GitHub Actions launches four ephemeral GCP Cloud Batch Spot jobs covering `c3-standard-4` (Intel Sapphire Rapids, `x86_64`), `c3d-standard-4` (AMD Zen 4, `x86_64`), `c4a-standard-4` (ARM64 Axion, `arm64`), and `n1-standard-4` (Broadwell/Skylake 32 KiB L1d / 256 KiB L2 profile, `x86_64`). Each Spot VM pins calibration with `taskset`, executes both `wasmtime` (via the zero-dependency C-API runner `scripts/wasmtime_calib_runner.c`) and `v8` (Node.js) in both `warm` and `cold_flush` modes with counterbalanced randomized interleaved A/B rounds and IQR <= 5% retry filtering, and uploads 4 JSON reports (16 cells total). The workflow then runs `wrela calibrate-band --expected-cells 16 --strict-cells`, failing loudly on Goodhart regressions (exit code 2) or partial cell failures (exit code 3), and opens a review-gated PR updating `archive/policy/calibration/` only when calibrated `alpha` drifts beyond the configured tolerance.
+- **Keyless OIDC Workload Identity Federation.** Authentication uses `id-token: write` and `google-github-actions/auth@v2` with `vars.GCP_WIF_PROVIDER` and `vars.GCP_SERVICE_ACCOUNT`, storing zero static service-account keys or secrets. The service account scope is restricted to Cloud Batch job submission/status, Cloud Logging writes, Compute Engine instance listing for orphan checks, and read/write on the dedicated calibration GCS bucket. Batch VMs fetch short-lived OAuth tokens directly from the GCE metadata server.
+- **Spot budget and auto-teardown guarantees.** All four jobs run with `provisioningModel: "SPOT"`, a per-VM hard timeout `maxRunDuration` capped at `<= 900s` (default `600s`), `maxRetryCount: 1` restricted to Spot preemption exit code `50001`, a controller poll timeout `<= 900s` (default `840s`) with `EXIT`/`INT`/`TERM` trap job cancellation, automatic boot-disk deletion on completion, and a post-sweep check asserting zero non-terminated VMs remain.
+- **Offline TCB preservation.** `core/`, `docs/tcb.lock`, `holw-core replay`, and `cargo test` remain 100% offline with zero cloud SDKs, network calls, or GCP dependencies. `scripts/calibrate-gcp-batch.sh --dry-run` generates and validates all four job specifications completely offline.
+
 ## PR-23 completed audit report & verification evidence
 
 ### Workstreams 1–9 defect remediation summary
