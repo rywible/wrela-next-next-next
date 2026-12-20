@@ -1,6 +1,6 @@
 name = "metatheory"
 version = "0.1.0"
-defaultTargets = ["Metatheory", "conformance_cli"]
+defaultTargets = ["Metatheory", "conformance_cli", "hol_conformance_cli"]
 
 [[lean_lib]]
 name = "Metatheory"
@@ -8,3 +8,7 @@ name = "Metatheory"
 [[lean_exe]]
 name = "conformance_cli"
 root = "Metatheory.ConformanceCli"
+
+[[lean_exe]]
+name = "hol_conformance_cli"
+root = "Metatheory.HolConformanceCli"

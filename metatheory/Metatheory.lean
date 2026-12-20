@@ -53,6 +53,17 @@ export Metatheory.GodelSwitch (
 export Metatheory.HolCore (
   hol_core_sound
   no_false_derivable
+  holInfinity_sound
+  sig_hol_core_sound
+  defConst_model_extension
+  defConst_conservative
+  defType_model_extension
+  defType_conservative
+  defStep_model_extension
+  defExtension_model_extension
+  defExtension_conservative
+  stateful_hol_sound
+  stateful_no_false_derivable
 )
 
 export Metatheory.MachineRefinement (
