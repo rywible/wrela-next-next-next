@@ -17,6 +17,8 @@ name = "archive-optimizers"
 version = "0.1.0"
 dependencies = [
  "archive-policy",
+ "archive-provers",
+ "archive-theories",
  "holw-core",
  "holw_sdk",
  "wrela-ir",
@@ -45,7 +47,9 @@ dependencies = [
 name = "archive-provers"
 version = "0.1.0"
 dependencies = [
+ "archive-policy",
  "archive-prelude",
+ "archive-theories",
  "holw-core",
  "holw_sdk",
 ]

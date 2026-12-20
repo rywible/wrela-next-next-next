@@ -7,6 +7,7 @@ pub mod frontier;
 pub mod horizon;
 pub mod miner;
 pub mod obligation;
+pub mod proof_cost;
 pub mod search;
 pub mod utility;
 
@@ -34,6 +35,10 @@ pub use obligation::{
     SeatsObligationSpec, VerifiedObligation, WasmAbi, C_SEATS_BITSET_SPEC,
     C_SEATS_MIGRATE_BACK_SPEC, C_SEATS_MIGRATE_SPEC, C_SEATS_REF_SPEC, C_SEATS_SPEC,
     C_STORE_TRACE_SPEC, C_UNIVERSE_TRACE_SPEC, C_WRELA_OR, POLICY_VER_V1, POLICY_VER_V2,
+};
+pub use proof_cost::{
+    ExecutionFuelCost, ProofGenCost, ProofReplayCost, ProofReuseDelta, ProofVsExecutionAccounting,
+    PROOF_COST_SPLIT,
 };
 pub use utility::{
     select_for_deployment, select_for_deployment_checked, DeploymentSelection, DeploymentUtility,

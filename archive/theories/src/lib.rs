@@ -54,6 +54,7 @@
 
 pub mod logic;
 pub mod nat_list;
+pub mod rewrites;
 pub mod seats;
 pub mod simulation;
 
