@@ -1,9 +1,9 @@
 use std::fmt;
 
 use crate::ast::{
-    BinaryOp, ChooseDomainAst, CmpOp, DeployAst, DeployClauseAst, EventStmtAst, ExprAst,
-    MachineAst, MachineItemAst, NextTargetAst, OptDirection, ParamAst, ProgramAst, TypeDefAst,
-    TypeExprAst, UnaryOp,
+    BinaryOp, BufferElemAst, ChooseDomainAst, CmpOp, DeployAst, DeployClauseAst, EffectEquivAst,
+    EventStmtAst, ExprAst, MachineAst, MachineItemAst, NextTargetAst, OptDirection, ParamAst,
+    ProgramAst, TypeDefAst, TypeExprAst, UnaryOp,
 };
 use crate::lexer::{lex, LexError, Span, Token, TokenKind};
 
@@ -166,6 +166,8 @@ impl Parser {
             TokenKind::View => self.parse_view_decl(),
             TokenKind::Invariant => self.parse_invariant_decl(),
             TokenKind::Part => self.parse_part_decl(),
+            TokenKind::Effect => self.parse_effect_decl(),
+            TokenKind::Buffer => self.parse_buffer_decl(),
             TokenKind::Contract => self.parse_contract_decl(),
             TokenKind::On => self.parse_event_decl(),
             _ => Err(self.err_here(format!(
@@ -340,6 +342,100 @@ impl Parser {
         })
     }
 
+    fn parse_effect_decl(&mut self) -> Result<MachineItemAst, ParseError> {
+        let span = self.expect(&TokenKind::Effect, "`effect`")?;
+        let (name, _) = self.expect_ident("effect name")?;
+        let params = if self.peek().kind == TokenKind::LParen {
+            self.parse_params()?
+        } else {
+            Vec::new()
+        };
+        Ok(MachineItemAst::EffectDecl { name, params, span })
+    }
+
+    fn parse_buffer_decl(&mut self) -> Result<MachineItemAst, ParseError> {
+        let span = self.expect(&TokenKind::Buffer, "`buffer`")?;
+        let (name, _) = self.expect_ident("buffer name")?;
+        self.expect(&TokenKind::Colon, "`:`")?;
+        let (elem_name, _) = self.expect_ident("buffer element type (`Bytes`, `U32`, or `U64`)")?;
+        let elem_ty = match elem_name.as_str() {
+            "Bytes" | "U8" => BufferElemAst::Bytes,
+            "U32" => BufferElemAst::U32,
+            "U64" => BufferElemAst::U64,
+            other => {
+                return Err(self.err_here(format!(
+                    "unsupported buffer element type `{other}` (expected `Bytes`, `U32`, or `U64`)"
+                )));
+            }
+        };
+        self.expect(&TokenKind::LBracket, "`[`")?;
+        let (raw_count, _) = self.expect_int("buffer element count")?;
+        if raw_count <= 0 {
+            return Err(self.err_here("buffer element count must be positive"));
+        }
+        self.expect(&TokenKind::RBracket, "`]`")?;
+        Ok(MachineItemAst::BufferDecl {
+            name,
+            elem_ty,
+            count: raw_count as u64,
+            span,
+        })
+    }
+
+    fn parse_effect_equiv(&mut self) -> Result<EffectEquivAst, ParseError> {
+        let (kind, _) = self.expect_ident("effect equivalence policy")?;
+        match kind.as_str() {
+            "exact" => Ok(EffectEquivAst::Exact),
+            "durable_before_reply" => {
+                self.expect(&TokenKind::LParen, "`(`")?;
+                let val = if matches!(self.peek().kind, TokenKind::Ident(ref s) if s == "max_batch_ticks")
+                    && self.peek_at(1).kind == TokenKind::Eq
+                {
+                    self.bump();
+                    self.bump();
+                    self.expect_int("max_batch_ticks")?.0
+                } else {
+                    self.expect_int("max_batch_ticks")?.0
+                };
+                self.expect(&TokenKind::RParen, "`)`")?;
+                if val <= 0 || val > i64::from(u32::MAX) {
+                    return Err(self.err_here("`max_batch_ticks` must be a positive u32"));
+                }
+                Ok(EffectEquivAst::DurableBeforeReply {
+                    max_batch_ticks: val as u32,
+                })
+            }
+            "dirty_rect" => {
+                let tol = if self.eat(&TokenKind::LParen) {
+                    let v = if self.peek().kind == TokenKind::RParen {
+                        0i64
+                    } else if matches!(self.peek().kind, TokenKind::Ident(ref s) if s == "pixel_tolerance")
+                        && self.peek_at(1).kind == TokenKind::Eq
+                    {
+                        self.bump();
+                        self.bump();
+                        self.expect_int("pixel_tolerance")?.0
+                    } else {
+                        self.expect_int("pixel_tolerance")?.0
+                    };
+                    self.expect(&TokenKind::RParen, "`)`")?;
+                    v
+                } else {
+                    0
+                };
+                if !(0..=255).contains(&tol) {
+                    return Err(self.err_here("`pixel_tolerance` must be in 0..=255"));
+                }
+                Ok(EffectEquivAst::DirtyRect {
+                    pixel_tolerance: tol as u32,
+                })
+            }
+            other => Err(self.err_here(format!(
+                "unknown effect_equiv policy `{other}` (expected `exact`, `durable_before_reply(...)`, or `dirty_rect(...)`)"
+            ))),
+        }
+    }
+
     fn parse_contract_decl(&mut self) -> Result<MachineItemAst, ParseError> {
         let span = self.expect(&TokenKind::Contract, "`contract`")?;
         if matches!(self.peek().kind, TokenKind::Ident(_))
@@ -348,16 +444,27 @@ impl Parser {
             let (name, _) = self.expect_ident("contract name")?;
             self.bump();
             let mut clauses = Vec::new();
+            let mut effect_equiv = None;
             self.skip_semis();
             while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
-                let _ = self.eat(&TokenKind::Require);
-                clauses.push(self.parse_expr()?);
+                if self.eat_contextual("effect_equiv") {
+                    if effect_equiv.is_some() {
+                        return Err(
+                            self.err_here("duplicate `effect_equiv` clause in contract block")
+                        );
+                    }
+                    effect_equiv = Some(self.parse_effect_equiv()?);
+                } else {
+                    let _ = self.eat(&TokenKind::Require);
+                    clauses.push(self.parse_expr()?);
+                }
                 self.skip_semis();
             }
             self.expect(&TokenKind::RBrace, "`}`")?;
             return Ok(MachineItemAst::ContractDecl {
                 name: Some(name),
                 clauses,
+                effect_equiv,
                 span,
             });
         }
@@ -370,10 +477,20 @@ impl Parser {
         } else {
             None
         };
+        if self.eat_contextual("effect_equiv") {
+            let eq = self.parse_effect_equiv()?;
+            return Ok(MachineItemAst::ContractDecl {
+                name,
+                clauses: Vec::new(),
+                effect_equiv: Some(eq),
+                span,
+            });
+        }
         let expr = self.parse_expr()?;
         Ok(MachineItemAst::ContractDecl {
             name,
             clauses: vec![expr],
+            effect_equiv: None,
             span,
         })
     }
@@ -470,6 +587,23 @@ impl Parser {
                     span,
                 })
             }
+            TokenKind::Emit => {
+                let span = self.bump().span;
+                let (effect, _) = self.expect_ident("effect name")?;
+                let mut args = Vec::new();
+                if self.eat(&TokenKind::LParen) {
+                    while self.peek().kind != TokenKind::RParen
+                        && self.peek().kind != TokenKind::Eof
+                    {
+                        args.push(self.parse_expr()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, "`)`")?;
+                }
+                Ok(EventStmtAst::Emit { effect, args, span })
+            }
             TokenKind::Reply => {
                 let span = self.bump().span;
                 let value = self.parse_expr()?;
@@ -529,6 +663,9 @@ impl Parser {
     }
 
     fn parse_deploy_clause(&mut self) -> Result<DeployClauseAst, ParseError> {
+        if self.eat_contextual("effect_equiv") {
+            return Ok(DeployClauseAst::EffectEquiv(self.parse_effect_equiv()?));
+        }
         if self.eat(&TokenKind::Require) {
             let (metric, _) = self.expect_ident("metric name")?;
             let op = match self.peek().kind {

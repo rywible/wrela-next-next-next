@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::eval::{eval_expr, eval_invariants, eval_machine_step, eval_view, initial_state, EvalError, EventCall, MachineState, Value};
+use crate::eval::{
+    eval_expr, eval_invariants, eval_machine_step, eval_view, initial_state, EmittedEffect,
+    EvalError, EventCall, MachineState, Value,
+};
 use crate::ir::{
-    AccuracyContract, ChoiceDomain, EventDecl, Guard, Invariant, IrExpr, IrExprKind, IrType,
-    MachineIr, PartEventCall, ProgramIr, ProofObligation, StateField, Transition, TransitionUpdate,
-    UnderspecChoice, ViewDecl,
+    AccuracyContract, BufferDecl, ChoiceDomain, EffectDecl, EmitStmt, EventDecl, Guard, Invariant,
+    IrExpr, IrExprKind, IrType, MachineIr, PartEventCall, ProgramIr, ProofObligation, StateField,
+    Transition, TransitionUpdate, UnderspecChoice, ViewDecl,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +149,7 @@ pub struct CompositeMachine {
 pub struct CompositeStepOutcome {
     pub next_state: MachineState,
     pub reply: Value,
+    pub effects: Vec<EmittedEffect>,
     pub views: BTreeMap<String, Value>,
     pub guard_failed: bool,
     pub rolled_back: bool,
@@ -158,6 +162,7 @@ pub struct CompositeTraceOutcome {
     pub steps: Vec<CompositeStepOutcome>,
     pub final_state: MachineState,
     pub replies: Vec<Value>,
+    pub effects: Vec<EmittedEffect>,
 }
 
 pub fn validate_state_ownership(
@@ -713,6 +718,18 @@ fn check_event_ownership_and_resolve(
         });
     }
 
+    let mut emits = Vec::with_capacity(ev.emits.len());
+    for em in &ev.emits {
+        let mut resolved_args = Vec::with_capacity(em.args.len());
+        for a in &em.args {
+            resolved_args.push(resolve_part_refs_expr(&root.name, parts, a)?);
+        }
+        emits.push(EmitStmt {
+            effect: em.effect.clone(),
+            args: resolved_args,
+        });
+    }
+
     let reply = resolve_part_refs_expr(&root.name, parts, &ev.reply)?;
     Ok(EventDecl {
         name: ev.name.clone(),
@@ -721,6 +738,7 @@ fn check_event_ownership_and_resolve(
         guards,
         part_calls,
         transitions,
+        emits,
         reply,
     })
 }
@@ -792,6 +810,14 @@ fn namespace_event(prefix: &str, ev: &EventDecl) -> EventDecl {
                 },
             })
             .collect(),
+        emits: ev
+            .emits
+            .iter()
+            .map(|em| EmitStmt {
+                effect: format!("{prefix}::{}", em.effect),
+                args: em.args.iter().map(|a| namespace_expr(prefix, a)).collect(),
+            })
+            .collect(),
         reply: namespace_expr(prefix, &ev.reply),
     }
 }
@@ -851,9 +877,11 @@ fn compose_recursive(
     }
     let state_owners = validate_state_ownership(&ownership_claims)?;
 
-    // Flatten types, state fields, views, invariants, contracts, replies, and events.
+    // Flatten types, state fields, effects, buffers, views, invariants, contracts, replies, and events.
     let mut types = root.types.clone();
     let mut state_fields: Vec<StateField> = Vec::new();
+    let mut effects: Vec<EffectDecl> = root.effects.clone();
+    let mut buffers: Vec<BufferDecl> = root.buffers.clone();
     let mut views: Vec<ViewDecl> = Vec::new();
     let mut invariants: Vec<Invariant> = Vec::new();
     let mut contracts: Vec<AccuracyContract> = Vec::new();
@@ -879,6 +907,21 @@ fn compose_recursive(
                 init: namespace_expr(part_name, &sf.init),
             });
         }
+        for ef in &child.flattened.effects {
+            effects.push(EffectDecl {
+                name: format!("{part_name}::{}", ef.name),
+                params: ef.params.clone(),
+            });
+        }
+        for buf in &child.flattened.buffers {
+            buffers.push(BufferDecl {
+                name: format!("{part_name}::{}", buf.name),
+                elem_ty: buf.elem_ty,
+                elem_count: buf.elem_count,
+                size_bytes: buf.size_bytes,
+                min_wasm_pages: buf.min_wasm_pages,
+            });
+        }
         for v in &child.flattened.views {
             views.push(ViewDecl {
                 name: format!("{part_name}::{}", v.name),
@@ -901,6 +944,7 @@ fn compose_recursive(
                     .iter()
                     .map(|cl| namespace_expr(part_name, cl))
                     .collect(),
+                effect_equiv: c.effect_equiv,
             });
         }
         for rv in &child.flattened.reply_variants {
@@ -949,6 +993,7 @@ fn compose_recursive(
         contracts.push(AccuracyContract {
             name: c.name.clone(),
             clauses,
+            effect_equiv: c.effect_equiv,
         });
     }
 
@@ -968,6 +1013,9 @@ fn compose_recursive(
         types,
         reply_variants: reply_set.into_iter().collect(),
         state_fields,
+        effects,
+        buffers,
+        effect_equiv: root.effect_equiv,
         views,
         invariants,
         parts: root.parts.clone(),
@@ -1001,6 +1049,18 @@ fn compose_recursive(
     for c in &flattened.contracts {
         obligations.push(ProofObligation::AccuracyContract {
             contract_name: c.name.clone(),
+        });
+    }
+    if !flattened.effects.is_empty() {
+        obligations.push(ProofObligation::EffectTraceRefinement {
+            contract: flattened.effect_equiv,
+        });
+    }
+    for buf in &flattened.buffers {
+        obligations.push(ProofObligation::BufferBounds {
+            buffer_name: buf.name.clone(),
+            size_bytes: buf.size_bytes,
+            min_wasm_pages: buf.min_wasm_pages,
         });
     }
     flattened.proof_obligations = obligations;
@@ -1104,6 +1164,7 @@ pub fn eval_composite_step(
             return Ok(CompositeStepOutcome {
                 next_state: snapshot,
                 reply: child_res.reply,
+                effects: Vec::new(),
                 views,
                 guard_failed: true,
                 rolled_back: true,
@@ -1118,6 +1179,7 @@ pub fn eval_composite_step(
             return Ok(CompositeStepOutcome {
                 next_state: snapshot,
                 reply: Value::Reply("InvariantViolated".to_owned()),
+                effects: Vec::new(),
                 views,
                 guard_failed: true,
                 rolled_back: true,
@@ -1126,9 +1188,18 @@ pub fn eval_composite_step(
             });
         }
         let views = eval_composite_nullary_views(composite, &candidate)?;
+        let effects = child_res
+            .effects
+            .into_iter()
+            .map(|e| EmittedEffect {
+                name: format!("{part_name}::{}", e.name),
+                args: e.args,
+            })
+            .collect();
         return Ok(CompositeStepOutcome {
             next_state: candidate,
             reply: child_res.reply,
+            effects,
             views,
             guard_failed: false,
             rolled_back: false,
@@ -1144,6 +1215,7 @@ pub fn eval_composite_step(
             return Ok(CompositeStepOutcome {
                 next_state: snapshot,
                 reply: step.reply,
+                effects: Vec::new(),
                 views: step.views,
                 guard_failed: true,
                 rolled_back: true,
@@ -1156,6 +1228,7 @@ pub fn eval_composite_step(
             return Ok(CompositeStepOutcome {
                 next_state: snapshot,
                 reply: Value::Reply("InvariantViolated".to_owned()),
+                effects: Vec::new(),
                 views,
                 guard_failed: true,
                 rolled_back: true,
@@ -1166,6 +1239,7 @@ pub fn eval_composite_step(
         return Ok(CompositeStepOutcome {
             next_state: step.next_state,
             reply: step.reply,
+            effects: step.effects,
             views: step.views,
             guard_failed: false,
             rolled_back: false,
@@ -1215,6 +1289,7 @@ pub fn eval_composite_step(
                 return Ok(CompositeStepOutcome {
                     next_state: snapshot,
                     reply: fail_reply,
+                    effects: Vec::new(),
                     views,
                     guard_failed: true,
                     rolled_back: true,
@@ -1266,7 +1341,8 @@ pub fn eval_composite_step(
         }
     }
 
-    // Execute every child part call; roll back ALL mutations atomically if any child fails.
+    // Execute every child part call; roll back ALL mutations and effects atomically if any child fails.
+    let mut collected_effects = Vec::new();
     for pc in &ev.part_calls {
         let child = composite.parts.get(&pc.part).ok_or_else(|| EvalError {
             message: format!("unknown part `{}`", pc.part),
@@ -1295,6 +1371,7 @@ pub fn eval_composite_step(
             return Ok(CompositeStepOutcome {
                 next_state: snapshot,
                 reply: child_res.reply,
+                effects: Vec::new(),
                 views,
                 guard_failed: true,
                 rolled_back: true,
@@ -1303,6 +1380,29 @@ pub fn eval_composite_step(
             });
         }
         write_part_state(&mut candidate, &pc.part, &child_res.next_state);
+        for ef in child_res.effects {
+            collected_effects.push(EmittedEffect {
+                name: format!("{}::{}", pc.part, ef.name),
+                args: ef.args,
+            });
+        }
+    }
+
+    for em in &ev.emits {
+        let mut eval_args = Vec::with_capacity(em.args.len());
+        for a in &em.args {
+            eval_args.push(eval_expr(
+                &composite.flattened,
+                &snapshot,
+                &params,
+                &locals,
+                a,
+            )?);
+        }
+        collected_effects.push(EmittedEffect {
+            name: em.effect.clone(),
+            args: eval_args,
+        });
     }
 
     // Verify ALL composite and child invariants before committing.
@@ -1311,6 +1411,7 @@ pub fn eval_composite_step(
         return Ok(CompositeStepOutcome {
             next_state: snapshot,
             reply: Value::Reply("InvariantViolated".to_owned()),
+            effects: Vec::new(),
             views,
             guard_failed: true,
             rolled_back: true,
@@ -1324,6 +1425,7 @@ pub fn eval_composite_step(
     Ok(CompositeStepOutcome {
         next_state: candidate,
         reply,
+        effects: collected_effects,
         views,
         guard_failed: false,
         rolled_back: false,
@@ -1344,16 +1446,19 @@ pub fn eval_composite_trace(
     }
     let mut steps = Vec::with_capacity(events.len());
     let mut replies = Vec::with_capacity(events.len());
+    let mut effects = Vec::new();
     for ev in events {
         let step = eval_composite_step(composite, &state, ev)?;
         state = step.next_state.clone();
         replies.push(step.reply.clone());
+        effects.extend(step.effects.iter().cloned());
         steps.push(step);
     }
     Ok(CompositeTraceOutcome {
         steps,
         final_state: state,
         replies,
+        effects,
     })
 }
 

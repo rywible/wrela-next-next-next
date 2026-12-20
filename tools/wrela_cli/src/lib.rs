@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cas_admit;
+pub mod effects_host;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -191,6 +192,12 @@ pub enum CliCommand {
     },
     Replay {
         cas_dir: PathBuf,
+        max_mem_pages: u32,
+    },
+    RunEffects {
+        machine_path: PathBuf,
+        plan: PlanSelection,
+        cas_dir: Option<PathBuf>,
     },
     Calibrate {
         cost_model: CostModel,
@@ -445,6 +452,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         }
         "replay" => {
             let mut cas_dir = None;
+            let mut max_mem_pages = holw_core::wasm::DEFAULT_MAX_MEM_PAGES;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -453,11 +461,49 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         cas_dir = Some(PathBuf::from(v));
                         i += 2;
                     }
+                    "--max-mem-pages" => {
+                        let v = args.get(i + 1).ok_or("missing value for --max-mem-pages")?;
+                        max_mem_pages = v
+                            .parse()
+                            .map_err(|_| format!("invalid --max-mem-pages `{v}`"))?;
+                        i += 2;
+                    }
                     other => return Err(format!("unexpected argument `{other}` for replay")),
                 }
             }
-            let cas_dir = cas_dir.ok_or("usage: wrela replay --cas <dir>")?;
-            Ok(CliCommand::Replay { cas_dir })
+            let cas_dir = cas_dir.ok_or("usage: wrela replay --cas <dir> [--max-mem-pages <u32>]")?;
+            Ok(CliCommand::Replay {
+                cas_dir,
+                max_mem_pages,
+            })
+        }
+        "run-effects" => {
+            let machine_path = PathBuf::from(args.get(2).ok_or(
+                "usage: wrela run-effects <machine.wrela> [--plan <ref|opt|all>] [--cas <dir>]",
+            )?);
+            let mut plan = PlanSelection::Opt;
+            let mut cas_dir = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--plan" => {
+                        let v = args.get(i + 1).ok_or("missing value for --plan")?;
+                        plan = PlanSelection::parse(v)?;
+                        i += 2;
+                    }
+                    "--cas" => {
+                        let v = args.get(i + 1).ok_or("missing value for --cas")?;
+                        cas_dir = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    other => return Err(format!("unexpected argument `{other}` for run-effects")),
+                }
+            }
+            Ok(CliCommand::RunEffects {
+                machine_path,
+                plan,
+                cas_dir,
+            })
         }
         "calibrate" => {
             let mut cost_model = CostModel::throughput_x86();
@@ -742,7 +788,15 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             max_code_size,
             optimizer,
         } => cmd_deploy(machine_path, cas_dir, cost_model, *max_code_size, *optimizer),
-        CliCommand::Replay { cas_dir } => cmd_replay(cas_dir),
+        CliCommand::Replay {
+            cas_dir,
+            max_mem_pages,
+        } => cmd_replay(cas_dir, *max_mem_pages),
+        CliCommand::RunEffects {
+            machine_path,
+            plan,
+            cas_dir,
+        } => effects_host::cmd_run_effects(machine_path, *plan, cas_dir.as_deref()),
         CliCommand::Calibrate { cost_model, rounds } => {
             let report = run_full_calibration(cost_model, *rounds)?;
             Ok(report.format_table())
@@ -767,6 +821,11 @@ fn cmd_compile(
 
     let mut artifacts: Vec<(String, Vec<u8>, String)> = Vec::new();
     match machine.name.as_str() {
+        "DurableStore" | "Renderer" => {
+            artifacts.extend(effects_host::compile_effect_machine_plans(
+                machine, &prog, plan,
+            )?);
+        }
         "Seats" => {
             if matches!(plan, PlanSelection::Ref | PlanSelection::All) {
                 let p = lower_seats_reference(machine).map_err(|e| e.to_string())?;
@@ -2862,6 +2921,9 @@ fn cmd_explain(
 ) -> Result<String, String> {
     let prog = compile_wrela_file(machine_path).map_err(|e| e.to_string())?;
     let (ir, deploy) = primary_machine(&prog)?;
+    if matches!(ir.name.as_str(), "DurableStore" | "Renderer") {
+        return effects_host::cmd_explain_effect_machine(ir, &prog, optimizer);
+    }
     let util = utility_from_deploy(ir, deploy, max_code_size);
     let report = match optimizer {
         OptimizerMode::EGraph => search_machine_plans(ir, cost_model, &util, false)?,
@@ -2979,6 +3041,9 @@ fn cmd_deploy(
 ) -> Result<String, String> {
     let prog = compile_wrela_file(machine_path).map_err(|e| e.to_string())?;
     let (ir, deploy) = primary_machine(&prog)?;
+    if matches!(ir.name.as_str(), "DurableStore" | "Renderer") {
+        return effects_host::cmd_deploy_effect_machine(ir, &prog, cas_dir, optimizer);
+    }
     let util = utility_from_deploy(ir, deploy, max_code_size);
 
     let mut core = Core::open(cas_dir).map_err(|e| format!("open cas: {e}"))?;
@@ -3193,8 +3258,9 @@ fn cmd_deploy(
     Ok(out)
 }
 
-fn cmd_replay(cas_dir: &Path) -> Result<String, String> {
-    let core = Core::replay(cas_dir).map_err(|e| format!("Core::replay failed: {e}"))?;
+fn cmd_replay(cas_dir: &Path, max_mem_pages: u32) -> Result<String, String> {
+    let core = Core::replay_with_max_mem_pages(cas_dir, max_mem_pages)
+        .map_err(|e| format!("Core::replay failed: {e}"))?;
     let mut bad_axioms = 0u32;
     for entry in core.entries() {
         bad_axioms |= entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS;

@@ -2,15 +2,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::ast::{
-    BinaryOp, ChooseDomainAst, DeployAst, DeployClauseAst, EventStmtAst, ExprAst, MachineAst,
-    MachineItemAst, NextTargetAst, ProgramAst, TypeDefAst, TypeExprAst, UnaryOp,
+    BinaryOp, BufferElemAst, ChooseDomainAst, CmpOp, DeployAst, DeployClauseAst, EffectEquivAst,
+    EventStmtAst, ExprAst, MachineAst, MachineItemAst, NextTargetAst, ProgramAst, TypeDefAst,
+    TypeExprAst, UnaryOp,
 };
 use crate::ir::{
-    AccuracyContract, ChoiceDomain, DeployObjective, DeploySpec, DeployTarget, EventDecl, Guard,
-    Invariant, IrBinaryOp, IrExpr, IrExprKind, IrType, IrUnaryOp, MachineIr, PartDecl,
-    PartEventCall, ProgramIr, ProofObligation, ResourceLimit, StateField, Transition,
-    TransitionUpdate, UnderspecChoice, ViewDecl,
+    AccuracyContract, BufferDecl, BufferElemType, ChoiceDomain, DeployObjective, DeploySpec,
+    DeployTarget, EffectDecl, EffectEquivContract, EmitStmt, EventDecl, Guard, Invariant,
+    IrBinaryOp, IrExpr, IrExprKind, IrType, IrUnaryOp, MachineIr, PartDecl, PartEventCall,
+    ProgramIr, ProofObligation, ResourceLimit, StateField, Transition, TransitionUpdate,
+    UnderspecChoice, ViewDecl,
 };
+
+const WASM_PAGE_BYTES: u64 = 65_536;
+const MAX_WASM_MEM_PAGES: u32 = 4096;
+const MAX_BUFFER_BYTES: u64 = (MAX_WASM_MEM_PAGES as u64) * WASM_PAGE_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeError {
@@ -45,16 +51,65 @@ pub fn elaborate_program(ast: &ProgramAst) -> Result<ProgramIr, TypeError> {
 
     let mut deploys = Vec::with_capacity(ast.deploys.len());
     for d in &ast.deploys {
-        if !machines.contains_key(&d.machine) {
-            return Err(TypeError::new(format!(
-                "deploy references unknown machine `{}`",
-                d.machine
-            )));
+        let machine = machines.get(&d.machine).ok_or_else(|| {
+            TypeError::new(format!("deploy references unknown machine `{}`", d.machine))
+        })?;
+        let deploy = elaborate_deploy(d)?;
+        // Validate declared buffer sizes against any `require memory <= ...` deploy limit.
+        let total_buf_bytes: u64 = machine.buffers.iter().map(|b| b.size_bytes).sum();
+        for lim in &deploy.limits {
+            if lim.metric == "memory" && matches!(lim.op, CmpOp::Le | CmpOp::Lt) {
+                let fits = match lim.op {
+                    CmpOp::Le => total_buf_bytes <= lim.normalized_value,
+                    CmpOp::Lt => total_buf_bytes < lim.normalized_value,
+                    _ => true,
+                };
+                if !fits {
+                    return Err(TypeError::new(format!(
+                        "machine `{}` buffers require {} bytes, exceeding deploy memory limit {}",
+                        machine.name, total_buf_bytes, lim.normalized_value
+                    )));
+                }
+            }
         }
-        deploys.push(elaborate_deploy(d)?);
+        // Reject conflicting opt-in `effect_equiv` between machine contract and deploy block.
+        if let Some(deploy_eq) = deploy.effect_equiv {
+            let machine_declared = machine.contracts.iter().find_map(|c| c.effect_equiv);
+            if let Some(mach_eq) = machine_declared {
+                if mach_eq != deploy_eq {
+                    return Err(TypeError::new(format!(
+                        "conflicting effect_equiv for `{}`: machine contract declares `{mach_eq}`, deploy declares `{deploy_eq}`",
+                        machine.name
+                    )));
+                }
+            }
+        }
+        deploys.push(deploy);
     }
 
     Ok(ProgramIr { machines, deploys })
+}
+
+fn lower_effect_equiv(ast: EffectEquivAst) -> Result<EffectEquivContract, TypeError> {
+    match ast {
+        EffectEquivAst::Exact => Ok(EffectEquivContract::Exact),
+        EffectEquivAst::DurableBeforeReply { max_batch_ticks } => {
+            if max_batch_ticks == 0 {
+                return Err(TypeError::new(
+                    "`durable_before_reply` requires `max_batch_ticks >= 1`",
+                ));
+            }
+            Ok(EffectEquivContract::DurableBeforeReply { max_batch_ticks })
+        }
+        EffectEquivAst::DirtyRect { pixel_tolerance } => {
+            if pixel_tolerance > 255 {
+                return Err(TypeError::new(
+                    "`dirty_rect` requires `pixel_tolerance <= 255`",
+                ));
+            }
+            Ok(EffectEquivContract::DirtyRect { pixel_tolerance })
+        }
+    }
 }
 
 fn elaborate_deploy(ast: &DeployAst) -> Result<DeploySpec, TypeError> {
@@ -67,6 +122,7 @@ fn elaborate_deploy(ast: &DeployAst) -> Result<DeploySpec, TypeError> {
 
     let mut limits = Vec::new();
     let mut objective = None;
+    let mut effect_equiv = None;
     for clause in &ast.clauses {
         match clause {
             DeployClauseAst::Require {
@@ -124,6 +180,15 @@ fn elaborate_deploy(ast: &DeployAst) -> Result<DeploySpec, TypeError> {
                     budget_fuel,
                 });
             }
+            DeployClauseAst::EffectEquiv(eq_ast) => {
+                if effect_equiv.is_some() {
+                    return Err(TypeError::new(format!(
+                        "duplicate `effect_equiv` clause in deploy for `{}`",
+                        ast.machine
+                    )));
+                }
+                effect_equiv = Some(lower_effect_equiv(*eq_ast)?);
+            }
         }
     }
 
@@ -132,6 +197,7 @@ fn elaborate_deploy(ast: &DeployAst) -> Result<DeploySpec, TypeError> {
         target,
         limits,
         objective,
+        effect_equiv,
     })
 }
 
@@ -139,6 +205,7 @@ struct MachineEnv<'a> {
     name: String,
     types: BTreeMap<String, IrType>,
     state_types: BTreeMap<String, IrType>,
+    effect_sigs: BTreeMap<String, Vec<(String, IrType)>>,
     part_machines: BTreeMap<String, String>,
     known_machines: &'a BTreeMap<String, MachineIr>,
     view_sigs: BTreeMap<String, (Vec<(String, IrType)>, IrType)>,
@@ -999,6 +1066,7 @@ fn elaborate_machine(
         name: ast.name.clone(),
         types: BTreeMap::new(),
         state_types: BTreeMap::new(),
+        effect_sigs: BTreeMap::new(),
         part_machines: BTreeMap::new(),
         known_machines,
         view_sigs: BTreeMap::new(),
@@ -1049,15 +1117,87 @@ fn elaborate_machine(
         }
     }
 
-    // Pass 2: collect state field signatures, part declarations, and reply variants.
+    // Pass 2: collect state field signatures, effect declarations, buffer declarations,
+    // part declarations, and reply variants.
+    let mut effects = Vec::new();
+    let mut buffers = Vec::new();
+    let mut seen_buffers = BTreeSet::new();
     for item in &ast.items {
         match item {
             MachineItemAst::StateDecl { name, ty, .. } => {
                 if env.state_types.contains_key(name) {
                     return Err(TypeError::new(format!("duplicate state field `{name}`")));
                 }
+                if seen_buffers.contains(name) {
+                    return Err(TypeError::new(format!(
+                        "state field `{name}` collides with buffer `{name}`"
+                    )));
+                }
                 let rty = env.resolve_type(ty)?;
                 env.state_types.insert(name.clone(), rty);
+            }
+            MachineItemAst::EffectDecl { name, params, .. } => {
+                if env.effect_sigs.contains_key(name) {
+                    return Err(TypeError::new(format!("duplicate effect `{name}`")));
+                }
+                let mut param_list = Vec::with_capacity(params.len());
+                let mut seen_param = BTreeSet::new();
+                for p in params {
+                    if !seen_param.insert(p.name.clone()) {
+                        return Err(TypeError::new(format!(
+                            "duplicate parameter `{}` in effect `{name}`",
+                            p.name
+                        )));
+                    }
+                    let pty = env.resolve_type(&p.ty)?;
+                    param_list.push((p.name.clone(), pty));
+                }
+                env.effect_sigs.insert(name.clone(), param_list.clone());
+                effects.push(EffectDecl {
+                    name: name.clone(),
+                    params: param_list,
+                });
+            }
+            MachineItemAst::BufferDecl {
+                name,
+                elem_ty,
+                count,
+                ..
+            } => {
+                if !seen_buffers.insert(name.clone()) {
+                    return Err(TypeError::new(format!("duplicate buffer `{name}`")));
+                }
+                if env.state_types.contains_key(name) {
+                    return Err(TypeError::new(format!(
+                        "buffer `{name}` collides with state field `{name}`"
+                    )));
+                }
+                if *count == 0 {
+                    return Err(TypeError::new(format!(
+                        "buffer `{name}` must have positive element count"
+                    )));
+                }
+                let ir_elem = match elem_ty {
+                    BufferElemAst::Bytes => BufferElemType::Bytes,
+                    BufferElemAst::U32 => BufferElemType::U32,
+                    BufferElemAst::U64 => BufferElemType::U64,
+                };
+                let size_bytes = count.checked_mul(ir_elem.byte_width()).ok_or_else(|| {
+                    TypeError::new(format!("buffer `{name}` byte size overflow"))
+                })?;
+                if size_bytes > MAX_BUFFER_BYTES {
+                    return Err(TypeError::new(format!(
+                        "buffer `{name}` size ({size_bytes} bytes) exceeds DetVm 256 MiB limit ({MAX_BUFFER_BYTES} bytes)"
+                    )));
+                }
+                let min_wasm_pages = size_bytes.div_ceil(WASM_PAGE_BYTES) as u32;
+                buffers.push(BufferDecl {
+                    name: name.clone(),
+                    elem_ty: ir_elem,
+                    elem_count: *count,
+                    size_bytes,
+                    min_wasm_pages,
+                });
             }
             MachineItemAst::PartDecl { name, machine, .. } => {
                 if env.part_machines.contains_key(name) {
@@ -1169,6 +1309,7 @@ fn elaborate_machine(
     let mut contracts = Vec::new();
     let mut events = Vec::new();
     let mut seen_events = BTreeSet::new();
+    let mut declared_effect_equiv: Option<EffectEquivContract> = None;
 
     let reply_ty = if env.reply_variants.is_empty() {
         IrType::Unit
@@ -1219,7 +1360,12 @@ fn elaborate_machine(
                     type_args: resolved_args,
                 });
             }
-            MachineItemAst::ContractDecl { name, clauses, .. } => {
+            MachineItemAst::ContractDecl {
+                name,
+                clauses,
+                effect_equiv,
+                ..
+            } => {
                 let mut typed_clauses = Vec::with_capacity(clauses.len());
                 for c in clauses {
                     let tc = env.typecheck_expr(
@@ -1237,12 +1383,29 @@ fn elaborate_machine(
                     }
                     typed_clauses.push(tc);
                 }
+                let ir_eq = match effect_equiv {
+                    Some(eq) => {
+                        let lowered = lower_effect_equiv(*eq)?;
+                        if let Some(prev) = declared_effect_equiv {
+                            if prev != lowered {
+                                return Err(TypeError::new(format!(
+                                    "conflicting effect_equiv declarations in machine `{}`: `{prev}` vs `{lowered}`",
+                                    env.name
+                                )));
+                            }
+                        }
+                        declared_effect_equiv = Some(lowered);
+                        Some(lowered)
+                    }
+                    None => None,
+                };
                 let cname = name
                     .clone()
                     .unwrap_or_else(|| format!("contract_{}", contracts.len()));
                 contracts.push(AccuracyContract {
                     name: cname,
                     clauses: typed_clauses,
+                    effect_equiv: ir_eq,
                 });
             }
             MachineItemAst::EventDecl {
@@ -1272,6 +1435,7 @@ fn elaborate_machine(
                 let mut guards = Vec::new();
                 let mut part_calls = Vec::new();
                 let mut transitions = Vec::new();
+                let mut emits = Vec::new();
                 let mut assigned_fields = BTreeSet::new();
                 let mut reply_expr: Option<IrExpr> = None;
 
@@ -1526,6 +1690,41 @@ fn elaborate_machine(
                                 args: typed_args,
                             });
                         }
+                        EventStmtAst::Emit { effect, args, .. } => {
+                            let sig = env.effect_sigs.get(effect).ok_or_else(|| {
+                                TypeError::new(format!(
+                                    "`emit {effect}` references undeclared effect `{effect}`"
+                                ))
+                            })?;
+                            if args.len() != sig.len() {
+                                return Err(TypeError::new(format!(
+                                    "effect `{effect}` expects {} arguments, got {}",
+                                    sig.len(),
+                                    args.len()
+                                )));
+                            }
+                            let mut typed_args = Vec::with_capacity(args.len());
+                            for (arg, (pname, pty)) in args.iter().zip(sig.iter()) {
+                                let ta = env.typecheck_expr(
+                                    arg,
+                                    Some(pty),
+                                    &param_map,
+                                    &locals,
+                                    false,
+                                )?;
+                                if !MachineEnv::types_compatible(&ta.ty, pty) {
+                                    return Err(TypeError::new(format!(
+                                        "effect `{effect}` field `{pname}` mismatch: expected `{pty}`, got `{}`",
+                                        ta.ty
+                                    )));
+                                }
+                                typed_args.push(ta);
+                            }
+                            emits.push(EmitStmt {
+                                effect: effect.clone(),
+                                args: typed_args,
+                            });
+                        }
                         EventStmtAst::Reply { value, .. } => {
                             if reply_expr.is_some() {
                                 return Err(TypeError::new(format!(
@@ -1553,20 +1752,28 @@ fn elaborate_machine(
                     guards,
                     part_calls,
                     transitions,
+                    emits,
                     reply,
                 });
             }
             MachineItemAst::TypeDecl { .. }
             | MachineItemAst::StateDecl { .. }
+            | MachineItemAst::EffectDecl { .. }
+            | MachineItemAst::BufferDecl { .. }
             | MachineItemAst::ViewDecl { .. } => {}
         }
     }
+
+    let effect_equiv = declared_effect_equiv.unwrap_or(EffectEquivContract::Exact);
 
     let mut ir = MachineIr {
         name: ast.name.clone(),
         types: env.types,
         reply_variants: env.reply_variants.into_iter().collect(),
         state_fields,
+        effects,
+        buffers,
+        effect_equiv,
         views,
         invariants,
         parts,
@@ -1599,6 +1806,18 @@ fn elaborate_machine(
     for c in &ir.contracts {
         obligations.push(ProofObligation::AccuracyContract {
             contract_name: c.name.clone(),
+        });
+    }
+    if !ir.effects.is_empty() {
+        obligations.push(ProofObligation::EffectTraceRefinement {
+            contract: ir.effect_equiv,
+        });
+    }
+    for buf in &ir.buffers {
+        obligations.push(ProofObligation::BufferBounds {
+            buffer_name: buf.name.clone(),
+            size_bytes: buf.size_bytes,
+            min_wasm_pages: buf.min_wasm_pages,
         });
     }
     ir.proof_obligations = obligations;

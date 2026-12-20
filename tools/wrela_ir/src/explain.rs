@@ -79,6 +79,29 @@ pub fn explain(machine: &MachineIr) -> String {
         );
     }
 
+    if !machine.buffers.is_empty() {
+        let _ = writeln!(out, "  buffers:");
+        for buf in &machine.buffers {
+            let _ = writeln!(
+                out,
+                "    buffer {}: {}[{}] (size_bytes={}, min_pages={})",
+                buf.name, buf.elem_ty, buf.elem_count, buf.size_bytes, buf.min_wasm_pages
+            );
+        }
+    }
+
+    if !machine.effects.is_empty() {
+        let _ = writeln!(out, "  effects (effect_equiv={}):", machine.effect_equiv);
+        for ef in &machine.effects {
+            let ps: Vec<String> = ef
+                .params
+                .iter()
+                .map(|(n, t)| format!("{n}: {t}"))
+                .collect();
+            let _ = writeln!(out, "    effect {}({})", ef.name, ps.join(", "));
+        }
+    }
+
     if !machine.views.is_empty() {
         let _ = writeln!(out, "  views:");
         for v in &machine.views {
@@ -118,8 +141,11 @@ pub fn explain(machine: &MachineIr) -> String {
     if !machine.contracts.is_empty() {
         let _ = writeln!(out, "  contracts:");
         for c in &machine.contracts {
-            let cs: Vec<String> = c.clauses.iter().map(format_expr).collect();
-            let _ = writeln!(out, "    contract {}: [{}]", c.name, cs.join("; "));
+            let mut parts: Vec<String> = c.clauses.iter().map(format_expr).collect();
+            if let Some(eq) = c.effect_equiv {
+                parts.push(format!("effect_equiv {eq}"));
+            }
+            let _ = writeln!(out, "    contract {}: [{}]", c.name, parts.join("; "));
         }
     }
 
@@ -185,6 +211,10 @@ pub fn explain(machine: &MachineIr) -> String {
                     );
                 }
             }
+        }
+        for em in &ev.emits {
+            let args: Vec<String> = em.args.iter().map(format_expr).collect();
+            let _ = writeln!(out, "      emit {}({})", em.effect, args.join(", "));
         }
         let _ = writeln!(out, "      reply {}", format_expr(&ev.reply));
         let _ = writeln!(out, "    }}");
@@ -268,6 +298,22 @@ pub fn explain(machine: &MachineIr) -> String {
                     "    - accuracy_contract({contract_name}): bounded error check"
                 );
             }
+            ProofObligation::EffectTraceRefinement { contract } => {
+                let _ = writeln!(
+                    out,
+                    "    - effect_trace_refinement: effect_equiv {contract}"
+                );
+            }
+            ProofObligation::BufferBounds {
+                buffer_name,
+                size_bytes,
+                min_wasm_pages,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "    - buffer_bounds({buffer_name}): linear memory {size_bytes} bytes ({min_wasm_pages} pages)"
+                );
+            }
         }
     }
 
@@ -298,6 +344,9 @@ pub fn explain_deploy(deploy: &DeploySpec) -> String {
                 let _ = writeln!(out, "  require {} {} {}", lim.metric, op, lim.raw_value);
             }
         }
+    }
+    if let Some(eq) = deploy.effect_equiv {
+        let _ = writeln!(out, "  effect_equiv {eq}");
     }
     if let Some(obj) = &deploy.objective {
         let dir = match obj.direction {
