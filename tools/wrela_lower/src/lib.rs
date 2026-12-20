@@ -48,10 +48,13 @@ pub use wasm_mem::WasmMemBuilder;
 
 #[cfg(test)]
 mod tests {
+    #[allow(dead_code)]
+    mod fixture_reader {
+        include!("../../../tests/fixtures/reader.rs");
+    }
+
     use std::fs;
-    use std::io::Write;
-    use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use holw_core::core::Core;
@@ -85,51 +88,6 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/machines/seats.wrela")
     }
 
-    fn metatheory_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../metatheory")
-    }
-
-    fn path_with_elan() -> String {
-        let base = std::env::var("PATH").unwrap_or_default();
-        if let Ok(home) = std::env::var("HOME") {
-            format!("{home}/.elan/bin:{base}")
-        } else {
-            base
-        }
-    }
-
-    fn ensure_conformance_cli() -> PathBuf {
-        let meta = metatheory_dir();
-        let bin = meta.join(".lake/build/bin/conformance_cli");
-        if bin.is_file() {
-            return bin;
-        }
-        let out = Command::new("lake")
-            .arg("build")
-            .arg("conformance_cli")
-            .current_dir(&meta)
-            .env("PATH", path_with_elan())
-            .output()
-            .expect("invoke `lake build conformance_cli`");
-        assert!(
-            out.status.success(),
-            "lake build conformance_cli failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        bin
-    }
-
-    fn to_hex_lower(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut s = String::with_capacity(bytes.len() * 2);
-        for &b in bytes {
-            s.push(HEX[(b >> 4) as usize] as char);
-            s.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        s
-    }
-
     fn trap_tag(t: Trap) -> &'static str {
         match t {
             Trap::Unreachable => "Unreachable",
@@ -152,44 +110,50 @@ mod tests {
             VmOutcome::Ok(None) => format!("OK_NONE {fuel_used}"),
             VmOutcome::Ok(Some(Val::I32(v))) => format!("OK_I32 {v} {fuel_used}"),
             VmOutcome::Ok(Some(Val::I64(v))) => format!("OK_I64 {v} {fuel_used}"),
-            VmOutcome::Ok(Some(Val::V128(v))) => format!("OK_V128 {} {fuel_used}", to_hex_lower(&v)),
+            VmOutcome::Ok(Some(Val::V128(v))) => {
+                format!("OK_V128 {} {fuel_used}", fixture_reader::to_hex(&v))
+            }
             VmOutcome::Trap(t) => format!("TRAP {} {fuel_used}", trap_tag(t)),
         }
     }
 
-    fn run_lean_batch(cli_path: &Path, cases: &[(Vec<u8>, Vec<u8>, u64)]) -> Vec<String> {
-        let mut payload = String::with_capacity(cases.len() * 128);
-        for (wasm, inp, fuel) in cases {
-            payload.push_str(&to_hex_lower(wasm));
-            payload.push(' ');
-            payload.push_str(&to_hex_lower(inp));
-            payload.push(' ');
-            payload.push_str(&fuel.to_string());
-            payload.push('\n');
-        }
-        let mut child = Command::new(cli_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn conformance_cli");
-        {
-            let mut stdin = child.stdin.take().expect("open stdin");
-            stdin
-                .write_all(payload.as_bytes())
-                .expect("write conformance batch");
-        }
-        let output = child.wait_with_output().expect("wait conformance_cli");
-        assert!(
-            output.status.success(),
-            "conformance_cli failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+    fn assert_matches_detwasm_fixture(suite: &str, live_cases: &[(Vec<u8>, Vec<u8>, u64)]) {
+        let store = fixture_reader::FixtureStore::workspace();
+        let fixture_cases = store
+            .load_detwasm_suite(suite)
+            .unwrap_or_else(|e| panic!("load fixture suite `{suite}`: {e}"));
+        assert_eq!(
+            fixture_cases.len(),
+            live_cases.len(),
+            "case count mismatch for fixture suite `{suite}`"
         );
-        String::from_utf8(output.stdout)
-            .expect("utf8")
-            .lines()
-            .map(str::to_owned)
-            .collect()
+        for (idx, ((wasm, inp, fuel), fx)) in
+            live_cases.iter().zip(fixture_cases.iter()).enumerate()
+        {
+            assert_eq!(
+                &fx.wasm, wasm,
+                "lowered wasm drifted from fixture in {suite} case #{idx} ({})",
+                fx.label
+            );
+            assert_eq!(
+                &fx.input, inp,
+                "input bytes drifted from fixture in {suite} case #{idx} ({})",
+                fx.label
+            );
+            assert_eq!(
+                fx.fuel, *fuel,
+                "fuel budget drifted from fixture in {suite} case #{idx} ({})",
+                fx.label
+            );
+            let module = parse_det_wasm(wasm).expect("parse lowered wasm");
+            let run = eval_module_bytes(&module, inp, *fuel);
+            let rust_line = format_rust_run(run.outcome, run.fuel_used);
+            assert_eq!(
+                rust_line, fx.expected_output,
+                "Rust vs fixture conformance mismatch in {suite} case #{idx} ({})",
+                fx.label
+            );
+        }
     }
 
     #[test]
@@ -522,19 +486,7 @@ mod tests {
             ));
         }
 
-        let cli = ensure_conformance_cli();
-        let lean_lines = run_lean_batch(&cli, &batch);
-        assert_eq!(lean_lines.len(), batch.len());
-
-        for (idx, ((wasm, inp, fuel), lean_line)) in batch.iter().zip(lean_lines.iter()).enumerate() {
-            let module = parse_det_wasm(wasm).expect("parse wasm");
-            let run = eval_module_bytes(&module, inp, *fuel);
-            let rust_line = format_rust_run(run.outcome, run.fuel_used);
-            assert_eq!(
-                &rust_line, lean_line,
-                "Rust vs Lean conformance mismatch at case #{idx}"
-            );
-        }
+        assert_matches_detwasm_fixture("lower_seats", &batch);
     }
 
     struct SplitMix64(u64);
@@ -768,20 +720,7 @@ mod tests {
         lean_cases.push((scan_plan.wasm.clone(), perf_encoded.clone(), 10_000_000));
         lean_cases.push((ivm_plan.wasm.clone(), perf_encoded, 10_000_000));
 
-        let cli = ensure_conformance_cli();
-        let lean_lines = run_lean_batch(&cli, &lean_cases);
-        assert_eq!(lean_lines.len(), lean_cases.len());
-        for (idx, ((wasm, inp, fuel), lean_line)) in
-            lean_cases.iter().zip(lean_lines.iter()).enumerate()
-        {
-            let module = parse_det_wasm(wasm).expect("parse store wasm");
-            let run = eval_module_bytes(&module, inp, *fuel);
-            let rust_line = format_rust_run(run.outcome, run.fuel_used);
-            assert_eq!(
-                &rust_line, lean_line,
-                "Store Rust vs Lean conformance mismatch at case #{idx}"
-            );
-        }
+        assert_matches_detwasm_fixture("lower_store", &lean_cases);
     }
 
     #[test]
@@ -969,19 +908,6 @@ mod tests {
         lean_cases.push((soa_plan.wasm.clone(), bench_enc.clone(), 10_000_000));
         lean_cases.push((symp_plan.wasm.clone(), bench_enc, 10_000_000));
 
-        let cli = ensure_conformance_cli();
-        let lean_lines = run_lean_batch(&cli, &lean_cases);
-        assert_eq!(lean_lines.len(), lean_cases.len());
-        for (idx, ((wasm, inp, fuel), lean_line)) in
-            lean_cases.iter().zip(lean_lines.iter()).enumerate()
-        {
-            let module = parse_det_wasm(wasm).expect("parse universe wasm");
-            let run = eval_module_bytes(&module, inp, *fuel);
-            let rust_line = format_rust_run(run.outcome, run.fuel_used);
-            assert_eq!(
-                &rust_line, lean_line,
-                "Universe Rust vs Lean conformance mismatch at case #{idx}"
-            );
-        }
+        assert_matches_detwasm_fixture("lower_universe", &lean_cases);
     }
 }

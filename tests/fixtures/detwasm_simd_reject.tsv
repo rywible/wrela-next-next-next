@@ -1,0 +1,20 @@
+# format=wrela-fixtures-detwasm-v1
+label	mode	wasm	input	fuel	expected_output
+reject_float_simd_0x13	simd	@29897c05df2d9237	-	32	ERR ForbiddenFloat
+reject_float_simd_0x14	simd	@c3c2a6789597dd6f	-	32	ERR ForbiddenFloat
+reject_float_simd_0x41	simd	@e9e2d97abee2ca35	-	32	ERR ForbiddenFloat
+reject_float_simd_0x47	simd	@b4f28e1fc2d397a9	-	32	ERR ForbiddenFloat
+reject_float_simd_0x5e	simd	@63dfc90b5493156c	-	32	ERR ForbiddenFloat
+reject_float_simd_0x67	simd	@dfb95f3f3806db2a	-	32	ERR ForbiddenFloat
+reject_float_simd_0x74	simd	@04bef064ca3a4486	-	32	ERR ForbiddenFloat
+reject_float_simd_0x94	simd	@09034c8e690c7f2c	-	32	ERR ForbiddenFloat
+reject_float_simd_0xe4	simd	@3cf4ea5e0f5c83ef	-	32	ERR ForbiddenFloat
+reject_float_simd_0xf0	simd	@e52424eb81b202c2	-	32	ERR ForbiddenFloat
+reject_float_simd_0xf8	simd	@bf5dd302dde80b00	-	32	ERR ForbiddenFloat
+reject_float_simd_0xff	simd	@fe76756fe04da955	-	32	ERR ForbiddenFloat
+reject_unsup_simd_0xd	simd	@b46c872b01ad20bc	-	32	ERR ForbiddenExtension(253)
+reject_unsup_simd_0xe	simd	@fb4715929c1df822	-	32	ERR ForbiddenExtension(253)
+reject_unsup_simd_0x15	simd	@86cce835db88a04d	-	32	ERR ForbiddenExtension(253)
+reject_unsup_simd_0x60	simd	@6419ec3d11390e05	-	32	ERR ForbiddenExtension(253)
+reject_unsup_simd_0x80	simd	@1676df1fdee3c465	-	32	ERR ForbiddenExtension(253)
+reject_unsup_simd_0xc0	simd	@4122a9e6f6e1d2ee	-	32	ERR ForbiddenExtension(253)

@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "../../../tests/fixtures/reader.rs"]
+mod fixture_reader;
+
 use archive_policy::{
     emit_swar3_wasm, evaluate_checker_on_corpus, held_out_pairs, swar3_op0_table, training_pairs,
     verify_checker_exhaustive_65536, CHECKER_FUEL,
@@ -362,69 +366,56 @@ pub fn emit_algebraic_5rule_swar3_wasm() -> Result<Vec<u8>, String> {
         .map_err(|e| format!("algebraic5Rule narrow verify: {e:?}"))
 }
 
-fn extract_lean_byte_array(lean_src: &str, def_name: &str) -> Vec<u8> {
-    let needle = format!("def {def_name} : ByteArray := ByteArray.mk #[");
-    let start = lean_src
-        .find(&needle)
-        .unwrap_or_else(|| panic!("missing `{needle}` in EqCheckerSpec.lean"))
-        + needle.len();
-    let rest = &lean_src[start..];
-    let end = rest
-        .find(']')
-        .unwrap_or_else(|| panic!("unterminated byte array for `{def_name}`"));
-    let body = &rest[..end];
-    body.split(',')
-        .map(str::trim)
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| {
-            let hex = tok.strip_prefix("0x").unwrap_or_else(|| {
-                panic!("expected 0xNN byte literal in `{def_name}`, got `{tok}`")
-            });
-            u8::from_str_radix(hex, 16)
-                .unwrap_or_else(|e| panic!("invalid hex byte `{tok}` in `{def_name}`: {e}"))
-        })
-        .collect()
-}
-
-fn read_eq_checker_spec_lean() -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../metatheory/Metatheory/EqCheckerSpec.lean");
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
-}
-
 #[test]
 fn pr10_swar3_fast_0_7_9_bytes_match_lean() {
     let expected = emit_swar3_wasm([0, 7, 9], true, false).expect("emit_swar3_wasm");
-    let lean_src = read_eq_checker_spec_lean();
-    let lean_bytes = extract_lean_byte_array(&lean_src, "swar3Fast079Wasm");
+    let vec = fixture_reader::FixtureStore::workspace()
+        .load_pr10_vector("swar3Fast079Wasm")
+        .expect("load swar3Fast079Wasm reference vector");
+    assert_eq!(vec.lean_def, "Metatheory.EqCheckerSpec.swar3Fast079Wasm");
     assert_eq!(
-        lean_bytes, expected,
-        "swar3Fast079Wasm in EqCheckerSpec.lean must match emit_swar3_wasm([0, 7, 9], true, false) byte-for-byte"
+        vec.lean_theorem,
+        "Metatheory.EqCheckerSpec.swar3_fast_0_7_9_correct_all"
+    );
+    assert_eq!(vec.contract, "EqCheckerCorrectAll");
+    assert_eq!(vec.fuel_bound, CHECKER_FUEL);
+    assert_eq!(vec.domain_size, 1_048_576);
+    assert_eq!(
+        vec.wasm, expected,
+        "swar3Fast079Wasm reference fixture must match emit_swar3_wasm([0, 7, 9], true, false) byte-for-byte"
     );
 
-    let train = evaluate_checker_on_corpus(&lean_bytes, &training_pairs(), CHECKER_FUEL).unwrap();
-    let held = evaluate_checker_on_corpus(&lean_bytes, &held_out_pairs(), CHECKER_FUEL).unwrap();
+    let train = evaluate_checker_on_corpus(&vec.wasm, &training_pairs(), CHECKER_FUEL).unwrap();
+    let held = evaluate_checker_on_corpus(&vec.wasm, &held_out_pairs(), CHECKER_FUEL).unwrap();
     assert!(train.is_perfect());
     assert!(held.is_perfect());
-    let stats = verify_checker_exhaustive_65536(&lean_bytes, CHECKER_FUEL).expect("65536");
+    let stats = verify_checker_exhaustive_65536(&vec.wasm, CHECKER_FUEL).expect("65536");
     assert!(stats.peak_pair_fuel <= CHECKER_FUEL);
 }
 
 #[test]
 fn pr10_algebraic_5rule_bytes_match_lean() {
     let expected = emit_algebraic_5rule_swar3_wasm().expect("emit_algebraic_5rule_swar3_wasm");
-    let lean_src = read_eq_checker_spec_lean();
-    let lean_bytes = extract_lean_byte_array(&lean_src, "algebraic5RuleWasm");
+    let vec = fixture_reader::FixtureStore::workspace()
+        .load_pr10_vector("algebraic5RuleWasm")
+        .expect("load algebraic5RuleWasm reference vector");
+    assert_eq!(vec.lean_def, "Metatheory.EqCheckerSpec.algebraic5RuleWasm");
     assert_eq!(
-        lean_bytes, expected,
-        "algebraic5RuleWasm in EqCheckerSpec.lean must match emit_algebraic_5rule_swar3_wasm() byte-for-byte"
+        vec.lean_theorem,
+        "Metatheory.EqCheckerSpec.algebraic_swar3_correct_all"
+    );
+    assert_eq!(vec.contract, "EqCheckerCorrectAll");
+    assert_eq!(vec.fuel_bound, CHECKER_FUEL);
+    assert_eq!(vec.domain_size, 1_048_576);
+    assert_eq!(
+        vec.wasm, expected,
+        "algebraic5RuleWasm reference fixture must match emit_algebraic_5rule_swar3_wasm() byte-for-byte"
     );
 
-    let train = evaluate_checker_on_corpus(&lean_bytes, &training_pairs(), CHECKER_FUEL).unwrap();
-    let held = evaluate_checker_on_corpus(&lean_bytes, &held_out_pairs(), CHECKER_FUEL).unwrap();
+    let train = evaluate_checker_on_corpus(&vec.wasm, &training_pairs(), CHECKER_FUEL).unwrap();
+    let held = evaluate_checker_on_corpus(&vec.wasm, &held_out_pairs(), CHECKER_FUEL).unwrap();
     assert!(train.is_perfect());
     assert!(held.is_perfect());
-    let stats = verify_checker_exhaustive_65536(&lean_bytes, CHECKER_FUEL).expect("65536");
+    let stats = verify_checker_exhaustive_65536(&vec.wasm, CHECKER_FUEL).expect("65536");
     assert!(stats.peak_pair_fuel <= CHECKER_FUEL);
 }
