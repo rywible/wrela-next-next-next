@@ -2799,6 +2799,83 @@ fn write_opt_hash(out: &mut String, key: &str, v: Option<Hash>) {
     }
 }
 
+/// Obligation verifying an arbitrary-trace `UniversalTraceRefinement` archive
+/// theorem (e.g. `seats_ref_trace_refines`, `seats_bitset_trace_refines`, or
+/// `seats_live_migration_refines`) together with its required trace-induction
+/// dependencies.
+///
+/// Explicitly rejects `FiniteDomain` (such as 128 single-step `WasmEval`
+/// checks alone) from discharging a `UniversalTraceRefinement` claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniversalTraceRefinementObligation {
+    pub contract_id: String,
+    pub expected_thm_hash: Hash,
+    pub required_induction_deps: Vec<Hash>,
+    pub wasm_byte_bridge_theorems: Vec<Hash>,
+}
+
+impl UniversalTraceRefinementObligation {
+    pub fn verify(
+        &self,
+        core: &Core,
+        offered_scope: ProofScope,
+        offered_thm_hash: Hash,
+    ) -> Result<Hash, ObligationError> {
+        if !offered_scope.satisfies(ProofScope::UniversalTraceRefinement) {
+            return Err(ObligationError::ScopeMismatch {
+                offered: offered_scope,
+                required: ProofScope::UniversalTraceRefinement,
+            });
+        }
+        if offered_thm_hash != self.expected_thm_hash {
+            return Err(ObligationError::ConclusionHashMismatch {
+                role: "universal_trace_refinement",
+                expected: self.expected_thm_hash,
+                actual: offered_thm_hash,
+            });
+        }
+        let entry = core
+            .by_thm(&offered_thm_hash)
+            .ok_or(ObligationError::MissingTheorem {
+                role: "universal_trace_refinement",
+                expected: offered_thm_hash,
+            })?;
+        verify_entry_foundational_and_closed(core, entry, "universal_trace_refinement")?;
+        if self.required_induction_deps.is_empty() {
+            return Err(ObligationError::DomainMismatch(
+                "UniversalTraceRefinement requires at least one trace-induction dependency theorem"
+                    .to_owned(),
+            ));
+        }
+        for &dep in &self.required_induction_deps {
+            let dep_entry = core.by_thm(&dep).ok_or(ObligationError::MissingTheorem {
+                role: "universal_trace_refinement_dep",
+                expected: dep,
+            })?;
+            verify_entry_foundational_and_closed(
+                core,
+                dep_entry,
+                "universal_trace_refinement_dep",
+            )?;
+            if !entry.used_thms.contains(&dep) {
+                return Err(ObligationError::DomainMismatch(format!(
+                    "theorem {} does not depend on trace-induction theorem {}",
+                    to_hex(&offered_thm_hash),
+                    to_hex(&dep)
+                )));
+            }
+        }
+        for &bridge in &self.wasm_byte_bridge_theorems {
+            let bridge_entry = core.by_thm(&bridge).ok_or(ObligationError::MissingTheorem {
+                role: "wasm_byte_bridge",
+                expected: bridge,
+            })?;
+            verify_entry_foundational_and_closed(core, bridge_entry, "wasm_byte_bridge")?;
+        }
+        Ok(offered_thm_hash)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use archive_prelude::admit_prelude;
@@ -3213,5 +3290,67 @@ mod tests {
         let checked = full_ob.verify(&core).expect("full domain obligation passes");
         assert_eq!(checked.scope, ProofScope::FiniteDomain);
         assert_eq!(checked.primary_thm_hash, verified_checker.sound_thm_hash);
+    }
+
+    #[test]
+    fn rejects_seats_128_finite_step_checks_alone_for_universal_trace_refinement() {
+        let mut core = Core::in_memory();
+        let prelude = admit_prelude(&mut core).expect("prelude");
+        let dummy_mod = core.put_wasm(&dummy_narrow_const(0)).expect("put dummy");
+
+        let ref_cases: Vec<(u32, u32)> = (0..128u32).map(|i| (i, i)).collect();
+        let bitset_cases: Vec<(u32, u32)> = (0..128u32).map(|i| (i, i)).collect();
+        let seats_128 = Obligation::for_seats(super::SeatsObligationSpec {
+            ref_cases: &ref_cases,
+            bitset_cases: &bitset_cases,
+            old_module_hash: None,
+            old_fuel: None,
+            candidate_module_hash: dummy_mod,
+            candidate_fuel: 64,
+            fuel_cap: 64,
+            migration_required: false,
+            migration: None,
+        })
+        .expect("build 128-case Seats FiniteDomain obligation");
+
+        // 1. A 128-step FiniteDomain obligation cannot satisfy UniversalTraceRefinement.
+        assert_eq!(seats_128.scope, ProofScope::FiniteDomain);
+        assert!(matches!(
+            seats_128.check_required_scope(ProofScope::UniversalTraceRefinement),
+            Err(ObligationError::ScopeMismatch {
+                offered: ProofScope::FiniteDomain,
+                required: ProofScope::UniversalTraceRefinement
+            })
+        ));
+
+        // 2. Relabeling a SeatsFinite128 obligation as UniversalTraceRefinement fails scope policy.
+        let mut relabeled = seats_128.clone();
+        relabeled.scope = ProofScope::UniversalTraceRefinement;
+        assert!(matches!(
+            relabeled.verify(&core),
+            Err(ObligationError::ScopeMismatch {
+                offered: ProofScope::FiniteDomain,
+                required: ProofScope::UniversalTraceRefinement
+            })
+        ));
+
+        // 3. UniversalTraceRefinementObligation rejects FiniteDomain scope and missing induction deps.
+        let utr = super::UniversalTraceRefinementObligation {
+            contract_id: "seats".to_owned(),
+            expected_thm_hash: prelude.refs.truth,
+            required_induction_deps: vec![prelude.refs.and_def],
+            wasm_byte_bridge_theorems: Vec::new(),
+        };
+        assert!(matches!(
+            utr.verify(&core, ProofScope::FiniteDomain, prelude.refs.truth),
+            Err(ObligationError::ScopeMismatch {
+                offered: ProofScope::FiniteDomain,
+                required: ProofScope::UniversalTraceRefinement
+            })
+        ));
+        assert!(matches!(
+            utr.verify(&core, ProofScope::UniversalTraceRefinement, prelude.refs.truth),
+            Err(ObligationError::DomainMismatch(_))
+        ));
     }
 }

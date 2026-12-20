@@ -9,6 +9,7 @@ members = [
     "tools/wrela_cli",
     "archive/sdk/holw_sdk",
     "archive/prelude",
+    "archive/theories",
     "archive/experiment",
     "archive/compilers/mini_rust_to_wasm",
     "archive/policy",
