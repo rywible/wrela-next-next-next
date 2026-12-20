@@ -55,6 +55,13 @@
 pub mod bytecode_bridge;
 pub mod bytecode_reflection;
 pub mod deciders;
+pub mod detvm_k1;
+// WIP: forward completeness atoms/leaves for K_1 (`detvm_k1_fwd.rs` committed intact;
+// needs nested `&mut tp` borrow cleanup + `mem_pres_of_store_info` call fix before enabling).
+// pub mod detvm_k1_fwd;
+pub mod detvm_k2;
+pub mod detvm_sem;
+pub mod detvm_step;
 pub mod effects;
 pub mod godel_switch;
 pub mod inventions;

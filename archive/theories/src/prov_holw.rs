@@ -1,34 +1,36 @@
-//! PR-39: Structured 10-rule inductive HOL-W provability (`C_PROV_DERIV` over
-//! injective derivation trees `HolDeriv` + byte-projected `C_PROV_HOLW`),
-//! witnessed check envelope (`TY_CHECK_ENVELOPE` + `C_PACK_CHECK_INPUT`),
-//! relative checker soundness (`C_CHECKER_SOUND`), checker simulation
-//! (`C_CHECKER_SIMULATES`), bootstrap transitivity, and the 34-probe
-//! polynomial equivalence fragment (`C_POLY34_AGREES`).
+//! PR-39 + Option B: Structured 10-rule inductive HOL-W provability (`C_PROV_DERIV` over
+//! injective derivation trees `HolDeriv` with real root conclusion extraction
+//! `C_ENCODE_DERIV := λd. SND (d NIL)` + `C_AST_PARSE` + `C_POLY34_CLAIM_VALID` +
+//! byte-projected `C_PROV_HOLW`), built-in `CONST_PACK_WCHK_INPUT`-grounded `C_DETVM_ACCEPTS`,
+//! unconditional pack injectivity, relative checker soundness (`C_CHECKER_SOUND`),
+//! checker simulation (`C_CHECKER_SIMULATES`), and bootstrap transitivity.
 //!
-//! All definitions and theorems are derived conservatively via `ProofOp::DefConst`,
-//! witnessed `ProofOp::DefType`, and `ALLOWED_FOUNDATIONAL_AXIOMS` only — zero new
-//! `ProofOp` variants, zero new foundational axioms, and zero dependency on
+//! All definitions and theorems of `Prov_HOLW` are derived conservatively via
+//! `ProofOp::DefConst`, witnessed `ProofOp::DefType`, and `ALLOWED_FOUNDATIONAL_AXIOMS`
+//! only — zero new foundational logic axioms and zero dependency on
 //! `archive-optimizers` or `archive-discovery`.
 
 use holw_core::core::{Core, CoreError};
 use holw_core::hol::{
-    ConstSig, FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, TypeId, CONST_CHOICE,
-    CONST_EVAL_WASM, CONST_WASM_IS_OK,
+    ConstSig, FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, TypeId,
+    CONST_BYTES_GET32, CONST_BYTES_GET8, CONST_BYTES_LEN, CONST_CHOICE, CONST_EVAL_WASM,
+    CONST_PACK_WCHK_INPUT, CONST_WASM_IS_OK, CONST_WASM_STEP,
 };
 use holw_core::relation::Relationship;
 use holw_core::sha256::{sha256, Hash};
 use holw_core::wasm::{Trap, Val, VmOutcome};
-use holw_core::wasm_axioms::WasmAxiomKind;
+use holw_core::wasm_axioms::{BlockAluOp, WasmAxiomKind, WasmBridgeAxiomKind};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
 use crate::godel_switch::{
-    admit_switch_gate_instance, SwitchGateInstanceParams, SwitchProofError,
+    admit_eval_rollout_switch_gate, admit_switch_gate_instance, SwitchGateInstanceParams,
+    SwitchProofError, SwitchRolloutProofSpec,
 };
 use crate::logic::{
     admit_or_reuse_def_const, admit_type_with_bijection, admit_unfold_eq, mk_app2, mk_app3,
-    mk_app_many, mk_c_cond, mk_c_exists, mk_c_false, mk_c_forall, mk_c_not, mk_forall_many,
-    mk_fst, mk_lam, mk_lam_many, mk_pair, mk_snd, ty_pair, LogicHashes, Step, TheoryArena,
-    TheoryProof, TypeBijectionHashes, C_COND,
+    mk_app_many, mk_c_cond, mk_c_exists, mk_c_false, mk_c_forall, mk_c_not, mk_c_or,
+    mk_forall_many, mk_fst, mk_lam, mk_lam_many, mk_pair, mk_snd, ty_pair, LogicHashes, Step,
+    TheoryArena, TheoryProof, TypeBijectionHashes, C_COND,
 };
 use crate::nat_list::{
     admit_nat_list, list_cons_inj_step, list_cons_neq_nil_step, mk_cons, mk_nat_suc, mk_nat_zero,
@@ -52,6 +54,7 @@ pub const C_DERIV_ATOM: u32 = 0x300B_0006;
 pub const C_DERIV_UN: u32 = 0x300B_0007;
 pub const C_DERIV_BIN: u32 = 0x300B_0008;
 pub const C_DERIV_TAG: u32 = 0x300B_0009;
+/// Real canonical conclusion extractor: `C_ENCODE_DERIV := λd:HolDeriv. SND (d NIL)`.
 pub const C_ENCODE_DERIV: u32 = 0x300B_000A;
 
 /// Canonical closed `Bytes` witness formula for `Refl` (provable in `Prov_HOLW`).
@@ -104,6 +107,10 @@ pub const C_ENCODE_ENVELOPE: u32 = 0x300B_0047;
 // 34-probe polynomial equivalence fragment (`deg <= 32` over `U32` / `WASM_STEP`)
 pub const C_POLY34_AGREES: u32 = 0x300B_0060;
 pub const C_POLY34_CERT_SPEC: u32 = 0x300B_0061;
+pub const C_IS_ABS_U32: u32 = 0x300B_0062;
+pub const C_AST_PARSE_CLOSED: u32 = 0x300B_0063;
+pub const C_AST_PARSE: u32 = 0x300B_0064;
+pub const C_POLY34_CLAIM_VALID: u32 = 0x300B_0065;
 
 /// Number of distinguishing probes in `C_POLY34_AGREES` (`0..34`).
 pub const POLY34_PROBE_COUNT: u32 = 34;
@@ -133,6 +140,9 @@ pub struct ProvHolwHashes {
     pub deriv_tag_atom: Hash,
     pub deriv_tag_un: Hash,
     pub deriv_tag_bin: Hash,
+    pub deriv_concl_atom: Hash,
+    pub deriv_concl_un: Hash,
+    pub deriv_concl_bin: Hash,
     pub deriv_atom_inj: Hash,
     pub deriv_un_child: Hash,
     pub deriv_bin_left: Hash,
@@ -174,6 +184,21 @@ pub struct ProvHolwHashes {
     pub encode_deriv_def: Hash,
     pub encode_deriv_unfold: Hash,
 
+    // Canonical Poly34 AST parsing & claim validity
+    pub poly34_agrees_def: Hash,
+    pub poly34_agrees_unfold: Hash,
+    pub is_abs_u32_def: Hash,
+    pub is_abs_u32_unfold: Hash,
+    pub ast_parse_closed_def: Hash,
+    pub ast_parse_closed_unfold: Hash,
+    pub ast_parse_def: Hash,
+    pub ast_parse_unfold: Hash,
+    pub ast_parse_var: Hash,
+    pub ast_parse_lit: Hash,
+    pub ast_parse_bin: Hash,
+    pub poly34_claim_valid_def: Hash,
+    pub poly34_claim_valid_unfold: Hash,
+
     pub prov_holw_closed_def: Hash,
     pub prov_holw_closed_unfold: Hash,
     pub prov_deriv_def: Hash,
@@ -183,7 +208,7 @@ pub struct ProvHolwHashes {
     pub k0_prov_holw_def: Hash,
     pub k0_prov_holw_unfold: Hash,
 
-    // Witnessed structured check envelope & `C_PACK_CHECK_INPUT`
+    // Witnessed structured check envelope & kernel-grounded `C_PACK_CHECK_INPUT`
     pub is_check_envelope_rep_def: Hash,
     pub check_envelope_bij: TypeBijectionHashes,
     pub mk_envelope_def: Hash,
@@ -198,7 +223,7 @@ pub struct ProvHolwHashes {
     pub mk_envelope_inj: Hash,
     pub pack_check_input_def: Hash,
     pub pack_check_input_unfold: Hash,
-    pub pack_check_input_inj_of_bytes_pairing: Hash,
+    pub pack_check_input_inj: Hash,
 
     pub detvm_accepts_def: Hash,
     pub detvm_accepts_unfold: Hash,
@@ -210,15 +235,14 @@ pub struct ProvHolwHashes {
     pub checker_byte_refines_unfold: Hash,
     pub checker_sim_refines_def: Hash,
     pub checker_sim_refines_unfold: Hash,
-
-    pub poly34_agrees_def: Hash,
-    pub poly34_agrees_unfold: Hash,
     pub poly34_cert_spec_def: Hash,
     pub poly34_cert_spec_unfold: Hash,
 
-    // 10 primitive HOL-W rule introduction theorems + foundational axioms + induction + consistency
+    // 10 primitive HOL-W rule introduction theorems + foundational axioms + induction + soundness
     pub prov_holw_ind: Hash,
     pub prov_deriv_not_atom: Hash,
+    pub prov_holw_sound_concl: Hash,
+    pub prov_poly34_of_valid: Hash,
     pub prov_holw_refl: Hash,
     pub prov_holw_refl_witness: Hash,
     pub prov_holw_trans: Hash,
@@ -265,12 +289,52 @@ pub fn ty_check_envelope(a: &mut HolArena) -> TypeId {
     a.ty_app(TY_CHECK_ENVELOPE, Vec::new())
 }
 
+pub fn ty_ast_pred(a: &mut HolArena) -> TypeId {
+    let tu32 = a.ty_u32();
+    let b = a.ty_bool();
+    let u32_u32 = a.ty_fun(tu32, tu32);
+    let fn_b = a.ty_fun(u32_u32, b);
+    let u32_fn_b = a.ty_fun(tu32, fn_b);
+    a.ty_fun(tu32, u32_fn_b)
+}
+
 pub fn mk_nat_num(a: &mut HolArena, n: u32) -> TermId {
     let mut cur = mk_nat_zero(a);
     for _ in 0..n {
         cur = mk_nat_suc(a, cur);
     }
     cur
+}
+
+pub fn mk_u32_op(a: &mut HolArena, op: BlockAluOp, x: TermId, y: TermId) -> TermId {
+    let sc = a.mk_const0(CONST_WASM_STEP);
+    let ol = a.intern_term(TermKind::U32Lit(u32::from(op.opcode_byte())));
+    mk_app3(a, sc, ol, x, y)
+}
+
+pub fn mk_u32_add(a: &mut HolArena, x: TermId, y: TermId) -> TermId {
+    mk_u32_op(a, BlockAluOp::I32Add, x, y)
+}
+
+pub fn mk_u32_le(a: &mut HolArena, x: TermId, y: TermId) -> TermId {
+    let lhs = mk_u32_op(a, BlockAluOp::I32LeU, x, y);
+    let one = a.intern_term(TermKind::U32Lit(1));
+    a.mk_eq_typed(a.ty_u32(), lhs, one)
+}
+
+pub fn mk_bytes_len(a: &mut HolArena, bs: TermId) -> TermId {
+    let c = a.mk_const0(CONST_BYTES_LEN);
+    a.mk_app(c, bs)
+}
+
+pub fn mk_bytes_get8(a: &mut HolArena, bs: TermId, idx: TermId) -> TermId {
+    let c = a.mk_const0(CONST_BYTES_GET8);
+    mk_app2(a, c, bs, idx)
+}
+
+pub fn mk_bytes_get32(a: &mut HolArena, bs: TermId, idx: TermId) -> TermId {
+    let c = a.mk_const0(CONST_BYTES_GET32);
+    mk_app2(a, c, bs, idx)
 }
 
 pub fn register_prov_holw_sigs(a: &mut TheoryArena) {
@@ -299,14 +363,19 @@ pub fn register_prov_holw_sigs(a: &mut TheoryArena) {
         .entry(C_REP_HOLW_RULE)
         .or_insert(ConstSig { ty_arity: 0, ty: r_u32 });
 
-    // Derivation tree builders
+    // Derivation tree builders:
+    //   C_DERIV_ATOM : Bytes -> HolDeriv
+    //   C_DERIV_UN   : Nat -> Bytes -> HolDeriv -> HolDeriv
+    //   C_DERIV_BIN  : Nat -> Bytes -> HolDeriv -> HolDeriv -> HolDeriv
     let lb_b = a.ty_fun(l_b, b);
     let lb_lb = a.ty_fun(l_b, l_b);
     let tb_td = a.ty_fun(tb, td);
     let td_td = a.ty_fun(td, td);
     let td_td_td = a.ty_fun(td, td_td);
-    let nat_td_td = a.ty_fun(nat, td_td);
-    let nat_td_td_td = a.ty_fun(nat, td_td_td);
+    let tb_td_td = a.ty_fun(tb, td_td);
+    let tb_td_td_td = a.ty_fun(tb, td_td_td);
+    let nat_tb_td_td = a.ty_fun(nat, tb_td_td);
+    let nat_tb_td_td_td = a.ty_fun(nat, tb_td_td_td);
     let td_nat = a.ty_fun(td, nat);
     let td_tb = a.ty_fun(td, tb);
     a.consts
@@ -320,10 +389,10 @@ pub fn register_prov_holw_sigs(a: &mut TheoryArena) {
         .or_insert(ConstSig { ty_arity: 0, ty: tb_td });
     a.consts
         .entry(C_DERIV_UN)
-        .or_insert(ConstSig { ty_arity: 0, ty: nat_td_td });
+        .or_insert(ConstSig { ty_arity: 0, ty: nat_tb_td_td });
     a.consts
         .entry(C_DERIV_BIN)
-        .or_insert(ConstSig { ty_arity: 0, ty: nat_td_td_td });
+        .or_insert(ConstSig { ty_arity: 0, ty: nat_tb_td_td_td });
     a.consts
         .entry(C_DERIV_TAG)
         .or_insert(ConstSig { ty_arity: 0, ty: td_nat });
@@ -343,7 +412,7 @@ pub fn register_prov_holw_sigs(a: &mut TheoryArena) {
     ] {
         a.consts
             .entry(c)
-            .or_insert(ConstSig { ty_arity: 0, ty: td_td });
+            .or_insert(ConstSig { ty_arity: 0, ty: tb_td_td });
     }
     for c in [
         C_RULE_TRANS,
@@ -357,7 +426,7 @@ pub fn register_prov_holw_sigs(a: &mut TheoryArena) {
     ] {
         a.consts
             .entry(c)
-            .or_insert(ConstSig { ty_arity: 0, ty: td_td_td });
+            .or_insert(ConstSig { ty_arity: 0, ty: tb_td_td_td });
     }
 
     // CheckEnvelope DefType & operations
@@ -442,12 +511,30 @@ pub fn register_prov_holw_sigs(a: &mut TheoryArena) {
     let u32_u32 = a.ty_fun(tu32, tu32);
     let fn_b = a.ty_fun(u32_u32, b);
     let poly_eq_ty = a.ty_fun(u32_u32, fn_b);
+    let tb_u32_b = a.ty_fun(tb, u32_b);
+    let ap_ty = ty_ast_pred(a);
+    let ap_b = a.ty_fun(ap_ty, b);
+    let tb_ap_b = a.ty_fun(tb, ap_b);
+    let tb_ap = a.ty_fun(tb, ap_ty);
+
     a.consts
         .entry(C_POLY34_AGREES)
         .or_insert(ConstSig { ty_arity: 0, ty: poly_eq_ty });
     a.consts
         .entry(C_POLY34_CERT_SPEC)
         .or_insert(ConstSig { ty_arity: 0, ty: spec_ty });
+    a.consts
+        .entry(C_IS_ABS_U32)
+        .or_insert(ConstSig { ty_arity: 0, ty: tb_u32_b });
+    a.consts
+        .entry(C_AST_PARSE_CLOSED)
+        .or_insert(ConstSig { ty_arity: 0, ty: tb_ap_b });
+    a.consts
+        .entry(C_AST_PARSE)
+        .or_insert(ConstSig { ty_arity: 0, ty: tb_ap });
+    a.consts
+        .entry(C_POLY34_CLAIM_VALID)
+        .or_insert(ConstSig { ty_arity: 0, ty: tb_b });
 }
 
 fn mk_c_and_many(a: &mut HolArena, items: &[TermId]) -> TermId {
@@ -458,81 +545,343 @@ fn mk_c_and_many(a: &mut HolArena, items: &[TermId]) -> TermId {
     cur
 }
 
+fn mk_c_or_many(a: &mut HolArena, items: &[TermId]) -> TermId {
+    let mut cur = items[items.len() - 1];
+    for &t in items[..items.len() - 1].iter().rev() {
+        cur = mk_c_or(a, t, cur);
+    }
+    cur
+}
+
 fn mk_un_rule_rhs(a: &mut HolArena, tag: u32) -> TermId {
-    let td = ty_hol_deriv(a);
-    let vx = a.mk_fvar(0, td);
+    let (tb, td) = (a.ty_bytes(), ty_hol_deriv(a));
+    let vphi = a.mk_fvar(0, tb);
+    let vx = a.mk_fvar(1, td);
     let k = mk_nat_num(a, tag);
     let un_c = a.mk_const0(C_DERIV_UN);
-    let body = mk_app2(a, un_c, k, vx);
-    mk_lam(a, 0, td, body)
+    let body = mk_app3(a, un_c, k, vphi, vx);
+    mk_lam_many(a, &[(0, tb), (1, td)], body)
 }
 
 fn mk_bin_rule_rhs(a: &mut HolArena, tag: u32) -> TermId {
-    let td = ty_hol_deriv(a);
-    let vx = a.mk_fvar(0, td);
-    let vy = a.mk_fvar(1, td);
+    let (tb, td) = (a.ty_bytes(), ty_hol_deriv(a));
+    let vphi = a.mk_fvar(0, tb);
+    let vx = a.mk_fvar(1, td);
+    let vy = a.mk_fvar(2, td);
     let k = mk_nat_num(a, tag);
     let bin_c = a.mk_const0(C_DERIV_BIN);
-    let body = mk_app3(a, bin_c, k, vx, vy);
-    mk_lam_many(a, &[(0, td), (1, td)], body)
+    let body = mk_app_many(a, bin_c, &[k, vphi, vx, vy]);
+    mk_lam_many(a, &[(0, tb), (1, td), (2, td)], body)
 }
 
-fn mk_refl_witness_deriv(a: &mut HolArena) -> TermId {
-    let wit_b = a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
-    let atom_c = a.mk_const0(C_DERIV_ATOM);
-    let atom_wit = a.mk_app(atom_c, wit_b);
-    let refl_c = a.mk_const0(C_RULE_REFL);
-    a.mk_app(refl_c, atom_wit)
+pub fn mk_is_abs_u32_app(a: &mut HolArena, phi: TermId, pos: TermId) -> TermId {
+    let c = a.mk_const0(C_IS_ABS_U32);
+    mk_app2(a, c, phi, pos)
+}
+
+pub fn mk_ast_parse_closed_app(a: &mut HolArena, phi: TermId, pred: TermId) -> TermId {
+    let c = a.mk_const0(C_AST_PARSE_CLOSED);
+    mk_app2(a, c, phi, pred)
+}
+
+pub fn mk_ast_parse_app(
+    a: &mut HolArena,
+    phi: TermId,
+    pos: TermId,
+    end: TermId,
+    f: TermId,
+) -> TermId {
+    let c = a.mk_const0(C_AST_PARSE);
+    mk_app_many(a, c, &[phi, pos, end, f])
+}
+
+pub fn mk_poly34_claim_valid_app(a: &mut HolArena, phi: TermId) -> TermId {
+    let c = a.mk_const0(C_POLY34_CLAIM_VALID);
+    a.mk_app(c, phi)
+}
+
+pub fn mk_is_abs_u32_body(a: &mut HolArena, phi: TermId, pos: TermId) -> TermId {
+    let tu32 = a.ty_u32();
+    let max_p = a.intern_term(TermKind::U32Lit(24_576));
+    let u1 = a.intern_term(TermKind::U32Lit(1));
+    let u2 = a.intern_term(TermKind::U32Lit(2));
+    let u4 = a.intern_term(TermKind::U32Lit(4));
+    let u6 = a.intern_term(TermKind::U32Lit(6));
+    let u10 = a.intern_term(TermKind::U32Lit(10));
+    let u0 = a.intern_term(TermKind::U32Lit(0));
+    let len_phi = mk_bytes_len(a, phi);
+    let pos10 = mk_u32_add(a, pos, u10);
+    let pos1 = mk_u32_add(a, pos, u1);
+    let pos2 = mk_u32_add(a, pos, u2);
+    let pos6 = mk_u32_add(a, pos, u6);
+    let g0 = mk_bytes_get8(a, phi, pos);
+    let g1 = mk_bytes_get8(a, phi, pos1);
+    let g2 = mk_bytes_get32(a, phi, pos2);
+    let g6 = mk_bytes_get32(a, phi, pos6);
+    let c0 = mk_u32_le(a, pos, max_p);
+    let c1 = mk_u32_le(a, pos10, len_phi);
+    let c2 = a.mk_eq_typed(tu32, g0, u4);
+    let c3 = a.mk_eq_typed(tu32, g1, u1);
+    let c4 = a.mk_eq_typed(tu32, g2, u6);
+    let c5 = a.mk_eq_typed(tu32, g6, u0);
+    mk_c_and_many(a, &[c0, c1, c2, c3, c4, c5])
+}
+
+pub fn mk_ast_parse_closed_body(a: &mut HolArena, phi: TermId, vp: TermId) -> TermId {
+    let tu32 = a.ty_u32();
+    let u32_u32 = a.ty_fun(tu32, tu32);
+    let max_p = a.intern_term(TermKind::U32Lit(24_576));
+    let u0 = a.intern_term(TermKind::U32Lit(0));
+    let u1 = a.intern_term(TermKind::U32Lit(1));
+    let u2 = a.intern_term(TermKind::U32Lit(2));
+    let u3 = a.intern_term(TermKind::U32Lit(3));
+    let u4 = a.intern_term(TermKind::U32Lit(4));
+    let u5 = a.intern_term(TermKind::U32Lit(5));
+    let u6 = a.intern_term(TermKind::U32Lit(6));
+    let u7 = a.intern_term(TermKind::U32Lit(7));
+    let u8 = a.intern_term(TermKind::U32Lit(8));
+    let u10 = a.intern_term(TermKind::U32Lit(10));
+    let u12 = a.intern_term(TermKind::U32Lit(12));
+    let u13 = a.intern_term(TermKind::U32Lit(13));
+    let u14 = a.intern_term(TermKind::U32Lit(14));
+    let u17 = a.intern_term(TermKind::U32Lit(17));
+    let len_phi = mk_bytes_len(a, phi);
+
+    let vpos = a.mk_fvar(10, tu32);
+    let vmid = a.mk_fvar(11, tu32);
+    let vend = a.mk_fvar(12, tu32);
+    let vfl = a.mk_fvar(13, u32_u32);
+    let vfr = a.mk_fvar(14, u32_u32);
+    let vx = a.mk_fvar(15, tu32);
+
+    // Clause 1: BVar(0, TY_U32) -> 14 bytes, semantics = (\x. x)
+    let cl_var = {
+        let p1 = mk_u32_add(a, vpos, u1);
+        let p5 = mk_u32_add(a, vpos, u5);
+        let p6 = mk_u32_add(a, vpos, u6);
+        let p10 = mk_u32_add(a, vpos, u10);
+        let p14 = mk_u32_add(a, vpos, u14);
+        let g0 = mk_bytes_get8(a, phi, vpos);
+        let g1 = mk_bytes_get32(a, phi, p1);
+        let g5 = mk_bytes_get8(a, phi, p5);
+        let g6 = mk_bytes_get32(a, phi, p6);
+        let g10 = mk_bytes_get32(a, phi, p10);
+        let h0 = mk_u32_le(a, vpos, max_p);
+        let h1 = mk_u32_le(a, p14, len_phi);
+        let h2 = a.mk_eq_typed(tu32, g0, u0);
+        let h3 = a.mk_eq_typed(tu32, g1, u0);
+        let h4 = a.mk_eq_typed(tu32, g5, u1);
+        let h5 = a.mk_eq_typed(tu32, g6, u6);
+        let h6 = a.mk_eq_typed(tu32, g10, u0);
+        let hyp = mk_c_and_many(a, &[h0, h1, h2, h3, h4, h5, h6]);
+        let id_fn = mk_lam(a, 15, tu32, vx);
+        let conc = mk_app3(a, vp, vpos, p14, id_fn);
+        let imp = mk_c_imp(a, hyp, conc);
+        mk_c_forall(a, 10, tu32, imp)
+    };
+
+    // Clause 2: U32Lit(c) -> 5 bytes, semantics = (\x. GET32(phi, pos+1))
+    let cl_lit = {
+        let p1 = mk_u32_add(a, vpos, u1);
+        let p5 = mk_u32_add(a, vpos, u5);
+        let g0 = mk_bytes_get8(a, phi, vpos);
+        let g1 = mk_bytes_get32(a, phi, p1);
+        let h0 = mk_u32_le(a, vpos, max_p);
+        let h1 = mk_u32_le(a, p5, len_phi);
+        let h2 = a.mk_eq_typed(tu32, g0, u7);
+        let hyp = mk_c_and_many(a, &[h0, h1, h2]);
+        let c_fn = mk_lam(a, 15, tu32, g1);
+        let conc = mk_app3(a, vp, vpos, p5, c_fn);
+        let imp = mk_c_imp(a, hyp, conc);
+        mk_c_forall(a, 10, tu32, imp)
+    };
+
+    // Clause 3: WASM_STEP(op, lhs, rhs) -> 17B header + lhs + rhs
+    let cl_bin = {
+        let p1 = mk_u32_add(a, vpos, u1);
+        let p2 = mk_u32_add(a, vpos, u2);
+        let p3 = mk_u32_add(a, vpos, u3);
+        let p4 = mk_u32_add(a, vpos, u4);
+        let p8 = mk_u32_add(a, vpos, u8);
+        let p12 = mk_u32_add(a, vpos, u12);
+        let p13 = mk_u32_add(a, vpos, u13);
+        let p17 = mk_u32_add(a, vpos, u17);
+        let g0 = mk_bytes_get8(a, phi, vpos);
+        let g1 = mk_bytes_get8(a, phi, p1);
+        let g2 = mk_bytes_get8(a, phi, p2);
+        let g3 = mk_bytes_get8(a, phi, p3);
+        let g4 = mk_bytes_get32(a, phi, p4);
+        let g8 = mk_bytes_get32(a, phi, p8);
+        let g12 = mk_bytes_get8(a, phi, p12);
+        let op_t = mk_bytes_get32(a, phi, p13);
+        let op_add = a.intern_term(TermKind::U32Lit(0x6a));
+        let op_sub = a.intern_term(TermKind::U32Lit(0x6b));
+        let op_mul = a.intern_term(TermKind::U32Lit(0x6c));
+        let op_xor = a.intern_term(TermKind::U32Lit(0x73));
+        let op_and = a.intern_term(TermKind::U32Lit(0x71));
+        let o0 = a.mk_eq_typed(tu32, op_t, op_add);
+        let o1 = a.mk_eq_typed(tu32, op_t, op_sub);
+        let o2 = a.mk_eq_typed(tu32, op_t, op_mul);
+        let o3 = a.mk_eq_typed(tu32, op_t, op_xor);
+        let o4 = a.mk_eq_typed(tu32, op_t, op_and);
+        let op_ok = mk_c_or_many(a, &[o0, o1, o2, o3, o4]);
+
+        let h0 = mk_u32_le(a, vpos, max_p);
+        let h1 = mk_u32_le(a, p17, len_phi);
+        let h2 = a.mk_eq_typed(tu32, g0, u3);
+        let h3 = a.mk_eq_typed(tu32, g1, u3);
+        let h4 = a.mk_eq_typed(tu32, g2, u3);
+        let h5 = a.mk_eq_typed(tu32, g3, u2);
+        let h6 = a.mk_eq_typed(tu32, g4, u4);
+        let h7 = a.mk_eq_typed(tu32, g8, u0);
+        let h8 = a.mk_eq_typed(tu32, g12, u7);
+        let pl = mk_app3(a, vp, p17, vmid, vfl);
+        let pr = mk_app3(a, vp, vmid, vend, vfr);
+        let hyp = mk_c_and_many(a, &[h0, h1, h2, h3, h4, h5, h6, h7, h8, op_ok, pl, pr]);
+
+        let flx = a.mk_app(vfl, vx);
+        let frx = a.mk_app(vfr, vx);
+        let step_c = a.mk_const0(CONST_WASM_STEP);
+        let step_body = mk_app3(a, step_c, op_t, flx, frx);
+        let bin_fn = mk_lam(a, 15, tu32, step_body);
+        let conc = mk_app3(a, vp, vpos, vend, bin_fn);
+        let imp = mk_c_imp(a, hyp, conc);
+        mk_forall_many(
+            a,
+            &[
+                (10, tu32),
+                (11, tu32),
+                (12, tu32),
+                (13, u32_u32),
+                (14, u32_u32),
+            ],
+            imp,
+        )
+    };
+
+    mk_c_and_many(a, &[cl_var, cl_lit, cl_bin])
+}
+
+pub fn mk_poly34_claim_valid_body(a: &mut HolArena, phi: TermId) -> TermId {
+    let tu32 = a.ty_u32();
+    let u32_u32 = a.ty_fun(tu32, tu32);
+    let u0 = a.intern_term(TermKind::U32Lit(0));
+    let u1 = a.intern_term(TermKind::U32Lit(1));
+    let u2 = a.intern_term(TermKind::U32Lit(2));
+    let u3 = a.intern_term(TermKind::U32Lit(3));
+    let u7 = a.intern_term(TermKind::U32Lit(7));
+    let u10 = a.intern_term(TermKind::U32Lit(10));
+    let u11 = a.intern_term(TermKind::U32Lit(11));
+    let u21 = a.intern_term(TermKind::U32Lit(21));
+    let max_p = a.intern_term(TermKind::U32Lit(24_576));
+    let cid_lit = a.intern_term(TermKind::U32Lit(C_POLY34_AGREES));
+    let len_phi = mk_bytes_len(a, phi);
+
+    let g0 = mk_bytes_get8(a, phi, u0);
+    let g1 = mk_bytes_get8(a, phi, u1);
+    let g2 = mk_bytes_get8(a, phi, u2);
+    let g3 = mk_bytes_get32(a, phi, u3);
+    let g7 = mk_bytes_get32(a, phi, u7);
+
+    let h0 = mk_u32_le(a, u11, len_phi);
+    let h1 = mk_u32_le(a, len_phi, max_p);
+    let h2 = a.mk_eq_typed(tu32, g0, u3);
+    let h3 = a.mk_eq_typed(tu32, g1, u3);
+    let h4 = a.mk_eq_typed(tu32, g2, u2);
+    let h5 = a.mk_eq_typed(tu32, g3, cid_lit);
+    let h6 = a.mk_eq_typed(tu32, g7, u0);
+
+    let vmid = a.mk_fvar(10, tu32);
+    let vp = a.mk_fvar(11, u32_u32);
+    let vq = a.mk_fvar(12, u32_u32);
+    let mid10 = mk_u32_add(a, vmid, u10);
+    let abs_p = mk_is_abs_u32_app(a, phi, u11);
+    let ast_p = mk_ast_parse_app(a, phi, u21, vmid, vp);
+    let abs_q = mk_is_abs_u32_app(a, phi, vmid);
+    let ast_q = mk_ast_parse_app(a, phi, mid10, len_phi, vq);
+    let agrees = mk_poly34_agrees_app(a, vp, vq);
+    let inner = mk_c_and_many(a, &[abs_p, ast_p, abs_q, ast_q, agrees]);
+    let ex_q = mk_c_exists(a, 12, u32_u32, inner);
+    let ex_p = mk_c_exists(a, 11, u32_u32, ex_q);
+    let ex_mid = mk_c_exists(a, 10, tu32, ex_p);
+
+    mk_c_and_many(a, &[h0, h1, h2, h3, h4, h5, h6, ex_mid])
 }
 
 fn mk_prov_holw_closed_body(a: &mut HolArena, vp: TermId) -> TermId {
-    let td = ty_hol_deriv(a);
+    let (tb, td) = (a.ty_bytes(), ty_hol_deriv(a));
+    let vphi = a.mk_fvar(9, tb);
     let x = a.mk_fvar(10, td);
     let y = a.mk_fvar(11, td);
     let px = a.mk_app(vp, x);
     let py = a.mk_app(vp, y);
-    let pxy = mk_c_and(a, px, py);
+    let enc_c = a.mk_const0(C_ENCODE_DERIV);
+    let enc_x = a.mk_app(enc_c, x);
+    let enc_y = a.mk_app(enc_c, y);
+    let wit_b = a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
+    let phi_eq_wit = a.mk_eq_typed(tb, vphi, wit_b);
+    let phi_eq_enc_x = a.mk_eq_typed(tb, vphi, enc_x);
+    let phi_eq_enc_y = a.mk_eq_typed(tb, vphi, enc_y);
+    let phi_valid = mk_poly34_claim_valid_app(a, vphi);
 
-    let un_base = |a: &mut HolArena, c: u32| -> TermId {
+    let un_wit_base = |a: &mut HolArena, c: u32| -> TermId {
         let rc = a.mk_const0(c);
-        let rx = a.mk_app(rc, x);
+        let rx = mk_app2(a, rc, vphi, x);
         let prx = a.mk_app(vp, rx);
-        mk_c_forall(a, 10, td, prx)
+        let imp = mk_c_imp(a, phi_eq_wit, prx);
+        mk_forall_many(a, &[(9, tb), (10, td)], imp)
     };
-    let bin_step = |a: &mut HolArena, c: u32| -> TermId {
+    let un_poly34_base = |a: &mut HolArena, c: u32| -> TermId {
         let rc = a.mk_const0(c);
-        let rxy = mk_app2(a, rc, x, y);
+        let rx = mk_app2(a, rc, vphi, x);
+        let prx = a.mk_app(vp, rx);
+        let imp = mk_c_imp(a, phi_valid, prx);
+        mk_forall_many(a, &[(9, tb), (10, td)], imp)
+    };
+    let bin_step_l = |a: &mut HolArena, c: u32| -> TermId {
+        let rc = a.mk_const0(c);
+        let rxy = mk_app3(a, rc, vphi, x, y);
         let prxy = a.mk_app(vp, rxy);
-        let imp = mk_c_imp(a, pxy, prxy);
-        mk_forall_many(a, &[(10, td), (11, td)], imp)
+        let hyp = mk_c_and_many(a, &[px, py, phi_eq_enc_x]);
+        let imp = mk_c_imp(a, hyp, prxy);
+        mk_forall_many(a, &[(9, tb), (10, td), (11, td)], imp)
+    };
+    let bin_step_r = |a: &mut HolArena, c: u32| -> TermId {
+        let rc = a.mk_const0(c);
+        let rxy = mk_app3(a, rc, vphi, x, y);
+        let prxy = a.mk_app(vp, rxy);
+        let hyp = mk_c_and_many(a, &[px, py, phi_eq_enc_y]);
+        let imp = mk_c_imp(a, hyp, prxy);
+        mk_forall_many(a, &[(9, tb), (10, td), (11, td)], imp)
     };
     let bin_param_step = |a: &mut HolArena, c: u32| -> TermId {
         let rc = a.mk_const0(c);
-        let rxy = mk_app2(a, rc, x, y);
+        let rxy = mk_app3(a, rc, vphi, x, y);
         let prxy = a.mk_app(vp, rxy);
-        let imp = mk_c_imp(a, py, prxy);
-        mk_forall_many(a, &[(10, td), (11, td)], imp)
+        let hyp = mk_c_and(a, py, phi_eq_enc_y);
+        let imp = mk_c_imp(a, hyp, prxy);
+        mk_forall_many(a, &[(9, tb), (10, td), (11, td)], imp)
     };
 
     let clauses = [
         // 10 primitive HOL-W inference rules
-        un_base(a, C_RULE_REFL),              // 1. Refl
-        bin_step(a, C_RULE_TRANS),            // 2. Trans
-        bin_step(a, C_RULE_MK_COMB),          // 3. MkComb
-        bin_param_step(a, C_RULE_ABS),        // 4. Abs
-        bin_step(a, C_RULE_BETA),             // 5. Beta
-        un_base(a, C_RULE_ASSUME),            // 6. Assume
-        bin_step(a, C_RULE_EQ_MP),            // 7. EqMp
-        bin_step(a, C_RULE_DEDUCT_ANTISYM),   // 8. DeductAntisym
-        bin_param_step(a, C_RULE_INST_TYPE),  // 9. InstType
-        bin_param_step(a, C_RULE_INST_TERM),  // 10. InstTerm
+        un_wit_base(a, C_RULE_REFL),            // 0: Refl
+        bin_step_l(a, C_RULE_TRANS),            // 1: Trans
+        bin_step_l(a, C_RULE_MK_COMB),          // 2: MkComb
+        bin_param_step(a, C_RULE_ABS),          // 3: Abs
+        bin_step_l(a, C_RULE_BETA),             // 4: Beta
+        un_wit_base(a, C_RULE_ASSUME),          // 5: Assume
+        bin_step_r(a, C_RULE_EQ_MP),            // 6: EqMp
+        bin_step_l(a, C_RULE_DEDUCT_ANTISYM),   // 7: DeductAntisym
+        bin_param_step(a, C_RULE_INST_TYPE),    // 8: InstType
+        bin_param_step(a, C_RULE_INST_TERM),    // 9: InstTerm
         // 6 foundational axiom base cases
-        un_base(a, C_AX_BASE_ETA),
-        un_base(a, C_AX_BASE_CHOICE),
-        un_base(a, C_AX_BASE_INFINITY),
-        un_base(a, C_AX_BASE_WASM_REFL),
-        un_base(a, C_AX_BASE_WASM_SMALL_STEP),
-        un_base(a, C_AX_BASE_WASM_BRIDGE),
+        un_wit_base(a, C_AX_BASE_ETA),             // 10: Eta
+        un_wit_base(a, C_AX_BASE_CHOICE),          // 11: Choice
+        un_wit_base(a, C_AX_BASE_INFINITY),        // 12: Infinity
+        un_wit_base(a, C_AX_BASE_WASM_REFL),       // 13: WasmRefl
+        un_poly34_base(a, C_AX_BASE_WASM_SMALL_STEP), // 14: WasmSmallStep (Poly34)
+        un_wit_base(a, C_AX_BASE_WASM_BRIDGE),     // 15: WasmBridge
     ];
     mk_c_and_many(a, &clauses)
 }
@@ -545,6 +894,11 @@ pub fn mk_prov_deriv_app(a: &mut HolArena, d: TermId) -> TermId {
 pub fn mk_prov_holw_app(a: &mut HolArena, phi: TermId) -> TermId {
     let c = a.mk_const0(C_PROV_HOLW);
     a.mk_app(c, phi)
+}
+
+pub fn mk_pack_wchk_app(a: &mut HolArena, pi: TermId, phi: TermId) -> TermId {
+    let c = a.mk_const0(CONST_PACK_WCHK_INPUT);
+    mk_app2(a, c, pi, phi)
 }
 
 pub fn mk_detvm_accepts_app(
@@ -606,7 +960,13 @@ fn mk_eval_wasm_app(a: &mut HolArena, h: TermId, inp: TermId, f: TermId) -> Term
     mk_app3(a, c, h, inp, f)
 }
 
-fn proj_conj_n(tp: &mut TheoryProof<'_>, l: &LogicHashes, mut th: Step, idx: usize, total: usize) -> Step {
+fn proj_conj_n(
+    tp: &mut TheoryProof<'_>,
+    l: &LogicHashes,
+    mut th: Step,
+    idx: usize,
+    total: usize,
+) -> Step {
     for _ in 0..idx {
         th = tp.conj_r(l, th);
     }
@@ -683,7 +1043,6 @@ fn prove_nat_suc_inj_step(
     tp.mp(&nl.logic, inst, eq_sm_sn)
 }
 
-/// Derives `⊢ NOT (nat(a) = nat(b))` for any concrete distinct naturals `a != b`.
 fn prove_nat_num_neq(tp: &mut TheoryProof<'_>, nl: &NatListHashes, a: u32, b: u32) -> Step {
     assert_ne!(a, b);
     let l = &nl.logic;
@@ -713,6 +1072,22 @@ fn prove_nat_num_neq(tp: &mut TheoryProof<'_>, nl: &NatListHashes, a: u32, b: u3
     let neq_prev = prove_nat_num_neq(tp, nl, a - 1, b - 1);
     let f = tp.not_elim(l, neq_prev, eq_prev);
     tp.not_intro(l, hyp, f)
+}
+
+fn prim_forall_elim(tp: &mut TheoryProof<'_>, th: Step, arg: TermId) -> Step {
+    let (_, l_abs, r_abs) = tp.arena().dest_eq(th.concl).expect("prim_forall_elim eq");
+    let r_arg = tp.refl(arg);
+    let app = tp.mk_comb(th, r_arg);
+    let bl = tp.beta(l_abs, arg);
+    let br = tp.beta(r_abs, arg);
+    let bl_s = tp.sym(bl);
+    let eq_t = tp.trans_chain(&[bl_s, app, br]);
+    let pt = tp.arena_mut().mk_true();
+    let r_pt = {
+        let (_, pl, _) = tp.arena().dest_eq(pt).expect("prim true");
+        tp.refl(pl)
+    };
+    tp.eq_mp_rev(eq_t, r_pt)
 }
 
 // ============================================================================
@@ -765,7 +1140,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
     )?;
 
     // 2. Structured derivation tree primitives (`C_BPATH_HEAD`, `C_BPATH_TAIL`,
-    //    `C_DERIV_ATOM`, `C_DERIV_UN`, `C_DERIV_BIN`, `C_DERIV_TAG`)
+    //    `C_DERIV_ATOM`, `C_DERIV_UN`, `C_DERIV_BIN`, `C_DERIV_TAG`, `C_ENCODE_DERIV`)
     let mk_bpath_head_rhs = |a: &mut HolArena| -> TermId {
         let b = a.ty_bool();
         let l_b = ty_list(a, b);
@@ -981,23 +1356,24 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         mk_deriv_atom_rhs,
     )?;
 
+    // C_DERIV_UN k phi x p := COND (p = NIL) (PAIR k phi) (x (TAIL p))
     let mk_deriv_un_rhs = |a: &mut HolArena| -> TermId {
         let (b, tb, nat) = (a.ty_bool(), a.ty_bytes(), ty_nat(a));
         let l_b = ty_list(a, b);
         let node_ty = ty_pair(a, nat, tb);
         let td = ty_hol_deriv(a);
         let vk = a.mk_fvar(0, nat);
-        let vx = a.mk_fvar(1, td);
-        let vp = a.mk_fvar(2, l_b);
+        let vphi = a.mk_fvar(1, tb);
+        let vx = a.mk_fvar(2, td);
+        let vp = a.mk_fvar(3, l_b);
         let nil_b = mk_nil(a, b);
         let is_nil = a.mk_eq_typed(l_b, vp, nil_b);
-        let empty = a.intern_bytes(b"");
-        let root_node = mk_pair(a, nat, tb, vk, empty);
+        let root_node = mk_pair(a, nat, tb, vk, vphi);
         let tail_c = a.mk_const0(C_BPATH_TAIL);
         let tail_p = a.mk_app(tail_c, vp);
         let child = a.mk_app(vx, tail_p);
         let body = mk_c_cond(a, node_ty, is_nil, root_node, child);
-        mk_lam_many(a, &[(0, nat), (1, td), (2, l_b)], body)
+        mk_lam_many(a, &[(0, nat), (1, tb), (2, td), (3, l_b)], body)
     };
     let deriv_un_def = admit_or_reuse_def_const(
         core,
@@ -1011,24 +1387,25 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         C_DERIV_UN,
         0,
         deriv_un_def,
-        |a| vec![ty_nat(a), ty_hol_deriv(a), ty_list(a, a.ty_bool())],
+        |a| vec![ty_nat(a), a.ty_bytes(), ty_hol_deriv(a), ty_list(a, a.ty_bool())],
         register_prov_holw_sigs,
         mk_deriv_un_rhs,
     )?;
 
+    // C_DERIV_BIN k phi x y p := COND (p = NIL) (PAIR k phi) (COND (HEAD p) (x (TAIL p)) (y (TAIL p)))
     let mk_deriv_bin_rhs = |a: &mut HolArena| -> TermId {
         let (b, tb, nat) = (a.ty_bool(), a.ty_bytes(), ty_nat(a));
         let l_b = ty_list(a, b);
         let node_ty = ty_pair(a, nat, tb);
         let td = ty_hol_deriv(a);
         let vk = a.mk_fvar(0, nat);
-        let vx = a.mk_fvar(1, td);
-        let vy = a.mk_fvar(2, td);
-        let vp = a.mk_fvar(3, l_b);
+        let vphi = a.mk_fvar(1, tb);
+        let vx = a.mk_fvar(2, td);
+        let vy = a.mk_fvar(3, td);
+        let vp = a.mk_fvar(4, l_b);
         let nil_b = mk_nil(a, b);
         let is_nil = a.mk_eq_typed(l_b, vp, nil_b);
-        let empty = a.intern_bytes(b"");
-        let root_node = mk_pair(a, nat, tb, vk, empty);
+        let root_node = mk_pair(a, nat, tb, vk, vphi);
         let head_c = a.mk_const0(C_BPATH_HEAD);
         let tail_c = a.mk_const0(C_BPATH_TAIL);
         let head_p = a.mk_app(head_c, vp);
@@ -1037,7 +1414,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let child_r = a.mk_app(vy, tail_p);
         let branch = mk_c_cond(a, node_ty, head_p, child_l, child_r);
         let body = mk_c_cond(a, node_ty, is_nil, root_node, branch);
-        mk_lam_many(a, &[(0, nat), (1, td), (2, td), (3, l_b)], body)
+        mk_lam_many(a, &[(0, nat), (1, tb), (2, td), (3, td), (4, l_b)], body)
     };
     let deriv_bin_def = admit_or_reuse_def_const(
         core,
@@ -1053,7 +1430,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         deriv_bin_def,
         |a| {
             let td = ty_hol_deriv(a);
-            vec![ty_nat(a), td, td, ty_list(a, a.ty_bool())]
+            vec![ty_nat(a), a.ty_bytes(), td, td, ty_list(a, a.ty_bool())]
         },
         register_prov_holw_sigs,
         mk_deriv_bin_rhs,
@@ -1085,6 +1462,33 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         mk_deriv_tag_rhs,
     )?;
 
+    // REAL canonical conclusion extractor: `C_ENCODE_DERIV := λd:HolDeriv. SND (d NIL)` (NO CHOICE stub!)
+    let mk_encode_deriv_rhs = |a: &mut HolArena| -> TermId {
+        let (b, tb, nat) = (a.ty_bool(), a.ty_bytes(), ty_nat(a));
+        let td = ty_hol_deriv(a);
+        let vd = a.mk_fvar(0, td);
+        let nil_b = mk_nil(a, b);
+        let d_nil = a.mk_app(vd, nil_b);
+        let concl_b = mk_snd(a, nat, tb, d_nil);
+        mk_lam(a, 0, td, concl_b)
+    };
+    let encode_deriv_def = admit_or_reuse_def_const(
+        core,
+        C_ENCODE_DERIV,
+        0,
+        register_prov_holw_sigs,
+        mk_encode_deriv_rhs,
+    )?;
+    let encode_deriv_unfold = admit_unfold_eq(
+        core,
+        C_ENCODE_DERIV,
+        0,
+        encode_deriv_def,
+        |a| vec![ty_hol_deriv(a)],
+        register_prov_holw_sigs,
+        mk_encode_deriv_rhs,
+    )?;
+
     // Reusable unfold conclusion builders
     let deriv_tag_u_concl = |a: &mut HolArena| -> TermId {
         let (b, tb, nat) = (a.ty_bool(), a.ty_bytes(), ty_nat(a));
@@ -1096,6 +1500,17 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let d_nil = a.mk_app(vd, nil_b);
         let rhs = mk_fst(a, nat, tb, d_nil);
         a.mk_eq_typed(nat, lhs, rhs)
+    };
+    let encode_deriv_u_concl = |a: &mut HolArena| -> TermId {
+        let (b, tb, nat) = (a.ty_bool(), a.ty_bytes(), ty_nat(a));
+        let td = ty_hol_deriv(a);
+        let vd = a.mk_fvar(0, td);
+        let ec = a.mk_const0(C_ENCODE_DERIV);
+        let lhs = a.mk_app(ec, vd);
+        let nil_b = mk_nil(a, b);
+        let d_nil = a.mk_app(vd, nil_b);
+        let rhs = mk_snd(a, nat, tb, d_nil);
+        a.mk_eq_typed(tb, lhs, rhs)
     };
     let deriv_atom_u_concl = |a: &mut HolArena| -> TermId {
         let (b, tb, nat) = (a.ty_bool(), a.ty_bytes(), ty_nat(a));
@@ -1115,14 +1530,14 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let node_ty = ty_pair(a, nat, tb);
         let td = ty_hol_deriv(a);
         let vk = a.mk_fvar(0, nat);
-        let vx = a.mk_fvar(1, td);
-        let vp = a.mk_fvar(2, l_b);
+        let vphi = a.mk_fvar(1, tb);
+        let vx = a.mk_fvar(2, td);
+        let vp = a.mk_fvar(3, l_b);
         let uc = a.mk_const0(C_DERIV_UN);
-        let lhs = mk_app3(a, uc, vk, vx, vp);
+        let lhs = mk_app_many(a, uc, &[vk, vphi, vx, vp]);
         let nil_b = mk_nil(a, b);
         let is_nil = a.mk_eq_typed(l_b, vp, nil_b);
-        let empty = a.intern_bytes(b"");
-        let root_node = mk_pair(a, nat, tb, vk, empty);
+        let root_node = mk_pair(a, nat, tb, vk, vphi);
         let tail_c = a.mk_const0(C_BPATH_TAIL);
         let tail_p = a.mk_app(tail_c, vp);
         let child = a.mk_app(vx, tail_p);
@@ -1135,15 +1550,15 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let node_ty = ty_pair(a, nat, tb);
         let td = ty_hol_deriv(a);
         let vk = a.mk_fvar(0, nat);
-        let vx = a.mk_fvar(1, td);
-        let vy = a.mk_fvar(2, td);
-        let vp = a.mk_fvar(3, l_b);
+        let vphi = a.mk_fvar(1, tb);
+        let vx = a.mk_fvar(2, td);
+        let vy = a.mk_fvar(3, td);
+        let vp = a.mk_fvar(4, l_b);
         let bc = a.mk_const0(C_DERIV_BIN);
-        let lhs = mk_app_many(a, bc, &[vk, vx, vy, vp]);
+        let lhs = mk_app_many(a, bc, &[vk, vphi, vx, vy, vp]);
         let nil_b = mk_nil(a, b);
         let is_nil = a.mk_eq_typed(l_b, vp, nil_b);
-        let empty = a.intern_bytes(b"");
-        let root_node = mk_pair(a, nat, tb, vk, empty);
+        let root_node = mk_pair(a, nat, tb, vk, vphi);
         let head_c = a.mk_const0(C_BPATH_HEAD);
         let tail_c = a.mk_const0(C_BPATH_TAIL);
         let head_p = a.mk_app(head_c, vp);
@@ -1155,8 +1570,8 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         a.mk_eq_typed(node_ty, lhs, rhs)
     };
 
-    // `deriv_tag_atom`: `∀b:Bytes. C_DERIV_TAG (C_DERIV_ATOM b) = ZERO`
-    let deriv_tag_atom = {
+    // Tag & conclusion projection theorems for Atom / Un / Bin
+    let prove_atom_proj = |core: &mut Core, is_tag: bool| -> Result<Hash, CoreError> {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
         let (b, tb, nat) = (a.ty_bool(), a.ty_bytes(), ty_nat(&mut a));
@@ -1167,24 +1582,32 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let atom_b = a.mk_app(ac, vb);
         let nil_b = mk_nil(&mut a, b);
         let z = mk_nat_zero(&mut a);
-        let fst_c = a.mk_const(crate::logic::C_FST, vec![nat, tb]);
-        let tu_c = deriv_tag_u_concl(&mut a);
+        let pair_p = a.mk_const(
+            if is_tag { crate::logic::C_FST } else { crate::logic::C_SND },
+            vec![nat, tb],
+        );
+        let pu_c = if is_tag { deriv_tag_u_concl(&mut a) } else { encode_deriv_u_concl(&mut a) };
         let au_c = deriv_atom_u_concl(&mut a);
 
         let mut tp = TheoryProof::new(&mut a);
-        let r_tu = tp.ref_thm_concl(deriv_tag_unfold, tu_c);
-        let u_t = tp.inst_term(r_tu, vec![(0, td, atom_b)]);
+        let r_pu = tp.ref_thm_concl(if is_tag { deriv_tag_unfold } else { encode_deriv_unfold }, pu_c);
+        let u_p = tp.inst_term(r_pu, vec![(0, td, atom_b)]);
         let r_au = tp.ref_thm_concl(deriv_atom_unfold, au_c);
         let u_a = tp.inst_term(r_au, vec![(0, tb, vb), (1, l_b, nil_b)]);
-        let fst_eq = tp.app_eq(fst_c, u_a);
-        let fst_p = tp.fst_pair_step(&logic, nat, tb, z, vb);
-        let goal = tp.trans_chain(&[u_t, fst_eq, fst_p]);
+        let p_eq = tp.app_eq(pair_p, u_a);
+        let ps = if is_tag {
+            tp.fst_pair_step(&logic, nat, tb, z, vb)
+        } else {
+            tp.snd_pair_step(&logic, nat, tb, z, vb)
+        };
+        let goal = tp.trans_chain(&[u_p, p_eq, ps]);
         let _ = tp.forall_intro(&logic, 0, tb, goal);
-        core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
+        Ok(core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash)
     };
+    let deriv_tag_atom = prove_atom_proj(core, true)?;
+    let deriv_concl_atom = prove_atom_proj(core, false)?;
 
-    // `deriv_tag_un`: `∀k:Nat. ∀x:HolDeriv. C_DERIV_TAG (C_DERIV_UN k x) = k`
-    let deriv_tag_un = {
+    let prove_un_proj = |core: &mut Core, is_tag: bool| -> Result<Hash, CoreError> {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
         let (b, tb, nat) = (a.ty_bool(), a.ty_bytes(), ty_nat(&mut a));
@@ -1192,25 +1615,31 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let node_ty = ty_pair(&mut a, nat, tb);
         let td = ty_hol_deriv(&mut a);
         let vk = a.mk_fvar(0, nat);
-        let vx = a.mk_fvar(1, td);
+        let vphi = a.mk_fvar(1, tb);
+        let vx = a.mk_fvar(2, td);
         let uc = a.mk_const0(C_DERIV_UN);
-        let un_kx = mk_app2(&mut a, uc, vk, vx);
+        let un_kpx = mk_app3(&mut a, uc, vk, vphi, vx);
         let nil_b = mk_nil(&mut a, b);
-        let empty = a.intern_bytes(b"");
-        let root_node = mk_pair(&mut a, nat, tb, vk, empty);
+        let root_node = mk_pair(&mut a, nat, tb, vk, vphi);
         let tail_c = a.mk_const0(C_BPATH_TAIL);
         let tail_nil = a.mk_app(tail_c, nil_b);
         let child_nil = a.mk_app(vx, tail_nil);
         let cond_c = a.mk_const(C_COND, vec![node_ty]);
-        let fst_c = a.mk_const(crate::logic::C_FST, vec![nat, tb]);
-        let tu_c = deriv_tag_u_concl(&mut a);
+        let pair_p = a.mk_const(
+            if is_tag { crate::logic::C_FST } else { crate::logic::C_SND },
+            vec![nat, tb],
+        );
+        let pu_c = if is_tag { deriv_tag_u_concl(&mut a) } else { encode_deriv_u_concl(&mut a) };
         let uu_c = deriv_un_u_concl(&mut a);
 
         let mut tp = TheoryProof::new(&mut a);
-        let r_tu = tp.ref_thm_concl(deriv_tag_unfold, tu_c);
-        let u_t = tp.inst_term(r_tu, vec![(0, td, un_kx)]);
+        let r_pu = tp.ref_thm_concl(if is_tag { deriv_tag_unfold } else { encode_deriv_unfold }, pu_c);
+        let u_p = tp.inst_term(r_pu, vec![(0, td, un_kpx)]);
         let r_uu = tp.ref_thm_concl(deriv_un_unfold, uu_c);
-        let u_u = tp.inst_term(r_uu, vec![(0, nat, vk), (1, td, vx), (2, l_b, nil_b)]);
+        let u_u = tp.inst_term(
+            r_uu,
+            vec![(0, nat, vk), (1, tb, vphi), (2, td, vx), (3, l_b, nil_b)],
+        );
         let r_nil = tp.refl(nil_b);
         let tr = tp.truth(&logic);
         let eq_tr = tp.deduct(r_nil, tr);
@@ -1221,15 +1650,20 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let c3 = tp.mk_comb(c2, r_cn);
         let ct = tp.cond_true_step(&logic, node_ty, root_node, child_nil);
         let un_eq_root = tp.trans_chain(&[u_u, c3, ct]);
-        let fst_eq = tp.app_eq(fst_c, un_eq_root);
-        let fst_p = tp.fst_pair_step(&logic, nat, tb, vk, empty);
-        let goal = tp.trans_chain(&[u_t, fst_eq, fst_p]);
-        let _ = tp.forall_intro_many(&logic, &[(0, nat), (1, td)], goal);
-        core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
+        let p_eq = tp.app_eq(pair_p, un_eq_root);
+        let ps = if is_tag {
+            tp.fst_pair_step(&logic, nat, tb, vk, vphi)
+        } else {
+            tp.snd_pair_step(&logic, nat, tb, vk, vphi)
+        };
+        let goal = tp.trans_chain(&[u_p, p_eq, ps]);
+        let _ = tp.forall_intro_many(&logic, &[(0, nat), (1, tb), (2, td)], goal);
+        Ok(core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash)
     };
+    let deriv_tag_un = prove_un_proj(core, true)?;
+    let deriv_concl_un = prove_un_proj(core, false)?;
 
-    // `deriv_tag_bin`: `∀k:Nat. ∀x y:HolDeriv. C_DERIV_TAG (C_DERIV_BIN k x y) = k`
-    let deriv_tag_bin = {
+    let prove_bin_proj = |core: &mut Core, is_tag: bool| -> Result<Hash, CoreError> {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
         let (b, tb, nat) = (a.ty_bool(), a.ty_bytes(), ty_nat(&mut a));
@@ -1237,13 +1671,13 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let node_ty = ty_pair(&mut a, nat, tb);
         let td = ty_hol_deriv(&mut a);
         let vk = a.mk_fvar(0, nat);
-        let vx = a.mk_fvar(1, td);
-        let vy = a.mk_fvar(2, td);
+        let vphi = a.mk_fvar(1, tb);
+        let vx = a.mk_fvar(2, td);
+        let vy = a.mk_fvar(3, td);
         let bc = a.mk_const0(C_DERIV_BIN);
-        let bin_kxy = mk_app3(&mut a, bc, vk, vx, vy);
+        let bin_kpxy = mk_app_many(&mut a, bc, &[vk, vphi, vx, vy]);
         let nil_b = mk_nil(&mut a, b);
-        let empty = a.intern_bytes(b"");
-        let root_node = mk_pair(&mut a, nat, tb, vk, empty);
+        let root_node = mk_pair(&mut a, nat, tb, vk, vphi);
         let head_c = a.mk_const0(C_BPATH_HEAD);
         let tail_c = a.mk_const0(C_BPATH_TAIL);
         let head_nil = a.mk_app(head_c, nil_b);
@@ -1252,17 +1686,26 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let cr = a.mk_app(vy, tail_nil);
         let branch = mk_c_cond(&mut a, node_ty, head_nil, cl, cr);
         let cond_c = a.mk_const(C_COND, vec![node_ty]);
-        let fst_c = a.mk_const(crate::logic::C_FST, vec![nat, tb]);
-        let tu_c = deriv_tag_u_concl(&mut a);
+        let pair_p = a.mk_const(
+            if is_tag { crate::logic::C_FST } else { crate::logic::C_SND },
+            vec![nat, tb],
+        );
+        let pu_c = if is_tag { deriv_tag_u_concl(&mut a) } else { encode_deriv_u_concl(&mut a) };
         let bu_c = deriv_bin_u_concl(&mut a);
 
         let mut tp = TheoryProof::new(&mut a);
-        let r_tu = tp.ref_thm_concl(deriv_tag_unfold, tu_c);
-        let u_t = tp.inst_term(r_tu, vec![(0, td, bin_kxy)]);
+        let r_pu = tp.ref_thm_concl(if is_tag { deriv_tag_unfold } else { encode_deriv_unfold }, pu_c);
+        let u_p = tp.inst_term(r_pu, vec![(0, td, bin_kpxy)]);
         let r_bu = tp.ref_thm_concl(deriv_bin_unfold, bu_c);
         let u_b = tp.inst_term(
             r_bu,
-            vec![(0, nat, vk), (1, td, vx), (2, td, vy), (3, l_b, nil_b)],
+            vec![
+                (0, nat, vk),
+                (1, tb, vphi),
+                (2, td, vx),
+                (3, td, vy),
+                (4, l_b, nil_b),
+            ],
         );
         let r_nil = tp.refl(nil_b);
         let tr = tp.truth(&logic);
@@ -1274,12 +1717,18 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let c3 = tp.mk_comb(c2, r_br);
         let ct = tp.cond_true_step(&logic, node_ty, root_node, branch);
         let bin_eq_root = tp.trans_chain(&[u_b, c3, ct]);
-        let fst_eq = tp.app_eq(fst_c, bin_eq_root);
-        let fst_p = tp.fst_pair_step(&logic, nat, tb, vk, empty);
-        let goal = tp.trans_chain(&[u_t, fst_eq, fst_p]);
-        let _ = tp.forall_intro_many(&logic, &[(0, nat), (1, td), (2, td)], goal);
-        core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
+        let p_eq = tp.app_eq(pair_p, bin_eq_root);
+        let ps = if is_tag {
+            tp.fst_pair_step(&logic, nat, tb, vk, vphi)
+        } else {
+            tp.snd_pair_step(&logic, nat, tb, vk, vphi)
+        };
+        let goal = tp.trans_chain(&[u_p, p_eq, ps]);
+        let _ = tp.forall_intro_many(&logic, &[(0, nat), (1, tb), (2, td), (3, td)], goal);
+        Ok(core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash)
     };
+    let deriv_tag_bin = prove_bin_proj(core, true)?;
+    let deriv_concl_bin = prove_bin_proj(core, false)?;
 
     // `deriv_atom_inj`: `∀b1 b2:Bytes. C_DERIV_ATOM b1 = C_DERIV_ATOM b2 ==> b1 = b2`
     let deriv_atom_inj = {
@@ -1341,7 +1790,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         mk_forall_many(a, &[(0, b), (1, l_b)], eq)
     };
 
-    // `deriv_un_child`: `∀k x p. C_DERIV_UN k x (CONS TRUE p) = x p`
+    // `deriv_un_child`: `∀k phi x p. C_DERIV_UN k phi x (CONS TRUE p) = x p`
     let deriv_un_child = {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
@@ -1350,12 +1799,12 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let node_ty = ty_pair(&mut a, nat, tb);
         let td = ty_hol_deriv(&mut a);
         let vk = a.mk_fvar(0, nat);
-        let vx = a.mk_fvar(1, td);
-        let vp = a.mk_fvar(2, l_b);
+        let vphi = a.mk_fvar(1, tb);
+        let vx = a.mk_fvar(2, td);
+        let vp = a.mk_fvar(3, l_b);
         let ct = mk_c_true(&mut a);
         let ctp = mk_cons(&mut a, b, ct, vp);
-        let empty = a.intern_bytes(b"");
-        let root_node = mk_pair(&mut a, nat, tb, vk, empty);
+        let root_node = mk_pair(&mut a, nat, tb, vk, vphi);
         let tail_c = a.mk_const0(C_BPATH_TAIL);
         let tail_ctp = a.mk_app(tail_c, ctp);
         let child_ctp = a.mk_app(vx, tail_ctp);
@@ -1365,7 +1814,10 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
 
         let mut tp = TheoryProof::new(&mut a);
         let r_uu = tp.ref_thm_concl(deriv_un_unfold, uu_c);
-        let u = tp.inst_term(r_uu, vec![(0, nat, vk), (1, td, vx), (2, l_b, ctp)]);
+        let u = tp.inst_term(
+            r_uu,
+            vec![(0, nat, vk), (1, tb, vphi), (2, td, vx), (3, l_b, ctp)],
+        );
         let neq = list_cons_neq_nil_step(&mut tp, &nat_list, b, ct, vp);
         let eq_f = not_to_eq_false(&mut tp, &logic, neq);
         let c1 = tp.app_eq(cond_c, eq_f);
@@ -1378,11 +1830,10 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let tail_eq = tp.forall_elim_many(&logic, r_tc, &[ct, vp]);
         let x_eq = tp.app_eq(vx, tail_eq);
         let goal = tp.trans_chain(&[u, c3, cf, x_eq]);
-        let _ = tp.forall_intro_many(&logic, &[(0, nat), (1, td), (2, l_b)], goal);
+        let _ = tp.forall_intro_many(&logic, &[(0, nat), (1, tb), (2, td), (3, l_b)], goal);
         core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
 
-    // Helper for `deriv_bin_left` (`flag = true`) and `deriv_bin_right` (`flag = false`)
     let prove_deriv_bin_branch = |core: &mut Core, is_left: bool| -> Result<Hash, CoreError> {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
@@ -1391,13 +1842,13 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let node_ty = ty_pair(&mut a, nat, tb);
         let td = ty_hol_deriv(&mut a);
         let vk = a.mk_fvar(0, nat);
-        let vx = a.mk_fvar(1, td);
-        let vy = a.mk_fvar(2, td);
-        let vp = a.mk_fvar(3, l_b);
+        let vphi = a.mk_fvar(1, tb);
+        let vx = a.mk_fvar(2, td);
+        let vy = a.mk_fvar(3, td);
+        let vp = a.mk_fvar(4, l_b);
         let flag = if is_left { mk_c_true(&mut a) } else { mk_c_false(&mut a) };
         let cfp = mk_cons(&mut a, b, flag, vp);
-        let empty = a.intern_bytes(b"");
-        let root_node = mk_pair(&mut a, nat, tb, vk, empty);
+        let root_node = mk_pair(&mut a, nat, tb, vk, vphi);
         let head_c = a.mk_const0(C_BPATH_HEAD);
         let tail_c = a.mk_const0(C_BPATH_TAIL);
         let head_cfp = a.mk_app(head_c, cfp);
@@ -1414,7 +1865,13 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let r_bu = tp.ref_thm_concl(deriv_bin_unfold, bu_c);
         let u = tp.inst_term(
             r_bu,
-            vec![(0, nat, vk), (1, td, vx), (2, td, vy), (3, l_b, cfp)],
+            vec![
+                (0, nat, vk),
+                (1, tb, vphi),
+                (2, td, vx),
+                (3, td, vy),
+                (4, l_b, cfp),
+            ],
         );
         let neq = list_cons_neq_nil_step(&mut tp, &nat_list, b, flag, vp);
         let eq_f = not_to_eq_false(&mut tp, &logic, neq);
@@ -1441,13 +1898,68 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let tail_eq = tp.forall_elim_many(&logic, r_tc, &[flag, vp]);
         let child_eq = tp.app_eq(if is_left { vx } else { vy }, tail_eq);
         let goal = tp.trans_chain(&[u, c3, cf_outer, i3, cond_in, child_eq]);
-        let _ = tp.forall_intro_many(&logic, &[(0, nat), (1, td), (2, td), (3, l_b)], goal);
+        let _ = tp.forall_intro_many(
+            &logic,
+            &[(0, nat), (1, tb), (2, td), (3, td), (4, l_b)],
+            goal,
+        );
         Ok(core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash)
     };
     let deriv_bin_left = prove_deriv_bin_branch(core, true)?;
     let deriv_bin_right = prove_deriv_bin_branch(core, false)?;
 
-    // `deriv_un_inj`: `∀k1 k2 x1 x2. C_DERIV_UN k1 x1 = C_DERIV_UN k2 x2 ==> k1 = k2 ∧ x1 = x2`
+    let tag_un_concl_fn = |a: &mut HolArena| -> TermId {
+        let (nat, tb, td) = (ty_nat(a), a.ty_bytes(), ty_hol_deriv(a));
+        let uc = a.mk_const0(C_DERIV_UN);
+        let tc = a.mk_const0(C_DERIV_TAG);
+        let k = a.mk_fvar(0, nat);
+        let phi = a.mk_fvar(1, tb);
+        let x = a.mk_fvar(2, td);
+        let ukpx = mk_app3(a, uc, k, phi, x);
+        let t_ukpx = a.mk_app(tc, ukpx);
+        let eq = a.mk_eq_typed(nat, t_ukpx, k);
+        mk_forall_many(a, &[(0, nat), (1, tb), (2, td)], eq)
+    };
+    let concl_un_concl_fn = |a: &mut HolArena| -> TermId {
+        let (nat, tb, td) = (ty_nat(a), a.ty_bytes(), ty_hol_deriv(a));
+        let uc = a.mk_const0(C_DERIV_UN);
+        let ec = a.mk_const0(C_ENCODE_DERIV);
+        let k = a.mk_fvar(0, nat);
+        let phi = a.mk_fvar(1, tb);
+        let x = a.mk_fvar(2, td);
+        let ukpx = mk_app3(a, uc, k, phi, x);
+        let e_ukpx = a.mk_app(ec, ukpx);
+        let eq = a.mk_eq_typed(tb, e_ukpx, phi);
+        mk_forall_many(a, &[(0, nat), (1, tb), (2, td)], eq)
+    };
+    let tag_bin_concl_fn = |a: &mut HolArena| -> TermId {
+        let (nat, tb, td) = (ty_nat(a), a.ty_bytes(), ty_hol_deriv(a));
+        let bc = a.mk_const0(C_DERIV_BIN);
+        let tc = a.mk_const0(C_DERIV_TAG);
+        let k = a.mk_fvar(0, nat);
+        let phi = a.mk_fvar(1, tb);
+        let x = a.mk_fvar(2, td);
+        let y = a.mk_fvar(3, td);
+        let bkpxy = mk_app_many(a, bc, &[k, phi, x, y]);
+        let t_bkpxy = a.mk_app(tc, bkpxy);
+        let eq = a.mk_eq_typed(nat, t_bkpxy, k);
+        mk_forall_many(a, &[(0, nat), (1, tb), (2, td), (3, td)], eq)
+    };
+    let concl_bin_concl_fn = |a: &mut HolArena| -> TermId {
+        let (nat, tb, td) = (ty_nat(a), a.ty_bytes(), ty_hol_deriv(a));
+        let bc = a.mk_const0(C_DERIV_BIN);
+        let ec = a.mk_const0(C_ENCODE_DERIV);
+        let k = a.mk_fvar(0, nat);
+        let phi = a.mk_fvar(1, tb);
+        let x = a.mk_fvar(2, td);
+        let y = a.mk_fvar(3, td);
+        let bkpxy = mk_app_many(a, bc, &[k, phi, x, y]);
+        let e_bkpxy = a.mk_app(ec, bkpxy);
+        let eq = a.mk_eq_typed(tb, e_bkpxy, phi);
+        mk_forall_many(a, &[(0, nat), (1, tb), (2, td), (3, td)], eq)
+    };
+
+    // `deriv_un_inj`: `∀k1 k2 phi1 phi2 x1 x2. C_DERIV_UN k1 phi1 x1 = C_DERIV_UN k2 phi2 x2 ==> k1=k2 ∧ (phi1=phi2 ∧ x1=x2)`
     let deriv_un_inj = {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
@@ -1455,66 +1967,75 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let l_b = ty_list(&mut a, b);
         let node_ty = ty_pair(&mut a, nat, tb);
         let td = ty_hol_deriv(&mut a);
-        let (vk1, vk2, vx1, vx2, vp) = (
+        let (vk1, vk2, vp1, vp2, vx1, vx2, vp) = (
             a.mk_fvar(0, nat),
             a.mk_fvar(1, nat),
-            a.mk_fvar(2, td),
-            a.mk_fvar(3, td),
-            a.mk_fvar(4, l_b),
+            a.mk_fvar(2, tb),
+            a.mk_fvar(3, tb),
+            a.mk_fvar(4, td),
+            a.mk_fvar(5, td),
+            a.mk_fvar(6, l_b),
         );
         let uc = a.mk_const0(C_DERIV_UN);
         let tc = a.mk_const0(C_DERIV_TAG);
-        let u1 = mk_app2(&mut a, uc, vk1, vx1);
-        let u2 = mk_app2(&mut a, uc, vk2, vx2);
+        let ec = a.mk_const0(C_ENCODE_DERIV);
+        let u1 = mk_app3(&mut a, uc, vk1, vp1, vx1);
+        let u2 = mk_app3(&mut a, uc, vk2, vp2, vx2);
         let hyp = a.mk_eq_typed(td, u1, u2);
         let ct = mk_c_true(&mut a);
         let ctp = mk_cons(&mut a, b, ct, vp);
-
-        let tag_un_concl = {
-            let k = a.mk_fvar(0, nat);
-            let x = a.mk_fvar(1, td);
-            let ukx = mk_app2(&mut a, uc, k, x);
-            let t_ukx = a.mk_app(tc, ukx);
-            let eq = a.mk_eq_typed(nat, t_ukx, k);
-            mk_forall_many(&mut a, &[(0, nat), (1, td)], eq)
-        };
+        let tu_c = tag_un_concl_fn(&mut a);
+        let cu_c = concl_un_concl_fn(&mut a);
         let un_child_concl = {
             let k = a.mk_fvar(0, nat);
-            let x = a.mk_fvar(1, td);
-            let p = a.mk_fvar(2, l_b);
+            let phi = a.mk_fvar(1, tb);
+            let x = a.mk_fvar(2, td);
+            let p = a.mk_fvar(3, l_b);
             let cp = mk_cons(&mut a, b, ct, p);
-            let lhs = mk_app3(&mut a, uc, k, x, cp);
+            let lhs = mk_app_many(&mut a, uc, &[k, phi, x, cp]);
             let rhs = a.mk_app(x, p);
             let eq = a.mk_eq_typed(node_ty, lhs, rhs);
-            mk_forall_many(&mut a, &[(0, nat), (1, td), (2, l_b)], eq)
+            mk_forall_many(&mut a, &[(0, nat), (1, tb), (2, td), (3, l_b)], eq)
         };
 
         let mut tp = TheoryProof::new(&mut a);
         let a_h = tp.assume(hyp);
         let tag_eq_raw = tp.app_eq(tc, a_h);
-        let r_tu = tp.ref_thm_concl(deriv_tag_un, tag_un_concl);
-        let t1 = tp.forall_elim_many(&logic, r_tu, &[vk1, vx1]);
-        let t2 = tp.forall_elim_many(&logic, r_tu, &[vk2, vx2]);
+        let r_tu = tp.ref_thm_concl(deriv_tag_un, tu_c);
+        let t1 = tp.forall_elim_many(&logic, r_tu, &[vk1, vp1, vx1]);
+        let t2 = tp.forall_elim_many(&logic, r_tu, &[vk2, vp2, vx2]);
         let t1_s = tp.sym(t1);
         let k_eq = tp.trans_chain(&[t1_s, tag_eq_raw, t2]);
+
+        let enc_eq_raw = tp.app_eq(ec, a_h);
+        let r_cu = tp.ref_thm_concl(deriv_concl_un, cu_c);
+        let e1 = tp.forall_elim_many(&logic, r_cu, &[vk1, vp1, vx1]);
+        let e2 = tp.forall_elim_many(&logic, r_cu, &[vk2, vp2, vx2]);
+        let e1_s = tp.sym(e1);
+        let phi_eq = tp.trans_chain(&[e1_s, enc_eq_raw, e2]);
 
         let r_ctp = tp.refl(ctp);
         let app_eq = tp.mk_comb(a_h, r_ctp);
         let r_ch = tp.ref_thm_concl(deriv_un_child, un_child_concl);
-        let ch1 = tp.forall_elim_many(&logic, r_ch, &[vk1, vx1, vp]);
-        let ch2 = tp.forall_elim_many(&logic, r_ch, &[vk2, vx2, vp]);
+        let ch1 = tp.forall_elim_many(&logic, r_ch, &[vk1, vp1, vx1, vp]);
+        let ch2 = tp.forall_elim_many(&logic, r_ch, &[vk2, vp2, vx2, vp]);
         let ch1_s = tp.sym(ch1);
         let xp_eq = tp.trans_chain(&[ch1_s, app_eq, ch2]);
-        let all_xp = tp.forall_intro(&logic, 4, l_b, xp_eq);
+        let all_xp = tp.forall_intro(&logic, 6, l_b, xp_eq);
         let x_eq = fun_ext_step(&mut tp, &logic, l_b, node_ty, vx1, vx2, all_xp);
 
-        let both = tp.conj(&logic, k_eq, x_eq);
-        let imp = tp.disch(&logic, hyp, both);
-        let _ = tp.forall_intro_many(&logic, &[(0, nat), (1, nat), (2, td), (3, td)], imp);
+        let px_eq = tp.conj(&logic, phi_eq, x_eq);
+        let all = tp.conj(&logic, k_eq, px_eq);
+        let imp = tp.disch(&logic, hyp, all);
+        let _ = tp.forall_intro_many(
+            &logic,
+            &[(0, nat), (1, nat), (2, tb), (3, tb), (4, td), (5, td)],
+            imp,
+        );
         core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
 
-    // `deriv_bin_inj`: `∀k1 k2 x1 y1 x2 y2. C_DERIV_BIN k1 x1 y1 = C_DERIV_BIN k2 x2 y2 ==> k1 = k2 ∧ (x1 = x2 ∧ y1 = y2)`
+    // `deriv_bin_inj`: `∀k1 k2 phi1 phi2 x1 y1 x2 y2. ... ==> k1=k2 ∧ (phi1=phi2 ∧ (x1=x2 ∧ y1=y2))`
     let deriv_bin_inj = {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
@@ -1522,45 +2043,41 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let l_b = ty_list(&mut a, b);
         let node_ty = ty_pair(&mut a, nat, tb);
         let td = ty_hol_deriv(&mut a);
-        let (vk1, vk2, vx1, vy1, vx2, vy2, vp) = (
+        let (vk1, vk2, vp1, vp2, vx1, vy1, vx2, vy2, vp) = (
             a.mk_fvar(0, nat),
             a.mk_fvar(1, nat),
-            a.mk_fvar(2, td),
-            a.mk_fvar(3, td),
+            a.mk_fvar(2, tb),
+            a.mk_fvar(3, tb),
             a.mk_fvar(4, td),
             a.mk_fvar(5, td),
-            a.mk_fvar(6, l_b),
+            a.mk_fvar(6, td),
+            a.mk_fvar(7, td),
+            a.mk_fvar(8, l_b),
         );
         let bc = a.mk_const0(C_DERIV_BIN);
         let tc = a.mk_const0(C_DERIV_TAG);
-        let b1 = mk_app3(&mut a, bc, vk1, vx1, vy1);
-        let b2 = mk_app3(&mut a, bc, vk2, vx2, vy2);
+        let ec = a.mk_const0(C_ENCODE_DERIV);
+        let b1 = mk_app_many(&mut a, bc, &[vk1, vp1, vx1, vy1]);
+        let b2 = mk_app_many(&mut a, bc, &[vk2, vp2, vx2, vy2]);
         let hyp = a.mk_eq_typed(td, b1, b2);
         let ct = mk_c_true(&mut a);
         let cf = mk_c_false(&mut a);
         let ctp = mk_cons(&mut a, b, ct, vp);
         let cfp = mk_cons(&mut a, b, cf, vp);
-
-        let tag_bin_concl = {
-            let k = a.mk_fvar(0, nat);
-            let x = a.mk_fvar(1, td);
-            let y = a.mk_fvar(2, td);
-            let bkxy = mk_app3(&mut a, bc, k, x, y);
-            let t_bkxy = a.mk_app(tc, bkxy);
-            let eq = a.mk_eq_typed(nat, t_bkxy, k);
-            mk_forall_many(&mut a, &[(0, nat), (1, td), (2, td)], eq)
-        };
+        let tb_c = tag_bin_concl_fn(&mut a);
+        let cb_c = concl_bin_concl_fn(&mut a);
         let bin_branch_concl = |a: &mut HolArena, is_left: bool| -> TermId {
             let k = a.mk_fvar(0, nat);
-            let x = a.mk_fvar(1, td);
-            let y = a.mk_fvar(2, td);
-            let p = a.mk_fvar(3, l_b);
+            let phi = a.mk_fvar(1, tb);
+            let x = a.mk_fvar(2, td);
+            let y = a.mk_fvar(3, td);
+            let p = a.mk_fvar(4, l_b);
             let fl = if is_left { ct } else { cf };
             let cp = mk_cons(a, b, fl, p);
-            let lhs = mk_app_many(a, bc, &[k, x, y, cp]);
+            let lhs = mk_app_many(a, bc, &[k, phi, x, y, cp]);
             let rhs = a.mk_app(if is_left { x } else { y }, p);
             let eq = a.mk_eq_typed(node_ty, lhs, rhs);
-            mk_forall_many(a, &[(0, nat), (1, td), (2, td), (3, l_b)], eq)
+            mk_forall_many(a, &[(0, nat), (1, tb), (2, td), (3, td), (4, l_b)], eq)
         };
         let bl_c = bin_branch_concl(&mut a, true);
         let br_c = bin_branch_concl(&mut a, false);
@@ -1568,38 +2085,55 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let mut tp = TheoryProof::new(&mut a);
         let a_h = tp.assume(hyp);
         let tag_eq_raw = tp.app_eq(tc, a_h);
-        let r_tb = tp.ref_thm_concl(deriv_tag_bin, tag_bin_concl);
-        let t1 = tp.forall_elim_many(&logic, r_tb, &[vk1, vx1, vy1]);
-        let t2 = tp.forall_elim_many(&logic, r_tb, &[vk2, vx2, vy2]);
+        let r_tb = tp.ref_thm_concl(deriv_tag_bin, tb_c);
+        let t1 = tp.forall_elim_many(&logic, r_tb, &[vk1, vp1, vx1, vy1]);
+        let t2 = tp.forall_elim_many(&logic, r_tb, &[vk2, vp2, vx2, vy2]);
         let t1_s = tp.sym(t1);
         let k_eq = tp.trans_chain(&[t1_s, tag_eq_raw, t2]);
+
+        let enc_eq_raw = tp.app_eq(ec, a_h);
+        let r_cb = tp.ref_thm_concl(deriv_concl_bin, cb_c);
+        let e1 = tp.forall_elim_many(&logic, r_cb, &[vk1, vp1, vx1, vy1]);
+        let e2 = tp.forall_elim_many(&logic, r_cb, &[vk2, vp2, vx2, vy2]);
+        let e1_s = tp.sym(e1);
+        let phi_eq = tp.trans_chain(&[e1_s, enc_eq_raw, e2]);
 
         let r_ctp = tp.refl(ctp);
         let app_l = tp.mk_comb(a_h, r_ctp);
         let r_bl = tp.ref_thm_concl(deriv_bin_left, bl_c);
-        let l1 = tp.forall_elim_many(&logic, r_bl, &[vk1, vx1, vy1, vp]);
-        let l2 = tp.forall_elim_many(&logic, r_bl, &[vk2, vx2, vy2, vp]);
+        let l1 = tp.forall_elim_many(&logic, r_bl, &[vk1, vp1, vx1, vy1, vp]);
+        let l2 = tp.forall_elim_many(&logic, r_bl, &[vk2, vp2, vx2, vy2, vp]);
         let l1_s = tp.sym(l1);
         let xp_eq = tp.trans_chain(&[l1_s, app_l, l2]);
-        let all_xp = tp.forall_intro(&logic, 6, l_b, xp_eq);
+        let all_xp = tp.forall_intro(&logic, 8, l_b, xp_eq);
         let x_eq = fun_ext_step(&mut tp, &logic, l_b, node_ty, vx1, vx2, all_xp);
 
         let r_cfp = tp.refl(cfp);
         let app_r = tp.mk_comb(a_h, r_cfp);
         let r_br = tp.ref_thm_concl(deriv_bin_right, br_c);
-        let r1 = tp.forall_elim_many(&logic, r_br, &[vk1, vx1, vy1, vp]);
-        let r2 = tp.forall_elim_many(&logic, r_br, &[vk2, vx2, vy2, vp]);
+        let r1 = tp.forall_elim_many(&logic, r_br, &[vk1, vp1, vx1, vy1, vp]);
+        let r2 = tp.forall_elim_many(&logic, r_br, &[vk2, vp2, vx2, vy2, vp]);
         let r1_s = tp.sym(r1);
         let yp_eq = tp.trans_chain(&[r1_s, app_r, r2]);
-        let all_yp = tp.forall_intro(&logic, 6, l_b, yp_eq);
+        let all_yp = tp.forall_intro(&logic, 8, l_b, yp_eq);
         let y_eq = fun_ext_step(&mut tp, &logic, l_b, node_ty, vy1, vy2, all_yp);
 
         let xy_eq = tp.conj(&logic, x_eq, y_eq);
-        let all_eq = tp.conj(&logic, k_eq, xy_eq);
+        let pxy_eq = tp.conj(&logic, phi_eq, xy_eq);
+        let all_eq = tp.conj(&logic, k_eq, pxy_eq);
         let imp = tp.disch(&logic, hyp, all_eq);
         let _ = tp.forall_intro_many(
             &logic,
-            &[(0, nat), (1, nat), (2, td), (3, td), (4, td), (5, td)],
+            &[
+                (0, nat),
+                (1, nat),
+                (2, tb),
+                (3, tb),
+                (4, td),
+                (5, td),
+                (6, td),
+                (7, td),
+            ],
             imp,
         );
         core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
@@ -1669,96 +2203,47 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         |a| mk_un_rule_rhs(a, 16),
     )?;
 
-    // Prove injectivity of every unary and binary rule constructor!
     let prove_un_rule_inj = |core: &mut Core, c_rule: u32, def_h: Hash, tag: u32| -> Result<Hash, CoreError> {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
-        let (nat, td) = (ty_nat(&mut a), ty_hol_deriv(&mut a));
+        let (nat, tb, td) = (ty_nat(&mut a), a.ty_bytes(), ty_hol_deriv(&mut a));
         let td_td = a.ty_fun(td, td);
-        let vx = a.mk_fvar(0, td);
-        let vy = a.mk_fvar(1, td);
-        let rc = a.mk_const0(c_rule);
-        let rx = a.mk_app(rc, vx);
-        let ry = a.mk_app(rc, vy);
-        let hyp = a.mk_eq_typed(td, rx, ry);
-        let k = mk_nat_num(&mut a, tag);
-        let def_rhs = mk_un_rule_rhs(&mut a, tag);
-        let def_concl = a.mk_eq_typed(td_td, rc, def_rhs);
-        let un_inj_concl = {
-            let uc = a.mk_const0(C_DERIV_UN);
-            let (k1, k2, x1, x2) = (
-                a.mk_fvar(0, nat),
-                a.mk_fvar(1, nat),
-                a.mk_fvar(2, td),
-                a.mk_fvar(3, td),
-            );
-            let u1 = mk_app2(&mut a, uc, k1, x1);
-            let u2 = mk_app2(&mut a, uc, k2, x2);
-            let h = a.mk_eq_typed(td, u1, u2);
-            let ke = a.mk_eq_typed(nat, k1, k2);
-            let xe = a.mk_eq_typed(td, x1, x2);
-            let c = mk_c_and(&mut a, ke, xe);
-            let imp = mk_c_imp(&mut a, h, c);
-            mk_forall_many(&mut a, &[(0, nat), (1, nat), (2, td), (3, td)], imp)
-        };
-
-        let mut tp = TheoryProof::new(&mut a);
-        let a_h = tp.assume(hyp);
-        let r_def = tp.ref_thm_concl(def_h, def_concl);
-        let ux = tp.unfold_const_app(r_def, &[vx]);
-        let uy = tp.unfold_const_app(r_def, &[vy]);
-        let ux_s = tp.sym(ux);
-        let u_eq = tp.trans_chain(&[ux_s, a_h, uy]);
-        let r_inj = tp.ref_thm_concl(deriv_un_inj, un_inj_concl);
-        let inst = tp.forall_elim_many(&logic, r_inj, &[k, k, vx, vy]);
-        let both = tp.mp(&logic, inst, u_eq);
-        let xy = tp.conj_r(&logic, both);
-        let imp = tp.disch(&logic, hyp, xy);
-        let _ = tp.forall_intro_many(&logic, &[(0, td), (1, td)], imp);
-        Ok(core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash)
-    };
-
-    let prove_bin_rule_inj = |core: &mut Core, c_rule: u32, def_h: Hash, tag: u32| -> Result<Hash, CoreError> {
-        let mut a = TheoryArena::new();
-        register_prov_holw_sigs(&mut a);
-        let (nat, td) = (ty_nat(&mut a), ty_hol_deriv(&mut a));
-        let td_td = a.ty_fun(td, td);
-        let td_td_td = a.ty_fun(td, td_td);
-        let (vx1, vy1, vx2, vy2) = (
-            a.mk_fvar(0, td),
+        let tb_td_td = a.ty_fun(tb, td_td);
+        let (vp1, vx1, vp2, vx2) = (
+            a.mk_fvar(0, tb),
             a.mk_fvar(1, td),
-            a.mk_fvar(2, td),
+            a.mk_fvar(2, tb),
             a.mk_fvar(3, td),
         );
         let rc = a.mk_const0(c_rule);
-        let r1 = mk_app2(&mut a, rc, vx1, vy1);
-        let r2 = mk_app2(&mut a, rc, vx2, vy2);
+        let r1 = mk_app2(&mut a, rc, vp1, vx1);
+        let r2 = mk_app2(&mut a, rc, vp2, vx2);
         let hyp = a.mk_eq_typed(td, r1, r2);
         let k = mk_nat_num(&mut a, tag);
-        let def_rhs = mk_bin_rule_rhs(&mut a, tag);
-        let def_concl = a.mk_eq_typed(td_td_td, rc, def_rhs);
-        let bin_inj_concl = {
-            let bc = a.mk_const0(C_DERIV_BIN);
-            let (k1, k2, x1, y1, x2, y2) = (
+        let def_rhs = mk_un_rule_rhs(&mut a, tag);
+        let def_concl = a.mk_eq_typed(tb_td_td, rc, def_rhs);
+        let un_inj_concl = {
+            let uc = a.mk_const0(C_DERIV_UN);
+            let (k1, k2, p1, p2, x1, x2) = (
                 a.mk_fvar(0, nat),
                 a.mk_fvar(1, nat),
-                a.mk_fvar(2, td),
-                a.mk_fvar(3, td),
+                a.mk_fvar(2, tb),
+                a.mk_fvar(3, tb),
                 a.mk_fvar(4, td),
                 a.mk_fvar(5, td),
             );
-            let b1 = mk_app3(&mut a, bc, k1, x1, y1);
-            let b2 = mk_app3(&mut a, bc, k2, x2, y2);
-            let h = a.mk_eq_typed(td, b1, b2);
+            let u1 = mk_app3(&mut a, uc, k1, p1, x1);
+            let u2 = mk_app3(&mut a, uc, k2, p2, x2);
+            let h = a.mk_eq_typed(td, u1, u2);
             let ke = a.mk_eq_typed(nat, k1, k2);
+            let pe = a.mk_eq_typed(tb, p1, p2);
             let xe = a.mk_eq_typed(td, x1, x2);
-            let ye = a.mk_eq_typed(td, y1, y2);
-            let xye = mk_c_and(&mut a, xe, ye);
-            let c = mk_c_and(&mut a, ke, xye);
+            let pxe = mk_c_and(&mut a, pe, xe);
+            let c = mk_c_and(&mut a, ke, pxe);
             let imp = mk_c_imp(&mut a, h, c);
             mk_forall_many(
                 &mut a,
-                &[(0, nat), (1, nat), (2, td), (3, td), (4, td), (5, td)],
+                &[(0, nat), (1, nat), (2, tb), (3, tb), (4, td), (5, td)],
                 imp,
             )
         };
@@ -1766,16 +2251,97 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let mut tp = TheoryProof::new(&mut a);
         let a_h = tp.assume(hyp);
         let r_def = tp.ref_thm_concl(def_h, def_concl);
-        let u1 = tp.unfold_const_app(r_def, &[vx1, vy1]);
-        let u2 = tp.unfold_const_app(r_def, &[vx2, vy2]);
+        let u1 = tp.unfold_const_app(r_def, &[vp1, vx1]);
+        let u2 = tp.unfold_const_app(r_def, &[vp2, vx2]);
+        let u1_s = tp.sym(u1);
+        let u_eq = tp.trans_chain(&[u1_s, a_h, u2]);
+        let r_inj = tp.ref_thm_concl(deriv_un_inj, un_inj_concl);
+        let inst = tp.forall_elim_many(&logic, r_inj, &[k, k, vp1, vp2, vx1, vx2]);
+        let all = tp.mp(&logic, inst, u_eq);
+        let px = tp.conj_r(&logic, all);
+        let imp = tp.disch(&logic, hyp, px);
+        let _ = tp.forall_intro_many(&logic, &[(0, tb), (1, td), (2, tb), (3, td)], imp);
+        Ok(core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash)
+    };
+
+    let prove_bin_rule_inj = |core: &mut Core, c_rule: u32, def_h: Hash, tag: u32| -> Result<Hash, CoreError> {
+        let mut a = TheoryArena::new();
+        register_prov_holw_sigs(&mut a);
+        let (nat, tb, td) = (ty_nat(&mut a), a.ty_bytes(), ty_hol_deriv(&mut a));
+        let td_td = a.ty_fun(td, td);
+        let td_td_td = a.ty_fun(td, td_td);
+        let tb_td_td_td = a.ty_fun(tb, td_td_td);
+        let (vp1, vx1, vy1, vp2, vx2, vy2) = (
+            a.mk_fvar(0, tb),
+            a.mk_fvar(1, td),
+            a.mk_fvar(2, td),
+            a.mk_fvar(3, tb),
+            a.mk_fvar(4, td),
+            a.mk_fvar(5, td),
+        );
+        let rc = a.mk_const0(c_rule);
+        let r1 = mk_app3(&mut a, rc, vp1, vx1, vy1);
+        let r2 = mk_app3(&mut a, rc, vp2, vx2, vy2);
+        let hyp = a.mk_eq_typed(td, r1, r2);
+        let k = mk_nat_num(&mut a, tag);
+        let def_rhs = mk_bin_rule_rhs(&mut a, tag);
+        let def_concl = a.mk_eq_typed(tb_td_td_td, rc, def_rhs);
+        let bin_inj_concl = {
+            let bc = a.mk_const0(C_DERIV_BIN);
+            let (k1, k2, p1, p2, x1, y1, x2, y2) = (
+                a.mk_fvar(0, nat),
+                a.mk_fvar(1, nat),
+                a.mk_fvar(2, tb),
+                a.mk_fvar(3, tb),
+                a.mk_fvar(4, td),
+                a.mk_fvar(5, td),
+                a.mk_fvar(6, td),
+                a.mk_fvar(7, td),
+            );
+            let b1 = mk_app_many(&mut a, bc, &[k1, p1, x1, y1]);
+            let b2 = mk_app_many(&mut a, bc, &[k2, p2, x2, y2]);
+            let h = a.mk_eq_typed(td, b1, b2);
+            let ke = a.mk_eq_typed(nat, k1, k2);
+            let pe = a.mk_eq_typed(tb, p1, p2);
+            let xe = a.mk_eq_typed(td, x1, x2);
+            let ye = a.mk_eq_typed(td, y1, y2);
+            let xye = mk_c_and(&mut a, xe, ye);
+            let pxye = mk_c_and(&mut a, pe, xye);
+            let c = mk_c_and(&mut a, ke, pxye);
+            let imp = mk_c_imp(&mut a, h, c);
+            mk_forall_many(
+                &mut a,
+                &[
+                    (0, nat),
+                    (1, nat),
+                    (2, tb),
+                    (3, tb),
+                    (4, td),
+                    (5, td),
+                    (6, td),
+                    (7, td),
+                ],
+                imp,
+            )
+        };
+
+        let mut tp = TheoryProof::new(&mut a);
+        let a_h = tp.assume(hyp);
+        let r_def = tp.ref_thm_concl(def_h, def_concl);
+        let u1 = tp.unfold_const_app(r_def, &[vp1, vx1, vy1]);
+        let u2 = tp.unfold_const_app(r_def, &[vp2, vx2, vy2]);
         let u1_s = tp.sym(u1);
         let b_eq = tp.trans_chain(&[u1_s, a_h, u2]);
         let r_inj = tp.ref_thm_concl(deriv_bin_inj, bin_inj_concl);
-        let inst = tp.forall_elim_many(&logic, r_inj, &[k, k, vx1, vy1, vx2, vy2]);
+        let inst = tp.forall_elim_many(&logic, r_inj, &[k, k, vp1, vp2, vx1, vy1, vx2, vy2]);
         let all = tp.mp(&logic, inst, b_eq);
-        let xy = tp.conj_r(&logic, all);
-        let imp = tp.disch(&logic, hyp, xy);
-        let _ = tp.forall_intro_many(&logic, &[(0, td), (1, td), (2, td), (3, td)], imp);
+        let pxy = tp.conj_r(&logic, all);
+        let imp = tp.disch(&logic, hyp, pxy);
+        let _ = tp.forall_intro_many(
+            &logic,
+            &[(0, tb), (1, td), (2, td), (3, tb), (4, td), (5, td)],
+            imp,
+        );
         Ok(core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash)
     };
 
@@ -1792,51 +2358,26 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
     let rule_inst_term_inj = prove_bin_rule_inj(core, C_RULE_INST_TERM, rule_inst_term_def, 10)?;
 
     // Cross-constructor disjointness theorems (`Refl != Assume`, `Refl != Trans`, `Trans != EqMp`)
-    let tag_un_concl_fn = |a: &mut HolArena| -> TermId {
-        let (nat, td) = (ty_nat(a), ty_hol_deriv(a));
-        let uc = a.mk_const0(C_DERIV_UN);
-        let tc = a.mk_const0(C_DERIV_TAG);
-        let k = a.mk_fvar(0, nat);
-        let x = a.mk_fvar(1, td);
-        let ukx = mk_app2(a, uc, k, x);
-        let t_ukx = a.mk_app(tc, ukx);
-        let eq = a.mk_eq_typed(nat, t_ukx, k);
-        mk_forall_many(a, &[(0, nat), (1, td)], eq)
-    };
-    let tag_bin_concl_fn = |a: &mut HolArena| -> TermId {
-        let (nat, td) = (ty_nat(a), ty_hol_deriv(a));
-        let bc = a.mk_const0(C_DERIV_BIN);
-        let tc = a.mk_const0(C_DERIV_TAG);
-        let k = a.mk_fvar(0, nat);
-        let x = a.mk_fvar(1, td);
-        let y = a.mk_fvar(2, td);
-        let bkxy = mk_app3(a, bc, k, x, y);
-        let t_bkxy = a.mk_app(tc, bkxy);
-        let eq = a.mk_eq_typed(nat, t_bkxy, k);
-        mk_forall_many(a, &[(0, nat), (1, td), (2, td)], eq)
-    };
-
-    // `rule_refl_neq_assume`: `∀x y. ¬(C_RULE_REFL x = C_RULE_ASSUME y)`
     let rule_refl_neq_assume = {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
-        let td = ty_hol_deriv(&mut a);
+        let (tb, td) = (a.ty_bytes(), ty_hol_deriv(&mut a));
         let td_td = a.ty_fun(td, td);
-        let (vx, vy) = (a.mk_fvar(0, td), a.mk_fvar(1, td));
+        let tb_td_td = a.ty_fun(tb, td_td);
+        let (vp1, vx, vp2, vy) = (
+            a.mk_fvar(0, tb),
+            a.mk_fvar(1, td),
+            a.mk_fvar(2, tb),
+            a.mk_fvar(3, td),
+        );
         let c1 = a.mk_const0(C_RULE_REFL);
         let c2 = a.mk_const0(C_RULE_ASSUME);
         let tc = a.mk_const0(C_DERIV_TAG);
-        let lhs = a.mk_app(c1, vx);
-        let rhs = a.mk_app(c2, vy);
+        let lhs = mk_app2(&mut a, c1, vp1, vx);
+        let rhs = mk_app2(&mut a, c2, vp2, vy);
         let hyp = a.mk_eq_typed(td, lhs, rhs);
-        let d1_c = {
-            let r = mk_un_rule_rhs(&mut a, 1);
-            a.mk_eq_typed(td_td, c1, r)
-        };
-        let d2_c = {
-            let r = mk_un_rule_rhs(&mut a, 6);
-            a.mk_eq_typed(td_td, c2, r)
-        };
+        let d1_c = { let r = mk_un_rule_rhs(&mut a, 1); a.mk_eq_typed(tb_td_td, c1, r) };
+        let d2_c = { let r = mk_un_rule_rhs(&mut a, 6); a.mk_eq_typed(tb_td_td, c2, r) };
         let k1 = mk_nat_num(&mut a, 1);
         let k6 = mk_nat_num(&mut a, 6);
         let tu_c = tag_un_concl_fn(&mut a);
@@ -1845,14 +2386,14 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let a_h = tp.assume(hyp);
         let r_d1 = tp.ref_thm_concl(rule_refl_def, d1_c);
         let r_d2 = tp.ref_thm_concl(rule_assume_def, d2_c);
-        let u1 = tp.unfold_const_app(r_d1, &[vx]);
-        let u2 = tp.unfold_const_app(r_d2, &[vy]);
+        let u1 = tp.unfold_const_app(r_d1, &[vp1, vx]);
+        let u2 = tp.unfold_const_app(r_d2, &[vp2, vy]);
         let r_tu = tp.ref_thm_concl(deriv_tag_un, tu_c);
         let au1 = tp.app_eq(tc, u1);
-        let tk1 = tp.forall_elim_many(&logic, r_tu, &[k1, vx]);
+        let tk1 = tp.forall_elim_many(&logic, r_tu, &[k1, vp1, vx]);
         let t1 = tp.trans(au1, tk1);
         let au2 = tp.app_eq(tc, u2);
-        let tk6 = tp.forall_elim_many(&logic, r_tu, &[k6, vy]);
+        let tk6 = tp.forall_elim_many(&logic, r_tu, &[k6, vp2, vy]);
         let t2 = tp.trans(au2, tk6);
         let t1_s = tp.sym(t1);
         let tag_ah = tp.app_eq(tc, a_h);
@@ -1860,32 +2401,33 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let neq16 = prove_nat_num_neq(&mut tp, &nat_list, 1, 6);
         let fls = tp.not_elim(&logic, neq16, tag_eq);
         let not_h = tp.not_intro(&logic, hyp, fls);
-        let _ = tp.forall_intro_many(&logic, &[(0, td), (1, td)], not_h);
+        let _ = tp.forall_intro_many(&logic, &[(0, tb), (1, td), (2, tb), (3, td)], not_h);
         core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
 
-    // `rule_refl_neq_trans`: `∀x y z. ¬(C_RULE_REFL x = C_RULE_TRANS y z)`
     let rule_refl_neq_trans = {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
-        let td = ty_hol_deriv(&mut a);
+        let (tb, td) = (a.ty_bytes(), ty_hol_deriv(&mut a));
         let td_td = a.ty_fun(td, td);
+        let tb_td_td = a.ty_fun(tb, td_td);
         let td_td_td = a.ty_fun(td, td_td);
-        let (vx, vy, vz) = (a.mk_fvar(0, td), a.mk_fvar(1, td), a.mk_fvar(2, td));
+        let tb_td_td_td = a.ty_fun(tb, td_td_td);
+        let (vp1, vx, vp2, vy, vz) = (
+            a.mk_fvar(0, tb),
+            a.mk_fvar(1, td),
+            a.mk_fvar(2, tb),
+            a.mk_fvar(3, td),
+            a.mk_fvar(4, td),
+        );
         let c1 = a.mk_const0(C_RULE_REFL);
         let c2 = a.mk_const0(C_RULE_TRANS);
         let tc = a.mk_const0(C_DERIV_TAG);
-        let lhs = a.mk_app(c1, vx);
-        let rhs = mk_app2(&mut a, c2, vy, vz);
+        let lhs = mk_app2(&mut a, c1, vp1, vx);
+        let rhs = mk_app3(&mut a, c2, vp2, vy, vz);
         let hyp = a.mk_eq_typed(td, lhs, rhs);
-        let d1_c = {
-            let r = mk_un_rule_rhs(&mut a, 1);
-            a.mk_eq_typed(td_td, c1, r)
-        };
-        let d2_c = {
-            let r = mk_bin_rule_rhs(&mut a, 2);
-            a.mk_eq_typed(td_td_td, c2, r)
-        };
+        let d1_c = { let r = mk_un_rule_rhs(&mut a, 1); a.mk_eq_typed(tb_td_td, c1, r) };
+        let d2_c = { let r = mk_bin_rule_rhs(&mut a, 2); a.mk_eq_typed(tb_td_td_td, c2, r) };
         let k1 = mk_nat_num(&mut a, 1);
         let k2 = mk_nat_num(&mut a, 2);
         let tu_c = tag_un_concl_fn(&mut a);
@@ -1895,15 +2437,15 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let a_h = tp.assume(hyp);
         let r_d1 = tp.ref_thm_concl(rule_refl_def, d1_c);
         let r_d2 = tp.ref_thm_concl(rule_trans_def, d2_c);
-        let u1 = tp.unfold_const_app(r_d1, &[vx]);
-        let u2 = tp.unfold_const_app(r_d2, &[vy, vz]);
+        let u1 = tp.unfold_const_app(r_d1, &[vp1, vx]);
+        let u2 = tp.unfold_const_app(r_d2, &[vp2, vy, vz]);
         let r_tu = tp.ref_thm_concl(deriv_tag_un, tu_c);
         let r_tb = tp.ref_thm_concl(deriv_tag_bin, tb_c);
         let au1 = tp.app_eq(tc, u1);
-        let tk1 = tp.forall_elim_many(&logic, r_tu, &[k1, vx]);
+        let tk1 = tp.forall_elim_many(&logic, r_tu, &[k1, vp1, vx]);
         let t1 = tp.trans(au1, tk1);
         let au2 = tp.app_eq(tc, u2);
-        let tk2 = tp.forall_elim_many(&logic, r_tb, &[k2, vy, vz]);
+        let tk2 = tp.forall_elim_many(&logic, r_tb, &[k2, vp2, vy, vz]);
         let t2 = tp.trans(au2, tk2);
         let t1_s = tp.sym(t1);
         let tag_ah = tp.app_eq(tc, a_h);
@@ -1911,37 +2453,37 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let neq12 = prove_nat_num_neq(&mut tp, &nat_list, 1, 2);
         let fls = tp.not_elim(&logic, neq12, tag_eq);
         let not_h = tp.not_intro(&logic, hyp, fls);
-        let _ = tp.forall_intro_many(&logic, &[(0, td), (1, td), (2, td)], not_h);
+        let _ = tp.forall_intro_many(
+            &logic,
+            &[(0, tb), (1, td), (2, tb), (3, td), (4, td)],
+            not_h,
+        );
         core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
 
-    // `rule_trans_neq_eq_mp`: `∀x1 y1 x2 y2. ¬(C_RULE_TRANS x1 y1 = C_RULE_EQ_MP x2 y2)`
     let rule_trans_neq_eq_mp = {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
-        let td = ty_hol_deriv(&mut a);
+        let (tb, td) = (a.ty_bytes(), ty_hol_deriv(&mut a));
         let td_td = a.ty_fun(td, td);
         let td_td_td = a.ty_fun(td, td_td);
-        let (vx1, vy1, vx2, vy2) = (
-            a.mk_fvar(0, td),
+        let tb_td_td_td = a.ty_fun(tb, td_td_td);
+        let (vp1, vx1, vy1, vp2, vx2, vy2) = (
+            a.mk_fvar(0, tb),
             a.mk_fvar(1, td),
             a.mk_fvar(2, td),
-            a.mk_fvar(3, td),
+            a.mk_fvar(3, tb),
+            a.mk_fvar(4, td),
+            a.mk_fvar(5, td),
         );
         let c1 = a.mk_const0(C_RULE_TRANS);
         let c2 = a.mk_const0(C_RULE_EQ_MP);
         let tc = a.mk_const0(C_DERIV_TAG);
-        let lhs = mk_app2(&mut a, c1, vx1, vy1);
-        let rhs = mk_app2(&mut a, c2, vx2, vy2);
+        let lhs = mk_app3(&mut a, c1, vp1, vx1, vy1);
+        let rhs = mk_app3(&mut a, c2, vp2, vx2, vy2);
         let hyp = a.mk_eq_typed(td, lhs, rhs);
-        let d1_c = {
-            let r = mk_bin_rule_rhs(&mut a, 2);
-            a.mk_eq_typed(td_td_td, c1, r)
-        };
-        let d2_c = {
-            let r = mk_bin_rule_rhs(&mut a, 7);
-            a.mk_eq_typed(td_td_td, c2, r)
-        };
+        let d1_c = { let r = mk_bin_rule_rhs(&mut a, 2); a.mk_eq_typed(tb_td_td_td, c1, r) };
+        let d2_c = { let r = mk_bin_rule_rhs(&mut a, 7); a.mk_eq_typed(tb_td_td_td, c2, r) };
         let k2 = mk_nat_num(&mut a, 2);
         let k7 = mk_nat_num(&mut a, 7);
         let tb_c = tag_bin_concl_fn(&mut a);
@@ -1950,14 +2492,14 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let a_h = tp.assume(hyp);
         let r_d1 = tp.ref_thm_concl(rule_trans_def, d1_c);
         let r_d2 = tp.ref_thm_concl(rule_eq_mp_def, d2_c);
-        let u1 = tp.unfold_const_app(r_d1, &[vx1, vy1]);
-        let u2 = tp.unfold_const_app(r_d2, &[vx2, vy2]);
+        let u1 = tp.unfold_const_app(r_d1, &[vp1, vx1, vy1]);
+        let u2 = tp.unfold_const_app(r_d2, &[vp2, vx2, vy2]);
         let r_tb = tp.ref_thm_concl(deriv_tag_bin, tb_c);
         let au1 = tp.app_eq(tc, u1);
-        let tk2 = tp.forall_elim_many(&logic, r_tb, &[k2, vx1, vy1]);
+        let tk2 = tp.forall_elim_many(&logic, r_tb, &[k2, vp1, vx1, vy1]);
         let t1 = tp.trans(au1, tk2);
         let au2 = tp.app_eq(tc, u2);
-        let tk7 = tp.forall_elim_many(&logic, r_tb, &[k7, vx2, vy2]);
+        let tk7 = tp.forall_elim_many(&logic, r_tb, &[k7, vp2, vx2, vy2]);
         let t2 = tp.trans(au2, tk7);
         let t1_s = tp.sym(t1);
         let tag_ah = tp.app_eq(tc, a_h);
@@ -1965,43 +2507,431 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let neq27 = prove_nat_num_neq(&mut tp, &nat_list, 2, 7);
         let fls = tp.not_elim(&logic, neq27, tag_eq);
         let not_h = tp.not_intro(&logic, hyp, fls);
-        let _ = tp.forall_intro_many(&logic, &[(0, td), (1, td), (2, td), (3, td)], not_h);
+        let _ = tp.forall_intro_many(
+            &logic,
+            &[(0, tb), (1, td), (2, td), (3, tb), (4, td), (5, td)],
+            not_h,
+        );
         core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
 
-    // 4. `C_ENCODE_DERIV`, `C_PROV_HOLW_CLOSED`, `C_PROV_DERIV`, `C_PROV_HOLW`, `C_K0_PROV_HOLW`
-    let mk_encode_deriv_rhs = |a: &mut HolArena| -> TermId {
-        let tb = a.ty_bytes();
-        let td = ty_hol_deriv(a);
-        let vd = a.mk_fvar(0, td);
-        let vout = a.mk_fvar(1, tb);
-        let ref_d = mk_refl_witness_deriv(a);
-        let wit_b = a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
-        let eq_d = a.mk_eq_typed(td, vd, ref_d);
-        let eq_out = a.mk_eq_typed(tb, vout, wit_b);
-        let imp = mk_c_imp(a, eq_d, eq_out);
-        let pred = mk_lam(a, 1, tb, imp);
-        let ch = a.mk_const(CONST_CHOICE, vec![tb]);
-        let body = a.mk_app(ch, pred);
-        mk_lam(a, 0, td, body)
+    // 4. `C_POLY34_AGREES`, `C_IS_ABS_U32`, `C_AST_PARSE_CLOSED`, `C_AST_PARSE`, `C_POLY34_CLAIM_VALID`
+    let mk_poly34_agrees_rhs = |a: &mut HolArena| -> TermId {
+        let tu32 = a.ty_u32();
+        let u32_u32 = a.ty_fun(tu32, tu32);
+        let vp = a.mk_fvar(0, u32_u32);
+        let vq = a.mk_fvar(1, u32_u32);
+        let body = mk_poly34_agrees_body(a, vp, vq);
+        mk_lam_many(a, &[(0, u32_u32), (1, u32_u32)], body)
     };
-    let encode_deriv_def = admit_or_reuse_def_const(
+    let poly34_agrees_def = admit_or_reuse_def_const(
         core,
-        C_ENCODE_DERIV,
+        C_POLY34_AGREES,
         0,
         register_prov_holw_sigs,
-        mk_encode_deriv_rhs,
+        mk_poly34_agrees_rhs,
     )?;
-    let encode_deriv_unfold = admit_unfold_eq(
+    let poly34_agrees_unfold = admit_unfold_eq(
         core,
-        C_ENCODE_DERIV,
+        C_POLY34_AGREES,
         0,
-        encode_deriv_def,
-        |a| vec![ty_hol_deriv(a)],
+        poly34_agrees_def,
+        |a| {
+            let tu32 = a.ty_u32();
+            let u32_u32 = a.ty_fun(tu32, tu32);
+            vec![u32_u32, u32_u32]
+        },
         register_prov_holw_sigs,
-        mk_encode_deriv_rhs,
+        mk_poly34_agrees_rhs,
     )?;
 
+    let mk_is_abs_u32_rhs = |a: &mut HolArena| -> TermId {
+        let (tb, tu32) = (a.ty_bytes(), a.ty_u32());
+        let vphi = a.mk_fvar(0, tb);
+        let vpos = a.mk_fvar(1, tu32);
+        let body = mk_is_abs_u32_body(a, vphi, vpos);
+        mk_lam_many(a, &[(0, tb), (1, tu32)], body)
+    };
+    let is_abs_u32_def = admit_or_reuse_def_const(
+        core,
+        C_IS_ABS_U32,
+        0,
+        register_prov_holw_sigs,
+        mk_is_abs_u32_rhs,
+    )?;
+    let is_abs_u32_unfold = admit_unfold_eq(
+        core,
+        C_IS_ABS_U32,
+        0,
+        is_abs_u32_def,
+        |a| vec![a.ty_bytes(), a.ty_u32()],
+        register_prov_holw_sigs,
+        mk_is_abs_u32_rhs,
+    )?;
+
+    let mk_ast_parse_closed_rhs = |a: &mut HolArena| -> TermId {
+        let (tb, ap) = (a.ty_bytes(), ty_ast_pred(a));
+        let vphi = a.mk_fvar(0, tb);
+        let vp = a.mk_fvar(1, ap);
+        let body = mk_ast_parse_closed_body(a, vphi, vp);
+        mk_lam_many(a, &[(0, tb), (1, ap)], body)
+    };
+    let ast_parse_closed_def = admit_or_reuse_def_const(
+        core,
+        C_AST_PARSE_CLOSED,
+        0,
+        register_prov_holw_sigs,
+        mk_ast_parse_closed_rhs,
+    )?;
+    let ast_parse_closed_unfold = admit_unfold_eq(
+        core,
+        C_AST_PARSE_CLOSED,
+        0,
+        ast_parse_closed_def,
+        |a| vec![a.ty_bytes(), ty_ast_pred(a)],
+        register_prov_holw_sigs,
+        mk_ast_parse_closed_rhs,
+    )?;
+
+    let mk_ast_parse_rhs = |a: &mut HolArena| -> TermId {
+        let (tb, tu32, ap) = (a.ty_bytes(), a.ty_u32(), ty_ast_pred(a));
+        let u32_u32 = a.ty_fun(tu32, tu32);
+        let vphi = a.mk_fvar(0, tb);
+        let vpos = a.mk_fvar(1, tu32);
+        let vend = a.mk_fvar(2, tu32);
+        let vf = a.mk_fvar(3, u32_u32);
+        let vp = a.mk_fvar(4, ap);
+        let cl = mk_ast_parse_closed_app(a, vphi, vp);
+        let p_app = mk_app3(a, vp, vpos, vend, vf);
+        let imp = mk_c_imp(a, cl, p_app);
+        let all_p = mk_c_forall(a, 4, ap, imp);
+        mk_lam_many(a, &[(0, tb), (1, tu32), (2, tu32), (3, u32_u32)], all_p)
+    };
+    let ast_parse_def = admit_or_reuse_def_const(
+        core,
+        C_AST_PARSE,
+        0,
+        register_prov_holw_sigs,
+        mk_ast_parse_rhs,
+    )?;
+    let ast_parse_unfold = admit_unfold_eq(
+        core,
+        C_AST_PARSE,
+        0,
+        ast_parse_def,
+        |a| {
+            let tu32 = a.ty_u32();
+            vec![a.ty_bytes(), tu32, tu32, a.ty_fun(tu32, tu32)]
+        },
+        register_prov_holw_sigs,
+        mk_ast_parse_rhs,
+    )?;
+
+    // Prove the 3 introduction rules for `C_AST_PARSE`: `ast_parse_var`, `ast_parse_lit`, `ast_parse_bin`
+    let ast_parse_u_concl = |a: &mut HolArena| -> TermId {
+        let (tb, tu32, ap, b) = (a.ty_bytes(), a.ty_u32(), ty_ast_pred(a), a.ty_bool());
+        let u32_u32 = a.ty_fun(tu32, tu32);
+        let (vphi, vpos, vend, vf, vp) = (
+            a.mk_fvar(0, tb),
+            a.mk_fvar(1, tu32),
+            a.mk_fvar(2, tu32),
+            a.mk_fvar(3, u32_u32),
+            a.mk_fvar(4, ap),
+        );
+        let lhs = mk_ast_parse_app(a, vphi, vpos, vend, vf);
+        let cl = mk_ast_parse_closed_app(a, vphi, vp);
+        let p_app = mk_app3(a, vp, vpos, vend, vf);
+        let imp = mk_c_imp(a, cl, p_app);
+        let rhs = mk_c_forall(a, 4, ap, imp);
+        a.mk_eq_typed(b, lhs, rhs)
+    };
+    let ast_closed_u_concl = |a: &mut HolArena| -> TermId {
+        let (tb, ap, b) = (a.ty_bytes(), ty_ast_pred(a), a.ty_bool());
+        let (vphi, vp) = (a.mk_fvar(0, tb), a.mk_fvar(1, ap));
+        let lhs = mk_ast_parse_closed_app(a, vphi, vp);
+        let rhs = mk_ast_parse_closed_body(a, vphi, vp);
+        a.mk_eq_typed(b, lhs, rhs)
+    };
+
+    let ast_parse_var = {
+        let mut a = TheoryArena::new();
+        register_prov_holw_sigs(&mut a);
+        let (tb, tu32, ap) = (a.ty_bytes(), a.ty_u32(), ty_ast_pred(&mut a));
+        let u32_u32 = a.ty_fun(tu32, tu32);
+        let (vphi, vpos, vp, vx) = (
+            a.mk_fvar(0, tb),
+            a.mk_fvar(1, tu32),
+            a.mk_fvar(4, ap),
+            a.mk_fvar(15, tu32),
+        );
+        let apu = ast_parse_u_concl(&mut a);
+        let acu = ast_closed_u_concl(&mut a);
+        let max_p = a.intern_term(TermKind::U32Lit(24_576));
+        let (u0, u1, u5, u6, u10, u14) = (
+            a.intern_term(TermKind::U32Lit(0)),
+            a.intern_term(TermKind::U32Lit(1)),
+            a.intern_term(TermKind::U32Lit(5)),
+            a.intern_term(TermKind::U32Lit(6)),
+            a.intern_term(TermKind::U32Lit(10)),
+            a.intern_term(TermKind::U32Lit(14)),
+        );
+        let len_phi = mk_bytes_len(&mut a, vphi);
+        let p1 = mk_u32_add(&mut a, vpos, u1);
+        let p5 = mk_u32_add(&mut a, vpos, u5);
+        let p6 = mk_u32_add(&mut a, vpos, u6);
+        let p10 = mk_u32_add(&mut a, vpos, u10);
+        let p14 = mk_u32_add(&mut a, vpos, u14);
+        let g0 = mk_bytes_get8(&mut a, vphi, vpos);
+        let g1 = mk_bytes_get32(&mut a, vphi, p1);
+        let g5 = mk_bytes_get8(&mut a, vphi, p5);
+        let g6 = mk_bytes_get32(&mut a, vphi, p6);
+        let g10 = mk_bytes_get32(&mut a, vphi, p10);
+        let h0 = mk_u32_le(&mut a, vpos, max_p);
+        let h1 = mk_u32_le(&mut a, p14, len_phi);
+        let h2 = a.mk_eq_typed(tu32, g0, u0);
+        let h3 = a.mk_eq_typed(tu32, g1, u0);
+        let h4 = a.mk_eq_typed(tu32, g5, u1);
+        let h5 = a.mk_eq_typed(tu32, g6, u6);
+        let h6 = a.mk_eq_typed(tu32, g10, u0);
+        let hyp = mk_c_and_many(&mut a, &[h0, h1, h2, h3, h4, h5, h6]);
+        let id_fn = mk_lam(&mut a, 15, tu32, vx);
+        let cl = mk_ast_parse_closed_app(&mut a, vphi, vp);
+
+        let mut tp = TheoryProof::new(&mut a);
+        let r_apu = tp.ref_thm_concl(ast_parse_unfold, apu);
+        let r_acu = tp.ref_thm_concl(ast_parse_closed_unfold, acu);
+        let a_hyp = tp.assume(hyp);
+        let a_cl = tp.assume(cl);
+        let u_cl = tp.inst_term(r_acu, vec![(0, tb, vphi), (1, ap, vp)]);
+        let all_cl = tp.eq_mp(u_cl, a_cl);
+        let c0 = proj_conj_n(&mut tp, &logic, all_cl, 0, 3);
+        let c0_pos = tp.forall_elim(&logic, c0, vpos);
+        let p_res = tp.mp(&logic, c0_pos, a_hyp);
+        let imp_cl = tp.disch(&logic, cl, p_res);
+        let all_p = tp.forall_intro(&logic, 4, ap, imp_cl);
+        let u_ap = tp.inst_term(
+            r_apu,
+            vec![(0, tb, vphi), (1, tu32, vpos), (2, tu32, p14), (3, u32_u32, id_fn)],
+        );
+        let res = tp.eq_mp_rev(u_ap, all_p);
+        let imp = tp.disch(&logic, hyp, res);
+        let _ = tp.forall_intro_many(&logic, &[(0, tb), (1, tu32)], imp);
+        core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
+    };
+
+    let ast_parse_lit = {
+        let mut a = TheoryArena::new();
+        register_prov_holw_sigs(&mut a);
+        let (tb, tu32, ap) = (a.ty_bytes(), a.ty_u32(), ty_ast_pred(&mut a));
+        let u32_u32 = a.ty_fun(tu32, tu32);
+        let (vphi, vpos, vp) = (a.mk_fvar(0, tb), a.mk_fvar(1, tu32), a.mk_fvar(4, ap));
+        let apu = ast_parse_u_concl(&mut a);
+        let acu = ast_closed_u_concl(&mut a);
+        let max_p = a.intern_term(TermKind::U32Lit(24_576));
+        let (u1, u5, u7) = (
+            a.intern_term(TermKind::U32Lit(1)),
+            a.intern_term(TermKind::U32Lit(5)),
+            a.intern_term(TermKind::U32Lit(7)),
+        );
+        let len_phi = mk_bytes_len(&mut a, vphi);
+        let p1 = mk_u32_add(&mut a, vpos, u1);
+        let p5 = mk_u32_add(&mut a, vpos, u5);
+        let g0 = mk_bytes_get8(&mut a, vphi, vpos);
+        let g1 = mk_bytes_get32(&mut a, vphi, p1);
+        let h0 = mk_u32_le(&mut a, vpos, max_p);
+        let h1 = mk_u32_le(&mut a, p5, len_phi);
+        let h2 = a.mk_eq_typed(tu32, g0, u7);
+        let hyp = mk_c_and_many(&mut a, &[h0, h1, h2]);
+        let c_fn = mk_lam(&mut a, 15, tu32, g1);
+        let cl = mk_ast_parse_closed_app(&mut a, vphi, vp);
+
+        let mut tp = TheoryProof::new(&mut a);
+        let r_apu = tp.ref_thm_concl(ast_parse_unfold, apu);
+        let r_acu = tp.ref_thm_concl(ast_parse_closed_unfold, acu);
+        let a_hyp = tp.assume(hyp);
+        let a_cl = tp.assume(cl);
+        let u_cl = tp.inst_term(r_acu, vec![(0, tb, vphi), (1, ap, vp)]);
+        let all_cl = tp.eq_mp(u_cl, a_cl);
+        let c1 = proj_conj_n(&mut tp, &logic, all_cl, 1, 3);
+        let c1_pos = tp.forall_elim(&logic, c1, vpos);
+        let p_res = tp.mp(&logic, c1_pos, a_hyp);
+        let imp_cl = tp.disch(&logic, cl, p_res);
+        let all_p = tp.forall_intro(&logic, 4, ap, imp_cl);
+        let u_ap = tp.inst_term(
+            r_apu,
+            vec![(0, tb, vphi), (1, tu32, vpos), (2, tu32, p5), (3, u32_u32, c_fn)],
+        );
+        let res = tp.eq_mp_rev(u_ap, all_p);
+        let imp = tp.disch(&logic, hyp, res);
+        let _ = tp.forall_intro_many(&logic, &[(0, tb), (1, tu32)], imp);
+        core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
+    };
+
+    let ast_parse_bin = {
+        let mut a = TheoryArena::new();
+        register_prov_holw_sigs(&mut a);
+        let (tb, tu32, ap) = (a.ty_bytes(), a.ty_u32(), ty_ast_pred(&mut a));
+        let u32_u32 = a.ty_fun(tu32, tu32);
+        let (vphi, vpos, vmid, vend, vfl, vfr, vp, vx) = (
+            a.mk_fvar(0, tb),
+            a.mk_fvar(1, tu32),
+            a.mk_fvar(2, tu32),
+            a.mk_fvar(3, tu32),
+            a.mk_fvar(5, u32_u32),
+            a.mk_fvar(6, u32_u32),
+            a.mk_fvar(4, ap),
+            a.mk_fvar(15, tu32),
+        );
+        let apu = ast_parse_u_concl(&mut a);
+        let acu = ast_closed_u_concl(&mut a);
+        let max_p = a.intern_term(TermKind::U32Lit(24_576));
+        let (u0, u1, u2, u3, u4, u7, u8, u12, u13, u17) = (
+            a.intern_term(TermKind::U32Lit(0)),
+            a.intern_term(TermKind::U32Lit(1)),
+            a.intern_term(TermKind::U32Lit(2)),
+            a.intern_term(TermKind::U32Lit(3)),
+            a.intern_term(TermKind::U32Lit(4)),
+            a.intern_term(TermKind::U32Lit(7)),
+            a.intern_term(TermKind::U32Lit(8)),
+            a.intern_term(TermKind::U32Lit(12)),
+            a.intern_term(TermKind::U32Lit(13)),
+            a.intern_term(TermKind::U32Lit(17)),
+        );
+        let len_phi = mk_bytes_len(&mut a, vphi);
+        let p1 = mk_u32_add(&mut a, vpos, u1);
+        let p2 = mk_u32_add(&mut a, vpos, u2);
+        let p3 = mk_u32_add(&mut a, vpos, u3);
+        let p4 = mk_u32_add(&mut a, vpos, u4);
+        let p8 = mk_u32_add(&mut a, vpos, u8);
+        let p12 = mk_u32_add(&mut a, vpos, u12);
+        let p13 = mk_u32_add(&mut a, vpos, u13);
+        let p17 = mk_u32_add(&mut a, vpos, u17);
+        let g0 = mk_bytes_get8(&mut a, vphi, vpos);
+        let g1 = mk_bytes_get8(&mut a, vphi, p1);
+        let g2 = mk_bytes_get8(&mut a, vphi, p2);
+        let g3 = mk_bytes_get8(&mut a, vphi, p3);
+        let g4 = mk_bytes_get32(&mut a, vphi, p4);
+        let g8 = mk_bytes_get32(&mut a, vphi, p8);
+        let g12 = mk_bytes_get8(&mut a, vphi, p12);
+        let op_t = mk_bytes_get32(&mut a, vphi, p13);
+        let op_add = a.intern_term(TermKind::U32Lit(0x6a));
+        let op_sub = a.intern_term(TermKind::U32Lit(0x6b));
+        let op_mul = a.intern_term(TermKind::U32Lit(0x6c));
+        let op_xor = a.intern_term(TermKind::U32Lit(0x73));
+        let op_and = a.intern_term(TermKind::U32Lit(0x71));
+        let o0 = a.mk_eq_typed(tu32, op_t, op_add);
+        let o1 = a.mk_eq_typed(tu32, op_t, op_sub);
+        let o2 = a.mk_eq_typed(tu32, op_t, op_mul);
+        let o3 = a.mk_eq_typed(tu32, op_t, op_xor);
+        let o4 = a.mk_eq_typed(tu32, op_t, op_and);
+        let op_ok = mk_c_or_many(&mut a, &[o0, o1, o2, o3, o4]);
+
+        let h0 = mk_u32_le(&mut a, vpos, max_p);
+        let h1 = mk_u32_le(&mut a, p17, len_phi);
+        let h2 = a.mk_eq_typed(tu32, g0, u3);
+        let h3 = a.mk_eq_typed(tu32, g1, u3);
+        let h4 = a.mk_eq_typed(tu32, g2, u3);
+        let h5 = a.mk_eq_typed(tu32, g3, u2);
+        let h6 = a.mk_eq_typed(tu32, g4, u4);
+        let h7 = a.mk_eq_typed(tu32, g8, u0);
+        let h8 = a.mk_eq_typed(tu32, g12, u7);
+        let apl = mk_ast_parse_app(&mut a, vphi, p17, vmid, vfl);
+        let apr = mk_ast_parse_app(&mut a, vphi, vmid, vend, vfr);
+        let hyp = mk_c_and_many(&mut a, &[h0, h1, h2, h3, h4, h5, h6, h7, h8, op_ok, apl, apr]);
+
+        let flx = a.mk_app(vfl, vx);
+        let frx = a.mk_app(vfr, vx);
+        let step_c = a.mk_const0(CONST_WASM_STEP);
+        let step_body = mk_app3(&mut a, step_c, op_t, flx, frx);
+        let bin_fn = mk_lam(&mut a, 15, tu32, step_body);
+        let cl = mk_ast_parse_closed_app(&mut a, vphi, vp);
+
+        let mut tp = TheoryProof::new(&mut a);
+        let r_apu = tp.ref_thm_concl(ast_parse_unfold, apu);
+        let r_acu = tp.ref_thm_concl(ast_parse_closed_unfold, acu);
+        let a_hyp = tp.assume(hyp);
+        let mut hs = Vec::with_capacity(12);
+        let mut cur = a_hyp;
+        for _ in 0..11 {
+            hs.push(tp.conj_l(&logic, cur));
+            cur = tp.conj_r(&logic, cur);
+        }
+        hs.push(cur);
+
+        let a_cl = tp.assume(cl);
+        let u_l = tp.inst_term(
+            r_apu,
+            vec![(0, tb, vphi), (1, tu32, p17), (2, tu32, vmid), (3, u32_u32, vfl)],
+        );
+        let all_l = tp.eq_mp(u_l, hs[10]);
+        let imp_l = tp.forall_elim(&logic, all_l, vp);
+        let pl = tp.mp(&logic, imp_l, a_cl);
+
+        let u_r = tp.inst_term(
+            r_apu,
+            vec![(0, tb, vphi), (1, tu32, vmid), (2, tu32, vend), (3, u32_u32, vfr)],
+        );
+        let all_r = tp.eq_mp(u_r, hs[11]);
+        let imp_r = tp.forall_elim(&logic, all_r, vp);
+        let pr = tp.mp(&logic, imp_r, a_cl);
+
+        let mut p_hs = hs[0..10].to_vec();
+        p_hs.push(pl);
+        p_hs.push(pr);
+        let p_hyp = conj_many_steps(&mut tp, &logic, &p_hs);
+
+        let u_cl = tp.inst_term(r_acu, vec![(0, tb, vphi), (1, ap, vp)]);
+        let all_cl = tp.eq_mp(u_cl, a_cl);
+        let c2 = proj_conj_n(&mut tp, &logic, all_cl, 2, 3);
+        let c2_inst = tp.forall_elim_many(&logic, c2, &[vpos, vmid, vend, vfl, vfr]);
+        let p_res = tp.mp(&logic, c2_inst, p_hyp);
+        let imp_cl = tp.disch(&logic, cl, p_res);
+        let all_p = tp.forall_intro(&logic, 4, ap, imp_cl);
+        let u_ap = tp.inst_term(
+            r_apu,
+            vec![(0, tb, vphi), (1, tu32, vpos), (2, tu32, vend), (3, u32_u32, bin_fn)],
+        );
+        let res = tp.eq_mp_rev(u_ap, all_p);
+        let imp = tp.disch(&logic, hyp, res);
+        let _ = tp.forall_intro_many(
+            &logic,
+            &[
+                (0, tb),
+                (1, tu32),
+                (2, tu32),
+                (3, tu32),
+                (5, u32_u32),
+                (6, u32_u32),
+            ],
+            imp,
+        );
+        core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
+    };
+
+    let mk_poly34_claim_valid_rhs = |a: &mut HolArena| -> TermId {
+        let tb = a.ty_bytes();
+        let vphi = a.mk_fvar(0, tb);
+        let body = mk_poly34_claim_valid_body(a, vphi);
+        mk_lam(a, 0, tb, body)
+    };
+    let poly34_claim_valid_def = admit_or_reuse_def_const(
+        core,
+        C_POLY34_CLAIM_VALID,
+        0,
+        register_prov_holw_sigs,
+        mk_poly34_claim_valid_rhs,
+    )?;
+    let poly34_claim_valid_unfold = admit_unfold_eq(
+        core,
+        C_POLY34_CLAIM_VALID,
+        0,
+        poly34_claim_valid_def,
+        |a| vec![a.ty_bytes()],
+        register_prov_holw_sigs,
+        mk_poly34_claim_valid_rhs,
+    )?;
+
+    // 5. `C_PROV_HOLW_CLOSED`, `C_PROV_DERIV`, `C_PROV_HOLW`, `C_K0_PROV_HOLW`
     let mk_prov_closed_rhs = |a: &mut HolArena| -> TermId {
         let (td, b) = (ty_hol_deriv(a), a.ty_bool());
         let pty = a.ty_fun(td, b);
@@ -2009,8 +2939,13 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let body = mk_prov_holw_closed_body(a, vp);
         mk_lam(a, 0, pty, body)
     };
-    let prov_holw_closed_def =
-        admit_or_reuse_def_const(core, C_PROV_HOLW_CLOSED, 0, register_prov_holw_sigs, mk_prov_closed_rhs)?;
+    let prov_holw_closed_def = admit_or_reuse_def_const(
+        core,
+        C_PROV_HOLW_CLOSED,
+        0,
+        register_prov_holw_sigs,
+        mk_prov_closed_rhs,
+    )?;
     let prov_holw_closed_unfold = admit_unfold_eq(
         core,
         C_PROV_HOLW_CLOSED,
@@ -2036,8 +2971,13 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let all_p = mk_c_forall(a, 1, pty, imp);
         mk_lam(a, 0, td, all_p)
     };
-    let prov_deriv_def =
-        admit_or_reuse_def_const(core, C_PROV_DERIV, 0, register_prov_holw_sigs, mk_prov_deriv_rhs)?;
+    let prov_deriv_def = admit_or_reuse_def_const(
+        core,
+        C_PROV_DERIV,
+        0,
+        register_prov_holw_sigs,
+        mk_prov_deriv_rhs,
+    )?;
     let prov_deriv_unfold = admit_unfold_eq(
         core,
         C_PROV_DERIV,
@@ -2060,8 +3000,13 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let ex_d = mk_c_exists(a, 1, td, both);
         mk_lam(a, 0, tb, ex_d)
     };
-    let prov_holw_def =
-        admit_or_reuse_def_const(core, C_PROV_HOLW, 0, register_prov_holw_sigs, mk_prov_holw_rhs)?;
+    let prov_holw_def = admit_or_reuse_def_const(
+        core,
+        C_PROV_HOLW,
+        0,
+        register_prov_holw_sigs,
+        mk_prov_holw_rhs,
+    )?;
     let prov_holw_unfold = admit_unfold_eq(
         core,
         C_PROV_HOLW,
@@ -2078,8 +3023,13 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let p = mk_prov_holw_app(a, vphi);
         mk_lam(a, 0, tb, p)
     };
-    let k0_prov_holw_def =
-        admit_or_reuse_def_const(core, C_K0_PROV_HOLW, 0, register_prov_holw_sigs, mk_k0_prov_rhs)?;
+    let k0_prov_holw_def = admit_or_reuse_def_const(
+        core,
+        C_K0_PROV_HOLW,
+        0,
+        register_prov_holw_sigs,
+        mk_k0_prov_rhs,
+    )?;
     let k0_prov_holw_unfold = admit_unfold_eq(
         core,
         C_K0_PROV_HOLW,
@@ -2090,9 +3040,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         mk_k0_prov_rhs,
     )?;
 
-    // 5. Witnessed `TY_CHECK_ENVELOPE` (isomorphic to `Pair<Bytes, Bytes>`),
-    //    injective `C_MK_ENVELOPE`, projections `C_ENVELOPE_CLAIM`/`C_ENVELOPE_CERT`,
-    //    `C_ENCODE_ENVELOPE`, and `C_PACK_CHECK_INPUT`
+    // 6. Witnessed `TY_CHECK_ENVELOPE` & kernel-grounded `C_PACK_CHECK_INPUT`
     let is_check_envelope_rep_def = admit_or_reuse_def_const(
         core,
         C_IS_CHECK_ENVELOPE_REP,
@@ -2212,21 +3160,16 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         mk_envelope_cert_rhs,
     )?;
 
+    // Ground C_ENCODE_ENVELOPE & C_PACK_CHECK_INPUT directly to built-in CONST_PACK_WCHK_INPUT!
     let mk_encode_envelope_rhs = |a: &mut HolArena| -> TermId {
-        let (tb, te) = (a.ty_bytes(), ty_check_envelope(a));
-        let enc_ty = a.ty_fun(te, tb);
-        let venc = a.mk_fvar(0, enc_ty);
-        let ve1 = a.mk_fvar(1, te);
-        let ve2 = a.mk_fvar(2, te);
-        let e1_b = a.mk_app(venc, ve1);
-        let e2_b = a.mk_app(venc, ve2);
-        let eq_b = a.mk_eq_typed(tb, e1_b, e2_b);
-        let eq_e = a.mk_eq_typed(te, ve1, ve2);
-        let imp = mk_c_imp(a, eq_b, eq_e);
-        let inj = mk_forall_many(a, &[(1, te), (2, te)], imp);
-        let pred = mk_lam(a, 0, enc_ty, inj);
-        let ch = a.mk_const(CONST_CHOICE, vec![enc_ty]);
-        a.mk_app(ch, pred)
+        let te = ty_check_envelope(a);
+        let ve = a.mk_fvar(0, te);
+        let claim_c = a.mk_const0(C_ENVELOPE_CLAIM);
+        let cert_c = a.mk_const0(C_ENVELOPE_CERT);
+        let cl = a.mk_app(claim_c, ve);
+        let ce = a.mk_app(cert_c, ve);
+        let body = mk_pack_wchk_app(a, ce, cl);
+        mk_lam(a, 0, te, body)
     };
     let encode_envelope_def = admit_or_reuse_def_const(
         core,
@@ -2240,10 +3183,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let tb = a.ty_bytes();
         let vphi = a.mk_fvar(0, tb);
         let vpi = a.mk_fvar(1, tb);
-        let mk_c = a.mk_const0(C_MK_ENVELOPE);
-        let env = mk_app2(a, mk_c, vphi, vpi);
-        let enc_c = a.mk_const0(C_ENCODE_ENVELOPE);
-        let body = a.mk_app(enc_c, env);
+        let body = mk_pack_wchk_app(a, vpi, vphi);
         mk_lam_many(a, &[(0, tb), (1, tb)], body)
     };
     let pack_check_input_def = admit_or_reuse_def_const(
@@ -2263,7 +3203,6 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         mk_pack_check_input_rhs,
     )?;
 
-    // Prove envelope roundtrip & injectivity theorems!
     let prove_envelope_proj = |core: &mut Core, is_claim: bool| -> Result<Hash, CoreError> {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
@@ -2338,7 +3277,6 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
     let envelope_claim_mk = prove_envelope_proj(core, true)?;
     let envelope_cert_mk = prove_envelope_proj(core, false)?;
 
-    // `mk_envelope_inj`: `∀phi1 pi1 phi2 pi2. C_MK_ENVELOPE phi1 pi1 = C_MK_ENVELOPE phi2 pi2 ==> phi1 = phi2 ∧ pi1 = pi2`
     let mk_envelope_inj = {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
@@ -2394,107 +3332,101 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
 
-    // `pack_check_input_inj_of_bytes_pairing`:
-    // `(∃enc:CheckEnvelope->Bytes. ∀e1 e2. enc e1 = enc e2 ==> e1 = e2)
-    //   ==> (∀phi1 pi1 phi2 pi2. C_PACK_CHECK_INPUT phi1 pi1 = C_PACK_CHECK_INPUT phi2 pi2 ==> phi1 = phi2 ∧ pi1 = pi2)`
-    let pack_check_input_inj_of_bytes_pairing = {
+    // UNCONDITIONAL `pack_check_input_inj` grounded via `WasmBridgeAxiomKind::PackWchkInputInj`!
+    let pack_check_input_inj = {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
-        let (tb, te) = (a.ty_bytes(), ty_check_envelope(&mut a));
-        let enc_ty = a.ty_fun(te, tb);
-        let venc = a.mk_fvar(0, enc_ty);
-        let (ve1, ve2) = (a.mk_fvar(1, te), a.mk_fvar(2, te));
-        let inj_of = |a: &mut HolArena, f: TermId| -> TermId {
-            let f1 = a.mk_app(f, ve1);
-            let f2 = a.mk_app(f, ve2);
-            let eq_b = a.mk_eq_typed(tb, f1, f2);
-            let eq_e = a.mk_eq_typed(te, ve1, ve2);
-            let imp = mk_c_imp(a, eq_b, eq_e);
-            mk_forall_many(a, &[(1, te), (2, te)], imp)
-        };
-        let inj_venc = inj_of(&mut a, venc);
-        let pred = mk_lam(&mut a, 0, enc_ty, inj_venc);
-        let ex_enc = mk_c_exists(&mut a, 0, enc_ty, inj_venc);
-        let ch = a.mk_const(CONST_CHOICE, vec![enc_ty]);
-        let ch_pred = a.mk_app(ch, pred);
-        let enc_c = a.mk_const0(C_ENCODE_ENVELOPE);
-        let enc_def_concl = a.mk_eq_typed(enc_ty, enc_c, ch_pred);
-
+        let (tb, b) = (a.ty_bytes(), a.ty_bool());
         let (p1, q1, p2, q2) = (
+            a.mk_fvar(0, tb),
+            a.mk_fvar(1, tb),
+            a.mk_fvar(2, tb),
             a.mk_fvar(3, tb),
-            a.mk_fvar(4, tb),
-            a.mk_fvar(5, tb),
-            a.mk_fvar(6, tb),
         );
         let pack_c = a.mk_const0(C_PACK_CHECK_INPUT);
-        let mk_c = a.mk_const0(C_MK_ENVELOPE);
         let pk1 = mk_app2(&mut a, pack_c, p1, q1);
         let pk2 = mk_app2(&mut a, pack_c, p2, q2);
-        let eq_pk = a.mk_eq_typed(tb, pk1, pk2);
-        let env1 = mk_app2(&mut a, mk_c, p1, q1);
-        let env2 = mk_app2(&mut a, mk_c, p2, q2);
+        let hyp = a.mk_eq_typed(tb, pk1, pk2);
         let pack_u_concl = {
             let x = a.mk_fvar(0, tb);
             let y = a.mk_fvar(1, tb);
             let lhs = mk_app2(&mut a, pack_c, x, y);
-            let exy = mk_app2(&mut a, mk_c, x, y);
-            let rhs = a.mk_app(enc_c, exy);
+            let rhs = mk_pack_wchk_app(&mut a, y, x);
             a.mk_eq_typed(tb, lhs, rhs)
         };
-        let env_inj_concl = {
-            let (a1, b1, a2, b2) = (
+        let ax_concl = {
+            let (pi1, phi1, pi2, phi2) = (
                 a.mk_fvar(0, tb),
                 a.mk_fvar(1, tb),
                 a.mk_fvar(2, tb),
                 a.mk_fvar(3, tb),
             );
-            let ea = mk_app2(&mut a, mk_c, a1, b1);
-            let eb = mk_app2(&mut a, mk_c, a2, b2);
-            let h = a.mk_eq_typed(te, ea, eb);
-            let e_a = a.mk_eq_typed(tb, a1, a2);
-            let e_b = a.mk_eq_typed(tb, b1, b2);
-            let c = mk_c_and(&mut a, e_a, e_b);
-            let imp = mk_c_imp(&mut a, h, c);
-            mk_forall_many(&mut a, &[(0, tb), (1, tb), (2, tb), (3, tb)], imp)
+            let w1 = mk_pack_wchk_app(&mut a, pi1, phi1);
+            let w2 = mk_pack_wchk_app(&mut a, pi2, phi2);
+            let h = a.mk_eq_typed(tb, w1, w2);
+            let e_pi = a.mk_eq_typed(tb, pi1, pi2);
+            let e_phi = a.mk_eq_typed(tb, phi1, phi2);
+            let both = a.mk_and(e_pi, e_phi);
+            let imp = a.mk_imp(h, both);
+            let f3 = a.mk_forall(3, tb, imp);
+            let f2 = a.mk_forall(2, tb, f3);
+            let f1 = a.mk_forall(1, tb, f2);
+            a.mk_forall(0, tb, f1)
         };
+        let prim_imp_eq_concl = {
+            let vp = a.mk_fvar(0, b);
+            let vq = a.mk_fvar(1, b);
+            let l = a.mk_imp(vp, vq);
+            let r = mk_c_imp(&mut a, vp, vq);
+            a.mk_eq_typed(b, l, r)
+        };
+        let prim_and_eq_concl = {
+            let vp = a.mk_fvar(0, b);
+            let vq = a.mk_fvar(1, b);
+            let l = a.mk_and(vp, vq);
+            let r = mk_c_and(&mut a, vp, vq);
+            a.mk_eq_typed(b, l, r)
+        };
+        let w1_t = mk_pack_wchk_app(&mut a, q1, p1);
+        let w2_t = mk_pack_wchk_app(&mut a, q2, p2);
+        let w_eq_tm = a.mk_eq_typed(tb, w1_t, w2_t);
+        let eq_q = a.mk_eq_typed(tb, q1, q2);
+        let eq_p = a.mk_eq_typed(tb, p1, p2);
+        let prim_both_tm = a.mk_and(eq_q, eq_p);
 
         let mut tp = TheoryProof::new(&mut a);
-        let a_ex = tp.assume(ex_enc);
-        let a_inj_v = tp.assume(inj_venc);
-        let b_v = tp.beta(pred, venc);
-        let pred_v = tp.eq_mp_rev(b_v, a_inj_v);
-        let ch_imp = tp.choice_inst(&logic, enc_ty, pred, venc);
-        let pred_ch = tp.mp(&logic, ch_imp, pred_v);
-        let b_ch = tp.beta(pred, ch_pred);
-        let inj_ch = tp.eq_mp(b_ch, pred_ch);
-        let inj_ch_el = tp.exists_elim(&logic, a_ex, 0, enc_ty, inj_ch);
-
-        let r_ed = tp.ref_thm_concl(encode_envelope_def, enc_def_concl);
-        let r_ed_s = tp.sym(r_ed);
+        let a_h = tp.assume(hyp);
         let r_pu = tp.ref_thm_concl(pack_check_input_unfold, pack_u_concl);
         let u1 = tp.inst_term(r_pu, vec![(0, tb, p1), (1, tb, q1)]);
         let u2 = tp.inst_term(r_pu, vec![(0, tb, p2), (1, tb, q2)]);
-        let a_pk = tp.assume(eq_pk);
         let u1_s = tp.sym(u1);
-        let enc_eq = tp.trans_chain(&[u1_s, a_pk, u2]);
-        let r_e1 = tp.refl(env1);
-        let r_e2 = tp.refl(env2);
-        let ch_e1_eq = tp.mk_comb(r_ed_s, r_e1);
-        let ch_e2_eq = tp.mk_comb(r_ed, r_e2);
-        let ch_eq = tp.trans_chain(&[ch_e1_eq, enc_eq, ch_e2_eq]);
-        let inst_inj = tp.forall_elim_many(&logic, inj_ch_el, &[env1, env2]);
-        let env_eq = tp.mp(&logic, inst_inj, ch_eq);
-        let r_ei = tp.ref_thm_concl(mk_envelope_inj, env_inj_concl);
-        let ei_inst = tp.forall_elim_many(&logic, r_ei, &[p1, q1, p2, q2]);
-        let both = tp.mp(&logic, ei_inst, env_eq);
-        let imp_pk = tp.disch(&logic, eq_pk, both);
-        let all_pk = tp.forall_intro_many(&logic, &[(3, tb), (4, tb), (5, tb), (6, tb)], imp_pk);
-        let _ = tp.disch(&logic, ex_enc, all_pk);
+        let w_eq = tp.trans_chain(&[u1_s, a_h, u2]);
+
+        let ax = tp.foundational_axiom(
+            FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::PackWchkInputInj),
+            ax_concl,
+        );
+        let i0 = prim_forall_elim(&mut tp, ax, q1);
+        let i1 = prim_forall_elim(&mut tp, i0, p1);
+        let i2 = prim_forall_elim(&mut tp, i1, q2);
+        let i3 = prim_forall_elim(&mut tp, i2, p2);
+        let r_pie = tp.ref_thm_concl(logic.prim_imp_eq, prim_imp_eq_concl);
+        let pie = tp.inst_term(r_pie, vec![(0, b, w_eq_tm), (1, b, prim_both_tm)]);
+        let c_imp_th = tp.eq_mp(pie, i3);
+        let p_both = tp.mp(&logic, c_imp_th, w_eq);
+        let r_pae = tp.ref_thm_concl(logic.prim_and_eq, prim_and_eq_concl);
+        let pae = tp.inst_term(r_pae, vec![(0, b, eq_q), (1, b, eq_p)]);
+        let c_both = tp.eq_mp(pae, p_both);
+        let th_q = tp.conj_l(&logic, c_both);
+        let th_p = tp.conj_r(&logic, c_both);
+        let res = tp.conj(&logic, th_p, th_q);
+        let imp = tp.disch(&logic, hyp, res);
+        let _ = tp.forall_intro_many(&logic, &[(0, tb), (1, tb), (2, tb), (3, tb)], imp);
         core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
 
-    // 6. `C_DETVM_ACCEPTS`, `C_CHECKER_SOUND`, `C_CHECKER_SIMULATES`,
-    //    `C_CHECKER_BYTE_REFINES`, `C_CHECKER_SIM_REFINES`
+    // 7. `C_DETVM_ACCEPTS` (uses built-in `CONST_PACK_WCHK_INPUT pi phi` directly!),
+    //    `C_CHECKER_SOUND`, `C_CHECKER_SIMULATES`, `C_CHECKER_BYTE_REFINES`, `C_CHECKER_SIM_REFINES`
     let mk_detvm_accepts_rhs = |a: &mut HolArena| -> TermId {
         let (th, tb, tu64, to) = (a.ty_hash(), a.ty_bytes(), a.ty_u64(), a.ty_outcome());
         let (vk, vpi, vphi, vf) = (
@@ -2503,8 +3435,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
             a.mk_fvar(2, tb),
             a.mk_fvar(3, tu64),
         );
-        let pack_c = a.mk_const0(C_PACK_CHECK_INPUT);
-        let packed = mk_app2(a, pack_c, vphi, vpi);
+        let packed = mk_pack_wchk_app(a, vpi, vphi);
         let ev = mk_eval_wasm_app(a, vk, packed, vf);
         let ok1 = a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
         let eq1 = a.mk_eq_typed(to, ev, ok1);
@@ -2513,8 +3444,13 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let body = mk_c_and(a, eq1, is_ok);
         mk_lam_many(a, &[(0, th), (1, tb), (2, tb), (3, tu64)], body)
     };
-    let detvm_accepts_def =
-        admit_or_reuse_def_const(core, C_DETVM_ACCEPTS, 0, register_prov_holw_sigs, mk_detvm_accepts_rhs)?;
+    let detvm_accepts_def = admit_or_reuse_def_const(
+        core,
+        C_DETVM_ACCEPTS,
+        0,
+        register_prov_holw_sigs,
+        mk_detvm_accepts_rhs,
+    )?;
     let detvm_accepts_unfold = admit_unfold_eq(
         core,
         C_DETVM_ACCEPTS,
@@ -2539,8 +3475,13 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let body = mk_forall_many(a, &[(1, tb), (2, tb), (3, tu64)], imp);
         mk_lam(a, 0, th, body)
     };
-    let checker_sound_def =
-        admit_or_reuse_def_const(core, C_CHECKER_SOUND, 0, register_prov_holw_sigs, mk_checker_sound_rhs)?;
+    let checker_sound_def = admit_or_reuse_def_const(
+        core,
+        C_CHECKER_SOUND,
+        0,
+        register_prov_holw_sigs,
+        mk_checker_sound_rhs,
+    )?;
     let checker_sound_unfold = admit_unfold_eq(
         core,
         C_CHECKER_SOUND,
@@ -2644,13 +3585,11 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let sp = mk_app2(a, vspec, vpi, vphi);
         let imp1 = mk_c_imp(a, acc_new, sp);
         let lhs = mk_forall_many(a, &[(3, tb), (4, tb), (5, tu64)], imp1);
-
         let acc_old = mk_detvm_accepts_app(a, vko, vpi0, vphi, vf0);
         let ex_f0 = mk_c_exists(a, 7, tu64, acc_old);
         let ex_pi0 = mk_c_exists(a, 6, tb, ex_f0);
         let imp2 = mk_c_imp(a, sp, ex_pi0);
         let rhs = mk_forall_many(a, &[(3, tb), (4, tb)], imp2);
-
         let body = mk_c_and(a, lhs, rhs);
         mk_lam_many(a, &[(0, th), (1, th), (2, spec_ty)], body)
     };
@@ -2674,36 +3613,6 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         },
         register_prov_holw_sigs,
         mk_checker_sim_refines_rhs,
-    )?;
-
-    // 7. `C_POLY34_AGREES` & `C_POLY34_CERT_SPEC`
-    let mk_poly34_agrees_rhs = |a: &mut HolArena| -> TermId {
-        let tu32 = a.ty_u32();
-        let u32_u32 = a.ty_fun(tu32, tu32);
-        let vp = a.mk_fvar(0, u32_u32);
-        let vq = a.mk_fvar(1, u32_u32);
-        let body = mk_poly34_agrees_body(a, vp, vq);
-        mk_lam_many(a, &[(0, u32_u32), (1, u32_u32)], body)
-    };
-    let poly34_agrees_def = admit_or_reuse_def_const(
-        core,
-        C_POLY34_AGREES,
-        0,
-        register_prov_holw_sigs,
-        mk_poly34_agrees_rhs,
-    )?;
-    let poly34_agrees_unfold = admit_unfold_eq(
-        core,
-        C_POLY34_AGREES,
-        0,
-        poly34_agrees_def,
-        |a| {
-            let tu32 = a.ty_u32();
-            let u32_u32 = a.ty_fun(tu32, tu32);
-            vec![u32_u32, u32_u32]
-        },
-        register_prov_holw_sigs,
-        mk_poly34_agrees_rhs,
     )?;
 
     let mk_poly34_cert_spec_rhs = |a: &mut HolArena| -> TermId {
@@ -2733,7 +3642,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
     )?;
 
     // ========================================================================
-    // 8. Prove `C_PROV_DERIV` Induction, Consistency, & All 10 Rules + 6 Axioms
+    // 8. Prove `C_PROV_DERIV` Induction, Consistency, Soundness, & All 10 Rules + 6 Axioms
     // ========================================================================
 
     let prov_deriv_unfold_concl = |a: &mut HolArena| -> TermId {
@@ -2756,6 +3665,19 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let cl_c = a.mk_const0(C_PROV_HOLW_CLOSED);
         let lhs = a.mk_app(cl_c, vp);
         let rhs = mk_prov_holw_closed_body(a, vp);
+        a.mk_eq_typed(b, lhs, rhs)
+    };
+    let prov_holw_unfold_concl = |a: &mut HolArena| -> TermId {
+        let (tb, td, b) = (a.ty_bytes(), ty_hol_deriv(a), a.ty_bool());
+        let vphi = a.mk_fvar(0, tb);
+        let vd = a.mk_fvar(1, td);
+        let lhs = mk_prov_holw_app(a, vphi);
+        let pd = mk_prov_deriv_app(a, vd);
+        let enc_c = a.mk_const0(C_ENCODE_DERIV);
+        let ed = a.mk_app(enc_c, vd);
+        let eq = a.mk_eq_typed(tb, ed, vphi);
+        let conj = mk_c_and(a, pd, eq);
+        let rhs = mk_c_exists(a, 1, td, conj);
         a.mk_eq_typed(b, lhs, rhs)
     };
 
@@ -2787,6 +3709,43 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
 
+    let ind_concl_fn = |a: &mut HolArena| -> TermId {
+        let (td, b) = (ty_hol_deriv(a), a.ty_bool());
+        let pty = a.ty_fun(td, b);
+        let vp = a.mk_fvar(0, pty);
+        let vd = a.mk_fvar(1, td);
+        let cl_c = a.mk_const0(C_PROV_HOLW_CLOSED);
+        let cl_p = a.mk_app(cl_c, vp);
+        let prov_d = mk_prov_deriv_app(a, vd);
+        let p_d = a.mk_app(vp, vd);
+        let imp_d = mk_c_imp(a, prov_d, p_d);
+        let all_d = mk_c_forall(a, 1, td, imp_d);
+        let imp_cl = mk_c_imp(a, cl_p, all_d);
+        mk_c_forall(a, 0, pty, imp_cl)
+    };
+
+    let un_defs: [(u32, Hash, u32, bool); 8] = [
+        (C_RULE_REFL, rule_refl_def, 1, false),
+        (C_RULE_ASSUME, rule_assume_def, 6, false),
+        (C_AX_BASE_ETA, ax_eta_def, 11, false),
+        (C_AX_BASE_CHOICE, ax_choice_def, 12, false),
+        (C_AX_BASE_INFINITY, ax_infinity_def, 13, false),
+        (C_AX_BASE_WASM_REFL, ax_wasm_refl_def, 14, false),
+        (C_AX_BASE_WASM_SMALL_STEP, ax_wasm_small_step_def, 15, true),
+        (C_AX_BASE_WASM_BRIDGE, ax_wasm_bridge_def, 16, false),
+    ];
+    // (const_id, def_hash, tag, kind: 0=bin_l, 1=bin_r, 2=bin_param)
+    let bin_defs: [(u32, Hash, u32, u8); 8] = [
+        (C_RULE_TRANS, rule_trans_def, 2, 0),
+        (C_RULE_MK_COMB, rule_mk_comb_def, 3, 0),
+        (C_RULE_ABS, rule_abs_def, 4, 2),
+        (C_RULE_BETA, rule_beta_def, 5, 0),
+        (C_RULE_EQ_MP, rule_eq_mp_def, 7, 1),
+        (C_RULE_DEDUCT_ANTISYM, rule_deduct_antisym_def, 8, 0),
+        (C_RULE_INST_TYPE, rule_inst_type_def, 9, 2),
+        (C_RULE_INST_TERM, rule_inst_term_def, 10, 2),
+    ];
+
     // `prov_deriv_not_atom`: `∀phi:Bytes. ¬(C_PROV_DERIV (C_DERIV_ATOM phi))`
     let prov_deriv_not_atom = {
         let mut a = TheoryArena::new();
@@ -2794,8 +3753,11 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let (tb, nat, td, b) = (a.ty_bytes(), ty_nat(&mut a), ty_hol_deriv(&mut a), a.ty_bool());
         let pty = a.ty_fun(td, b);
         let td_td = a.ty_fun(td, td);
+        let tb_td_td = a.ty_fun(tb, td_td);
         let td_td_td = a.ty_fun(td, td_td);
+        let tb_td_td_td = a.ty_fun(tb, td_td_td);
         let tc = a.mk_const0(C_DERIV_TAG);
+        let ec = a.mk_const0(C_ENCODE_DERIV);
         let z = mk_nat_zero(&mut a);
         let p_nonzero = {
             let vd = a.mk_fvar(20, td);
@@ -2805,18 +3767,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
             mk_lam(&mut a, 20, td, neq0)
         };
         let cu_c = closed_unfold_concl(&mut a);
-        let ind_concl = {
-            let vp = a.mk_fvar(0, pty);
-            let vd = a.mk_fvar(1, td);
-            let cl_c = a.mk_const0(C_PROV_HOLW_CLOSED);
-            let cl_p = a.mk_app(cl_c, vp);
-            let prov_d = mk_prov_deriv_app(&mut a, vd);
-            let p_d = a.mk_app(vp, vd);
-            let imp_d = mk_c_imp(&mut a, prov_d, p_d);
-            let all_d = mk_c_forall(&mut a, 1, td, imp_d);
-            let imp_cl = mk_c_imp(&mut a, cl_p, all_d);
-            mk_c_forall(&mut a, 0, pty, imp_cl)
-        };
+        let ind_c = ind_concl_fn(&mut a);
         let tu_c = tag_un_concl_fn(&mut a);
         let tb_c = tag_bin_concl_fn(&mut a);
         let ta_c = {
@@ -2827,63 +3778,52 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
             let eq = a.mk_eq_typed(nat, tab, z);
             mk_c_forall(&mut a, 0, tb, eq)
         };
-
-        let un_defs: [(u32, Hash, u32); 8] = [
-            (C_RULE_REFL, rule_refl_def, 1),
-            (C_RULE_ASSUME, rule_assume_def, 6),
-            (C_AX_BASE_ETA, ax_eta_def, 11),
-            (C_AX_BASE_CHOICE, ax_choice_def, 12),
-            (C_AX_BASE_INFINITY, ax_infinity_def, 13),
-            (C_AX_BASE_WASM_REFL, ax_wasm_refl_def, 14),
-            (C_AX_BASE_WASM_SMALL_STEP, ax_wasm_small_step_def, 15),
-            (C_AX_BASE_WASM_BRIDGE, ax_wasm_bridge_def, 16),
-        ];
-        let bin_defs: [(u32, Hash, u32, bool); 8] = [
-            (C_RULE_TRANS, rule_trans_def, 2, false),
-            (C_RULE_MK_COMB, rule_mk_comb_def, 3, false),
-            (C_RULE_ABS, rule_abs_def, 4, true),
-            (C_RULE_BETA, rule_beta_def, 5, false),
-            (C_RULE_EQ_MP, rule_eq_mp_def, 7, false),
-            (C_RULE_DEDUCT_ANTISYM, rule_deduct_antisym_def, 8, false),
-            (C_RULE_INST_TYPE, rule_inst_type_def, 9, true),
-            (C_RULE_INST_TERM, rule_inst_term_def, 10, true),
-        ];
-
         let mut un_concls = Vec::new();
-        for &(cid, _, tag) in &un_defs {
+        for &(cid, _, tag, _) in &un_defs {
             let rc = a.mk_const0(cid);
             let rhs = mk_un_rule_rhs(&mut a, tag);
-            un_concls.push(a.mk_eq_typed(td_td, rc, rhs));
+            un_concls.push(a.mk_eq_typed(tb_td_td, rc, rhs));
         }
         let mut bin_concls = Vec::new();
         for &(cid, _, tag, _) in &bin_defs {
             let rc = a.mk_const0(cid);
             let rhs = mk_bin_rule_rhs(&mut a, tag);
-            bin_concls.push(a.mk_eq_typed(td_td_td, rc, rhs));
+            bin_concls.push(a.mk_eq_typed(tb_td_td_td, rc, rhs));
         }
+        let vphi9 = a.mk_fvar(9, tb);
         let vx = a.mk_fvar(10, td);
         let vy = a.mk_fvar(11, td);
         let px = a.mk_app(p_nonzero, vx);
         let py = a.mk_app(p_nonzero, vy);
-        let pxy = mk_c_and(&mut a, px, py);
-        let vphi = a.mk_fvar(0, tb);
+        let wit_b = a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
+        let phi_eq_wit = a.mk_eq_typed(tb, vphi9, wit_b);
+        let phi_valid = mk_poly34_claim_valid_app(&mut a, vphi9);
+        let enc_x = a.mk_app(ec, vx);
+        let enc_y = a.mk_app(ec, vy);
+        let phi_eq_ex = a.mk_eq_typed(tb, vphi9, enc_x);
+        let phi_eq_ey = a.mk_eq_typed(tb, vphi9, enc_y);
+        let hyp_bin_l = mk_c_and_many(&mut a, &[px, py, phi_eq_ex]);
+        let hyp_bin_r = mk_c_and_many(&mut a, &[px, py, phi_eq_ey]);
+        let hyp_bin_p = mk_c_and(&mut a, py, phi_eq_ey);
+
+        let vphi0 = a.mk_fvar(0, tb);
         let ac = a.mk_const0(C_DERIV_ATOM);
-        let atom_phi = a.mk_app(ac, vphi);
+        let atom_phi = a.mk_app(ac, vphi0);
         let hyp_atom = mk_prov_deriv_app(&mut a, atom_phi);
 
         let mut tp = TheoryProof::new(&mut a);
         let r_tu = tp.ref_thm_concl(deriv_tag_un, tu_c);
         let r_tb = tp.ref_thm_concl(deriv_tag_bin, tb_c);
 
-        let prove_un_clause = |tp: &mut TheoryProof<'_>, idx: usize| -> Step {
-            let (cid, def_h, tag) = un_defs[idx];
+        let prove_un_cl = |tp: &mut TheoryProof<'_>, idx: usize| -> Step {
+            let (cid, def_h, tag, is_poly) = un_defs[idx];
             let r_def = tp.ref_thm_concl(def_h, un_concls[idx]);
             let rc = tp.arena_mut().mk_const0(cid);
-            let rx = tp.arena_mut().mk_app(rc, vx);
-            let u = tp.unfold_const_app(r_def, &[vx]);
+            let rx = mk_app2(tp.arena_mut(), rc, vphi9, vx);
+            let u = tp.unfold_const_app(r_def, &[vphi9, vx]);
             let k = mk_nat_num(tp.arena_mut(), tag);
             let au = tp.app_eq(tc, u);
-            let tk = tp.forall_elim_many(&logic, r_tu, &[k, vx]);
+            let tk = tp.forall_elim_many(&logic, r_tu, &[k, vphi9, vx]);
             let tag_rx = tp.trans(au, tk);
             let tag_rx_tm = tp.arena_mut().mk_app(tc, rx);
             let eq0_rx = tp.arena_mut().mk_eq_typed(nat, tag_rx_tm, z);
@@ -2896,17 +3836,18 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
             let not_eq0 = tp.not_intro(&logic, eq0_rx, fls);
             let b_rx = tp.beta(p_nonzero, rx);
             let p_rx = tp.eq_mp_rev(b_rx, not_eq0);
-            tp.forall_intro(&logic, 10, td, p_rx)
+            let imp = tp.disch(&logic, if is_poly { phi_valid } else { phi_eq_wit }, p_rx);
+            tp.forall_intro_many(&logic, &[(9, tb), (10, td)], imp)
         };
-        let prove_bin_clause = |tp: &mut TheoryProof<'_>, idx: usize| -> Step {
-            let (cid, def_h, tag, is_param) = bin_defs[idx];
+        let prove_bin_cl = |tp: &mut TheoryProof<'_>, idx: usize| -> Step {
+            let (cid, def_h, tag, kind) = bin_defs[idx];
             let r_def = tp.ref_thm_concl(def_h, bin_concls[idx]);
             let rc = tp.arena_mut().mk_const0(cid);
-            let rxy = mk_app2(tp.arena_mut(), rc, vx, vy);
-            let u = tp.unfold_const_app(r_def, &[vx, vy]);
+            let rxy = mk_app3(tp.arena_mut(), rc, vphi9, vx, vy);
+            let u = tp.unfold_const_app(r_def, &[vphi9, vx, vy]);
             let k = mk_nat_num(tp.arena_mut(), tag);
             let au = tp.app_eq(tc, u);
-            let tk = tp.forall_elim_many(&logic, r_tb, &[k, vx, vy]);
+            let tk = tp.forall_elim_many(&logic, r_tb, &[k, vphi9, vx, vy]);
             let tag_rxy = tp.trans(au, tk);
             let tag_rxy_tm = tp.arena_mut().mk_app(tc, rxy);
             let eq0_rxy = tp.arena_mut().mk_eq_typed(nat, tag_rxy_tm, z);
@@ -2919,35 +3860,39 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
             let not_eq0 = tp.not_intro(&logic, eq0_rxy, fls);
             let b_rxy = tp.beta(p_nonzero, rxy);
             let p_rxy = tp.eq_mp_rev(b_rxy, not_eq0);
-            let imp = tp.disch(&logic, if is_param { py } else { pxy }, p_rxy);
-            tp.forall_intro_many(&logic, &[(10, td), (11, td)], imp)
+            let hyp = match kind {
+                0 => hyp_bin_l,
+                1 => hyp_bin_r,
+                _ => hyp_bin_p,
+            };
+            let imp = tp.disch(&logic, hyp, p_rxy);
+            tp.forall_intro_many(&logic, &[(9, tb), (10, td), (11, td)], imp)
         };
 
-        // Clause order must match `mk_prov_holw_closed_body` exactly (16 clauses):
         let clause_steps = [
-            prove_un_clause(&mut tp, 0),  // Refl
-            prove_bin_clause(&mut tp, 0), // Trans
-            prove_bin_clause(&mut tp, 1), // MkComb
-            prove_bin_clause(&mut tp, 2), // Abs
-            prove_bin_clause(&mut tp, 3), // Beta
-            prove_un_clause(&mut tp, 1),  // Assume
-            prove_bin_clause(&mut tp, 4), // EqMp
-            prove_bin_clause(&mut tp, 5), // DeductAntisym
-            prove_bin_clause(&mut tp, 6), // InstType
-            prove_bin_clause(&mut tp, 7), // InstTerm
-            prove_un_clause(&mut tp, 2),  // Eta
-            prove_un_clause(&mut tp, 3),  // Choice
-            prove_un_clause(&mut tp, 4),  // Infinity
-            prove_un_clause(&mut tp, 5),  // WasmRefl
-            prove_un_clause(&mut tp, 6),  // WasmSmallStep
-            prove_un_clause(&mut tp, 7),  // WasmBridge
+            prove_un_cl(&mut tp, 0),
+            prove_bin_cl(&mut tp, 0),
+            prove_bin_cl(&mut tp, 1),
+            prove_bin_cl(&mut tp, 2),
+            prove_bin_cl(&mut tp, 3),
+            prove_un_cl(&mut tp, 1),
+            prove_bin_cl(&mut tp, 4),
+            prove_bin_cl(&mut tp, 5),
+            prove_bin_cl(&mut tp, 6),
+            prove_bin_cl(&mut tp, 7),
+            prove_un_cl(&mut tp, 2),
+            prove_un_cl(&mut tp, 3),
+            prove_un_cl(&mut tp, 4),
+            prove_un_cl(&mut tp, 5),
+            prove_un_cl(&mut tp, 6),
+            prove_un_cl(&mut tp, 7),
         ];
         let all_clauses = conj_many_steps(&mut tp, &logic, &clause_steps);
         let r_cu = tp.ref_thm_concl(prov_holw_closed_unfold, cu_c);
         let cu_inst = tp.inst_term(r_cu, vec![(0, pty, p_nonzero)]);
         let th_closed = tp.eq_mp_rev(cu_inst, all_clauses);
 
-        let r_ind = tp.ref_thm_concl(prov_holw_ind, ind_concl);
+        let r_ind = tp.ref_thm_concl(prov_holw_ind, ind_c);
         let ind_p = tp.forall_elim(&logic, r_ind, p_nonzero);
         let all_d = tp.mp(&logic, ind_p, th_closed);
         let imp_atom = tp.forall_elim(&logic, all_d, atom_phi);
@@ -2956,260 +3901,365 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let b_atom = tp.beta(p_nonzero, atom_phi);
         let not_tag_z = tp.eq_mp(b_atom, p_atom);
         let r_ta = tp.ref_thm_concl(deriv_tag_atom, ta_c);
-        let tag_z = tp.forall_elim(&logic, r_ta, vphi);
+        let tag_z = tp.forall_elim(&logic, r_ta, vphi0);
         let fls = tp.not_elim(&logic, not_tag_z, tag_z);
         let not_prov = tp.not_intro(&logic, hyp_atom, fls);
         let _ = tp.forall_intro(&logic, 0, tb, not_prov);
         core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
 
-    let prove_un_base_rule = |core: &mut Core, c_rule: u32, clause_idx: usize| -> Result<Hash, CoreError> {
-        let mut a = TheoryArena::new();
-        register_prov_holw_sigs(&mut a);
-        let (td, b) = (ty_hol_deriv(&mut a), a.ty_bool());
-        let pty = a.ty_fun(td, b);
-        let vx = a.mk_fvar(0, td);
-        let vp = a.mk_fvar(1, pty);
-        let pu_c = prov_deriv_unfold_concl(&mut a);
-        let cu_c = closed_unfold_concl(&mut a);
-        let rc = a.mk_const0(c_rule);
-        let rx = a.mk_app(rc, vx);
-        let cl_c = a.mk_const0(C_PROV_HOLW_CLOSED);
-        let cl_p = a.mk_app(cl_c, vp);
-
-        let mut tp = TheoryProof::new(&mut a);
-        let r_pu = tp.ref_thm_concl(prov_deriv_unfold, pu_c);
-        let r_cu = tp.ref_thm_concl(prov_holw_closed_unfold, cu_c);
-        let a_cl = tp.assume(cl_p);
-        let cu_p = tp.inst_term(r_cu, vec![(0, pty, vp)]);
-        let all_cl = tp.eq_mp(cu_p, a_cl);
-        let c_step = proj_conj_n(&mut tp, &logic, all_cl, clause_idx, 16);
-        let p_rx = tp.forall_elim(&logic, c_step, vx);
-        let imp = tp.disch(&logic, cl_p, p_rx);
-        let all_p = tp.forall_intro(&logic, 1, pty, imp);
-        let u_rx = tp.inst_term(r_pu, vec![(0, td, rx)]);
-        let prov_rx = tp.eq_mp_rev(u_rx, all_p);
-        let _ = tp.forall_intro(&logic, 0, td, prov_rx);
-        Ok(core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash)
-    };
-
-    let prove_bin_step_rule = |core: &mut Core, c_rule: u32, clause_idx: usize| -> Result<Hash, CoreError> {
-        let mut a = TheoryArena::new();
-        register_prov_holw_sigs(&mut a);
-        let (td, b) = (ty_hol_deriv(&mut a), a.ty_bool());
-        let pty = a.ty_fun(td, b);
-        let vx = a.mk_fvar(0, td);
-        let vy = a.mk_fvar(1, td);
-        let vp = a.mk_fvar(2, pty);
-        let pu_c = prov_deriv_unfold_concl(&mut a);
-        let cu_c = closed_unfold_concl(&mut a);
-        let rc = a.mk_const0(c_rule);
-        let rxy = mk_app2(&mut a, rc, vx, vy);
-        let prov_x = mk_prov_deriv_app(&mut a, vx);
-        let prov_y = mk_prov_deriv_app(&mut a, vy);
-        let hyp_xy = mk_c_and(&mut a, prov_x, prov_y);
-        let cl_c = a.mk_const0(C_PROV_HOLW_CLOSED);
-        let cl_p = a.mk_app(cl_c, vp);
-
-        let mut tp = TheoryProof::new(&mut a);
-        let r_pu = tp.ref_thm_concl(prov_deriv_unfold, pu_c);
-        let r_cu = tp.ref_thm_concl(prov_holw_closed_unfold, cu_c);
-        let a_xy = tp.assume(hyp_xy);
-        let a_px_prov = tp.conj_l(&logic, a_xy);
-        let a_py_prov = tp.conj_r(&logic, a_xy);
-        let a_cl = tp.assume(cl_p);
-
-        let u_x = tp.inst_term(r_pu, vec![(0, td, vx)]);
-        let all_x = tp.eq_mp(u_x, a_px_prov);
-        let imp_x = tp.forall_elim(&logic, all_x, vp);
-        let p_x = tp.mp(&logic, imp_x, a_cl);
-
-        let u_y = tp.inst_term(r_pu, vec![(0, td, vy)]);
-        let all_y = tp.eq_mp(u_y, a_py_prov);
-        let imp_y = tp.forall_elim(&logic, all_y, vp);
-        let p_y = tp.mp(&logic, imp_y, a_cl);
-
-        let p_xy = tp.conj(&logic, p_x, p_y);
-        let cu_p = tp.inst_term(r_cu, vec![(0, pty, vp)]);
-        let all_cl = tp.eq_mp(cu_p, a_cl);
-        let c_step = proj_conj_n(&mut tp, &logic, all_cl, clause_idx, 16);
-        let c_xy = tp.forall_elim_many(&logic, c_step, &[vx, vy]);
-        let p_rxy = tp.mp(&logic, c_xy, p_xy);
-
-        let imp_cl = tp.disch(&logic, cl_p, p_rxy);
-        let all_p = tp.forall_intro(&logic, 2, pty, imp_cl);
-        let u_rxy = tp.inst_term(r_pu, vec![(0, td, rxy)]);
-        let prov_rxy = tp.eq_mp_rev(u_rxy, all_p);
-        let imp_xy = tp.disch(&logic, hyp_xy, prov_rxy);
-        let _ = tp.forall_intro_many(&logic, &[(0, td), (1, td)], imp_xy);
-        Ok(core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash)
-    };
-
-    let prove_bin_param_rule = |core: &mut Core, c_rule: u32, clause_idx: usize| -> Result<Hash, CoreError> {
-        let mut a = TheoryArena::new();
-        register_prov_holw_sigs(&mut a);
-        let (td, b) = (ty_hol_deriv(&mut a), a.ty_bool());
-        let pty = a.ty_fun(td, b);
-        let vx = a.mk_fvar(0, td);
-        let vy = a.mk_fvar(1, td);
-        let vp = a.mk_fvar(2, pty);
-        let pu_c = prov_deriv_unfold_concl(&mut a);
-        let cu_c = closed_unfold_concl(&mut a);
-        let rc = a.mk_const0(c_rule);
-        let rxy = mk_app2(&mut a, rc, vx, vy);
-        let prov_y = mk_prov_deriv_app(&mut a, vy);
-        let cl_c = a.mk_const0(C_PROV_HOLW_CLOSED);
-        let cl_p = a.mk_app(cl_c, vp);
-
-        let mut tp = TheoryProof::new(&mut a);
-        let r_pu = tp.ref_thm_concl(prov_deriv_unfold, pu_c);
-        let r_cu = tp.ref_thm_concl(prov_holw_closed_unfold, cu_c);
-        let a_py_prov = tp.assume(prov_y);
-        let a_cl = tp.assume(cl_p);
-
-        let u_y = tp.inst_term(r_pu, vec![(0, td, vy)]);
-        let all_y = tp.eq_mp(u_y, a_py_prov);
-        let imp_y = tp.forall_elim(&logic, all_y, vp);
-        let p_y = tp.mp(&logic, imp_y, a_cl);
-
-        let cu_p = tp.inst_term(r_cu, vec![(0, pty, vp)]);
-        let all_cl = tp.eq_mp(cu_p, a_cl);
-        let c_step = proj_conj_n(&mut tp, &logic, all_cl, clause_idx, 16);
-        let c_xy = tp.forall_elim_many(&logic, c_step, &[vx, vy]);
-        let p_rxy = tp.mp(&logic, c_xy, p_y);
-
-        let imp_cl = tp.disch(&logic, cl_p, p_rxy);
-        let all_p = tp.forall_intro(&logic, 2, pty, imp_cl);
-        let u_rxy = tp.inst_term(r_pu, vec![(0, td, rxy)]);
-        let prov_rxy = tp.eq_mp_rev(u_rxy, all_p);
-        let imp_y_out = tp.disch(&logic, prov_y, prov_rxy);
-        let _ = tp.forall_intro_many(&logic, &[(0, td), (1, td)], imp_y_out);
-        Ok(core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash)
-    };
-
-    let prov_holw_refl = prove_un_base_rule(core, C_RULE_REFL, 0)?;
-    let prov_holw_trans = prove_bin_step_rule(core, C_RULE_TRANS, 1)?;
-    let prov_holw_mk_comb = prove_bin_step_rule(core, C_RULE_MK_COMB, 2)?;
-    let prov_holw_abs = prove_bin_param_rule(core, C_RULE_ABS, 3)?;
-    let prov_holw_beta = prove_bin_step_rule(core, C_RULE_BETA, 4)?;
-    let prov_holw_assume = prove_un_base_rule(core, C_RULE_ASSUME, 5)?;
-    let prov_holw_eq_mp = prove_bin_step_rule(core, C_RULE_EQ_MP, 6)?;
-    let prov_holw_deduct_antisym = prove_bin_step_rule(core, C_RULE_DEDUCT_ANTISYM, 7)?;
-    let prov_holw_inst_type = prove_bin_param_rule(core, C_RULE_INST_TYPE, 8)?;
-    let prov_holw_inst_term = prove_bin_param_rule(core, C_RULE_INST_TERM, 9)?;
-
-    // Concrete witness: `⊢ C_PROV_HOLW (BytesLit(HOLW_REFL_WITNESS_BYTES))`
-    let prov_holw_refl_witness = {
+    // `prov_holw_sound_concl`: `∀phi:Bytes. C_PROV_HOLW phi ==> (phi = HOLW_REFL_WITNESS_BYTES ∨ C_POLY34_CLAIM_VALID phi)`
+    let prov_holw_sound_concl = {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
         let (tb, td, b) = (a.ty_bytes(), ty_hol_deriv(&mut a), a.ty_bool());
+        let pty = a.ty_fun(td, b);
+        let td_td = a.ty_fun(td, td);
+        let tb_td_td = a.ty_fun(tb, td_td);
+        let td_td_td = a.ty_fun(td, td_td);
+        let tb_td_td_td = a.ty_fun(tb, td_td_td);
+        let ec = a.mk_const0(C_ENCODE_DERIV);
         let wit_b = a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
-        let atom_c = a.mk_const0(C_DERIV_ATOM);
-        let atom_wit = a.mk_app(atom_c, wit_b);
-        let ref_d = mk_refl_witness_deriv(&mut a);
-        let enc_c = a.mk_const0(C_ENCODE_DERIV);
-        let prov_refl_concl = {
-            let vx = a.mk_fvar(0, td);
-            let rc = a.mk_const0(C_RULE_REFL);
-            let rx = a.mk_app(rc, vx);
-            let prx = mk_prov_deriv_app(&mut a, rx);
-            mk_c_forall(&mut a, 0, td, prx)
+
+        let valid_or = |a: &mut HolArena, t_phi: TermId| -> TermId {
+            let e_w = a.mk_eq_typed(tb, t_phi, wit_b);
+            let pv = mk_poly34_claim_valid_app(a, t_phi);
+            mk_c_or(a, e_w, pv)
         };
-        let enc_u_concl = {
-            let vd = a.mk_fvar(0, td);
-            let vout = a.mk_fvar(1, tb);
-            let eq_d = a.mk_eq_typed(td, vd, ref_d);
-            let eq_o = a.mk_eq_typed(tb, vout, wit_b);
-            let imp = mk_c_imp(&mut a, eq_d, eq_o);
-            let pred = mk_lam(&mut a, 1, tb, imp);
-            let ch = a.mk_const(CONST_CHOICE, vec![tb]);
-            let rhs = a.mk_app(ch, pred);
-            let lhs = a.mk_app(enc_c, vd);
-            a.mk_eq_typed(tb, lhs, rhs)
+        let valid_ctx = {
+            let vb = a.mk_fvar(30, tb);
+            let bd = valid_or(&mut a, vb);
+            mk_lam(&mut a, 30, tb, bd)
         };
-        let prov_u_concl = {
-            let vphi = a.mk_fvar(0, tb);
-            let vd = a.mk_fvar(1, td);
-            let lhs = mk_prov_holw_app(&mut a, vphi);
-            let pd = mk_prov_deriv_app(&mut a, vd);
-            let ed = a.mk_app(enc_c, vd);
-            let eq = a.mk_eq_typed(tb, ed, vphi);
-            let conj = mk_c_and(&mut a, pd, eq);
-            let rhs = mk_c_exists(&mut a, 1, td, conj);
-            a.mk_eq_typed(b, lhs, rhs)
+        let p_sound = {
+            let vd = a.mk_fvar(20, td);
+            let ed = a.mk_app(ec, vd);
+            let bd = valid_or(&mut a, ed);
+            mk_lam(&mut a, 20, td, bd)
         };
-        let vout = a.mk_fvar(1, tb);
-        let eq_ref_ref = a.mk_eq_typed(td, ref_d, ref_d);
-        let eq_out_wit = a.mk_eq_typed(tb, vout, wit_b);
-        let imp_ref = mk_c_imp(&mut a, eq_ref_ref, eq_out_wit);
-        let pred_ref = mk_lam(&mut a, 1, tb, imp_ref);
-        let ch = a.mk_const(CONST_CHOICE, vec![tb]);
-        let ch_ref = a.mk_app(ch, pred_ref);
-        let ex_body_var = {
-            let vd = a.mk_fvar(1, td);
-            let pd = mk_prov_deriv_app(&mut a, vd);
-            let ed = a.mk_app(enc_c, vd);
-            let eq = a.mk_eq_typed(tb, ed, wit_b);
+        let cu_c = closed_unfold_concl(&mut a);
+        let ind_c = ind_concl_fn(&mut a);
+        let phu_c = prov_holw_unfold_concl(&mut a);
+        let en_un_c = concl_un_concl_fn(&mut a);
+        let en_bin_c = concl_bin_concl_fn(&mut a);
+
+        let mut un_concls = Vec::new();
+        for &(cid, _, tag, _) in &un_defs {
+            let rc = a.mk_const0(cid);
+            let rhs = mk_un_rule_rhs(&mut a, tag);
+            un_concls.push(a.mk_eq_typed(tb_td_td, rc, rhs));
+        }
+        let mut bin_concls = Vec::new();
+        for &(cid, _, tag, _) in &bin_defs {
+            let rc = a.mk_const0(cid);
+            let rhs = mk_bin_rule_rhs(&mut a, tag);
+            bin_concls.push(a.mk_eq_typed(tb_td_td_td, rc, rhs));
+        }
+
+        let vphi9 = a.mk_fvar(9, tb);
+        let vx = a.mk_fvar(10, td);
+        let vy = a.mk_fvar(11, td);
+        let px = a.mk_app(p_sound, vx);
+        let py = a.mk_app(p_sound, vy);
+        let phi_eq_wit = a.mk_eq_typed(tb, vphi9, wit_b);
+        let phi_valid = mk_poly34_claim_valid_app(&mut a, vphi9);
+        let enc_x = a.mk_app(ec, vx);
+        let enc_y = a.mk_app(ec, vy);
+        let phi_eq_ex = a.mk_eq_typed(tb, vphi9, enc_x);
+        let phi_eq_ey = a.mk_eq_typed(tb, vphi9, enc_y);
+        let hyp_bin_l = mk_c_and_many(&mut a, &[px, py, phi_eq_ex]);
+        let hyp_bin_r = mk_c_and_many(&mut a, &[px, py, phi_eq_ey]);
+        let hyp_bin_p = mk_c_and(&mut a, py, phi_eq_ey);
+
+        let vphi0 = a.mk_fvar(0, tb);
+        let vd1 = a.mk_fvar(1, td);
+        let hyp_prov = mk_prov_holw_app(&mut a, vphi0);
+        let ex_body = {
+            let pd = mk_prov_deriv_app(&mut a, vd1);
+            let ed = a.mk_app(ec, vd1);
+            let eq = a.mk_eq_typed(tb, ed, vphi0);
             mk_c_and(&mut a, pd, eq)
         };
 
-        let ex_pred = mk_lam(&mut a, 1, td, ex_body_var);
-
         let mut tp = TheoryProof::new(&mut a);
-        let r_pr = tp.ref_thm_concl(prov_holw_refl, prov_refl_concl);
-        let th_prov_ref = tp.forall_elim(&logic, r_pr, atom_wit);
+        let r_eu = tp.ref_thm_concl(deriv_concl_un, en_un_c);
+        let r_eb = tp.ref_thm_concl(deriv_concl_bin, en_bin_c);
 
-        let r_eu = tp.ref_thm_concl(encode_deriv_unfold, enc_u_concl);
-        let u_enc = tp.inst_term(r_eu, vec![(0, td, ref_d)]);
-        let r_wit = tp.refl(wit_b);
-        let imp_wit = tp.disch(&logic, eq_ref_ref, r_wit);
-        let b_wit = tp.beta(pred_ref, wit_b);
-        let pred_wit = tp.eq_mp_rev(b_wit, imp_wit);
-        let ch_imp = tp.choice_inst(&logic, tb, pred_ref, wit_b);
-        let pred_ch = tp.mp(&logic, ch_imp, pred_wit);
-        let b_ch = tp.beta(pred_ref, ch_ref);
-        let imp_ch = tp.eq_mp(b_ch, pred_ch);
-        let r_ref = tp.refl(ref_d);
-        let ch_eq_wit = tp.mp(&logic, imp_ch, r_ref);
-        let enc_eq_wit = tp.trans(u_enc, ch_eq_wit);
+        let prove_un_cl = |tp: &mut TheoryProof<'_>, idx: usize| -> Step {
+            let (cid, def_h, tag, is_poly) = un_defs[idx];
+            let r_def = tp.ref_thm_concl(def_h, un_concls[idx]);
+            let rc = tp.arena_mut().mk_const0(cid);
+            let rx = mk_app2(tp.arena_mut(), rc, vphi9, vx);
+            let u = tp.unfold_const_app(r_def, &[vphi9, vx]);
+            let k = mk_nat_num(tp.arena_mut(), tag);
+            let au = tp.app_eq(ec, u);
+            let ek = tp.forall_elim_many(&logic, r_eu, &[k, vphi9, vx]);
+            let enc_rx = tp.trans(au, ek); // ENCODE_DERIV rx = vphi9
+            let hyp = if is_poly { phi_valid } else { phi_eq_wit };
+            let a_h = tp.assume(hyp);
+            let v_phi = if is_poly {
+                tp.or_intro_r(&logic, phi_eq_wit, a_h)
+            } else {
+                tp.or_intro_l(&logic, a_h, phi_valid)
+            };
+            let enc_rx_s = tp.sym(enc_rx);
+            let rw = tp.rewrite_ctx(valid_ctx, enc_rx_s);
+            let v_erx = tp.eq_mp(rw, v_phi);
+            let b_rx = tp.beta(p_sound, rx);
+            let p_rx = tp.eq_mp_rev(b_rx, v_erx);
+            let imp = tp.disch(&logic, hyp, p_rx);
+            tp.forall_intro_many(&logic, &[(9, tb), (10, td)], imp)
+        };
+        let prove_bin_cl = |tp: &mut TheoryProof<'_>, idx: usize| -> Step {
+            let (cid, def_h, tag, kind) = bin_defs[idx];
+            let r_def = tp.ref_thm_concl(def_h, bin_concls[idx]);
+            let rc = tp.arena_mut().mk_const0(cid);
+            let rxy = mk_app3(tp.arena_mut(), rc, vphi9, vx, vy);
+            let u = tp.unfold_const_app(r_def, &[vphi9, vx, vy]);
+            let k = mk_nat_num(tp.arena_mut(), tag);
+            let au = tp.app_eq(ec, u);
+            let ek = tp.forall_elim_many(&logic, r_eb, &[k, vphi9, vx, vy]);
+            let enc_rxy = tp.trans(au, ek);
+            let hyp = match kind {
+                0 => hyp_bin_l,
+                1 => hyp_bin_r,
+                _ => hyp_bin_p,
+            };
+            let a_h = tp.assume(hyp);
+            let (p_src, phi_eq_src, src_var) = match kind {
+                0 => {
+                    let hpx = tp.conj_l(&logic, a_h);
+                    let r1 = tp.conj_r(&logic, a_h);
+                    let heq = tp.conj_r(&logic, r1);
+                    (hpx, heq, vx)
+                }
+                1 => {
+                    let r1 = tp.conj_r(&logic, a_h);
+                    let hpy = tp.conj_l(&logic, r1);
+                    let heq = tp.conj_r(&logic, r1);
+                    (hpy, heq, vy)
+                }
+                _ => {
+                    let hpy = tp.conj_l(&logic, a_h);
+                    let heq = tp.conj_r(&logic, a_h);
+                    (hpy, heq, vy)
+                }
+            };
+            let b_src = tp.beta(p_sound, src_var);
+            let v_src = tp.eq_mp(b_src, p_src);
+            let enc_eq = tp.trans(enc_rxy, phi_eq_src); // ENCODE_DERIV rxy = ENCODE_DERIV src
+            let enc_eq_s = tp.sym(enc_eq);
+            let rw = tp.rewrite_ctx(valid_ctx, enc_eq_s);
+            let v_erxy = tp.eq_mp(rw, v_src);
+            let b_rxy = tp.beta(p_sound, rxy);
+            let p_rxy = tp.eq_mp_rev(b_rxy, v_erxy);
+            let imp = tp.disch(&logic, hyp, p_rxy);
+            tp.forall_intro_many(&logic, &[(9, tb), (10, td), (11, td)], imp)
+        };
 
-        let both = tp.conj(&logic, th_prov_ref, enc_eq_wit);
-        let ex_step = tp.exists_intro(&logic, td, ex_pred, ref_d, both);
-        let r_pu = tp.ref_thm_concl(prov_holw_unfold, prov_u_concl);
-        let u_p = tp.inst_term(r_pu, vec![(0, tb, wit_b)]);
-        let _ = tp.eq_mp_rev(u_p, ex_step);
+        let clause_steps = [
+            prove_un_cl(&mut tp, 0),
+            prove_bin_cl(&mut tp, 0),
+            prove_bin_cl(&mut tp, 1),
+            prove_bin_cl(&mut tp, 2),
+            prove_bin_cl(&mut tp, 3),
+            prove_un_cl(&mut tp, 1),
+            prove_bin_cl(&mut tp, 4),
+            prove_bin_cl(&mut tp, 5),
+            prove_bin_cl(&mut tp, 6),
+            prove_bin_cl(&mut tp, 7),
+            prove_un_cl(&mut tp, 2),
+            prove_un_cl(&mut tp, 3),
+            prove_un_cl(&mut tp, 4),
+            prove_un_cl(&mut tp, 5),
+            prove_un_cl(&mut tp, 6),
+            prove_un_cl(&mut tp, 7),
+        ];
+        let all_clauses = conj_many_steps(&mut tp, &logic, &clause_steps);
+        let r_cu = tp.ref_thm_concl(prov_holw_closed_unfold, cu_c);
+        let cu_inst = tp.inst_term(r_cu, vec![(0, pty, p_sound)]);
+        let th_closed = tp.eq_mp_rev(cu_inst, all_clauses);
+
+        let r_ind = tp.ref_thm_concl(prov_holw_ind, ind_c);
+        let ind_p = tp.forall_elim(&logic, r_ind, p_sound);
+        let all_d = tp.mp(&logic, ind_p, th_closed);
+
+        let r_phu = tp.ref_thm_concl(prov_holw_unfold, phu_c);
+        let u_phi = tp.inst_term(r_phu, vec![(0, tb, vphi0)]);
+        let a_prov = tp.assume(hyp_prov);
+        let ex_d = tp.eq_mp(u_phi, a_prov);
+        let a_ex = tp.assume(ex_body);
+        let th_pd = tp.conj_l(&logic, a_ex);
+        let th_eq = tp.conj_r(&logic, a_ex);
+        let imp_d = tp.forall_elim(&logic, all_d, vd1);
+        let p_d = tp.mp(&logic, imp_d, th_pd);
+        let b_d = tp.beta(p_sound, vd1);
+        let v_ed = tp.eq_mp(b_d, p_d);
+        let rw_phi = tp.rewrite_ctx(valid_ctx, th_eq);
+        let v_phi0 = tp.eq_mp(rw_phi, v_ed);
+        let v_out = tp.exists_elim(&logic, ex_d, 1, td, v_phi0);
+        let imp = tp.disch(&logic, hyp_prov, v_out);
+        let _ = tp.forall_intro(&logic, 0, tb, imp);
         core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
 
-    // Foundational axioms base cases combined into one theorem
+    // Rule introduction helpers
+    let prove_un_base_rule = |core: &mut Core, c_rule: u32, clause_idx: usize, is_poly: bool| -> Result<Hash, CoreError> {
+        let mut a = TheoryArena::new();
+        register_prov_holw_sigs(&mut a);
+        let (tb, td, b) = (a.ty_bytes(), ty_hol_deriv(&mut a), a.ty_bool());
+        let pty = a.ty_fun(td, b);
+        let vphi = a.mk_fvar(0, tb);
+        let vx = a.mk_fvar(1, td);
+        let vp = a.mk_fvar(2, pty);
+        let pu_c = prov_deriv_unfold_concl(&mut a);
+        let cu_c = closed_unfold_concl(&mut a);
+        let rc = a.mk_const0(c_rule);
+        let rx = mk_app2(&mut a, rc, vphi, vx);
+        let cl_c = a.mk_const0(C_PROV_HOLW_CLOSED);
+        let cl_p = a.mk_app(cl_c, vp);
+        let wit_b = a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
+        let side = if is_poly {
+            mk_poly34_claim_valid_app(&mut a, vphi)
+        } else {
+            a.mk_eq_typed(tb, vphi, wit_b)
+        };
+
+        let mut tp = TheoryProof::new(&mut a);
+        let r_pu = tp.ref_thm_concl(prov_deriv_unfold, pu_c);
+        let r_cu = tp.ref_thm_concl(prov_holw_closed_unfold, cu_c);
+        let a_side = tp.assume(side);
+        let a_cl = tp.assume(cl_p);
+        let cu_p = tp.inst_term(r_cu, vec![(0, pty, vp)]);
+        let all_cl = tp.eq_mp(cu_p, a_cl);
+        let c_step = proj_conj_n(&mut tp, &logic, all_cl, clause_idx, 16);
+        let c_inst = tp.forall_elim_many(&logic, c_step, &[vphi, vx]);
+        let p_rx = tp.mp(&logic, c_inst, a_side);
+        let imp_cl = tp.disch(&logic, cl_p, p_rx);
+        let all_p = tp.forall_intro(&logic, 2, pty, imp_cl);
+        let u_rx = tp.inst_term(r_pu, vec![(0, td, rx)]);
+        let prov_rx = tp.eq_mp_rev(u_rx, all_p);
+        let imp = tp.disch(&logic, side, prov_rx);
+        let _ = tp.forall_intro_many(&logic, &[(0, tb), (1, td)], imp);
+        Ok(core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash)
+    };
+
+    let prove_bin_step_rule = |core: &mut Core, c_rule: u32, clause_idx: usize, kind: u8| -> Result<Hash, CoreError> {
+        let mut a = TheoryArena::new();
+        register_prov_holw_sigs(&mut a);
+        let (tb, td, b) = (a.ty_bytes(), ty_hol_deriv(&mut a), a.ty_bool());
+        let pty = a.ty_fun(td, b);
+        let vphi = a.mk_fvar(0, tb);
+        let vx = a.mk_fvar(1, td);
+        let vy = a.mk_fvar(2, td);
+        let vp = a.mk_fvar(3, pty);
+        let pu_c = prov_deriv_unfold_concl(&mut a);
+        let cu_c = closed_unfold_concl(&mut a);
+        let rc = a.mk_const0(c_rule);
+        let ec = a.mk_const0(C_ENCODE_DERIV);
+        let rxy = mk_app3(&mut a, rc, vphi, vx, vy);
+        let prov_x = mk_prov_deriv_app(&mut a, vx);
+        let prov_y = mk_prov_deriv_app(&mut a, vy);
+        let enc_src = a.mk_app(ec, if kind == 0 { vx } else { vy });
+        let eq_src = a.mk_eq_typed(tb, vphi, enc_src);
+        let hyp = if kind == 2 {
+            mk_c_and(&mut a, prov_y, eq_src)
+        } else {
+            mk_c_and_many(&mut a, &[prov_x, prov_y, eq_src])
+        };
+        let cl_c = a.mk_const0(C_PROV_HOLW_CLOSED);
+        let cl_p = a.mk_app(cl_c, vp);
+
+        let mut tp = TheoryProof::new(&mut a);
+        let r_pu = tp.ref_thm_concl(prov_deriv_unfold, pu_c);
+        let r_cu = tp.ref_thm_concl(prov_holw_closed_unfold, cu_c);
+        let a_h = tp.assume(hyp);
+        let a_cl = tp.assume(cl_p);
+
+        let p_hyp = if kind == 2 {
+            let a_py = tp.conj_l(&logic, a_h);
+            let a_eq = tp.conj_r(&logic, a_h);
+            let u_y = tp.inst_term(r_pu, vec![(0, td, vy)]);
+            let all_y = tp.eq_mp(u_y, a_py);
+            let imp_y = tp.forall_elim(&logic, all_y, vp);
+            let p_y = tp.mp(&logic, imp_y, a_cl);
+            tp.conj(&logic, p_y, a_eq)
+        } else {
+            let a_px = tp.conj_l(&logic, a_h);
+            let r1 = tp.conj_r(&logic, a_h);
+            let a_py = tp.conj_l(&logic, r1);
+            let a_eq = tp.conj_r(&logic, r1);
+            let u_x = tp.inst_term(r_pu, vec![(0, td, vx)]);
+            let all_x = tp.eq_mp(u_x, a_px);
+            let imp_x = tp.forall_elim(&logic, all_x, vp);
+            let p_x = tp.mp(&logic, imp_x, a_cl);
+            let u_y = tp.inst_term(r_pu, vec![(0, td, vy)]);
+            let all_y = tp.eq_mp(u_y, a_py);
+            let imp_y = tp.forall_elim(&logic, all_y, vp);
+            let p_y = tp.mp(&logic, imp_y, a_cl);
+            conj_many_steps(&mut tp, &logic, &[p_x, p_y, a_eq])
+        };
+
+        let cu_p = tp.inst_term(r_cu, vec![(0, pty, vp)]);
+        let all_cl = tp.eq_mp(cu_p, a_cl);
+        let c_step = proj_conj_n(&mut tp, &logic, all_cl, clause_idx, 16);
+        let c_xy = tp.forall_elim_many(&logic, c_step, &[vphi, vx, vy]);
+        let p_rxy = tp.mp(&logic, c_xy, p_hyp);
+        let imp_cl = tp.disch(&logic, cl_p, p_rxy);
+        let all_p = tp.forall_intro(&logic, 3, pty, imp_cl);
+        let u_rxy = tp.inst_term(r_pu, vec![(0, td, rxy)]);
+        let prov_rxy = tp.eq_mp_rev(u_rxy, all_p);
+        let imp = tp.disch(&logic, hyp, prov_rxy);
+        let _ = tp.forall_intro_many(&logic, &[(0, tb), (1, td), (2, td)], imp);
+        Ok(core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash)
+    };
+
+    let prov_holw_refl = prove_un_base_rule(core, C_RULE_REFL, 0, false)?;
+    let prov_holw_trans = prove_bin_step_rule(core, C_RULE_TRANS, 1, 0)?;
+    let prov_holw_mk_comb = prove_bin_step_rule(core, C_RULE_MK_COMB, 2, 0)?;
+    let prov_holw_abs = prove_bin_step_rule(core, C_RULE_ABS, 3, 2)?;
+    let prov_holw_beta = prove_bin_step_rule(core, C_RULE_BETA, 4, 0)?;
+    let prov_holw_assume = prove_un_base_rule(core, C_RULE_ASSUME, 5, false)?;
+    let prov_holw_eq_mp = prove_bin_step_rule(core, C_RULE_EQ_MP, 6, 1)?;
+    let prov_holw_deduct_antisym = prove_bin_step_rule(core, C_RULE_DEDUCT_ANTISYM, 7, 0)?;
+    let prov_holw_inst_type = prove_bin_step_rule(core, C_RULE_INST_TYPE, 8, 2)?;
+    let prov_holw_inst_term = prove_bin_step_rule(core, C_RULE_INST_TERM, 9, 2)?;
+
     let ax_base_hashes = [
-        prove_un_base_rule(core, C_AX_BASE_ETA, 10)?,
-        prove_un_base_rule(core, C_AX_BASE_CHOICE, 11)?,
-        prove_un_base_rule(core, C_AX_BASE_INFINITY, 12)?,
-        prove_un_base_rule(core, C_AX_BASE_WASM_REFL, 13)?,
-        prove_un_base_rule(core, C_AX_BASE_WASM_SMALL_STEP, 14)?,
-        prove_un_base_rule(core, C_AX_BASE_WASM_BRIDGE, 15)?,
+        prove_un_base_rule(core, C_AX_BASE_ETA, 10, false)?,
+        prove_un_base_rule(core, C_AX_BASE_CHOICE, 11, false)?,
+        prove_un_base_rule(core, C_AX_BASE_INFINITY, 12, false)?,
+        prove_un_base_rule(core, C_AX_BASE_WASM_REFL, 13, false)?,
+        prove_un_base_rule(core, C_AX_BASE_WASM_SMALL_STEP, 14, true)?,
+        prove_un_base_rule(core, C_AX_BASE_WASM_BRIDGE, 15, false)?,
     ];
     let prov_holw_foundational_axioms = {
         let mut a = TheoryArena::new();
         register_prov_holw_sigs(&mut a);
-        let td = ty_hol_deriv(&mut a);
-        let vx = a.mk_fvar(0, td);
-        let ax_consts = [
-            C_AX_BASE_ETA,
-            C_AX_BASE_CHOICE,
-            C_AX_BASE_INFINITY,
-            C_AX_BASE_WASM_REFL,
-            C_AX_BASE_WASM_SMALL_STEP,
-            C_AX_BASE_WASM_BRIDGE,
+        let (tb, td) = (a.ty_bytes(), ty_hol_deriv(&mut a));
+        let (vphi, vx) = (a.mk_fvar(0, tb), a.mk_fvar(1, td));
+        let wit_b = a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
+        let ax_specs = [
+            (C_AX_BASE_ETA, false),
+            (C_AX_BASE_CHOICE, false),
+            (C_AX_BASE_INFINITY, false),
+            (C_AX_BASE_WASM_REFL, false),
+            (C_AX_BASE_WASM_SMALL_STEP, true),
+            (C_AX_BASE_WASM_BRIDGE, false),
         ];
-        let concls: Vec<TermId> = ax_consts
+        let concls: Vec<TermId> = ax_specs
             .iter()
-            .map(|&c| {
+            .map(|&(c, is_poly)| {
                 let rc = a.mk_const0(c);
-                let rx = a.mk_app(rc, vx);
+                let rx = mk_app2(&mut a, rc, vphi, vx);
                 let prx = mk_prov_deriv_app(&mut a, rx);
-                mk_c_forall(&mut a, 0, td, prx)
+                let side = if is_poly {
+                    mk_poly34_claim_valid_app(&mut a, vphi)
+                } else {
+                    a.mk_eq_typed(tb, vphi, wit_b)
+                };
+                let imp = mk_c_imp(&mut a, side, prx);
+                mk_forall_many(&mut a, &[(0, tb), (1, td)], imp)
             })
             .collect();
         let mut tp = TheoryProof::new(&mut a);
@@ -3219,6 +4269,129 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
             .map(|(&h, &c)| tp.ref_thm_concl(h, c))
             .collect();
         let _ = conj_many_steps(&mut tp, &logic, &steps);
+        core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
+    };
+
+    // Concrete witness: `⊢ C_PROV_HOLW (BytesLit(HOLW_REFL_WITNESS_BYTES))`
+    let prov_holw_refl_witness = {
+        let mut a = TheoryArena::new();
+        register_prov_holw_sigs(&mut a);
+        let (tb, td) = (a.ty_bytes(), ty_hol_deriv(&mut a));
+        let td_td = a.ty_fun(td, td);
+        let tb_td_td = a.ty_fun(tb, td_td);
+        let wit_b = a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
+        let atom_c = a.mk_const0(C_DERIV_ATOM);
+        let atom_wit = a.mk_app(atom_c, wit_b);
+        let refl_c = a.mk_const0(C_RULE_REFL);
+        let ref_d = mk_app2(&mut a, refl_c, wit_b, atom_wit);
+        let enc_c = a.mk_const0(C_ENCODE_DERIV);
+        let k1 = mk_nat_num(&mut a, 1);
+
+        let prov_refl_concl = {
+            let vphi = a.mk_fvar(0, tb);
+            let vx = a.mk_fvar(1, td);
+            let rx = mk_app2(&mut a, refl_c, vphi, vx);
+            let prx = mk_prov_deriv_app(&mut a, rx);
+            let eq = a.mk_eq_typed(tb, vphi, wit_b);
+            let imp = mk_c_imp(&mut a, eq, prx);
+            mk_forall_many(&mut a, &[(0, tb), (1, td)], imp)
+        };
+        let refl_def_concl = {
+            let rhs = mk_un_rule_rhs(&mut a, 1);
+            a.mk_eq_typed(tb_td_td, refl_c, rhs)
+        };
+        let cu_c = concl_un_concl_fn(&mut a);
+        let phu_c = prov_holw_unfold_concl(&mut a);
+        let ex_pred = {
+            let vd = a.mk_fvar(1, td);
+            let pd = mk_prov_deriv_app(&mut a, vd);
+            let ed = a.mk_app(enc_c, vd);
+            let eq = a.mk_eq_typed(tb, ed, wit_b);
+            let conj = mk_c_and(&mut a, pd, eq);
+            mk_lam(&mut a, 1, td, conj)
+        };
+
+        let mut tp = TheoryProof::new(&mut a);
+        let r_pr = tp.ref_thm_concl(prov_holw_refl, prov_refl_concl);
+        let imp_ref = tp.forall_elim_many(&logic, r_pr, &[wit_b, atom_wit]);
+        let r_wit = tp.refl(wit_b);
+        let th_prov_ref = tp.mp(&logic, imp_ref, r_wit);
+
+        let r_rd = tp.ref_thm_concl(rule_refl_def, refl_def_concl);
+        let u_rd = tp.unfold_const_app(r_rd, &[wit_b, atom_wit]);
+        let enc_u = tp.app_eq(enc_c, u_rd);
+        let r_cu = tp.ref_thm_concl(deriv_concl_un, cu_c);
+        let enc_k1 = tp.forall_elim_many(&logic, r_cu, &[k1, wit_b, atom_wit]);
+        let enc_eq_wit = tp.trans(enc_u, enc_k1);
+
+        let both = tp.conj(&logic, th_prov_ref, enc_eq_wit);
+        let ex_step = tp.exists_intro(&logic, td, ex_pred, ref_d, both);
+        let r_phu = tp.ref_thm_concl(prov_holw_unfold, phu_c);
+        let u_p = tp.inst_term(r_phu, vec![(0, tb, wit_b)]);
+        let _ = tp.eq_mp_rev(u_p, ex_step);
+        core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
+    };
+
+    // Constructive `prov_poly34_of_valid`: `∀phi:Bytes. C_POLY34_CLAIM_VALID phi ==> C_PROV_HOLW phi`
+    let prov_poly34_of_valid = {
+        let mut a = TheoryArena::new();
+        register_prov_holw_sigs(&mut a);
+        let (tb, td) = (a.ty_bytes(), ty_hol_deriv(&mut a));
+        let td_td = a.ty_fun(td, td);
+        let tb_td_td = a.ty_fun(tb, td_td);
+        let vphi = a.mk_fvar(0, tb);
+        let atom_c = a.mk_const0(C_DERIV_ATOM);
+        let atom_phi = a.mk_app(atom_c, vphi);
+        let ax_c = a.mk_const0(C_AX_BASE_WASM_SMALL_STEP);
+        let d_phi = mk_app2(&mut a, ax_c, vphi, atom_phi);
+        let enc_c = a.mk_const0(C_ENCODE_DERIV);
+        let k15 = mk_nat_num(&mut a, 15);
+        let hyp = mk_poly34_claim_valid_app(&mut a, vphi);
+
+        let ax_rule_concl = {
+            let vp = a.mk_fvar(0, tb);
+            let vx = a.mk_fvar(1, td);
+            let rx = mk_app2(&mut a, ax_c, vp, vx);
+            let prx = mk_prov_deriv_app(&mut a, rx);
+            let pv = mk_poly34_claim_valid_app(&mut a, vp);
+            let imp = mk_c_imp(&mut a, pv, prx);
+            mk_forall_many(&mut a, &[(0, tb), (1, td)], imp)
+        };
+        let ax_def_concl = {
+            let rhs = mk_un_rule_rhs(&mut a, 15);
+            a.mk_eq_typed(tb_td_td, ax_c, rhs)
+        };
+        let cu_c = concl_un_concl_fn(&mut a);
+        let phu_c = prov_holw_unfold_concl(&mut a);
+        let ex_pred = {
+            let vd = a.mk_fvar(1, td);
+            let pd = mk_prov_deriv_app(&mut a, vd);
+            let ed = a.mk_app(enc_c, vd);
+            let eq = a.mk_eq_typed(tb, ed, vphi);
+            let conj = mk_c_and(&mut a, pd, eq);
+            mk_lam(&mut a, 1, td, conj)
+        };
+
+        let mut tp = TheoryProof::new(&mut a);
+        let a_h = tp.assume(hyp);
+        let r_ax = tp.ref_thm_concl(ax_base_hashes[4], ax_rule_concl);
+        let imp_d = tp.forall_elim_many(&logic, r_ax, &[vphi, atom_phi]);
+        let th_pd = tp.mp(&logic, imp_d, a_h);
+
+        let r_ad = tp.ref_thm_concl(ax_wasm_small_step_def, ax_def_concl);
+        let u_ad = tp.unfold_const_app(r_ad, &[vphi, atom_phi]);
+        let enc_u = tp.app_eq(enc_c, u_ad);
+        let r_cu = tp.ref_thm_concl(deriv_concl_un, cu_c);
+        let enc_k15 = tp.forall_elim_many(&logic, r_cu, &[k15, vphi, atom_phi]);
+        let enc_eq = tp.trans(enc_u, enc_k15);
+
+        let both = tp.conj(&logic, th_pd, enc_eq);
+        let ex_step = tp.exists_intro(&logic, td, ex_pred, d_phi, both);
+        let r_phu = tp.ref_thm_concl(prov_holw_unfold, phu_c);
+        let u_p = tp.inst_term(r_phu, vec![(0, tb, vphi)]);
+        let prov_phi = tp.eq_mp_rev(u_p, ex_step);
+        let imp = tp.disch(&logic, hyp, prov_phi);
+        let _ = tp.forall_intro(&logic, 0, tb, imp);
         core.admit(&tp.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
 
@@ -3259,8 +4432,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
             a.mk_fvar(3, tu64),
         );
         let acc = mk_detvm_accepts_app(&mut a, vk, vpi, vphi, vf);
-        let pack_c = a.mk_const0(C_PACK_CHECK_INPUT);
-        let packed = mk_app2(&mut a, pack_c, vphi, vpi);
+        let packed = mk_pack_wchk_app(&mut a, vpi, vphi);
         let ev = mk_eval_wasm_app(&mut a, vk, packed, vf);
         let ok1 = a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
         let eq1 = a.mk_eq_typed(to, ev, ok1);
@@ -3635,6 +4807,9 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         deriv_tag_atom,
         deriv_tag_un,
         deriv_tag_bin,
+        deriv_concl_atom,
+        deriv_concl_un,
+        deriv_concl_bin,
         deriv_atom_inj,
         deriv_un_child,
         deriv_bin_left,
@@ -3672,6 +4847,19 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         ax_wasm_bridge_def,
         encode_deriv_def,
         encode_deriv_unfold,
+        poly34_agrees_def,
+        poly34_agrees_unfold,
+        is_abs_u32_def,
+        is_abs_u32_unfold,
+        ast_parse_closed_def,
+        ast_parse_closed_unfold,
+        ast_parse_def,
+        ast_parse_unfold,
+        ast_parse_var,
+        ast_parse_lit,
+        ast_parse_bin,
+        poly34_claim_valid_def,
+        poly34_claim_valid_unfold,
         prov_holw_closed_def,
         prov_holw_closed_unfold,
         prov_deriv_def,
@@ -3694,7 +4882,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         mk_envelope_inj,
         pack_check_input_def,
         pack_check_input_unfold,
-        pack_check_input_inj_of_bytes_pairing,
+        pack_check_input_inj,
         detvm_accepts_def,
         detvm_accepts_unfold,
         checker_sound_def,
@@ -3705,12 +4893,12 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         checker_byte_refines_unfold,
         checker_sim_refines_def,
         checker_sim_refines_unfold,
-        poly34_agrees_def,
-        poly34_agrees_unfold,
         poly34_cert_spec_def,
         poly34_cert_spec_unfold,
         prov_holw_ind,
         prov_deriv_not_atom,
+        prov_holw_sound_concl,
+        prov_poly34_of_valid,
         prov_holw_refl,
         prov_holw_refl_witness,
         prov_holw_trans,
@@ -3799,7 +4987,6 @@ pub fn build_k1_relative_soundness_holb(
     let inst = tp.forall_elim_many(&h.logic, r_fs, &[k1_lit, spec_c]);
     let th_sound_imp = tp.mp(&h.logic, inst, r_ss);
 
-    // Witness: C_POLY34_CERT_SPEC valid_pi HOLW_REFL_WITNESS_BYTES
     let r_rw = tp.ref_thm_concl(h.prov_holw_refl_witness, refl_wit_concl);
     let r_pi = tp.refl(valid_pi);
     let wit_body = tp.conj(&h.logic, r_rw, r_pi);
@@ -3807,7 +4994,6 @@ pub fn build_k1_relative_soundness_holb(
     let spu_inst = tp.inst_term(r_spu, vec![(0, tb, valid_pi), (1, tb, refl_wit)]);
     let th_wit = tp.eq_mp_rev(spu_inst, wit_body);
 
-    // Concrete WasmEval witnesses (accept=1, reject=0, fallback=2, fuel=0 -> OutOfFuel)
     let mk_we_concl = |tp: &mut TheoryProof<'_>, inp: &[u8], fuel: u64, out: VmOutcome| -> TermId {
         let a = tp.arena_mut();
         let to = a.ty_outcome();
@@ -3886,7 +5072,6 @@ pub fn build_k2_relative_soundness_via_k1_holb(
     let r_sfs = tp.ref_thm_concl(h.checker_simulates_from_spec, sim_from_spec_concl);
     let th_sim_imp = tp.forall_elim_many(&h.logic, r_sfs, &[k2_lit, k1_lit, spec_c]);
 
-    // Witness: C_POLY34_CERT_SPEC valid_pi HOLW_REFL_WITNESS_BYTES
     let r_rw = tp.ref_thm_concl(h.prov_holw_refl_witness, refl_wit_concl);
     let r_pi = tp.refl(valid_pi);
     let wit_body = tp.conj(&h.logic, r_rw, r_pi);
@@ -3894,7 +5079,6 @@ pub fn build_k2_relative_soundness_via_k1_holb(
     let spu_inst = tp.inst_term(r_spu, vec![(0, tb, valid_pi), (1, tb, refl_wit)]);
     let th_wit = tp.eq_mp_rev(spu_inst, wit_body);
 
-    // Concrete WasmEval witnesses on K_2 + O(1) RefThm of the K_1-certified theorem!
     let mk_we_concl = |tp: &mut TheoryProof<'_>, inp: &[u8], fuel: u64, out: VmOutcome| -> TermId {
         let a = tp.arena_mut();
         let to = a.ty_outcome();
@@ -3923,8 +5107,71 @@ pub fn build_k2_relative_soundness_via_k1_holb(
     tp.encode_holb()
 }
 
-/// Admits a genuine `C_SWITCH_GATE_CLAIM` strict continuation-utility dominance theorem
-/// for registering `checker_hash` over `parent_hash` across `remaining_horizon`.
+/// Admits a real HOL-W `C_SWITCH_ROLLOUT_CLAIM` strict continuation-utility dominance theorem
+/// (proving `C_SW_EVAL_ROLLOUT ... TRUE` and `C_SW_EVAL_ROLLOUT ... FALSE` inside HOL-W!)
+/// for registering `checker_hash` over `parent_hash`.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_checker_eval_rollout_switch_dominance(
+    core: &mut Core,
+    checker_hash: Hash,
+    parent_hash: Hash,
+    remaining_horizon: u64,
+    check_overhead_fuel: u64,
+    install_apply_cost: u64,
+    candidate_jobs_per_sweep: u64,
+    candidate_cost_per_sweep: u64,
+    current_jobs_per_sweep: u64,
+    current_cost_per_sweep: u64,
+    job_reward: u64,
+) -> Result<(Hash, SwitchRolloutProofSpec), SwitchProofError> {
+    let mut seed = Vec::with_capacity(96);
+    seed.extend_from_slice(b"wrela.pr39.checker_rollout_switch.v2");
+    seed.extend_from_slice(&parent_hash);
+    seed.extend_from_slice(&checker_hash);
+    let snap_id = sha256(&seed);
+    let mut patch_seed = seed.clone();
+    patch_seed.extend_from_slice(b":patch");
+    let patch_hash = sha256(&patch_seed);
+    let mut cert_seed = seed;
+    cert_seed.extend_from_slice(b":cert");
+    let cert_digest = sha256(&cert_seed);
+
+    let mut spec = SwitchRolloutProofSpec {
+        prev_snapshot_id: snap_id,
+        prev_module_hash: parent_hash,
+        prev_policy_hash: parent_hash,
+        candidate_module_hash: checker_hash,
+        patch_hash,
+        cert_digest,
+        search_cursor: 0,
+        remaining_horizon,
+        check_overhead_fuel,
+        install_apply_cost,
+        install_extra_cost: 0,
+        candidate_jobs_per_sweep,
+        candidate_cost_per_sweep,
+        continue_extra_cost: 0,
+        current_jobs_per_sweep,
+        current_cost_per_sweep,
+        job_reward,
+        proven_install_lower_bound: 0,
+        proven_continue_upper_bound: 0,
+        migration_verified: true,
+        is_policy_self_upgrade: false,
+    };
+    let iv = spec.eval_install_now().ok_or_else(|| {
+        SwitchProofError::InvalidPremise("install cost exceeds remaining_horizon".to_owned())
+    })? as u64;
+    let cv = spec.eval_continue_current().ok_or_else(|| {
+        SwitchProofError::InvalidPremise("continue cost exceeds remaining_horizon".to_owned())
+    })? as u64;
+    spec.proven_install_lower_bound = iv;
+    spec.proven_continue_upper_bound = cv;
+    let thm_hash = admit_eval_rollout_switch_gate(core, &spec)?;
+    Ok((thm_hash, spec))
+}
+
+/// Legacy `C_SWITCH_GATE_CLAIM` helper (retained for diagnostic/negative-control testing).
 #[allow(clippy::too_many_arguments)]
 pub fn admit_checker_switch_dominance(
     core: &mut Core,
@@ -3988,13 +5235,15 @@ mod tests {
         let mut core = Core::in_memory();
         let h = admit_prov_holw(&mut core).expect("admit Prov_HOLW");
 
-        // All 10 rule injectivity theorems + disjointness + consistency + envelope injectivity!
         let required = [
             ("bpath_head_cons", h.bpath_head_cons),
             ("bpath_tail_cons", h.bpath_tail_cons),
             ("deriv_tag_atom", h.deriv_tag_atom),
             ("deriv_tag_un", h.deriv_tag_un),
             ("deriv_tag_bin", h.deriv_tag_bin),
+            ("deriv_concl_atom", h.deriv_concl_atom),
+            ("deriv_concl_un", h.deriv_concl_un),
+            ("deriv_concl_bin", h.deriv_concl_bin),
             ("deriv_atom_inj", h.deriv_atom_inj),
             ("deriv_un_inj", h.deriv_un_inj),
             ("deriv_bin_inj", h.deriv_bin_inj),
@@ -4011,8 +5260,13 @@ mod tests {
             ("rule_refl_neq_assume", h.rule_refl_neq_assume),
             ("rule_refl_neq_trans", h.rule_refl_neq_trans),
             ("rule_trans_neq_eq_mp", h.rule_trans_neq_eq_mp),
+            ("ast_parse_var", h.ast_parse_var),
+            ("ast_parse_lit", h.ast_parse_lit),
+            ("ast_parse_bin", h.ast_parse_bin),
             ("prov_holw_ind", h.prov_holw_ind),
             ("prov_deriv_not_atom", h.prov_deriv_not_atom),
+            ("prov_holw_sound_concl", h.prov_holw_sound_concl),
+            ("prov_poly34_of_valid", h.prov_poly34_of_valid),
             ("prov_holw_refl", h.prov_holw_refl),
             ("prov_holw_refl_witness", h.prov_holw_refl_witness),
             ("prov_holw_trans", h.prov_holw_trans),
@@ -4028,7 +5282,7 @@ mod tests {
             ("envelope_claim_mk", h.envelope_claim_mk),
             ("envelope_cert_mk", h.envelope_cert_mk),
             ("mk_envelope_inj", h.mk_envelope_inj),
-            ("pack_check_input_inj_of_bytes_pairing", h.pack_check_input_inj_of_bytes_pairing),
+            ("pack_check_input_inj", h.pack_check_input_inj),
             ("k0_prov_holw_sound", h.k0_prov_holw_sound),
             ("detvm_accepts_zero_is_oof", h.detvm_accepts_zero_is_oof),
             ("checker_sound_compose", h.checker_sound_compose),
@@ -4045,7 +5299,18 @@ mod tests {
             println!("PROV_HOLW_THM {name}={}", to_hex(&thm_h));
         }
 
-        // Idempotent re-admission reproduces identical hashes
+        // Prov_HOLW itself uses ZERO Wasm axioms (100% conservative!)
+        let prov_e = core.by_thm(&h.prov_holw_def).expect("prov_holw_def");
+        assert!(!AxiomSet(prov_e.used_axioms).contains(AxiomSet::WASM_BYTECODE_BRIDGE));
+        let sound_e = core.by_thm(&h.prov_holw_sound_concl).expect("prov_holw_sound_concl");
+        assert!(!AxiomSet(sound_e.used_axioms).contains(AxiomSet::WASM_BYTECODE_BRIDGE));
+        let poly_e = core.by_thm(&h.prov_poly34_of_valid).expect("prov_poly34_of_valid");
+        assert!(!AxiomSet(poly_e.used_axioms).contains(AxiomSet::WASM_BYTECODE_BRIDGE));
+
+        // Unconditional pack_check_input_inj uses WASM_BYTECODE_BRIDGE!
+        let pack_e = core.by_thm(&h.pack_check_input_inj).expect("pack_check_input_inj");
+        assert!(AxiomSet(pack_e.used_axioms).contains(AxiomSet::WASM_BYTECODE_BRIDGE));
+
         let h2 = admit_prov_holw(&mut core).expect("idempotent re-admit Prov_HOLW");
         assert_eq!(h, h2);
 

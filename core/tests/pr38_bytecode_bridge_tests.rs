@@ -807,19 +807,21 @@ fn holb_tag_backward_compatibility_and_roundtrip() {
         ProofOp::FoundationalAxiom(FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkIsOk)),
         ProofOp::FoundationalAxiom(FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkNeqOof)),
         ProofOp::WasmBridge { module_hash: [0x42; 32], fuel: 11 },
+        ProofOp::WasmBytes { module_hash: [0x43; 32] },
+        ProofOp::WasmStepRefl { module_hash: [0x44; 32], func_idx: 2, start_pc: 0, end_pc: 5 },
     ];
     let bytes = encode_holb(&a, &ops).expect("encode");
     let decoded = decode_holb(&mut a, &bytes).expect("decode");
     assert_eq!(decoded, ops);
 
-    // Unknown axiom tag 10 and unknown op tag 16 still rejected cleanly
+    // Unknown axiom tag 27 and unknown op tag 18 still rejected cleanly
     let mut bad_ax = Vec::new();
     bad_ax.extend_from_slice(HOLB_MAGIC);
-    bad_ax.extend_from_slice(&[1, 0, 0, 1, 12, 10]);
-    assert_eq!(decode_holb(&mut a, &bad_ax), Err(HolError::UnknownAxiom(10)));
+    bad_ax.extend_from_slice(&[1, 0, 0, 1, 12, 27]);
+    assert_eq!(decode_holb(&mut a, &bad_ax), Err(HolError::UnknownAxiom(27)));
 
     let mut bad_op = Vec::new();
     bad_op.extend_from_slice(HOLB_MAGIC);
-    bad_op.extend_from_slice(&[1, 0, 0, 1, 16]);
-    assert_eq!(decode_holb(&mut a, &bad_op), Err(HolError::UnknownTag(16)));
+    bad_op.extend_from_slice(&[1, 0, 0, 1, 18]);
+    assert_eq!(decode_holb(&mut a, &bad_op), Err(HolError::UnknownTag(18)));
 }

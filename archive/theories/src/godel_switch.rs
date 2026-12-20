@@ -103,7 +103,15 @@ pub const C_SW_BIT0: u32 = 0x3003_0022;
 pub const C_SW_BIT1: u32 = 0x3003_0023;
 pub const C_SW_LE: u32 = 0x3003_0024;
 pub const C_SW_LT: u32 = 0x3003_0025;
+pub const C_SW_COND: u32 = 0x3003_0026;
+pub const C_SW_SUB: u32 = 0x3003_0027;
+pub const C_SW_MUL_REL: u32 = 0x3003_0028;
+pub const C_SW_MUL: u32 = 0x3003_0029;
+pub const C_SW_DIV: u32 = 0x3003_002A;
+pub const C_SW_FROZEN_JOBS: u32 = 0x3003_002B;
+pub const C_SW_EVAL_ROLLOUT: u32 = 0x3003_002C;
 pub const C_SWITCH_GATE_CLAIM: u32 = 0x3003_0030;
+pub const C_SWITCH_ROLLOUT_CLAIM: u32 = 0x3003_0031;
 
 // Full Nat arithmetic, Option, List helpers & SW_NAT bridge (`0x3003_0040..0x3003_009F`)
 pub const TY_OPTION: u32 = 0x3003_0040;
@@ -285,6 +293,72 @@ pub const MIX_NAT_MULT_INV_QUOT: u128 = 120_219_028;
 pub struct SwitchGateBaseHashes {
     pub bundle_thm_hash: Hash,
     pub claim_def_rhs_hash: Hash,
+    pub rollout_claim_def_rhs_hash: Hash,
+}
+
+/// Full HOL-W `evalRollout` switch-gate proof specification binding deployment
+/// horizon, check/apply/continuation costs, worker sweep costs/jobs, and reward
+/// directly to `C_SW_EVAL_ROLLOUT` inside `C_SWITCH_ROLLOUT_CLAIM` (no unchecked
+/// host-supplied `iv`/`cv` literals!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchRolloutProofSpec {
+    pub prev_snapshot_id: Hash,
+    pub prev_module_hash: Hash,
+    pub prev_policy_hash: Hash,
+    pub candidate_module_hash: Hash,
+    pub patch_hash: Hash,
+    pub cert_digest: Hash,
+    pub search_cursor: u64,
+    pub remaining_horizon: u64,
+    pub check_overhead_fuel: u64,
+    pub install_apply_cost: u64,
+    pub install_extra_cost: u64,
+    pub candidate_jobs_per_sweep: u64,
+    pub candidate_cost_per_sweep: u64,
+    pub continue_extra_cost: u64,
+    pub current_jobs_per_sweep: u64,
+    pub current_cost_per_sweep: u64,
+    pub job_reward: u64,
+    pub proven_install_lower_bound: u64,
+    pub proven_continue_upper_bound: u64,
+    pub migration_verified: bool,
+    pub is_policy_self_upgrade: bool,
+}
+
+impl SwitchRolloutProofSpec {
+    pub fn eval_install_now(&self) -> Option<u128> {
+        let tc = u128::from(self.check_overhead_fuel)
+            + u128::from(self.install_apply_cost)
+            + u128::from(self.install_extra_cost);
+        let hor = u128::from(self.remaining_horizon);
+        if tc > hor
+            || self.candidate_cost_per_sweep == 0
+            || self.candidate_jobs_per_sweep == 0
+            || self.job_reward == 0
+        {
+            return None;
+        }
+        let rem = hor - tc;
+        let q = (rem * u128::from(self.candidate_jobs_per_sweep))
+            / u128::from(self.candidate_cost_per_sweep);
+        Some(q * u128::from(self.job_reward))
+    }
+
+    pub fn eval_continue_current(&self) -> Option<u128> {
+        let tc = u128::from(self.check_overhead_fuel) + u128::from(self.continue_extra_cost);
+        let hor = u128::from(self.remaining_horizon);
+        if tc > hor
+            || self.current_cost_per_sweep == 0
+            || self.current_jobs_per_sweep == 0
+            || self.job_reward == 0
+        {
+            return None;
+        }
+        let rem = hor - tc;
+        let q = (rem * u128::from(self.current_jobs_per_sweep))
+            / u128::from(self.current_cost_per_sweep);
+        Some(q * u128::from(self.job_reward))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,6 +480,31 @@ pub fn register_sw_base_sigs(a: &mut TheoryArena) {
     a.consts.entry(C_SW_LE).or_insert(ConstSig { ty_arity: 0, ty: sn_sn_b });
     a.consts.entry(C_SW_LT).or_insert(ConstSig { ty_arity: 0, ty: sn_sn_b });
 
+    let tv0_tv0 = a.ty_fun(tv0, tv0);
+    let tv0_tv0_tv0 = a.ty_fun(tv0, tv0_tv0);
+    let sw_cond_ty = a.ty_fun(b, tv0_tv0_tv0);
+    let frozen_ty = {
+        let mut ty = sn;
+        for _ in 0..4 {
+            ty = a.ty_fun(sn, ty);
+        }
+        ty
+    };
+    let eval_rollout_ty = {
+        let mut ty = a.ty_fun(b, sn);
+        for _ in 0..10 {
+            ty = a.ty_fun(sn, ty);
+        }
+        ty
+    };
+    a.consts.entry(C_SW_COND).or_insert(ConstSig { ty_arity: 1, ty: sw_cond_ty });
+    a.consts.entry(C_SW_SUB).or_insert(ConstSig { ty_arity: 0, ty: sn_sn_sn });
+    a.consts.entry(C_SW_MUL_REL).or_insert(ConstSig { ty_arity: 0, ty: sn_sn_sn_b });
+    a.consts.entry(C_SW_MUL).or_insert(ConstSig { ty_arity: 0, ty: sn_sn_sn });
+    a.consts.entry(C_SW_DIV).or_insert(ConstSig { ty_arity: 0, ty: sn_sn_sn });
+    a.consts.entry(C_SW_FROZEN_JOBS).or_insert(ConstSig { ty_arity: 0, ty: frozen_ty });
+    a.consts.entry(C_SW_EVAL_ROLLOUT).or_insert(ConstSig { ty_arity: 0, ty: eval_rollout_ty });
+
     let th = a.ty_hash();
     let claim_ty = {
         let mut ty = b;
@@ -426,6 +525,26 @@ pub fn register_sw_base_sigs(a: &mut TheoryArena) {
     a.consts.entry(C_SWITCH_GATE_CLAIM).or_insert(ConstSig {
         ty_arity: 0,
         ty: claim_ty,
+    });
+    let rollout_claim_ty = {
+        let mut ty = b;
+        // 2 bools
+        for _ in 0..2 {
+            ty = a.ty_fun(b, ty);
+        }
+        // 13 sw_nats
+        for _ in 0..13 {
+            ty = a.ty_fun(sn, ty);
+        }
+        // 6 hashes
+        for _ in 0..6 {
+            ty = a.ty_fun(th, ty);
+        }
+        ty
+    };
+    a.consts.entry(C_SWITCH_ROLLOUT_CLAIM).or_insert(ConstSig {
+        ty_arity: 0,
+        ty: rollout_claim_ty,
     });
 }
 
@@ -504,6 +623,191 @@ pub fn mk_sw_le(a: &mut HolArena, m: TermId, n: TermId) -> TermId {
 pub fn mk_sw_lt(a: &mut HolArena, m: TermId, n: TermId) -> TermId {
     let c = a.mk_const0(C_SW_LT);
     mk_app2(a, c, m, n)
+}
+
+pub fn mk_sw_cond(a: &mut HolArena, ty: TypeId, cond: TermId, t_br: TermId, f_br: TermId) -> TermId {
+    let c = a.mk_const(C_SW_COND, vec![ty]);
+    mk_app3(a, c, cond, t_br, f_br)
+}
+
+pub fn mk_sw_sub(a: &mut HolArena, m: TermId, n: TermId) -> TermId {
+    let c = a.mk_const0(C_SW_SUB);
+    mk_app2(a, c, m, n)
+}
+
+pub fn mk_sw_mul(a: &mut HolArena, m: TermId, n: TermId) -> TermId {
+    let c = a.mk_const0(C_SW_MUL);
+    mk_app2(a, c, m, n)
+}
+
+pub fn mk_sw_div(a: &mut HolArena, m: TermId, n: TermId) -> TermId {
+    let c = a.mk_const0(C_SW_DIV);
+    mk_app2(a, c, m, n)
+}
+
+pub fn mk_sw_frozen_jobs(
+    a: &mut HolArena,
+    fuel: TermId,
+    jobs: TermId,
+    cost: TermId,
+    reward: TermId,
+) -> TermId {
+    let c = a.mk_const0(C_SW_FROZEN_JOBS);
+    mk_app_many(a, c, &[fuel, jobs, cost, reward])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mk_sw_eval_rollout(
+    a: &mut HolArena,
+    hor: TermId,
+    chk: TermId,
+    app: TermId,
+    cand_extra: TermId,
+    cand_jobs: TermId,
+    cand_cost: TermId,
+    cont_extra: TermId,
+    cur_jobs: TermId,
+    cur_cost: TermId,
+    reward: TermId,
+    is_install: TermId,
+) -> TermId {
+    let c = a.mk_const0(C_SW_EVAL_ROLLOUT);
+    mk_app_many(
+        a,
+        c,
+        &[
+            hor, chk, app, cand_extra, cand_jobs, cand_cost, cont_extra, cur_jobs, cur_cost,
+            reward, is_install,
+        ],
+    )
+}
+
+fn mk_switch_rollout_claim_rhs(a: &mut HolArena) -> TermId {
+    let th = a.ty_hash();
+    let sn = ty_sw_nat(a);
+    let b = a.ty_bool();
+    let v_snap = a.mk_fvar(0, th);
+    let v_pmod = a.mk_fvar(1, th);
+    let v_ppol = a.mk_fvar(2, th);
+    let v_cmod = a.mk_fvar(3, th);
+    let v_patch = a.mk_fvar(4, th);
+    let v_cert = a.mk_fvar(5, th);
+    let v_cur = a.mk_fvar(6, sn);
+    let v_hor = a.mk_fvar(7, sn);
+    let v_chk = a.mk_fvar(8, sn);
+    let v_app = a.mk_fvar(9, sn);
+    let v_cand_ex = a.mk_fvar(10, sn);
+    let v_cand_j = a.mk_fvar(11, sn);
+    let v_cand_c = a.mk_fvar(12, sn);
+    let v_cont_ex = a.mk_fvar(13, sn);
+    let v_cur_j = a.mk_fvar(14, sn);
+    let v_cur_c = a.mk_fvar(15, sn);
+    let v_rew = a.mk_fvar(16, sn);
+    let v_ilb = a.mk_fvar(17, sn);
+    let v_cub = a.mk_fvar(18, sn);
+    let v_mig = a.mk_fvar(19, b);
+    let v_su = a.mk_fvar(20, b);
+
+    let t = mk_sw_true(a);
+    let f = mk_sw_false(a);
+    let z = mk_sw_zero(a);
+    let eval_inst = mk_sw_eval_rollout(
+        a, v_hor, v_chk, v_app, v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c, v_rew,
+        t,
+    );
+    let eval_cont = mk_sw_eval_rollout(
+        a, v_hor, v_chk, v_app, v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c, v_rew,
+        f,
+    );
+
+    let chk_app = mk_sw_add(a, v_chk, v_app);
+    let inst_tc = mk_sw_add(a, chk_app, v_cand_ex);
+    let cont_tc = mk_sw_add(a, v_chk, v_cont_ex);
+
+    let c0 = a.mk_eq_typed(b, v_mig, t);
+    let c1 = mk_sw_lt(a, z, v_chk);
+    let c2 = mk_sw_le(a, chk_app, v_hor);
+    let c3 = mk_sw_le(a, inst_tc, v_hor);
+    let c4 = mk_sw_le(a, cont_tc, v_hor);
+    let c5 = mk_sw_lt(a, z, v_cand_j);
+    let c6 = mk_sw_lt(a, z, v_cand_c);
+    let c7 = mk_sw_lt(a, z, v_cur_j);
+    let c8 = mk_sw_lt(a, z, v_cur_c);
+    let c9 = mk_sw_lt(a, z, v_rew);
+    let c10 = mk_sw_le(a, eval_cont, v_cub);
+    let c11 = mk_sw_lt(a, v_cub, v_ilb);
+    let c12 = mk_sw_le(a, v_ilb, eval_inst);
+    let c13 = mk_sw_lt(a, eval_cont, eval_inst);
+    let c14 = a.mk_eq_typed(th, v_snap, v_snap);
+    let c15 = a.mk_eq_typed(th, v_pmod, v_pmod);
+    let c16 = a.mk_eq_typed(th, v_ppol, v_ppol);
+    let c17 = a.mk_eq_typed(th, v_cmod, v_cmod);
+    let c18 = a.mk_eq_typed(th, v_patch, v_patch);
+    let c19 = a.mk_eq_typed(th, v_cert, v_cert);
+    let c20 = a.mk_eq_typed(sn, v_cur, v_cur);
+    let c21 = a.mk_eq_typed(b, v_su, v_su);
+    let body = mk_sw_and_many(
+        a,
+        &[
+            c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18,
+            c19, c20, c21,
+        ],
+    );
+    mk_lam_many(
+        a,
+        &[
+            (0, th),
+            (1, th),
+            (2, th),
+            (3, th),
+            (4, th),
+            (5, th),
+            (6, sn),
+            (7, sn),
+            (8, sn),
+            (9, sn),
+            (10, sn),
+            (11, sn),
+            (12, sn),
+            (13, sn),
+            (14, sn),
+            (15, sn),
+            (16, sn),
+            (17, sn),
+            (18, sn),
+            (19, b),
+            (20, b),
+        ],
+        body,
+    )
+}
+
+pub fn mk_switch_rollout_claim_app(a: &mut HolArena, s: &SwitchRolloutProofSpec) -> TermId {
+    let args = [
+        a.intern_term(TermKind::HashLit(s.prev_snapshot_id)),
+        a.intern_term(TermKind::HashLit(s.prev_module_hash)),
+        a.intern_term(TermKind::HashLit(s.prev_policy_hash)),
+        a.intern_term(TermKind::HashLit(s.candidate_module_hash)),
+        a.intern_term(TermKind::HashLit(s.patch_hash)),
+        a.intern_term(TermKind::HashLit(s.cert_digest)),
+        mk_sw_numeral(a, u128::from(s.search_cursor)),
+        mk_sw_numeral(a, u128::from(s.remaining_horizon)),
+        mk_sw_numeral(a, u128::from(s.check_overhead_fuel)),
+        mk_sw_numeral(a, u128::from(s.install_apply_cost)),
+        mk_sw_numeral(a, u128::from(s.install_extra_cost)),
+        mk_sw_numeral(a, u128::from(s.candidate_jobs_per_sweep)),
+        mk_sw_numeral(a, u128::from(s.candidate_cost_per_sweep)),
+        mk_sw_numeral(a, u128::from(s.continue_extra_cost)),
+        mk_sw_numeral(a, u128::from(s.current_jobs_per_sweep)),
+        mk_sw_numeral(a, u128::from(s.current_cost_per_sweep)),
+        mk_sw_numeral(a, u128::from(s.job_reward)),
+        mk_sw_numeral(a, u128::from(s.proven_install_lower_bound)),
+        mk_sw_numeral(a, u128::from(s.proven_continue_upper_bound)),
+        mk_sw_bool(a, s.migration_verified),
+        mk_sw_bool(a, s.is_policy_self_upgrade),
+    ];
+    let c = a.mk_const0(C_SWITCH_ROLLOUT_CLAIM);
+    mk_app_many(a, c, &args)
 }
 
 /// Encode any `u128` as a canonical binary `TY_SW_NAT` numeral (`ZERO`, `BIT0`, `BIT1`).
@@ -1524,8 +1828,236 @@ impl InlineSwLogic {
     }
 }
 
-/// Ordered schemas of the 20 lemmas inside `SWITCH_GATE_BASE_BUNDLE`.
-fn build_sw_bundle_concls(a: &mut HolArena) -> [TermId; 21] {
+/// Ordered schemas of the 12 rollout-arithmetic lemmas inside `c21` of `SWITCH_GATE_BASE_BUNDLE`.
+fn build_sw_rollout_bundle_concls(a: &mut HolArena) -> [TermId; 12] {
+    let (b, sn, th) = (a.ty_bool(), ty_sw_nat(a), a.ty_hash());
+    let (vm, vn, vd, vr, vq) = (
+        a.mk_fvar(0, sn),
+        a.mk_fvar(1, sn),
+        a.mk_fvar(2, sn),
+        a.mk_fvar(3, sn),
+        a.mk_fvar(4, sn),
+    );
+    let (ct, cf, z) = (mk_sw_true(a), mk_sw_false(a), mk_sw_zero(a));
+    let one = mk_sw_bit1(a, z);
+
+    // r0: sw_sub_of_add: SW_IMP (SW_ADD n d = m) (SW_SUB m n = d)
+    let r0 = {
+        let add_nd = mk_sw_add(a, vn, vd);
+        let h = a.mk_eq_typed(sn, add_nd, vm);
+        let sub_mn = mk_sw_sub(a, vm, vn);
+        let c = a.mk_eq_typed(sn, sub_mn, vd);
+        mk_sw_imp(a, h, c)
+    };
+    // r1: sw_mul_zero_l: SW_MUL 0 n = 0
+    let r1 = {
+        let m0 = mk_sw_mul(a, z, vn);
+        a.mk_eq_typed(sn, m0, z)
+    };
+    // r2: sw_mul_zero_r: SW_MUL m 0 = 0
+    let r2 = {
+        let m0 = mk_sw_mul(a, vm, z);
+        a.mk_eq_typed(sn, m0, z)
+    };
+    // r3: sw_mul_one_r: SW_MUL m (BIT1 0) = m
+    let r3 = {
+        let m1 = mk_sw_mul(a, vm, one);
+        a.mk_eq_typed(sn, m1, vm)
+    };
+    // r4: sw_mul_bit0_l: SW_MUL (BIT0 m) n = BIT0 (SW_MUL m n)
+    let r4 = {
+        let b0m = mk_sw_bit0(a, vm);
+        let lhs = mk_sw_mul(a, b0m, vn);
+        let mn = mk_sw_mul(a, vm, vn);
+        let rhs = mk_sw_bit0(a, mn);
+        a.mk_eq_typed(sn, lhs, rhs)
+    };
+    // r5: sw_mul_bit1_l: SW_MUL (BIT1 m) n = SW_ADD n (BIT0 (SW_MUL m n))
+    let r5 = {
+        let b1m = mk_sw_bit1(a, vm);
+        let lhs = mk_sw_mul(a, b1m, vn);
+        let mn = mk_sw_mul(a, vm, vn);
+        let b0mn = mk_sw_bit0(a, mn);
+        let rhs = mk_sw_add(a, vn, b0mn);
+        a.mk_eq_typed(sn, lhs, rhs)
+    };
+    // r6: sw_mul_comm: SW_MUL m n = SW_MUL n m
+    let r6 = {
+        let mn = mk_sw_mul(a, vm, vn);
+        let nm = mk_sw_mul(a, vn, vm);
+        a.mk_eq_typed(sn, mn, nm)
+    };
+    // r7: sw_div_of_mul_add: SW_IMP (SW_LT r d) (SW_IMP (SW_ADD (SW_MUL q d) r = n) (SW_DIV n d = q))
+    let r7 = {
+        let h1 = mk_sw_lt(a, vr, vd);
+        let qd = mk_sw_mul(a, vq, vd);
+        let qdr = mk_sw_add(a, qd, vr);
+        let h2 = a.mk_eq_typed(sn, qdr, vn);
+        let div_nd = mk_sw_div(a, vn, vd);
+        let c = a.mk_eq_typed(sn, div_nd, vq);
+        let imp2 = mk_sw_imp(a, h2, c);
+        mk_sw_imp(a, h1, imp2)
+    };
+
+    let (v_hor, v_chk, v_app, v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c, v_rew) = (
+        a.mk_fvar(0, sn),
+        a.mk_fvar(1, sn),
+        a.mk_fvar(2, sn),
+        a.mk_fvar(3, sn),
+        a.mk_fvar(4, sn),
+        a.mk_fvar(5, sn),
+        a.mk_fvar(6, sn),
+        a.mk_fvar(7, sn),
+        a.mk_fvar(8, sn),
+        a.mk_fvar(9, sn),
+    );
+    let (v_tc, v_rem, v_num, v_q, v_val) = (
+        a.mk_fvar(10, sn),
+        a.mk_fvar(11, sn),
+        a.mk_fvar(12, sn),
+        a.mk_fvar(13, sn),
+        a.mk_fvar(14, sn),
+    );
+    // r8: sw_eval_rollout_install_eq
+    let r8 = {
+        let chk_app = mk_sw_add(a, v_chk, v_app);
+        let tc_e = mk_sw_add(a, chk_app, v_cand_ex);
+        let h1 = a.mk_eq_typed(sn, tc_e, v_tc);
+        let tr_e = mk_sw_add(a, v_tc, v_rem);
+        let h2 = a.mk_eq_typed(sn, tr_e, v_hor);
+        let rj_e = mk_sw_mul(a, v_rem, v_cand_j);
+        let h3 = a.mk_eq_typed(sn, rj_e, v_num);
+        let dv_e = mk_sw_div(a, v_num, v_cand_c);
+        let h4 = a.mk_eq_typed(sn, dv_e, v_q);
+        let qr_e = mk_sw_mul(a, v_q, v_rew);
+        let h5 = a.mk_eq_typed(sn, qr_e, v_val);
+        let ev = mk_sw_eval_rollout(
+            a, v_hor, v_chk, v_app, v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c,
+            v_rew, ct,
+        );
+        let c = a.mk_eq_typed(sn, ev, v_val);
+        let i5 = mk_sw_imp(a, h5, c);
+        let i4 = mk_sw_imp(a, h4, i5);
+        let i3 = mk_sw_imp(a, h3, i4);
+        let i2 = mk_sw_imp(a, h2, i3);
+        mk_sw_imp(a, h1, i2)
+    };
+    // r9: sw_eval_rollout_continue_eq
+    let r9 = {
+        let tc_e = mk_sw_add(a, v_chk, v_cont_ex);
+        let h1 = a.mk_eq_typed(sn, tc_e, v_tc);
+        let tr_e = mk_sw_add(a, v_tc, v_rem);
+        let h2 = a.mk_eq_typed(sn, tr_e, v_hor);
+        let rj_e = mk_sw_mul(a, v_rem, v_cur_j);
+        let h3 = a.mk_eq_typed(sn, rj_e, v_num);
+        let dv_e = mk_sw_div(a, v_num, v_cur_c);
+        let h4 = a.mk_eq_typed(sn, dv_e, v_q);
+        let qr_e = mk_sw_mul(a, v_q, v_rew);
+        let h5 = a.mk_eq_typed(sn, qr_e, v_val);
+        let ev = mk_sw_eval_rollout(
+            a, v_hor, v_chk, v_app, v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c,
+            v_rew, cf,
+        );
+        let c = a.mk_eq_typed(sn, ev, v_val);
+        let i5 = mk_sw_imp(a, h5, c);
+        let i4 = mk_sw_imp(a, h4, i5);
+        let i3 = mk_sw_imp(a, h3, i4);
+        let i2 = mk_sw_imp(a, h2, i3);
+        mk_sw_imp(a, h1, i2)
+    };
+
+    // r10: sw_switch_rollout_intro
+    // r11: sw_switch_rollout_to_gate_claim
+    let (r10, r11) = {
+        let v_snap = a.mk_fvar(0, th);
+        let v_pmod = a.mk_fvar(1, th);
+        let v_ppol = a.mk_fvar(2, th);
+        let v_cmod = a.mk_fvar(3, th);
+        let v_patch = a.mk_fvar(4, th);
+        let v_cert = a.mk_fvar(5, th);
+        let v_cur = a.mk_fvar(6, sn);
+        let v_hor = a.mk_fvar(7, sn);
+        let v_chk = a.mk_fvar(8, sn);
+        let v_app = a.mk_fvar(9, sn);
+        let v_cand_ex = a.mk_fvar(10, sn);
+        let v_cand_j = a.mk_fvar(11, sn);
+        let v_cand_c = a.mk_fvar(12, sn);
+        let v_cont_ex = a.mk_fvar(13, sn);
+        let v_cur_j = a.mk_fvar(14, sn);
+        let v_cur_c = a.mk_fvar(15, sn);
+        let v_rew = a.mk_fvar(16, sn);
+        let v_ilb = a.mk_fvar(17, sn);
+        let v_cub = a.mk_fvar(18, sn);
+        let v_mig = a.mk_fvar(19, b);
+        let v_su = a.mk_fvar(20, b);
+        let v_iv = a.mk_fvar(21, sn);
+        let v_cv = a.mk_fvar(22, sn);
+        let v_cs = a.mk_fvar(23, sn);
+
+        let rc_c = a.mk_const0(C_SWITCH_ROLLOUT_CLAIM);
+        let rclaim = mk_app_many(
+            a,
+            rc_c,
+            &[
+                v_snap, v_pmod, v_ppol, v_cmod, v_patch, v_cert, v_cur, v_hor, v_chk, v_app,
+                v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c, v_rew, v_ilb, v_cub,
+                v_mig, v_su,
+            ],
+        );
+        let gc_c = a.mk_const0(C_SWITCH_GATE_CLAIM);
+        let gclaim = mk_app_many(
+            a,
+            gc_c,
+            &[
+                v_snap, v_pmod, v_ppol, v_cmod, v_patch, v_cert, v_cur, v_hor, v_chk, v_app, v_cs,
+                v_ilb, v_cub, v_iv, v_cv, v_mig, v_su,
+            ],
+        );
+        let ev_i = mk_sw_eval_rollout(
+            a, v_hor, v_chk, v_app, v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c,
+            v_rew, ct,
+        );
+        let ev_c = mk_sw_eval_rollout(
+            a, v_hor, v_chk, v_app, v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c,
+            v_rew, cf,
+        );
+        let chk_app = mk_sw_add(a, v_chk, v_app);
+        let inst_tc = mk_sw_add(a, chk_app, v_cand_ex);
+        let cont_tc = mk_sw_add(a, v_chk, v_cont_ex);
+        let hyps = [
+            a.mk_eq_typed(b, v_mig, ct),
+            mk_sw_lt(a, z, v_chk),
+            mk_sw_le(a, chk_app, v_hor),
+            mk_sw_le(a, inst_tc, v_hor),
+            mk_sw_le(a, cont_tc, v_hor),
+            mk_sw_lt(a, z, v_cand_j),
+            mk_sw_lt(a, z, v_cand_c),
+            mk_sw_lt(a, z, v_cur_j),
+            mk_sw_lt(a, z, v_cur_c),
+            mk_sw_lt(a, z, v_rew),
+            a.mk_eq_typed(sn, ev_i, v_iv),
+            a.mk_eq_typed(sn, ev_c, v_cv),
+            mk_sw_le(a, v_cv, v_cub),
+            mk_sw_lt(a, v_cub, v_ilb),
+            mk_sw_le(a, v_ilb, v_iv),
+        ];
+        let mut r10_t = rclaim;
+        for &h in hyps.iter().rev() {
+            r10_t = mk_sw_imp(a, h, r10_t);
+        }
+        let eq_i = a.mk_eq_typed(sn, ev_i, v_iv);
+        let eq_c = a.mk_eq_typed(sn, ev_c, v_cv);
+        let r11_a = mk_sw_imp(a, eq_c, gclaim);
+        let r11_b = mk_sw_imp(a, eq_i, r11_a);
+        let r11_t = mk_sw_imp(a, rclaim, r11_b);
+        (r10_t, r11_t)
+    };
+
+    [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11]
+}
+
+/// Ordered schemas of the 22 lemmas inside `SWITCH_GATE_BASE_BUNDLE`.
+fn build_sw_bundle_concls(a: &mut HolArena) -> [TermId; 22] {
     let b = a.ty_bool();
     let sn = ty_sw_nat(a);
     let th = a.ty_hash();
@@ -1652,9 +2184,12 @@ fn build_sw_bundle_concls(a: &mut HolArena) -> [TermId; 21] {
     // c20: sw_add_suc_l: SW_ADD (SW_SUC m) n = SW_SUC (SW_ADD m n)
     let add_sm_n = mk_sw_add(a, sm, vn);
     let c20 = a.mk_eq_typed(sn, add_sm_n, s_mn);
+    // c21: nested 12-way rollout arithmetic & evalRollout bundle
+    let rc = build_sw_rollout_bundle_concls(a);
+    let c21 = mk_sw_and_many(a, &rc);
     [
         c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19,
-        c20,
+        c20, c21,
     ]
 }
 
@@ -3040,7 +3575,33 @@ fn build_switch_gate_base_holb() -> Result<(Vec<u8>, SwitchGateBaseHashes), HolE
         il.disch_many(&mut tp, &[h1, h2, h3, h4, h5, h6], claim_th)
     };
 
-    // Final 20-way bundle theorem!
+    let (rollout_bundle, rollout_claim_def_rhs_hash) = prove_sw_rollout_bundle(
+        &mut tp,
+        &il,
+        &SwRolloutBaseCtx {
+            sw_nat_induction,
+            sw_suc_neq_zero,
+            sw_suc_inj,
+            sw_suc_zero,
+            sw_suc_bit0,
+            sw_bit0_unfold,
+            sw_add_zero_l,
+            sw_add_zero_r,
+            sw_add_suc_l,
+            sw_add_suc_r,
+            sw_add_comm,
+            sw_add_assoc,
+            sw_le_unfold,
+            sw_le_from_add,
+            sw_lt_unfold,
+            sw_lt_from_add_suc,
+            sw_le_lt_trans,
+            sw_lt_le_trans,
+            sw_switch_gate_intro,
+        },
+    )?;
+
+    // Final 22-way bundle theorem!
     let prim_conj = |tp: &mut TheoryProof<'_>, th_p: Step, th_q: Step| -> Step {
         let pt = tp.arena_mut().mk_true();
         let r_pt = {
@@ -3074,6 +3635,7 @@ fn build_switch_gate_base_holb() -> Result<(Vec<u8>, SwitchGateBaseHashes), HolE
         sw_suc_neq_zero,
         sw_suc_inj,
         sw_add_suc_l,
+        rollout_bundle,
     ];
     let rest_bundle = il.conj_many(&mut tp, &rest_steps);
     let b3 = prim_conj(&mut tp, il.imp_true, rest_bundle);
@@ -3090,8 +3652,1695 @@ fn build_switch_gate_base_holb() -> Result<(Vec<u8>, SwitchGateBaseHashes), HolE
         SwitchGateBaseHashes {
             bundle_thm_hash,
             claim_def_rhs_hash,
+            rollout_claim_def_rhs_hash,
         },
     ))
+}
+
+struct SwRolloutBaseCtx {
+    sw_nat_induction: Step,
+    sw_suc_neq_zero: Step,
+    sw_suc_inj: Step,
+    sw_suc_zero: Step,
+    sw_suc_bit0: Step,
+    sw_bit0_unfold: Step,
+    sw_add_zero_l: Step,
+    sw_add_zero_r: Step,
+    sw_add_suc_l: Step,
+    sw_add_suc_r: Step,
+    sw_add_comm: Step,
+    sw_add_assoc: Step,
+    sw_le_unfold: Step,
+    sw_le_from_add: Step,
+    sw_lt_unfold: Step,
+    sw_lt_from_add_suc: Step,
+    sw_le_lt_trans: Step,
+    sw_lt_le_trans: Step,
+    sw_switch_gate_intro: Step,
+}
+
+#[inline(never)]
+fn sw_do_nat_ind(
+    tp: &mut TheoryProof<'_>,
+    il: &InlineSwLogic,
+    sw_nat_induction: Step,
+    pred: TermId,
+    th_z: Step,
+    th_s: Step,
+) -> Step {
+    let b = tp.arena().ty_bool();
+    let sn = ty_sw_nat(tp.arena_mut());
+    let pty = tp.arena_mut().ty_fun(sn, b);
+    let inst = tp.inst_term(sw_nat_induction, vec![(0, pty, pred)]);
+    let z = mk_sw_zero(tp.arena_mut());
+    let pz_app = tp.arena_mut().mk_app(pred, z);
+    let tz = if th_z.concl == pz_app {
+        th_z
+    } else {
+        let b_z = tp.beta(pred, z);
+        tp.eq_mp_rev(b_z, th_z)
+    };
+    let both = il.conj(tp, tz, th_s);
+    il.mp(tp, inst, both)
+}
+
+#[inline(never)]
+fn prove_sw_cond_and_sub(
+    tp: &mut TheoryProof<'_>,
+    il: &InlineSwLogic,
+    ctx: &SwRolloutBaseCtx,
+) -> (Step, Step, Step, Step, Step) {
+    let b = tp.arena().ty_bool();
+    let sn = ty_sw_nat(tp.arena_mut());
+    let z = mk_sw_zero(tp.arena_mut());
+    let (v_sn0, v_sn1, v_sn2) = (
+        tp.arena_mut().mk_fvar(0, sn),
+        tp.arena_mut().mk_fvar(1, sn),
+        tp.arena_mut().mk_fvar(2, sn),
+    );
+    let add_c = tp.arena_mut().mk_const0(C_SW_ADD);
+    let tv0 = tp.arena_mut().ty_var(0);
+    let sw_cond_rhs = {
+        let a = tp.arena_mut();
+        let vb = a.mk_fvar(0, b);
+        let vx = a.mk_fvar(1, tv0);
+        let vy = a.mk_fvar(2, tv0);
+        let vr = a.mk_fvar(3, tv0);
+        let eq_x = a.mk_eq_typed(tv0, vr, vx);
+        let eq_y = a.mk_eq_typed(tv0, vr, vy);
+        let p1 = mk_sw_imp(a, vb, eq_x);
+        let not_b = mk_sw_not(a, vb);
+        let p2 = mk_sw_imp(a, not_b, eq_y);
+        let p12 = mk_sw_and(a, p1, p2);
+        let pred = mk_lam(a, 3, tv0, p12);
+        let ch = a.mk_const(CONST_CHOICE, vec![tv0]);
+        let ch_pred = a.mk_app(ch, pred);
+        mk_lam_many(a, &[(0, b), (1, tv0), (2, tv0)], ch_pred)
+    };
+    let sw_cond_def = tp.def_const(C_SW_COND, 1, sw_cond_rhs);
+    let (v_b0, v_x0, v_y0) = (
+        tp.arena_mut().mk_fvar(0, b),
+        tp.arena_mut().mk_fvar(1, tv0),
+        tp.arena_mut().mk_fvar(2, tv0),
+    );
+    let sw_cond_unfold = tp.unfold_const_app(sw_cond_def, &[v_b0, v_x0, v_y0]);
+
+    let ct = mk_sw_true(tp.arena_mut());
+    let cf = mk_sw_false(tp.arena_mut());
+    let sw_cond_true = {
+        let u = tp.inst_term(sw_cond_unfold, vec![(0, b, ct)]);
+        let (not_t, pred, x_eq_y) = {
+            let a = tp.arena_mut();
+            let vr = a.mk_fvar(3, tv0);
+            let eq_x = a.mk_eq_typed(tv0, vr, v_x0);
+            let eq_y = a.mk_eq_typed(tv0, vr, v_y0);
+            let not_t = mk_sw_not(a, ct);
+            let i1 = mk_sw_imp(a, ct, eq_x);
+            let i2 = mk_sw_imp(a, not_t, eq_y);
+            let both = mk_sw_and(a, i1, i2);
+            let pred = mk_lam(a, 3, tv0, both);
+            let x_eq_y = a.mk_eq_typed(tv0, v_x0, v_y0);
+            (not_t, pred, x_eq_y)
+        };
+        let r_x = tp.refl(v_x0);
+        let p1 = il.disch(tp, ct, r_x);
+        let a_nt = tp.assume(not_t);
+        let th_f = il.not_elim(tp, a_nt, il.truth);
+        let fe = il.false_elim(tp, th_f, x_eq_y);
+        let p2 = il.disch(tp, not_t, fe);
+        let wit = il.conj(tp, p1, p2);
+        let b_x = tp.beta(pred, v_x0);
+        let px = tp.eq_mp_rev(b_x, wit);
+        let ci = il.choice_inst(tp, tv0, pred, v_x0);
+        let p_ch = il.mp(tp, ci, px);
+        let u_s = tp.sym(u);
+        let eq_p = tp.app_eq(pred, u_s);
+        let p_cond = tp.eq_mp(eq_p, p_ch);
+        let cond_t = mk_sw_cond(tp.arena_mut(), tv0, ct, v_x0, v_y0);
+        let b_c = tp.beta(pred, cond_t);
+        let c_both = tp.eq_mp(b_c, p_cond);
+        let c_imp = il.conj_l(tp, c_both);
+        il.mp(tp, c_imp, il.truth)
+    };
+    let sw_cond_false = {
+        let u = tp.inst_term(sw_cond_unfold, vec![(0, b, cf)]);
+        let (not_f_tm, pred, y_eq_x) = {
+            let a = tp.arena_mut();
+            let vr = a.mk_fvar(3, tv0);
+            let eq_x = a.mk_eq_typed(tv0, vr, v_x0);
+            let eq_y = a.mk_eq_typed(tv0, vr, v_y0);
+            let not_f_tm = mk_sw_not(a, cf);
+            let i1 = mk_sw_imp(a, cf, eq_x);
+            let i2 = mk_sw_imp(a, not_f_tm, eq_y);
+            let both = mk_sw_and(a, i1, i2);
+            let pred = mk_lam(a, 3, tv0, both);
+            let y_eq_x = a.mk_eq_typed(tv0, v_y0, v_x0);
+            (not_f_tm, pred, y_eq_x)
+        };
+        let a_f = tp.assume(cf);
+        let fe = il.false_elim(tp, a_f, y_eq_x);
+        let p1 = il.disch(tp, cf, fe);
+        let r_y = tp.refl(v_y0);
+        let p2 = il.disch(tp, not_f_tm, r_y);
+        let wit = il.conj(tp, p1, p2);
+        let b_y = tp.beta(pred, v_y0);
+        let py = tp.eq_mp_rev(b_y, wit);
+        let ci = il.choice_inst(tp, tv0, pred, v_y0);
+        let p_ch = il.mp(tp, ci, py);
+        let u_s = tp.sym(u);
+        let eq_p = tp.app_eq(pred, u_s);
+        let p_cond = tp.eq_mp(eq_p, p_ch);
+        let cond_f = mk_sw_cond(tp.arena_mut(), tv0, cf, v_x0, v_y0);
+        let b_c = tp.beta(pred, cond_f);
+        let c_both = tp.eq_mp(b_c, p_cond);
+        let c_imp = il.conj_r(tp, c_both);
+        let a_f2 = tp.assume(cf);
+        let th_nf = il.not_intro(tp, cf, a_f2);
+        il.mp(tp, c_imp, th_nf)
+    };
+
+    let sw_add_cancel_l = {
+        let va = tp.arena_mut().mk_fvar(11, sn);
+        let vb = tp.arena_mut().mk_fvar(12, sn);
+        let vk = tp.arena_mut().mk_fvar(0, sn);
+        let pred = {
+            let a = tp.arena_mut();
+            let ka = mk_sw_add(a, vk, va);
+            let kb = mk_sw_add(a, vk, vb);
+            let h = a.mk_eq_typed(sn, ka, kb);
+            let c = a.mk_eq_typed(sn, va, vb);
+            let imp = mk_sw_imp(a, h, c);
+            mk_lam(a, 0, sn, imp)
+        };
+        let base = {
+            let h = {
+                let a = tp.arena_mut();
+                let za_t = mk_sw_add(a, z, va);
+                let zb_t = mk_sw_add(a, z, vb);
+                a.mk_eq_typed(sn, za_t, zb_t)
+            };
+            let a_h = tp.assume(h);
+            let za = tp.inst_term(ctx.sw_add_zero_l, vec![(1, sn, va)]);
+            let zb = tp.inst_term(ctx.sw_add_zero_l, vec![(1, sn, vb)]);
+            let za_s = tp.sym(za);
+            let eq = tp.trans_chain(&[za_s, a_h, zb]);
+            il.disch(tp, h, eq)
+        };
+        let step = {
+            let (vi, si, pi_app, h, ia, ib) = {
+                let a = tp.arena_mut();
+                let vi = a.mk_fvar(10, sn);
+                let si = mk_sw_suc(a, vi);
+                let pi_app = a.mk_app(pred, vi);
+                let sia = mk_sw_add(a, si, va);
+                let sib = mk_sw_add(a, si, vb);
+                let h = a.mk_eq_typed(sn, sia, sib);
+                let ia = mk_sw_add(a, vi, va);
+                let ib = mk_sw_add(a, vi, vb);
+                (vi, si, pi_app, h, ia, ib)
+            };
+            let a_pi = tp.assume(pi_app);
+            let b_vi = tp.beta(pred, vi);
+            let ih = tp.eq_mp(b_vi, a_pi);
+            let a_h = tp.assume(h);
+            let sa = tp.inst_term(ctx.sw_add_suc_l, vec![(0, sn, vi), (1, sn, va)]);
+            let sb = tp.inst_term(ctx.sw_add_suc_l, vec![(0, sn, vi), (1, sn, vb)]);
+            let sa_s = tp.sym(sa);
+            let seq = tp.trans_chain(&[sa_s, a_h, sb]);
+            let inj = tp.inst_term(ctx.sw_suc_inj, vec![(0, sn, ia), (1, sn, ib)]);
+            let eq_i = il.mp(tp, inj, seq);
+            let eq_ab = il.mp(tp, ih, eq_i);
+            let imp_si = il.disch(tp, h, eq_ab);
+            let b_si = tp.beta(pred, si);
+            let psi = tp.eq_mp_rev(b_si, imp_si);
+            let d_pi = il.disch(tp, pi_app, psi);
+            il.forall_intro(tp, 10, sn, d_pi)
+        };
+        let all = sw_do_nat_ind(tp, il, ctx.sw_nat_induction, pred, base, step);
+        let inst = il.forall_elim(tp, all, v_sn0);
+        tp.inst_term(inst, vec![(11, sn, v_sn1), (12, sn, v_sn2)])
+    };
+
+    let sw_not_add_suc_eq_self = {
+        let (sd, hyp) = {
+            let a = tp.arena_mut();
+            let sd = mk_sw_suc(a, v_sn1);
+            let add_nsd = mk_sw_add(a, v_sn0, sd);
+            let hyp = a.mk_eq_typed(sn, add_nsd, v_sn0);
+            (sd, hyp)
+        };
+        let a_h = tp.assume(hyp);
+        let nz = tp.inst_term(ctx.sw_add_zero_r, vec![(0, sn, v_sn0)]);
+        let nz_s = tp.sym(nz);
+        let eq = tp.trans(a_h, nz_s);
+        let cancel = tp.inst_term(sw_add_cancel_l, vec![(0, sn, v_sn0), (1, sn, sd), (2, sn, z)]);
+        let sd_eq_z = il.mp(tp, cancel, eq);
+        let neq = tp.inst_term(ctx.sw_suc_neq_zero, vec![(0, sn, v_sn1)]);
+        let fls = il.not_elim(tp, neq, sd_eq_z);
+        il.not_intro(tp, hyp, fls)
+    };
+
+    let sw_not_lt_of_le = {
+        let (h_le, h_lt, sm, vd1, vd2, e1_tm, e2_tm, d21) = {
+            let a = tp.arena_mut();
+            let h_le = mk_sw_le(a, v_sn1, v_sn0);
+            let h_lt = mk_sw_lt(a, v_sn0, v_sn1);
+            let sm = mk_sw_suc(a, v_sn0);
+            let vd1 = a.mk_fvar(20, sn);
+            let vd2 = a.mk_fvar(21, sn);
+            let n_d1 = mk_sw_add(a, v_sn1, vd1);
+            let e1_tm = a.mk_eq_typed(sn, n_d1, v_sn0);
+            let sm_d2 = mk_sw_add(a, sm, vd2);
+            let e2_tm = a.mk_eq_typed(sn, sm_d2, v_sn1);
+            let d21 = mk_sw_add(a, vd2, vd1);
+            (h_le, h_lt, sm, vd1, vd2, e1_tm, e2_tm, d21)
+        };
+        let a_le = tp.assume(h_le);
+        let a_lt = tp.assume(h_lt);
+        let u_le1 = tp.inst_term(ctx.sw_le_unfold, vec![(0, sn, v_sn1), (1, sn, v_sn0)]);
+        let ex_le = tp.eq_mp(u_le1, a_le);
+        let u_lt = tp.inst_term(ctx.sw_lt_unfold, vec![(0, sn, v_sn0), (1, sn, v_sn1)]);
+        let le_sm = tp.eq_mp(u_lt, a_lt);
+        let u_le2 = tp.inst_term(ctx.sw_le_unfold, vec![(0, sn, sm), (1, sn, v_sn1)]);
+        let ex_lt = tp.eq_mp(u_le2, le_sm);
+        let a1 = tp.assume(e1_tm);
+        let a2 = tp.assume(e2_tm);
+        let t1 = tp.inst_term(ctx.sw_add_suc_r, vec![(0, sn, v_sn0), (1, sn, d21)]);
+        let t2_raw = tp.inst_term(ctx.sw_add_suc_l, vec![(0, sn, v_sn0), (1, sn, d21)]);
+        let t2 = tp.sym(t2_raw);
+        let t3_raw = tp.inst_term(ctx.sw_add_assoc, vec![(0, sn, sm), (1, sn, vd2), (2, sn, vd1)]);
+        let t3 = tp.sym(t3_raw);
+        let r_vd1 = tp.refl(vd1);
+        let t4 = tp.app2_eq(add_c, a2, r_vd1);
+        let full = tp.trans_chain(&[t1, t2, t3, t4, a1]);
+        let neq = tp.inst_term(sw_not_add_suc_eq_self, vec![(0, sn, v_sn0), (1, sn, d21)]);
+        let fls = il.not_elim(tp, neq, full);
+        let e2 = il.exists_elim(tp, ex_lt, 21, sn, fls);
+        let e1 = il.exists_elim(tp, ex_le, 20, sn, e2);
+        let nlt = il.not_intro(tp, h_lt, e1);
+        il.disch(tp, h_le, nlt)
+    };
+
+    let sw_sub_rhs = {
+        let a = tp.arena_mut();
+        let le_nm = mk_sw_le(a, v_sn1, v_sn0);
+        let lt_mn = mk_sw_lt(a, v_sn0, v_sn1);
+        let n_d = mk_sw_add(a, v_sn1, v_sn2);
+        let eq_add = a.mk_eq_typed(sn, n_d, v_sn0);
+        let eq_z = a.mk_eq_typed(sn, v_sn2, z);
+        let i1 = mk_sw_imp(a, le_nm, eq_add);
+        let i2 = mk_sw_imp(a, lt_mn, eq_z);
+        let both = mk_sw_and(a, i1, i2);
+        let pred = mk_lam(a, 2, sn, both);
+        let ch = a.mk_const(CONST_CHOICE, vec![sn]);
+        let ch_pred = a.mk_app(ch, pred);
+        mk_lam_many(a, &[(0, sn), (1, sn)], ch_pred)
+    };
+    let sw_sub_def = tp.def_const(C_SW_SUB, 0, sw_sub_rhs);
+    let sw_sub_unfold = tp.unfold_const_app(sw_sub_def, &[v_sn0, v_sn1]);
+
+    let sw_sub_of_add = {
+        let (hyp, le_tm, lt_tm, pred, d_eq_z, sub_mn) = {
+            let a = tp.arena_mut();
+            let nd = mk_sw_add(a, v_sn1, v_sn2);
+            let hyp = a.mk_eq_typed(sn, nd, v_sn0);
+            let le_tm = mk_sw_le(a, v_sn1, v_sn0);
+            let lt_tm = mk_sw_lt(a, v_sn0, v_sn1);
+            let vr = a.mk_fvar(25, sn);
+            let nvr = mk_sw_add(a, v_sn1, vr);
+            let e1 = a.mk_eq_typed(sn, nvr, v_sn0);
+            let e2 = a.mk_eq_typed(sn, vr, z);
+            let i1 = mk_sw_imp(a, le_tm, e1);
+            let i2 = mk_sw_imp(a, lt_tm, e2);
+            let both = mk_sw_and(a, i1, i2);
+            let pred = mk_lam(a, 25, sn, both);
+            let d_eq_z = a.mk_eq_typed(sn, v_sn2, z);
+            let sub_mn = mk_sw_sub(a, v_sn0, v_sn1);
+            (hyp, le_tm, lt_tm, pred, d_eq_z, sub_mn)
+        };
+        let a_h = tp.assume(hyp);
+        let le_i = tp.inst_term(ctx.sw_le_from_add, vec![(0, sn, v_sn1), (1, sn, v_sn0), (2, sn, v_sn2)]);
+        let le_nm = il.mp(tp, le_i, a_h);
+        let not_lt_mn = il.mp(tp, sw_not_lt_of_le, le_nm);
+        let p1 = il.disch(tp, le_tm, a_h);
+        let a_lt = tp.assume(lt_tm);
+        let fls = il.not_elim(tp, not_lt_mn, a_lt);
+        let fe = il.false_elim(tp, fls, d_eq_z);
+        let p2 = il.disch(tp, lt_tm, fe);
+        let wit = il.conj(tp, p1, p2);
+        let b_d = tp.beta(pred, v_sn2);
+        let pd = tp.eq_mp_rev(b_d, wit);
+        let ci = il.choice_inst(tp, sn, pred, v_sn2);
+        let p_ch = il.mp(tp, ci, pd);
+        let u_s = tp.sym(sw_sub_unfold);
+        let eq_p = tp.app_eq(pred, u_s);
+        let p_sub = tp.eq_mp(eq_p, p_ch);
+        let b_sub = tp.beta(pred, sub_mn);
+        let sub_both = tp.eq_mp(b_sub, p_sub);
+        let sub_l = il.conj_l(tp, sub_both);
+        let add_sub = il.mp(tp, sub_l, le_nm);
+        let a_h_s = tp.sym(a_h);
+        let eq_adds = tp.trans(add_sub, a_h_s);
+        let cancel = tp.inst_term(sw_add_cancel_l, vec![(0, sn, v_sn1), (1, sn, sub_mn), (2, sn, v_sn2)]);
+        let res = il.mp(tp, cancel, eq_adds);
+        il.disch(tp, hyp, res)
+    };
+    (sw_cond_true, sw_cond_false, sw_not_add_suc_eq_self, sw_not_lt_of_le, sw_sub_of_add)
+}
+
+#[inline(never)]
+fn prove_sw_mul_lemmas(
+    tp: &mut TheoryProof<'_>,
+    il: &InlineSwLogic,
+    ctx: &SwRolloutBaseCtx,
+) -> (Step, Step, Step, Step, Step, Step, Step, Step) {
+    let b = tp.arena().ty_bool();
+    let sn = ty_sw_nat(tp.arena_mut());
+    let z = mk_sw_zero(tp.arena_mut());
+    let (v_sn0, v_sn1, v_sn2) = (
+        tp.arena_mut().mk_fvar(0, sn),
+        tp.arena_mut().mk_fvar(1, sn),
+        tp.arena_mut().mk_fvar(2, sn),
+    );
+    let add_c = tp.arena_mut().mk_const0(C_SW_ADD);
+    let suc_c = tp.arena_mut().mk_const0(C_SW_SUC);
+
+    let mul_rel_rhs = {
+        let a = tp.arena_mut();
+        let sn_b = a.ty_fun(sn, b);
+        let rty = a.ty_fun(sn, sn_b);
+        let vrel = a.mk_fvar(3, rty);
+        let vk = a.mk_fvar(4, sn);
+        let vy = a.mk_fvar(5, sn);
+        let base = mk_app2(a, vrel, z, z);
+        let rky = mk_app2(a, vrel, vk, vy);
+        let sk = mk_sw_suc(a, vk);
+        let ny = mk_sw_add(a, v_sn1, vy);
+        let rsky = mk_app2(a, vrel, sk, ny);
+        let imp_r = mk_sw_imp(a, rky, rsky);
+        let fa_y = mk_sw_forall(a, 5, sn, imp_r);
+        let step = mk_sw_forall(a, 4, sn, fa_y);
+        let rmr = mk_app2(a, vrel, v_sn0, v_sn2);
+        let imp_s = mk_sw_imp(a, step, rmr);
+        let imp_b = mk_sw_imp(a, base, imp_s);
+        let body = mk_sw_forall(a, 3, rty, imp_b);
+        mk_lam_many(a, &[(0, sn), (1, sn), (2, sn)], body)
+    };
+    let mul_rel_def = tp.def_const(C_SW_MUL_REL, 0, mul_rel_rhs);
+    let mul_rel_unfold = tp.unfold_const_app(mul_rel_def, &[v_sn0, v_sn1, v_sn2]);
+    let mul_rel_c = tp.arena_mut().mk_const0(C_SW_MUL_REL);
+
+    let (rty_mul, vrel_m, base_m, step_m) = {
+        let a = tp.arena_mut();
+        let sn_b = a.ty_fun(sn, b);
+        let rty = a.ty_fun(sn, sn_b);
+        let vrel = a.mk_fvar(3, rty);
+        let vk = a.mk_fvar(4, sn);
+        let vy = a.mk_fvar(5, sn);
+        let base = mk_app2(a, vrel, z, z);
+        let rky = mk_app2(a, vrel, vk, vy);
+        let sk = mk_sw_suc(a, vk);
+        let ny = mk_sw_add(a, v_sn1, vy);
+        let rsky = mk_app2(a, vrel, sk, ny);
+        let imp_r = mk_sw_imp(a, rky, rsky);
+        let fa_y = mk_sw_forall(a, 5, sn, imp_r);
+        let step = mk_sw_forall(a, 4, sn, fa_y);
+        (rty, vrel, base, step)
+    };
+
+    let mul_rel_zero = {
+        let a_b = tp.assume(base_m);
+        let d1 = il.disch(tp, step_m, a_b);
+        let d2 = il.disch(tp, base_m, d1);
+        let all_r = il.forall_intro(tp, 3, rty_mul, d2);
+        let u = tp.inst_term(mul_rel_unfold, vec![(0, sn, z), (1, sn, v_sn1), (2, sn, z)]);
+        tp.eq_mp_rev(u, all_r)
+    };
+
+    let mul_rel_suc = {
+        let (hyp, sm, nr) = {
+            let a = tp.arena_mut();
+            let hyp = mk_app3(a, mul_rel_c, v_sn0, v_sn1, v_sn2);
+            let sm = mk_sw_suc(a, v_sn0);
+            let nr = mk_sw_add(a, v_sn1, v_sn2);
+            (hyp, sm, nr)
+        };
+        let a_h = tp.assume(hyp);
+        let all_h = tp.eq_mp(mul_rel_unfold, a_h);
+        let a_b = tp.assume(base_m);
+        let a_s = tp.assume(step_m);
+        let fe_r = il.forall_elim(tp, all_h, vrel_m);
+        let mp1 = il.mp(tp, fe_r, a_b);
+        let rmr = il.mp(tp, mp1, a_s);
+        let fe_k = il.forall_elim(tp, a_s, v_sn0);
+        let fe_y = il.forall_elim(tp, fe_k, v_sn2);
+        let rs = il.mp(tp, fe_y, rmr);
+        let d1 = il.disch(tp, step_m, rs);
+        let d2 = il.disch(tp, base_m, d1);
+        let all_r = il.forall_intro(tp, 3, rty_mul, d2);
+        let u_s = tp.inst_term(mul_rel_unfold, vec![(0, sn, sm), (1, sn, v_sn1), (2, sn, nr)]);
+        let th_s = tp.eq_mp_rev(u_s, all_r);
+        il.disch(tp, hyp, th_s)
+    };
+
+    let mul_rel_ex = {
+        let (pred_m, p_r_z, vk, sk, pk_app, mr_kr, p_sr, nr) = {
+            let a = tp.arena_mut();
+            let mr = mk_app3(a, mul_rel_c, v_sn0, v_sn1, v_sn2);
+            let ex_mr = mk_sw_exists(a, 2, sn, mr);
+            let pred_m = mk_lam(a, 0, sn, ex_mr);
+            let mr_z = mk_app3(a, mul_rel_c, z, v_sn1, v_sn2);
+            let p_r_z = mk_lam(a, 2, sn, mr_z);
+            let vk = a.mk_fvar(10, sn);
+            let sk = mk_sw_suc(a, vk);
+            let pk_app = a.mk_app(pred_m, vk);
+            let mr_kr = mk_app3(a, mul_rel_c, vk, v_sn1, v_sn2);
+            let mr_skr = mk_app3(a, mul_rel_c, sk, v_sn1, v_sn2);
+            let p_sr = mk_lam(a, 2, sn, mr_skr);
+            let nr = mk_sw_add(a, v_sn1, v_sn2);
+            (pred_m, p_r_z, vk, sk, pk_app, mr_kr, p_sr, nr)
+        };
+        let base_th = il.exists_intro(tp, sn, p_r_z, z, mul_rel_zero);
+        let a_pk = tp.assume(pk_app);
+        let b_vk = tp.beta(pred_m, vk);
+        let ex_k = tp.eq_mp(b_vk, a_pk);
+        let mrs_i = tp.inst_term(mul_rel_suc, vec![(0, sn, vk), (1, sn, v_sn1), (2, sn, v_sn2)]);
+        let a_mr = tp.assume(mr_kr);
+        let th_skr = il.mp(tp, mrs_i, a_mr);
+        let ex_sk = il.exists_intro(tp, sn, p_sr, nr, th_skr);
+        let ex_el = il.exists_elim(tp, ex_k, 2, sn, ex_sk);
+        let b_sk = tp.beta(pred_m, sk);
+        let psk = tp.eq_mp_rev(b_sk, ex_el);
+        let d_pk = il.disch(tp, pk_app, psk);
+        let step_all = il.forall_intro(tp, 10, sn, d_pk);
+        sw_do_nat_ind(tp, il, ctx.sw_nat_induction, pred_m, base_th, step_all)
+    };
+
+    let mul_rel_inv = {
+        let (vk, vy, vkp, inv_rel, z_eq_z, z_eq_skp, ex_tgt_z, app_ky, sk, ny, sk_eq_z, ny_eq_z, sk_eq_skp, ex_pred_s, hyp) = {
+            let a = tp.arena_mut();
+            let vk = a.mk_fvar(4, sn);
+            let vy = a.mk_fvar(5, sn);
+            let vkp = a.mk_fvar(6, sn);
+            let vyp = a.mk_fvar(7, sn);
+            let mr = mk_app3(a, mul_rel_c, vk, v_sn1, vy);
+            let k_eq_z = a.mk_eq_typed(sn, vk, z);
+            let y_eq_z = a.mk_eq_typed(sn, vy, z);
+            let p0 = mk_sw_imp(a, k_eq_z, y_eq_z);
+            let nyp = mk_sw_add(a, v_sn1, vyp);
+            let y_eq_nyp = a.mk_eq_typed(sn, vy, nyp);
+            let mr_kp = mk_app3(a, mul_rel_c, vkp, v_sn1, vyp);
+            let and_y = mk_sw_and(a, y_eq_nyp, mr_kp);
+            let ex_y = mk_sw_exists(a, 7, sn, and_y);
+            let skp = mk_sw_suc(a, vkp);
+            let k_eq_skp = a.mk_eq_typed(sn, vk, skp);
+            let imp_k = mk_sw_imp(a, k_eq_skp, ex_y);
+            let p1 = mk_sw_forall(a, 6, sn, imp_k);
+            let p01 = mk_sw_and(a, p0, p1);
+            let body = mk_sw_and(a, mr, p01);
+            let inv_rel = mk_lam_many(a, &[(4, sn), (5, sn)], body);
+            let z_eq_z = a.mk_eq_typed(sn, z, z);
+            let z_eq_skp = a.mk_eq_typed(sn, z, skp);
+            let z_eq_nyp = a.mk_eq_typed(sn, z, nyp);
+            let and_z = mk_sw_and(a, z_eq_nyp, mr_kp);
+            let ex_tgt_z = mk_sw_exists(a, 7, sn, and_z);
+            let app_ky = mk_app2(a, inv_rel, vk, vy);
+            let sk = mk_sw_suc(a, vk);
+            let ny = mk_sw_add(a, v_sn1, vy);
+            let sk_eq_z = a.mk_eq_typed(sn, sk, z);
+            let ny_eq_z = a.mk_eq_typed(sn, ny, z);
+            let sk_eq_skp = a.mk_eq_typed(sn, sk, skp);
+            let ny_eq_nyp = a.mk_eq_typed(sn, ny, nyp);
+            let and_ny = mk_sw_and(a, ny_eq_nyp, mr_kp);
+            let ex_pred_s = mk_lam(a, 7, sn, and_ny);
+            let hyp = mk_app3(a, mul_rel_c, v_sn0, v_sn1, v_sn2);
+            (vk, vy, vkp, inv_rel, z_eq_z, z_eq_skp, ex_tgt_z, app_ky, sk, ny, sk_eq_z, ny_eq_z, sk_eq_skp, ex_pred_s, hyp)
+        };
+        let base_th = {
+            let r_z = tp.refl(z);
+            let p0 = il.disch(tp, z_eq_z, r_z);
+            let a_zs = tp.assume(z_eq_skp);
+            let s_zs = tp.sym(a_zs);
+            let neq_kp = tp.inst_term(ctx.sw_suc_neq_zero, vec![(0, sn, vkp)]);
+            let th_f = il.not_elim(tp, neq_kp, s_zs);
+            let fe = il.false_elim(tp, th_f, ex_tgt_z);
+            let d_zs = il.disch(tp, z_eq_skp, fe);
+            let p1 = il.forall_intro(tp, 6, sn, d_zs);
+            let c01 = il.conj(tp, p0, p1);
+            let body = il.conj(tp, mul_rel_zero, c01);
+            let bn = tp.beta_n(inv_rel, &[z, z]);
+            tp.eq_mp_rev(bn, body)
+        };
+        let step_th = {
+            let a_ky = tp.assume(app_ky);
+            let bn_ky = tp.beta_n(inv_rel, &[vk, vy]);
+            let ky_body = tp.eq_mp(bn_ky, a_ky);
+            let mr_ky = il.conj_l(tp, ky_body);
+            let mrs_i = tp.inst_term(mul_rel_suc, vec![(0, sn, vk), (1, sn, v_sn1), (2, sn, vy)]);
+            let mr_sky = il.mp(tp, mrs_i, mr_ky);
+            let a_skz = tp.assume(sk_eq_z);
+            let neq_k = tp.inst_term(ctx.sw_suc_neq_zero, vec![(0, sn, vk)]);
+            let th_f = il.not_elim(tp, neq_k, a_skz);
+            let fe = il.false_elim(tp, th_f, ny_eq_z);
+            let p0 = il.disch(tp, sk_eq_z, fe);
+            let a_skskp = tp.assume(sk_eq_skp);
+            let inj_k = tp.inst_term(ctx.sw_suc_inj, vec![(0, sn, vk), (1, sn, vkp)]);
+            let k_eq_kp = il.mp(tp, inj_k, a_skskp);
+            let mr_kpy = {
+                let tmpl = {
+                    let a = tp.arena_mut();
+                    let v40 = a.mk_fvar(40, sn);
+                    mk_app3(a, mul_rel_c, v40, v_sn1, vy)
+                };
+                tp.subst_thm(40, sn, tmpl, k_eq_kp, mr_ky)
+            };
+            let r_ny = tp.refl(ny);
+            let c_ny = il.conj(tp, r_ny, mr_kpy);
+            let th_ex = il.exists_intro(tp, sn, ex_pred_s, vy, c_ny);
+            let d_sk = il.disch(tp, sk_eq_skp, th_ex);
+            let p1 = il.forall_intro(tp, 6, sn, d_sk);
+            let c01 = il.conj(tp, p0, p1);
+            let body = il.conj(tp, mr_sky, c01);
+            let bn_sky = tp.beta_n(inv_rel, &[sk, ny]);
+            let app_sky = tp.eq_mp_rev(bn_sky, body);
+            let d_ky = il.disch(tp, app_ky, app_sky);
+            let fa_y = il.forall_intro(tp, 5, sn, d_ky);
+            il.forall_intro(tp, 4, sn, fa_y)
+        };
+        let a_h = tp.assume(hyp);
+        let all_h = tp.eq_mp(mul_rel_unfold, a_h);
+        let fe_inv = il.forall_elim(tp, all_h, inv_rel);
+        let mp1 = il.mp(tp, fe_inv, base_th);
+        let app_mr = il.mp(tp, mp1, step_th);
+        let bn_mr = tp.beta_n(inv_rel, &[v_sn0, v_sn2]);
+        let full = tp.eq_mp(bn_mr, app_mr);
+        let res = il.conj_r(tp, full);
+        il.disch(tp, hyp, res)
+    };
+
+    let mul_rel_uniq = {
+        let (vr1, vr2, pred_m, h1_z, h2_z, vk, sk, pk_app, h1_s, h2_s, vy1, vy2, c1_tm, c2_tm) = {
+            let a = tp.arena_mut();
+            let vr1 = a.mk_fvar(11, sn);
+            let vr2 = a.mk_fvar(12, sn);
+            let h1 = mk_app3(a, mul_rel_c, v_sn0, v_sn1, vr1);
+            let h2 = mk_app3(a, mul_rel_c, v_sn0, v_sn1, vr2);
+            let eq = a.mk_eq_typed(sn, vr1, vr2);
+            let imp2 = mk_sw_imp(a, h2, eq);
+            let imp1 = mk_sw_imp(a, h1, imp2);
+            let fa2 = mk_sw_forall(a, 12, sn, imp1);
+            let fa1 = mk_sw_forall(a, 11, sn, fa2);
+            let pred_m = mk_lam(a, 0, sn, fa1);
+            let h1_z = mk_app3(a, mul_rel_c, z, v_sn1, vr1);
+            let h2_z = mk_app3(a, mul_rel_c, z, v_sn1, vr2);
+            let vk = a.mk_fvar(10, sn);
+            let sk = mk_sw_suc(a, vk);
+            let pk_app = a.mk_app(pred_m, vk);
+            let h1_s = mk_app3(a, mul_rel_c, sk, v_sn1, vr1);
+            let h2_s = mk_app3(a, mul_rel_c, sk, v_sn1, vr2);
+            let vy1 = a.mk_fvar(13, sn);
+            let vy2 = a.mk_fvar(14, sn);
+            let ny1 = mk_sw_add(a, v_sn1, vy1);
+            let eq1 = a.mk_eq_typed(sn, vr1, ny1);
+            let mr1 = mk_app3(a, mul_rel_c, vk, v_sn1, vy1);
+            let c1_tm = mk_sw_and(a, eq1, mr1);
+            let ny2 = mk_sw_add(a, v_sn1, vy2);
+            let eq2 = a.mk_eq_typed(sn, vr2, ny2);
+            let mr2 = mk_app3(a, mul_rel_c, vk, v_sn1, vy2);
+            let c2_tm = mk_sw_and(a, eq2, mr2);
+            (vr1, vr2, pred_m, h1_z, h2_z, vk, sk, pk_app, h1_s, h2_s, vy1, vy2, c1_tm, c2_tm)
+        };
+        let base_th = {
+            let a1 = tp.assume(h1_z);
+            let a2 = tp.assume(h2_z);
+            let i1 = tp.inst_term(mul_rel_inv, vec![(0, sn, z), (1, sn, v_sn1), (2, sn, vr1)]);
+            let i2 = tp.inst_term(mul_rel_inv, vec![(0, sn, z), (1, sn, v_sn1), (2, sn, vr2)]);
+            let m1 = il.mp(tp, i1, a1);
+            let m2 = il.mp(tp, i2, a2);
+            let inv1 = il.conj_l(tp, m1);
+            let inv2 = il.conj_l(tp, m2);
+            let r_z = tp.refl(z);
+            let e1 = il.mp(tp, inv1, r_z);
+            let e2 = il.mp(tp, inv2, r_z);
+            let e2_s = tp.sym(e2);
+            let eq = tp.trans(e1, e2_s);
+            let dm = il.disch_many(tp, &[h1_z, h2_z], eq);
+            let fa2 = il.forall_intro(tp, 12, sn, dm);
+            il.forall_intro(tp, 11, sn, fa2)
+        };
+        let step_all = {
+            let a_pk = tp.assume(pk_app);
+            let b_vk = tp.beta(pred_m, vk);
+            let ih = tp.eq_mp(b_vk, a_pk);
+            let a1 = tp.assume(h1_s);
+            let a2 = tp.assume(h2_s);
+            let i1 = tp.inst_term(mul_rel_inv, vec![(0, sn, sk), (1, sn, v_sn1), (2, sn, vr1)]);
+            let i2 = tp.inst_term(mul_rel_inv, vec![(0, sn, sk), (1, sn, v_sn1), (2, sn, vr2)]);
+            let m1 = il.mp(tp, i1, a1);
+            let m2 = il.mp(tp, i2, a2);
+            let inv1_r = il.conj_r(tp, m1);
+            let inv2_r = il.conj_r(tp, m2);
+            let r_sk = tp.refl(sk);
+            let fe1 = il.forall_elim(tp, inv1_r, vk);
+            let fe2 = il.forall_elim(tp, inv2_r, vk);
+            let ex1 = il.mp(tp, fe1, r_sk);
+            let ex2 = il.mp(tp, fe2, r_sk);
+            let ac1 = tp.assume(c1_tm);
+            let ac2 = tp.assume(c2_tm);
+            let ac1_l = il.conj_l(tp, ac1);
+            let ac1_r = il.conj_r(tp, ac1);
+            let ac2_l = il.conj_l(tp, ac2);
+            let ac2_r = il.conj_r(tp, ac2);
+            let ih1 = il.forall_elim(tp, ih, vy1);
+            let ih2 = il.forall_elim(tp, ih1, vy2);
+            let ih3 = il.mp(tp, ih2, ac1_r);
+            let y_eq = il.mp(tp, ih3, ac2_r);
+            let r_n = tp.refl(v_sn1);
+            let ny_eq = tp.app2_eq(add_c, r_n, y_eq);
+            let ac2_ls = tp.sym(ac2_l);
+            let r_eq = tp.trans_chain(&[ac1_l, ny_eq, ac2_ls]);
+            let ee2 = il.exists_elim(tp, ex2, 14, sn, r_eq);
+            let res = il.exists_elim(tp, ex1, 13, sn, ee2);
+            let dm = il.disch_many(tp, &[h1_s, h2_s], res);
+            let fa2 = il.forall_intro(tp, 12, sn, dm);
+            let all_s = il.forall_intro(tp, 11, sn, fa2);
+            let b_sk = tp.beta(pred_m, sk);
+            let psk = tp.eq_mp_rev(b_sk, all_s);
+            let d_pk = il.disch(tp, pk_app, psk);
+            il.forall_intro(tp, 10, sn, d_pk)
+        };
+        sw_do_nat_ind(tp, il, ctx.sw_nat_induction, pred_m, base_th, step_all)
+    };
+
+    let sw_mul_rhs = {
+        let a = tp.arena_mut();
+        let mr = mk_app3(a, mul_rel_c, v_sn0, v_sn1, v_sn2);
+        let pred = mk_lam(a, 2, sn, mr);
+        let ch = a.mk_const(CONST_CHOICE, vec![sn]);
+        let ch_pred = a.mk_app(ch, pred);
+        mk_lam_many(a, &[(0, sn), (1, sn)], ch_pred)
+    };
+    let sw_mul_def = tp.def_const(C_SW_MUL, 0, sw_mul_rhs);
+    let sw_mul_unfold = tp.unfold_const_app(sw_mul_def, &[v_sn0, v_sn1]);
+    let mul_c = tp.arena_mut().mk_const0(C_SW_MUL);
+
+    let mul_rel_mul = {
+        let ex_m = il.forall_elim(tp, mul_rel_ex, v_sn0);
+        let (mr, pred, mul_mn) = {
+            let a = tp.arena_mut();
+            let mr = mk_app3(a, mul_rel_c, v_sn0, v_sn1, v_sn2);
+            let pred = mk_lam(a, 2, sn, mr);
+            let mul_mn = mk_sw_mul(a, v_sn0, v_sn1);
+            (mr, pred, mul_mn)
+        };
+        let a_mr = tp.assume(mr);
+        let b_r = tp.beta(pred, v_sn2);
+        let pr = tp.eq_mp_rev(b_r, a_mr);
+        let ci = il.choice_inst(tp, sn, pred, v_sn2);
+        let p_ch = il.mp(tp, ci, pr);
+        let u_s = tp.sym(sw_mul_unfold);
+        let eq_p = tp.app_eq(pred, u_s);
+        let p_mul = tp.eq_mp(eq_p, p_ch);
+        let b_mul = tp.beta(pred, mul_mn);
+        let res = tp.eq_mp(b_mul, p_mul);
+        il.exists_elim(tp, ex_m, 2, sn, res)
+    };
+
+    let mul_eq_of_rel = |tp: &mut TheoryProof<'_>, m: TermId, n: TermId, r: TermId, th_rel: Step| -> Step {
+        let mul_mn = mk_sw_mul(tp.arena_mut(), m, n);
+        let rel_mul = tp.inst_term(mul_rel_mul, vec![(0, sn, m), (1, sn, n)]);
+        let uniq_n = tp.inst_term(mul_rel_uniq, vec![(1, sn, n)]);
+        let u0 = il.forall_elim(tp, uniq_n, m);
+        let u1 = il.forall_elim(tp, u0, mul_mn);
+        let u2 = il.forall_elim(tp, u1, r);
+        let u3 = il.mp(tp, u2, rel_mul);
+        il.mp(tp, u3, th_rel)
+    };
+
+    let sw_mul_zero_l = mul_eq_of_rel(tp, z, v_sn1, z, mul_rel_zero);
+    let sw_mul_suc_l = {
+        let (mul_mn, sm, nm) = {
+            let a = tp.arena_mut();
+            let mul_mn = mk_sw_mul(a, v_sn0, v_sn1);
+            let sm = mk_sw_suc(a, v_sn0);
+            let nm = mk_sw_add(a, v_sn1, mul_mn);
+            (mul_mn, sm, nm)
+        };
+        let mrs = tp.inst_term(mul_rel_suc, vec![(0, sn, v_sn0), (1, sn, v_sn1), (2, sn, mul_mn)]);
+        let rel_s = il.mp(tp, mrs, mul_rel_mul);
+        mul_eq_of_rel(tp, sm, v_sn1, nm, rel_s)
+    };
+    let sw_mul_zero_r = {
+        let (pred, vk, sk, pk_app, kz) = {
+            let a = tp.arena_mut();
+            let mz = mk_sw_mul(a, v_sn0, z);
+            let eq = a.mk_eq_typed(sn, mz, z);
+            let pred = mk_lam(a, 0, sn, eq);
+            let vk = a.mk_fvar(10, sn);
+            let sk = mk_sw_suc(a, vk);
+            let pk_app = a.mk_app(pred, vk);
+            let kz = mk_sw_mul(a, vk, z);
+            (pred, vk, sk, pk_app, kz)
+        };
+        let base = tp.inst_term(sw_mul_zero_l, vec![(1, sn, z)]);
+        let a_pk = tp.assume(pk_app);
+        let b_vk = tp.beta(pred, vk);
+        let ih = tp.eq_mp(b_vk, a_pk);
+        let t1 = tp.inst_term(sw_mul_suc_l, vec![(0, sn, vk), (1, sn, z)]);
+        let t2 = tp.inst_term(ctx.sw_add_zero_l, vec![(1, sn, kz)]);
+        let res = tp.trans_chain(&[t1, t2, ih]);
+        let b_sk = tp.beta(pred, sk);
+        let psk = tp.eq_mp_rev(b_sk, res);
+        let d_pk = il.disch(tp, pk_app, psk);
+        let step = il.forall_intro(tp, 10, sn, d_pk);
+        let all = sw_do_nat_ind(tp, il, ctx.sw_nat_induction, pred, base, step);
+        il.forall_elim(tp, all, v_sn0)
+    };
+    let sw_mul_suc_r = {
+        let (sn1, pred, zn, vk, sk, pk_app, kn, k_kn, n_kn) = {
+            let a = tp.arena_mut();
+            let sn1 = mk_sw_suc(a, v_sn1);
+            let lhs = mk_sw_mul(a, v_sn0, sn1);
+            let mn = mk_sw_mul(a, v_sn0, v_sn1);
+            let rhs = mk_sw_add(a, v_sn0, mn);
+            let eq = a.mk_eq_typed(sn, lhs, rhs);
+            let pred = mk_lam(a, 0, sn, eq);
+            let zn = mk_sw_mul(a, z, v_sn1);
+            let vk = a.mk_fvar(10, sn);
+            let sk = mk_sw_suc(a, vk);
+            let pk_app = a.mk_app(pred, vk);
+            let kn = mk_sw_mul(a, vk, v_sn1);
+            let k_kn = mk_sw_add(a, vk, kn);
+            let n_kn = mk_sw_add(a, v_sn1, kn);
+            (sn1, pred, zn, vk, sk, pk_app, kn, k_kn, n_kn)
+        };
+        let base = {
+            let l = tp.inst_term(sw_mul_zero_l, vec![(1, sn, sn1)]);
+            let r1 = tp.inst_term(ctx.sw_add_zero_l, vec![(1, sn, zn)]);
+            let r = tp.trans(r1, sw_mul_zero_l);
+            let r_s = tp.sym(r);
+            tp.trans(l, r_s)
+        };
+        let a_pk = tp.assume(pk_app);
+        let b_vk = tp.beta(pred, vk);
+        let ih = tp.eq_mp(b_vk, a_pk);
+        let t1 = tp.inst_term(sw_mul_suc_l, vec![(0, sn, vk), (1, sn, sn1)]);
+        let r_sn1 = tp.refl(sn1);
+        let t2 = tp.app2_eq(add_c, r_sn1, ih);
+        let t3 = tp.inst_term(ctx.sw_add_suc_l, vec![(0, sn, v_sn1), (1, sn, k_kn)]);
+        let a1_raw = tp.inst_term(ctx.sw_add_assoc, vec![(0, sn, v_sn1), (1, sn, vk), (2, sn, kn)]);
+        let a1 = tp.sym(a1_raw);
+        let comm_nk = tp.inst_term(ctx.sw_add_comm, vec![(0, sn, v_sn1), (1, sn, vk)]);
+        let r_kn = tp.refl(kn);
+        let c1 = tp.app2_eq(add_c, comm_nk, r_kn);
+        let a2 = tp.inst_term(ctx.sw_add_assoc, vec![(0, sn, vk), (1, sn, v_sn1), (2, sn, kn)]);
+        let mid = tp.trans_chain(&[a1, c1, a2]);
+        let t4 = tp.app_eq(suc_c, mid);
+        let t5_raw = tp.inst_term(ctx.sw_add_suc_l, vec![(0, sn, vk), (1, sn, n_kn)]);
+        let t5 = tp.sym(t5_raw);
+        let t6_raw = tp.inst_term(sw_mul_suc_l, vec![(0, sn, vk), (1, sn, v_sn1)]);
+        let t6_s = tp.sym(t6_raw);
+        let r_sk = tp.refl(sk);
+        let t6 = tp.app2_eq(add_c, r_sk, t6_s);
+        let res = tp.trans_chain(&[t1, t2, t3, t4, t5, t6]);
+        let b_sk = tp.beta(pred, sk);
+        let psk = tp.eq_mp_rev(b_sk, res);
+        let d_pk = il.disch(tp, pk_app, psk);
+        let step = il.forall_intro(tp, 10, sn, d_pk);
+        let all = sw_do_nat_ind(tp, il, ctx.sw_nat_induction, pred, base, step);
+        il.forall_elim(tp, all, v_sn0)
+    };
+    let sw_mul_one_r = {
+        let sz_eq = tp.sym(ctx.sw_suc_zero);
+        let r_m = tp.refl(v_sn0);
+        let t1 = tp.app2_eq(mul_c, r_m, sz_eq);
+        let t2 = tp.inst_term(sw_mul_suc_r, vec![(0, sn, v_sn0), (1, sn, z)]);
+        let t3 = tp.app2_eq(add_c, r_m, sw_mul_zero_r);
+        let t4 = tp.inst_term(ctx.sw_add_zero_r, vec![(0, sn, v_sn0)]);
+        tp.trans_chain(&[t1, t2, t3, t4])
+    };
+    let sw_mul_comm = {
+        let (pred, vk, sk, pk_app) = {
+            let a = tp.arena_mut();
+            let mn = mk_sw_mul(a, v_sn0, v_sn1);
+            let nm = mk_sw_mul(a, v_sn1, v_sn0);
+            let eq = a.mk_eq_typed(sn, mn, nm);
+            let pred = mk_lam(a, 0, sn, eq);
+            let vk = a.mk_fvar(10, sn);
+            let sk = mk_sw_suc(a, vk);
+            let pk_app = a.mk_app(pred, vk);
+            (pred, vk, sk, pk_app)
+        };
+        let b_raw = tp.inst_term(sw_mul_zero_r, vec![(0, sn, v_sn1)]);
+        let b_s = tp.sym(b_raw);
+        let base = tp.trans(sw_mul_zero_l, b_s);
+        let a_pk = tp.assume(pk_app);
+        let b_vk = tp.beta(pred, vk);
+        let ih = tp.eq_mp(b_vk, a_pk);
+        let t1 = tp.inst_term(sw_mul_suc_l, vec![(0, sn, vk), (1, sn, v_sn1)]);
+        let r_n = tp.refl(v_sn1);
+        let t2 = tp.app2_eq(add_c, r_n, ih);
+        let t3_raw = tp.inst_term(sw_mul_suc_r, vec![(0, sn, v_sn1), (1, sn, vk)]);
+        let t3 = tp.sym(t3_raw);
+        let res = tp.trans_chain(&[t1, t2, t3]);
+        let b_sk = tp.beta(pred, sk);
+        let psk = tp.eq_mp_rev(b_sk, res);
+        let d_pk = il.disch(tp, pk_app, psk);
+        let step = il.forall_intro(tp, 10, sn, d_pk);
+        let all = sw_do_nat_ind(tp, il, ctx.sw_nat_induction, pred, base, step);
+        il.forall_elim(tp, all, v_sn0)
+    };
+    let sw_mul_add_l = {
+        let (pred, nm, vk, sk, pk_app, k_n, km) = {
+            let a = tp.arena_mut();
+            let mn = mk_sw_add(a, v_sn0, v_sn1);
+            let lhs = mk_sw_mul(a, mn, v_sn2);
+            let m0 = mk_sw_mul(a, v_sn0, v_sn2);
+            let nm = mk_sw_mul(a, v_sn1, v_sn2);
+            let rhs = mk_sw_add(a, m0, nm);
+            let eq = a.mk_eq_typed(sn, lhs, rhs);
+            let pred = mk_lam(a, 0, sn, eq);
+            let vk = a.mk_fvar(10, sn);
+            let sk = mk_sw_suc(a, vk);
+            let pk_app = a.mk_app(pred, vk);
+            let k_n = mk_sw_add(a, vk, v_sn1);
+            let km = mk_sw_mul(a, vk, v_sn2);
+            (pred, nm, vk, sk, pk_app, k_n, km)
+        };
+        let base = {
+            let r_d = tp.refl(v_sn2);
+            let l1 = tp.app2_eq(mul_c, ctx.sw_add_zero_l, r_d);
+            let mz = tp.inst_term(sw_mul_zero_l, vec![(1, sn, v_sn2)]);
+            let r_nm = tp.refl(nm);
+            let r1 = tp.app2_eq(add_c, mz, r_nm);
+            let r2 = tp.inst_term(ctx.sw_add_zero_l, vec![(1, sn, nm)]);
+            let r12 = tp.trans(r1, r2);
+            let r12_s = tp.sym(r12);
+            tp.trans(l1, r12_s)
+        };
+        let a_pk = tp.assume(pk_app);
+        let b_vk = tp.beta(pred, vk);
+        let ih = tp.eq_mp(b_vk, a_pk);
+        let r_d = tp.refl(v_sn2);
+        let add_sk = tp.inst_term(ctx.sw_add_suc_l, vec![(0, sn, vk), (1, sn, v_sn1)]);
+        let t1 = tp.app2_eq(mul_c, add_sk, r_d);
+        let t2 = tp.inst_term(sw_mul_suc_l, vec![(0, sn, k_n), (1, sn, v_sn2)]);
+        let t3 = tp.app2_eq(add_c, r_d, ih);
+        let t4_raw = tp.inst_term(ctx.sw_add_assoc, vec![(0, sn, v_sn2), (1, sn, km), (2, sn, nm)]);
+        let t4 = tp.sym(t4_raw);
+        let t5_raw = tp.inst_term(sw_mul_suc_l, vec![(0, sn, vk), (1, sn, v_sn2)]);
+        let t5_s = tp.sym(t5_raw);
+        let r_nm = tp.refl(nm);
+        let t5 = tp.app2_eq(add_c, t5_s, r_nm);
+        let res = tp.trans_chain(&[t1, t2, t3, t4, t5]);
+        let b_sk = tp.beta(pred, sk);
+        let psk = tp.eq_mp_rev(b_sk, res);
+        let d_pk = il.disch(tp, pk_app, psk);
+        let step = il.forall_intro(tp, 10, sn, d_pk);
+        let all = sw_do_nat_ind(tp, il, ctx.sw_nat_induction, pred, base, step);
+        il.forall_elim(tp, all, v_sn0)
+    };
+    let sw_mul_bit0_l = {
+        let mn = mk_sw_mul(tp.arena_mut(), v_sn0, v_sn1);
+        let r_n = tp.refl(v_sn1);
+        let t1 = tp.app2_eq(mul_c, ctx.sw_bit0_unfold, r_n);
+        let t2 = tp.inst_term(sw_mul_add_l, vec![(0, sn, v_sn0), (1, sn, v_sn0), (2, sn, v_sn1)]);
+        let t3_raw = tp.inst_term(ctx.sw_bit0_unfold, vec![(0, sn, mn)]);
+        let t3 = tp.sym(t3_raw);
+        tp.trans_chain(&[t1, t2, t3])
+    };
+    let sw_mul_bit1_l = {
+        let b0m = mk_sw_bit0(tp.arena_mut(), v_sn0);
+        let sb0_s = tp.sym(ctx.sw_suc_bit0);
+        let r_n = tp.refl(v_sn1);
+        let t1 = tp.app2_eq(mul_c, sb0_s, r_n);
+        let t2 = tp.inst_term(sw_mul_suc_l, vec![(0, sn, b0m), (1, sn, v_sn1)]);
+        let t3 = tp.app2_eq(add_c, r_n, sw_mul_bit0_l);
+        tp.trans_chain(&[t1, t2, t3])
+    };
+    (
+        sw_mul_zero_l,
+        sw_mul_suc_l,
+        sw_mul_zero_r,
+        sw_mul_one_r,
+        sw_mul_comm,
+        sw_mul_add_l,
+        sw_mul_bit0_l,
+        sw_mul_bit1_l,
+    )
+}
+
+#[inline(never)]
+fn prove_sw_div_lemma(
+    tp: &mut TheoryProof<'_>,
+    il: &InlineSwLogic,
+    ctx: &SwRolloutBaseCtx,
+    sw_not_add_suc_eq_self: Step,
+    sw_not_lt_of_le: Step,
+    sw_mul_suc_l: Step,
+    sw_mul_add_l: Step,
+) -> Step {
+    let b = tp.arena().ty_bool();
+    let sn = ty_sw_nat(tp.arena_mut());
+    let z = mk_sw_zero(tp.arena_mut());
+    let (v_sn0, v_sn1) = (tp.arena_mut().mk_fvar(0, sn), tp.arena_mut().mk_fvar(1, sn));
+    let add_c = tp.arena_mut().mk_const0(C_SW_ADD);
+    let suc_c = tp.arena_mut().mk_const0(C_SW_SUC);
+    let mul_c = tp.arena_mut().mk_const0(C_SW_MUL);
+    let lt_c = tp.arena_mut().mk_const0(C_SW_LT);
+
+    let sw_lt_suc_mono = {
+        let (h, s0, ss0, s1, vd, eq_tm) = {
+            let a = tp.arena_mut();
+            let h = mk_sw_lt(a, v_sn0, v_sn1);
+            let s0 = mk_sw_suc(a, v_sn0);
+            let ss0 = mk_sw_suc(a, s0);
+            let s1 = mk_sw_suc(a, v_sn1);
+            let vd = a.mk_fvar(20, sn);
+            let s0d = mk_sw_add(a, s0, vd);
+            let eq_tm = a.mk_eq_typed(sn, s0d, v_sn1);
+            (h, s0, ss0, s1, vd, eq_tm)
+        };
+        let a_h = tp.assume(h);
+        let le_s0 = tp.eq_mp(ctx.sw_lt_unfold, a_h);
+        let u_le = tp.inst_term(ctx.sw_le_unfold, vec![(0, sn, s0), (1, sn, v_sn1)]);
+        let ex = tp.eq_mp(u_le, le_s0);
+        let a_eq = tp.assume(eq_tm);
+        let t1 = tp.inst_term(ctx.sw_add_suc_l, vec![(0, sn, s0), (1, sn, vd)]);
+        let t2 = tp.app_eq(suc_c, a_eq);
+        let eq_ss = tp.trans(t1, t2);
+        let lfa = tp.inst_term(ctx.sw_le_from_add, vec![(0, sn, ss0), (1, sn, s1), (2, sn, vd)]);
+        let le_ss = il.mp(tp, lfa, eq_ss);
+        let u_lt = tp.inst_term(ctx.sw_lt_unfold, vec![(0, sn, s0), (1, sn, s1)]);
+        let lt_ss = tp.eq_mp_rev(u_lt, le_ss);
+        let ee = il.exists_elim(tp, ex, 20, sn, lt_ss);
+        il.disch(tp, h, ee)
+    };
+
+    let sw_nat_cases = {
+        let (pred, h0_z, h1_z, vi, si, pi_app, h0_s, h1_s) = {
+            let a = tp.arena_mut();
+            let vp = a.mk_fvar(30, b);
+            let vk = a.mk_fvar(31, sn);
+            let sk = mk_sw_suc(a, vk);
+            let n_eq_z = a.mk_eq_typed(sn, v_sn0, z);
+            let h0 = mk_sw_imp(a, n_eq_z, vp);
+            let n_eq_sk = a.mk_eq_typed(sn, v_sn0, sk);
+            let i_sk = mk_sw_imp(a, n_eq_sk, vp);
+            let h1 = mk_sw_forall(a, 31, sn, i_sk);
+            let imp2 = mk_sw_imp(a, h1, vp);
+            let imp1 = mk_sw_imp(a, h0, imp2);
+            let pred = mk_lam(a, 0, sn, imp1);
+            let z_eq_z = a.mk_eq_typed(sn, z, z);
+            let h0_z = mk_sw_imp(a, z_eq_z, vp);
+            let z_eq_sk = a.mk_eq_typed(sn, z, sk);
+            let iz_sk = mk_sw_imp(a, z_eq_sk, vp);
+            let h1_z = mk_sw_forall(a, 31, sn, iz_sk);
+            let vi = a.mk_fvar(10, sn);
+            let si = mk_sw_suc(a, vi);
+            let pi_app = a.mk_app(pred, vi);
+            let si_eq_z = a.mk_eq_typed(sn, si, z);
+            let h0_s = mk_sw_imp(a, si_eq_z, vp);
+            let si_eq_sk = a.mk_eq_typed(sn, si, sk);
+            let is_sk = mk_sw_imp(a, si_eq_sk, vp);
+            let h1_s = mk_sw_forall(a, 31, sn, is_sk);
+            (pred, h0_z, h1_z, vi, si, pi_app, h0_s, h1_s)
+        };
+        let base = {
+            let a0 = tp.assume(h0_z);
+            let r_z = tp.refl(z);
+            let th_p = il.mp(tp, a0, r_z);
+            il.disch_many(tp, &[h0_z, h1_z], th_p)
+        };
+        let step = {
+            let a1 = tp.assume(h1_s);
+            let fe = il.forall_elim(tp, a1, vi);
+            let r_si = tp.refl(si);
+            let th_p = il.mp(tp, fe, r_si);
+            let body = il.disch_many(tp, &[h0_s, h1_s], th_p);
+            let b_si = tp.beta(pred, si);
+            let psi = tp.eq_mp_rev(b_si, body);
+            let d_pi = il.disch(tp, pi_app, psi);
+            il.forall_intro(tp, 10, sn, d_pi)
+        };
+        sw_do_nat_ind(tp, il, ctx.sw_nat_induction, pred, base, step)
+    };
+
+    let sw_lt_trichotomy = {
+        let (pred, h1_z, h2_z, tgt_z, hz, vk, sk, hsk, vi, si, pi_app, h1_s, h2_s, tgt_s, lt_ik_tm, lt_ki_tm) = {
+            let a = tp.arena_mut();
+            let lt_ab = mk_sw_lt(a, v_sn0, v_sn1);
+            let lt_ba = mk_sw_lt(a, v_sn1, v_sn0);
+            let h1 = mk_sw_not(a, lt_ab);
+            let h2 = mk_sw_not(a, lt_ba);
+            let c = a.mk_eq_typed(sn, v_sn0, v_sn1);
+            let imp2 = mk_sw_imp(a, h2, c);
+            let imp1 = mk_sw_imp(a, h1, imp2);
+            let fa1 = mk_sw_forall(a, 1, sn, imp1);
+            let pred = mk_lam(a, 0, sn, fa1);
+            let lt_zn = mk_sw_lt(a, z, v_sn1);
+            let lt_nz = mk_sw_lt(a, v_sn1, z);
+            let h1_z = mk_sw_not(a, lt_zn);
+            let h2_z = mk_sw_not(a, lt_nz);
+            let tgt_z = a.mk_eq_typed(sn, z, v_sn1);
+            let hz = a.mk_eq_typed(sn, v_sn1, z);
+            let vk = a.mk_fvar(31, sn);
+            let sk = mk_sw_suc(a, vk);
+            let hsk = a.mk_eq_typed(sn, v_sn1, sk);
+            let vi = a.mk_fvar(10, sn);
+            let si = mk_sw_suc(a, vi);
+            let pi_app = a.mk_app(pred, vi);
+            let lt_sn = mk_sw_lt(a, si, v_sn1);
+            let lt_ns = mk_sw_lt(a, v_sn1, si);
+            let h1_s = mk_sw_not(a, lt_sn);
+            let h2_s = mk_sw_not(a, lt_ns);
+            let tgt_s = a.mk_eq_typed(sn, si, v_sn1);
+            let lt_ik_tm = mk_sw_lt(a, vi, vk);
+            let lt_ki_tm = mk_sw_lt(a, vk, vi);
+            (pred, h1_z, h2_z, tgt_z, hz, vk, sk, hsk, vi, si, pi_app, h1_s, h2_s, tgt_s, lt_ik_tm, lt_ki_tm)
+        };
+        let base = {
+            let a1 = tp.assume(h1_z);
+            let c0 = {
+                let ahz = tp.assume(hz);
+                let ahz_s = tp.sym(ahz);
+                il.disch(tp, hz, ahz_s)
+            };
+            let c1 = {
+                let add_zsk = tp.inst_term(ctx.sw_add_zero_l, vec![(1, sn, sk)]);
+                let lti = tp.inst_term(ctx.sw_lt_from_add_suc, vec![(0, sn, z), (1, sn, sk), (2, sn, vk)]);
+                let lt_zsk = il.mp(tp, lti, add_zsk);
+                let ahsk = tp.assume(hsk);
+                let ahsk_s = tp.sym(ahsk);
+                let r_z = tp.refl(z);
+                let eq_lt = tp.app2_eq(lt_c, r_z, ahsk_s);
+                let lt_zn = tp.eq_mp(eq_lt, lt_zsk);
+                let fls = il.not_elim(tp, a1, lt_zn);
+                let fe = il.false_elim(tp, fls, tgt_z);
+                let d_sk = il.disch(tp, hsk, fe);
+                il.forall_intro(tp, 31, sn, d_sk)
+            };
+            let nc_t = tp.inst_term(sw_nat_cases, vec![(30, b, tgt_z)]);
+            let cases_n = il.forall_elim(tp, nc_t, v_sn1);
+            let m1 = il.mp(tp, cases_n, c0);
+            let res = il.mp(tp, m1, c1);
+            let dm = il.disch_many(tp, &[h1_z, h2_z], res);
+            il.forall_intro(tp, 1, sn, dm)
+        };
+        let step = {
+            let a_pi = tp.assume(pi_app);
+            let b_vi = tp.beta(pred, vi);
+            let ih = tp.eq_mp(b_vi, a_pi);
+            let a1 = tp.assume(h1_s);
+            let a2 = tp.assume(h2_s);
+            let r_si = tp.refl(si);
+            let c0 = {
+                let add_zsi = tp.inst_term(ctx.sw_add_zero_l, vec![(1, sn, si)]);
+                let lti = tp.inst_term(ctx.sw_lt_from_add_suc, vec![(0, sn, z), (1, sn, si), (2, sn, vi)]);
+                let lt_zsi = il.mp(tp, lti, add_zsi);
+                let ahz = tp.assume(hz);
+                let ahz_s = tp.sym(ahz);
+                let eq_lt = tp.app2_eq(lt_c, ahz_s, r_si);
+                let lt_nsi = tp.eq_mp(eq_lt, lt_zsi);
+                let fls = il.not_elim(tp, a2, lt_nsi);
+                let fe = il.false_elim(tp, fls, tgt_s);
+                il.disch(tp, hz, fe)
+            };
+            let c1 = {
+                let a_hsk = tp.assume(hsk);
+                let a_hsk_s = tp.sym(a_hsk);
+                let nlt_ik = {
+                    let a_lt = tp.assume(lt_ik_tm);
+                    let mi = tp.inst_term(sw_lt_suc_mono, vec![(0, sn, vi), (1, sn, vk)]);
+                    let m = il.mp(tp, mi, a_lt);
+                    let eq_lt = tp.app2_eq(lt_c, r_si, a_hsk_s);
+                    let m2 = tp.eq_mp(eq_lt, m);
+                    let fls = il.not_elim(tp, a1, m2);
+                    il.not_intro(tp, lt_ik_tm, fls)
+                };
+                let nlt_ki = {
+                    let a_lt = tp.assume(lt_ki_tm);
+                    let mi = tp.inst_term(sw_lt_suc_mono, vec![(0, sn, vk), (1, sn, vi)]);
+                    let m = il.mp(tp, mi, a_lt);
+                    let eq_lt = tp.app2_eq(lt_c, a_hsk_s, r_si);
+                    let m2 = tp.eq_mp(eq_lt, m);
+                    let fls = il.not_elim(tp, a2, m2);
+                    il.not_intro(tp, lt_ki_tm, fls)
+                };
+                let ih_k = il.forall_elim(tp, ih, vk);
+                let ih_m1 = il.mp(tp, ih_k, nlt_ik);
+                let i_eq_k = il.mp(tp, ih_m1, nlt_ki);
+                let s_eq = tp.app_eq(suc_c, i_eq_k);
+                let si_eq_n = tp.trans(s_eq, a_hsk_s);
+                let d_sk = il.disch(tp, hsk, si_eq_n);
+                il.forall_intro(tp, 31, sn, d_sk)
+            };
+            let nc_t = tp.inst_term(sw_nat_cases, vec![(30, b, tgt_s)]);
+            let cases_n = il.forall_elim(tp, nc_t, v_sn1);
+            let m1 = il.mp(tp, cases_n, c0);
+            let res = il.mp(tp, m1, c1);
+            let dm = il.disch_many(tp, &[h1_s, h2_s], res);
+            let all_n = il.forall_intro(tp, 1, sn, dm);
+            let b_si = tp.beta(pred, si);
+            let psi = tp.eq_mp_rev(b_si, all_n);
+            let d_pi = il.disch(tp, pi_app, psi);
+            il.forall_intro(tp, 10, sn, d_pi)
+        };
+        let all = sw_do_nat_ind(tp, il, ctx.sw_nat_induction, pred, base, step);
+        let fe1 = il.forall_elim(tp, all, v_sn0);
+        il.forall_elim(tp, fe1, v_sn1)
+    };
+
+    let sw_div_rhs = {
+        let a = tp.arena_mut();
+        let (vn, vd, vq, vr) = (a.mk_fvar(0, sn), a.mk_fvar(1, sn), a.mk_fvar(2, sn), a.mk_fvar(3, sn));
+        let d_eq_z = a.mk_eq_typed(sn, vd, z);
+        let q_eq_z = a.mk_eq_typed(sn, vq, z);
+        let p0 = mk_sw_imp(a, d_eq_z, q_eq_z);
+        let lt_rd = mk_sw_lt(a, vr, vd);
+        let qd = mk_sw_mul(a, vq, vd);
+        let qdr = mk_sw_add(a, qd, vr);
+        let eq_n = a.mk_eq_typed(sn, qdr, vn);
+        let body_r = mk_sw_and(a, lt_rd, eq_n);
+        let ex_r = mk_sw_exists(a, 3, sn, body_r);
+        let lt_zd = mk_sw_lt(a, z, vd);
+        let p1 = mk_sw_imp(a, lt_zd, ex_r);
+        let both = mk_sw_and(a, p0, p1);
+        let pred = mk_lam(a, 2, sn, both);
+        let ch = a.mk_const(CONST_CHOICE, vec![sn]);
+        let ch_pred = a.mk_app(ch, pred);
+        mk_lam_many(a, &[(0, sn), (1, sn)], ch_pred)
+    };
+    let sw_div_def = tp.def_const(C_SW_DIV, 0, sw_div_rhs);
+    let sw_div_unfold = tp.unfold_const_app(sw_div_def, &[v_sn0, v_sn1]);
+
+    let prove_div_lt_contra = |tp: &mut TheoryProof<'_>,
+                               q1: TermId,
+                               q2: TermId,
+                               d: TermId,
+                               r1: TermId,
+                               r2: TermId,
+                               n: TermId,
+                               th_lt_q: Step,
+                               th_lt_r1: Step,
+                               th_eq1: Step,
+                               th_eq2: Step|
+     -> Step {
+        let (sq1, sr1, vk, vu, eq_k_tm, eq_u_tm, q1d, kd, sn_t, ukd, n_ukd, rest) = {
+            let a = tp.arena_mut();
+            let sq1 = mk_sw_suc(a, q1);
+            let sr1 = mk_sw_suc(a, r1);
+            let vk = a.mk_fvar(40, sn);
+            let vu = a.mk_fvar(41, sn);
+            let sq1k = mk_sw_add(a, sq1, vk);
+            let eq_k_tm = a.mk_eq_typed(sn, sq1k, q2);
+            let sr1u = mk_sw_add(a, sr1, vu);
+            let eq_u_tm = a.mk_eq_typed(sn, sr1u, d);
+            let q1d = mk_sw_mul(a, q1, d);
+            let kd = mk_sw_mul(a, vk, d);
+            let sn_t = mk_sw_suc(a, n);
+            let ukd = mk_sw_add(a, vu, kd);
+            let n_ukd = mk_sw_add(a, n, ukd);
+            let rest = mk_sw_add(a, ukd, r2);
+            (sq1, sr1, vk, vu, eq_k_tm, eq_u_tm, q1d, kd, sn_t, ukd, n_ukd, rest)
+        };
+        let u_ltq = tp.inst_term(ctx.sw_lt_unfold, vec![(0, sn, q1), (1, sn, q2)]);
+        let le_sq = tp.eq_mp(u_ltq, th_lt_q);
+        let u_leq = tp.inst_term(ctx.sw_le_unfold, vec![(0, sn, sq1), (1, sn, q2)]);
+        let ex_k = tp.eq_mp(u_leq, le_sq);
+        let u_ltr = tp.inst_term(ctx.sw_lt_unfold, vec![(0, sn, r1), (1, sn, d)]);
+        let le_sr = tp.eq_mp(u_ltr, th_lt_r1);
+        let u_ler = tp.inst_term(ctx.sw_le_unfold, vec![(0, sn, sr1), (1, sn, d)]);
+        let ex_u = tp.eq_mp(u_ler, le_sr);
+        let ak = tp.assume(eq_k_tm);
+        let au = tp.assume(eq_u_tm);
+        let r_d = tp.refl(d);
+        let r_kd = tp.refl(kd);
+        let r_q1d = tp.refl(q1d);
+        let r_vu = tp.refl(vu);
+        let r_r2 = tp.refl(r2);
+        let ak_s = tp.sym(ak);
+        let s1 = tp.app2_eq(mul_c, ak_s, r_d);
+        let s2 = tp.inst_term(sw_mul_add_l, vec![(0, sn, sq1), (1, sn, vk), (2, sn, d)]);
+        let ms_q1 = tp.inst_term(sw_mul_suc_l, vec![(0, sn, q1), (1, sn, d)]);
+        let s3 = tp.app2_eq(add_c, ms_q1, r_kd);
+        let cm_dq = tp.inst_term(ctx.sw_add_comm, vec![(0, sn, d), (1, sn, q1d)]);
+        let s4 = tp.app2_eq(add_c, cm_dq, r_kd);
+        let au_s = tp.sym(au);
+        let s5_in = tp.app2_eq(add_c, r_q1d, au_s);
+        let s5 = tp.app2_eq(add_c, s5_in, r_kd);
+        let as_qsu = tp.inst_term(ctx.sw_add_assoc, vec![(0, sn, q1d), (1, sn, sr1), (2, sn, vu)]);
+        let as_qsu_s = tp.sym(as_qsu);
+        let s6 = tp.app2_eq(add_c, as_qsu_s, r_kd);
+        let asr = tp.inst_term(ctx.sw_add_suc_r, vec![(0, sn, q1d), (1, sn, r1)]);
+        let s7_in = tp.app2_eq(add_c, asr, r_vu);
+        let s7 = tp.app2_eq(add_c, s7_in, r_kd);
+        let seq1 = tp.app_eq(suc_c, th_eq1);
+        let s8_in = tp.app2_eq(add_c, seq1, r_vu);
+        let s8 = tp.app2_eq(add_c, s8_in, r_kd);
+        let s9 = tp.inst_term(ctx.sw_add_assoc, vec![(0, sn, sn_t), (1, sn, vu), (2, sn, kd)]);
+        let s10 = tp.inst_term(ctx.sw_add_suc_l, vec![(0, sn, n), (1, sn, ukd)]);
+        let q2d_eq = tp.trans_chain(&[s1, s2, s3, s4, s5, s6, s7, s8, s9, s10]);
+        let r_s1 = tp.app2_eq(add_c, q2d_eq, r_r2);
+        let r_s2 = tp.inst_term(ctx.sw_add_suc_l, vec![(0, sn, n_ukd), (1, sn, r2)]);
+        let as_nu = tp.inst_term(ctx.sw_add_assoc, vec![(0, sn, n), (1, sn, ukd), (2, sn, r2)]);
+        let r_s3 = tp.app_eq(suc_c, as_nu);
+        let asr_nr = tp.inst_term(ctx.sw_add_suc_r, vec![(0, sn, n), (1, sn, rest)]);
+        let r_s4 = tp.sym(asr_nr);
+        let rs4_s = tp.sym(r_s4);
+        let rs3_s = tp.sym(r_s3);
+        let rs2_s = tp.sym(r_s2);
+        let rs1_s = tp.sym(r_s1);
+        let eq_self = tp.trans_chain(&[rs4_s, rs3_s, rs2_s, rs1_s, th_eq2]);
+        let neq = tp.inst_term(sw_not_add_suc_eq_self, vec![(0, sn, n), (1, sn, rest)]);
+        let fls = il.not_elim(tp, neq, eq_self);
+        let eu = il.exists_elim(tp, ex_u, 41, sn, fls);
+        il.exists_elim(tp, ex_k, 40, sn, eu)
+    };
+
+    let (vn, vd, vr, vq, h1, h2, d_eq_z_tm, pred, q_eq_z_tm, r_pred_w, lt_zd_tm, div_nd, vr2, c_r2, lt_dq_tm, lt_qd_tm) = {
+        let a = tp.arena_mut();
+        let vn = a.mk_fvar(1, sn);
+        let vd = a.mk_fvar(2, sn);
+        let vr = a.mk_fvar(3, sn);
+        let vq = a.mk_fvar(4, sn);
+        let h1 = mk_sw_lt(a, vr, vd);
+        let qd = mk_sw_mul(a, vq, vd);
+        let qdr = mk_sw_add(a, qd, vr);
+        let h2 = a.mk_eq_typed(sn, qdr, vn);
+        let d_eq_z_tm = a.mk_eq_typed(sn, vd, z);
+        let vq2 = a.mk_fvar(50, sn);
+        let vr2 = a.mk_fvar(51, sn);
+        let q2_z = a.mk_eq_typed(sn, vq2, z);
+        let p0 = mk_sw_imp(a, d_eq_z_tm, q2_z);
+        let lt_r2d = mk_sw_lt(a, vr2, vd);
+        let q2d = mk_sw_mul(a, vq2, vd);
+        let q2dr2 = mk_sw_add(a, q2d, vr2);
+        let eq_q2 = a.mk_eq_typed(sn, q2dr2, vn);
+        let br = mk_sw_and(a, lt_r2d, eq_q2);
+        let ex_r2 = mk_sw_exists(a, 51, sn, br);
+        let lt_zd_tm = mk_sw_lt(a, z, vd);
+        let p1 = mk_sw_imp(a, lt_zd_tm, ex_r2);
+        let both = mk_sw_and(a, p0, p1);
+        let pred = mk_lam(a, 50, sn, both);
+        let q_eq_z_tm = a.mk_eq_typed(sn, vq, z);
+        let qdr2 = mk_sw_add(a, qd, vr2);
+        let eq_qr2 = a.mk_eq_typed(sn, qdr2, vn);
+        let br_w = mk_sw_and(a, lt_r2d, eq_qr2);
+        let r_pred_w = mk_lam(a, 51, sn, br_w);
+        let div_nd = mk_sw_div(a, vn, vd);
+        let div_d = mk_sw_mul(a, div_nd, vd);
+        let div_dr2 = mk_sw_add(a, div_d, vr2);
+        let eq_div = a.mk_eq_typed(sn, div_dr2, vn);
+        let c_r2 = mk_sw_and(a, lt_r2d, eq_div);
+        let lt_dq_tm = mk_sw_lt(a, div_nd, vq);
+        let lt_qd_tm = mk_sw_lt(a, vq, div_nd);
+        (vn, vd, vr, vq, h1, h2, d_eq_z_tm, pred, q_eq_z_tm, r_pred_w, lt_zd_tm, div_nd, vr2, c_r2, lt_dq_tm, lt_qd_tm)
+    };
+    let a1 = tp.assume(h1);
+    let a2 = tp.assume(h2);
+    let lfa_0r = tp.inst_term(ctx.sw_le_from_add, vec![(0, sn, z), (1, sn, vr), (2, sn, vr)]);
+    let az_r = tp.inst_term(ctx.sw_add_zero_l, vec![(1, sn, vr)]);
+    let le_0r = il.mp(tp, lfa_0r, az_r);
+    let trans_0rd = tp.inst_term(ctx.sw_le_lt_trans, vec![(0, sn, z), (1, sn, vr), (2, sn, vd)]);
+    let t1 = il.mp(tp, trans_0rd, le_0r);
+    let lt_0d = il.mp(tp, t1, a1);
+    let d_neq_z = {
+        let adz = tp.assume(d_eq_z_tm);
+        let r_z = tp.refl(z);
+        let eq_lt = tp.app2_eq(lt_c, r_z, adz);
+        let lt_00 = tp.eq_mp(eq_lt, lt_0d);
+        let lfa_00 = tp.inst_term(ctx.sw_le_from_add, vec![(0, sn, z), (1, sn, z), (2, sn, z)]);
+        let az_z = tp.inst_term(ctx.sw_add_zero_l, vec![(1, sn, z)]);
+        let le_00 = il.mp(tp, lfa_00, az_z);
+        let nlt_i = tp.inst_term(sw_not_lt_of_le, vec![(0, sn, z), (1, sn, z)]);
+        let nlt_00 = il.mp(tp, nlt_i, le_00);
+        let fls = il.not_elim(tp, nlt_00, lt_00);
+        il.not_intro(tp, d_eq_z_tm, fls)
+    };
+    let adz2 = tp.assume(d_eq_z_tm);
+    let fls_dz = il.not_elim(tp, d_neq_z, adz2);
+    let fe_qz = il.false_elim(tp, fls_dz, q_eq_z_tm);
+    let p0_w = il.disch(tp, d_eq_z_tm, fe_qz);
+    let cj_w = il.conj(tp, a1, a2);
+    let ex_w = il.exists_intro(tp, sn, r_pred_w, vr, cj_w);
+    let p1_w = il.disch(tp, lt_zd_tm, ex_w);
+    let both_w = il.conj(tp, p0_w, p1_w);
+    let b_q = tp.beta(pred, vq);
+    let pq = tp.eq_mp_rev(b_q, both_w);
+    let ci = il.choice_inst(tp, sn, pred, vq);
+    let p_ch = il.mp(tp, ci, pq);
+    let div_u = tp.inst_term(sw_div_unfold, vec![(0, sn, vn), (1, sn, vd)]);
+    let div_u_s = tp.sym(div_u);
+    let eq_p = tp.app_eq(pred, div_u_s);
+    let p_div = tp.eq_mp(eq_p, p_ch);
+    let b_div = tp.beta(pred, div_nd);
+    let div_both = tp.eq_mp(b_div, p_div);
+    let div_r = il.conj_r(tp, div_both);
+    let ex_r2 = il.mp(tp, div_r, lt_0d);
+    let a_cr2 = tp.assume(c_r2);
+    let lt_r2 = il.conj_l(tp, a_cr2);
+    let eq_r2 = il.conj_r(tp, a_cr2);
+    let a_lt_dq = tp.assume(lt_dq_tm);
+    let fls_dq = prove_div_lt_contra(tp, div_nd, vq, vd, vr2, vr, vn, a_lt_dq, lt_r2, eq_r2, a2);
+    let nlt_dq = il.not_intro(tp, lt_dq_tm, fls_dq);
+    let a_lt_qd = tp.assume(lt_qd_tm);
+    let fls_qd = prove_div_lt_contra(tp, vq, div_nd, vd, vr, vr2, vn, a_lt_qd, a1, a2, eq_r2);
+    let nlt_qd = il.not_intro(tp, lt_qd_tm, fls_qd);
+    let tri = tp.inst_term(sw_lt_trichotomy, vec![(0, sn, div_nd), (1, sn, vq)]);
+    let tri1 = il.mp(tp, tri, nlt_dq);
+    let div_eq_q = il.mp(tp, tri1, nlt_qd);
+    let res = il.exists_elim(tp, ex_r2, 51, sn, div_eq_q);
+    il.disch_many(tp, &[h1, h2], res)
+}
+
+#[inline(never)]
+fn prove_sw_rollout_bundle(
+    tp: &mut TheoryProof<'_>,
+    il: &InlineSwLogic,
+    ctx: &SwRolloutBaseCtx,
+) -> Result<(Step, Hash), HolError> {
+    let (sw_cond_true, sw_cond_false, sw_not_add_suc_eq_self, sw_not_lt_of_le, sw_sub_of_add) =
+        prove_sw_cond_and_sub(tp, il, ctx);
+    let (
+        sw_mul_zero_l,
+        sw_mul_suc_l,
+        sw_mul_zero_r,
+        sw_mul_one_r,
+        sw_mul_comm,
+        sw_mul_add_l,
+        sw_mul_bit0_l,
+        sw_mul_bit1_l,
+    ) = prove_sw_mul_lemmas(tp, il, ctx);
+    let sw_div_of_mul_add = prove_sw_div_lemma(
+        tp,
+        il,
+        ctx,
+        sw_not_add_suc_eq_self,
+        sw_not_lt_of_le,
+        sw_mul_suc_l,
+        sw_mul_add_l,
+    );
+
+    let b = tp.arena().ty_bool();
+    let th = tp.arena().ty_hash();
+    let sn = ty_sw_nat(tp.arena_mut());
+    let z = mk_sw_zero(tp.arena_mut());
+    let ct = mk_sw_true(tp.arena_mut());
+    let cf = mk_sw_false(tp.arena_mut());
+
+    let frozen_rhs = {
+        let a = tp.arena_mut();
+        let (vf, vj, vc, vr) = (a.mk_fvar(0, sn), a.mk_fvar(1, sn), a.mk_fvar(2, sn), a.mk_fvar(3, sn));
+        let fj = mk_sw_mul(a, vf, vj);
+        let q = mk_sw_div(a, fj, vc);
+        let body = mk_sw_mul(a, q, vr);
+        mk_lam_many(a, &[(0, sn), (1, sn), (2, sn), (3, sn)], body)
+    };
+    let frozen_def = tp.def_const(C_SW_FROZEN_JOBS, 0, frozen_rhs);
+    let (v_hor, v_chk, v_app, v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c, v_rew) = (
+        tp.arena_mut().mk_fvar(0, sn),
+        tp.arena_mut().mk_fvar(1, sn),
+        tp.arena_mut().mk_fvar(2, sn),
+        tp.arena_mut().mk_fvar(3, sn),
+        tp.arena_mut().mk_fvar(4, sn),
+        tp.arena_mut().mk_fvar(5, sn),
+        tp.arena_mut().mk_fvar(6, sn),
+        tp.arena_mut().mk_fvar(7, sn),
+        tp.arena_mut().mk_fvar(8, sn),
+        tp.arena_mut().mk_fvar(9, sn),
+    );
+    let v_is_inst = tp.arena_mut().mk_fvar(10, b);
+    let (eval_rollout_rhs, inst_tc_tm, inst_br_tm, cont_tc_tm, cont_br_tm) = {
+        let a = tp.arena_mut();
+        let chk_app = mk_sw_add(a, v_chk, v_app);
+        let inst_tc = mk_sw_add(a, chk_app, v_cand_ex);
+        let le_i = mk_sw_le(a, inst_tc, v_hor);
+        let sub_i = mk_sw_sub(a, v_hor, inst_tc);
+        let fr_i = mk_sw_frozen_jobs(a, sub_i, v_cand_j, v_cand_c, v_rew);
+        let inst_br = mk_sw_cond(a, sn, le_i, fr_i, z);
+        let cont_tc = mk_sw_add(a, v_chk, v_cont_ex);
+        let le_c = mk_sw_le(a, cont_tc, v_hor);
+        let sub_c = mk_sw_sub(a, v_hor, cont_tc);
+        let fr_c = mk_sw_frozen_jobs(a, sub_c, v_cur_j, v_cur_c, v_rew);
+        let cont_br = mk_sw_cond(a, sn, le_c, fr_c, z);
+        let body = mk_sw_cond(a, sn, v_is_inst, inst_br, cont_br);
+        let rhs = mk_lam_many(
+            a,
+            &[
+                (0, sn), (1, sn), (2, sn), (3, sn), (4, sn), (5, sn), (6, sn), (7, sn), (8, sn),
+                (9, sn), (10, b),
+            ],
+            body,
+        );
+        (rhs, inst_tc, inst_br, cont_tc, cont_br)
+    };
+    let eval_rollout_def = tp.def_const(C_SW_EVAL_ROLLOUT, 0, eval_rollout_rhs);
+    let (v_tc, v_rem, v_num, v_q, v_val) = (
+        tp.arena_mut().mk_fvar(10, sn),
+        tp.arena_mut().mk_fvar(11, sn),
+        tp.arena_mut().mk_fvar(12, sn),
+        tp.arena_mut().mk_fvar(13, sn),
+        tp.arena_mut().mk_fvar(14, sn),
+    );
+    let sw_cond_sn_true = tp.inst_type(sw_cond_true, vec![(0, sn)]);
+    let sw_cond_sn_false = tp.inst_type(sw_cond_false, vec![(0, sn)]);
+    let cond_sn_c = tp.arena_mut().mk_const(C_SW_COND, vec![sn]);
+    let sub_c = tp.arena_mut().mk_const0(C_SW_SUB);
+    let mul_c = tp.arena_mut().mk_const0(C_SW_MUL);
+    let div_c = tp.arena_mut().mk_const0(C_SW_DIV);
+    let le_c = tp.arena_mut().mk_const0(C_SW_LE);
+
+    let prove_eval_rollout_arm_lemma = |tp: &mut TheoryProof<'_>, is_install: bool| -> Step {
+        let arm_b = if is_install { ct } else { cf };
+        let tc_expr = if is_install { inst_tc_tm } else { cont_tc_tm };
+        let (jobs_v, cost_v) = if is_install { (v_cand_j, v_cand_c) } else { (v_cur_j, v_cur_c) };
+        let (h1, h2, h3, h4, h5, sub_expr, frozen_t) = {
+            let a = tp.arena_mut();
+            let h1 = a.mk_eq_typed(sn, tc_expr, v_tc);
+            let tc_rem = mk_sw_add(a, v_tc, v_rem);
+            let h2 = a.mk_eq_typed(sn, tc_rem, v_hor);
+            let rem_j = mk_sw_mul(a, v_rem, jobs_v);
+            let h3 = a.mk_eq_typed(sn, rem_j, v_num);
+            let div_nc = mk_sw_div(a, v_num, cost_v);
+            let h4 = a.mk_eq_typed(sn, div_nc, v_q);
+            let q_rew = mk_sw_mul(a, v_q, v_rew);
+            let h5 = a.mk_eq_typed(sn, q_rew, v_val);
+            let sub_expr = mk_sw_sub(a, v_hor, tc_expr);
+            let frozen_t = mk_sw_frozen_jobs(a, sub_expr, jobs_v, cost_v, v_rew);
+            (h1, h2, h3, h4, h5, sub_expr, frozen_t)
+        };
+        let a1 = tp.assume(h1);
+        let a2 = tp.assume(h2);
+        let a3 = tp.assume(h3);
+        let a4 = tp.assume(h4);
+        let a5 = tp.assume(h5);
+        let u_ev = tp.unfold_const_app(
+            eval_rollout_def,
+            &[v_hor, v_chk, v_app, v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c, v_rew, arm_b],
+        );
+        let s_outer = tp.inst_term(
+            if is_install { sw_cond_sn_true } else { sw_cond_sn_false },
+            vec![(1, sn, inst_br_tm), (2, sn, cont_br_tm)],
+        );
+        let lfa = tp.inst_term(ctx.sw_le_from_add, vec![(0, sn, v_tc), (1, sn, v_hor), (2, sn, v_rem)]);
+        let le_tc = il.mp(tp, lfa, a2);
+        let a1_s = tp.sym(a1);
+        let r_hor = tp.refl(v_hor);
+        let eq_le = tp.app2_eq(le_c, a1_s, r_hor);
+        let le_expr = tp.eq_mp(eq_le, le_tc);
+        let le_eq_t = tp.deduct(le_expr, il.truth);
+        let c_eq = tp.app_eq(cond_sn_c, le_eq_t);
+        let r_fr = tp.refl(frozen_t);
+        let c_eq2 = tp.mk_comb(c_eq, r_fr);
+        let r_z = tp.refl(z);
+        let s_in1 = tp.mk_comb(c_eq2, r_z);
+        let s_in2 = tp.inst_term(sw_cond_sn_true, vec![(1, sn, frozen_t), (2, sn, z)]);
+        let sub_i = tp.inst_term(sw_sub_of_add, vec![(0, sn, v_hor), (1, sn, v_tc), (2, sn, v_rem)]);
+        let sub_tc_eq = il.mp(tp, sub_i, a2);
+        let sub_a1 = tp.app2_eq(sub_c, r_hor, a1);
+        let sub_expr_eq = tp.trans(sub_a1, sub_tc_eq);
+        let u_fr = tp.unfold_const_app(frozen_def, &[sub_expr, jobs_v, cost_v, v_rew]);
+        let r_jobs = tp.refl(jobs_v);
+        let mul1_eq = tp.app2_eq(mul_c, sub_expr_eq, r_jobs);
+        let s_mul1 = tp.trans(mul1_eq, a3);
+        let r_cost = tp.refl(cost_v);
+        let div_eq = tp.app2_eq(div_c, s_mul1, r_cost);
+        let s_div = tp.trans(div_eq, a4);
+        let r_rew = tp.refl(v_rew);
+        let mul2_eq = tp.app2_eq(mul_c, s_div, r_rew);
+        let s_mul2 = tp.trans(mul2_eq, a5);
+        let eq = tp.trans_chain(&[u_ev, s_outer, s_in1, s_in2, u_fr, s_mul2]);
+        il.disch_many(tp, &[h1, h2, h3, h4, h5], eq)
+    };
+    let sw_eval_rollout_install_eq = prove_eval_rollout_arm_lemma(tp, true);
+    let sw_eval_rollout_continue_eq = prove_eval_rollout_arm_lemma(tp, false);
+
+    let rollout_claim_rhs = mk_switch_rollout_claim_rhs(tp.arena_mut());
+    let rollout_claim_def_rhs_hash = hash_thm_concl(tp.arena(), rollout_claim_rhs)?;
+    let rollout_claim_def = tp.def_const(C_SWITCH_ROLLOUT_CLAIM, 0, rollout_claim_rhs);
+
+    let (sw_switch_rollout_intro, sw_switch_rollout_to_gate_claim) = {
+        let (
+            v_snap, v_pmod, v_ppol, v_cmod, v_patch, v_cert, v_cur, v_hor, v_chk, v_app,
+            v_ilb, v_cub, v_mig, v_su, v_iv, v_cv, v_cs, rargs, ev_i, ev_c, hyps, rclaim_tm,
+            eq_i_tm, eq_c_tm,
+        ) = {
+            let a = tp.arena_mut();
+            let v_snap = a.mk_fvar(0, th);
+            let v_pmod = a.mk_fvar(1, th);
+            let v_ppol = a.mk_fvar(2, th);
+            let v_cmod = a.mk_fvar(3, th);
+            let v_patch = a.mk_fvar(4, th);
+            let v_cert = a.mk_fvar(5, th);
+            let v_cur = a.mk_fvar(6, sn);
+            let v_hor = a.mk_fvar(7, sn);
+            let v_chk = a.mk_fvar(8, sn);
+            let v_app = a.mk_fvar(9, sn);
+            let v_cand_ex = a.mk_fvar(10, sn);
+            let v_cand_j = a.mk_fvar(11, sn);
+            let v_cand_c = a.mk_fvar(12, sn);
+            let v_cont_ex = a.mk_fvar(13, sn);
+            let v_cur_j = a.mk_fvar(14, sn);
+            let v_cur_c = a.mk_fvar(15, sn);
+            let v_rew = a.mk_fvar(16, sn);
+            let v_ilb = a.mk_fvar(17, sn);
+            let v_cub = a.mk_fvar(18, sn);
+            let v_mig = a.mk_fvar(19, b);
+            let v_su = a.mk_fvar(20, b);
+            let v_iv = a.mk_fvar(21, sn);
+            let v_cv = a.mk_fvar(22, sn);
+            let v_cs = a.mk_fvar(23, sn);
+            let rargs = [
+                v_snap, v_pmod, v_ppol, v_cmod, v_patch, v_cert, v_cur, v_hor, v_chk, v_app,
+                v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c, v_rew, v_ilb, v_cub,
+                v_mig, v_su,
+            ];
+            let ev_i = mk_sw_eval_rollout(
+                a, v_hor, v_chk, v_app, v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c,
+                v_rew, ct,
+            );
+            let ev_c = mk_sw_eval_rollout(
+                a, v_hor, v_chk, v_app, v_cand_ex, v_cand_j, v_cand_c, v_cont_ex, v_cur_j, v_cur_c,
+                v_rew, cf,
+            );
+            let chk_app = mk_sw_add(a, v_chk, v_app);
+            let inst_tc = mk_sw_add(a, chk_app, v_cand_ex);
+            let cont_tc = mk_sw_add(a, v_chk, v_cont_ex);
+            let eq_i_tm = a.mk_eq_typed(sn, ev_i, v_iv);
+            let eq_c_tm = a.mk_eq_typed(sn, ev_c, v_cv);
+            let hyps = [
+                a.mk_eq_typed(b, v_mig, ct),
+                mk_sw_lt(a, z, v_chk),
+                mk_sw_le(a, chk_app, v_hor),
+                mk_sw_le(a, inst_tc, v_hor),
+                mk_sw_le(a, cont_tc, v_hor),
+                mk_sw_lt(a, z, v_cand_j),
+                mk_sw_lt(a, z, v_cand_c),
+                mk_sw_lt(a, z, v_cur_j),
+                mk_sw_lt(a, z, v_cur_c),
+                mk_sw_lt(a, z, v_rew),
+                eq_i_tm,
+                eq_c_tm,
+                mk_sw_le(a, v_cv, v_cub),
+                mk_sw_lt(a, v_cub, v_ilb),
+                mk_sw_le(a, v_ilb, v_iv),
+            ];
+            let rc_c = a.mk_const0(C_SWITCH_ROLLOUT_CLAIM);
+            let rclaim_tm = mk_app_many(a, rc_c, &rargs);
+            (
+                v_snap, v_pmod, v_ppol, v_cmod, v_patch, v_cert, v_cur, v_hor, v_chk, v_app,
+                v_ilb, v_cub, v_mig, v_su, v_iv, v_cv, v_cs, rargs, ev_i, ev_c, hyps, rclaim_tm,
+                eq_i_tm, eq_c_tm,
+            )
+        };
+        let rclaim_unfold = tp.unfold_const_app(rollout_claim_def, &rargs);
+        let a: Vec<Step> = hyps.iter().map(|&h| tp.assume(h)).collect();
+        let a11_s = tp.sym(a[11]);
+        let r_cub = tp.refl(v_cub);
+        let eq_c1 = tp.app2_eq(le_c, a11_s, r_cub);
+        let le_evc_cub = tp.eq_mp(eq_c1, a[12]);
+        let r_ilb = tp.refl(v_ilb);
+        let a10_s = tp.sym(a[10]);
+        let eq_i1 = tp.app2_eq(le_c, r_ilb, a10_s);
+        let le_ilb_evi = tp.eq_mp(eq_i1, a[14]);
+        let tr1 = tp.inst_term(ctx.sw_le_lt_trans, vec![(0, sn, ev_c), (1, sn, v_cub), (2, sn, v_ilb)]);
+        let tr1_m = il.mp(tp, tr1, le_evc_cub);
+        let lt_evc_ilb = il.mp(tp, tr1_m, a[13]);
+        let tr2 = tp.inst_term(ctx.sw_lt_le_trans, vec![(0, sn, ev_c), (1, sn, v_ilb), (2, sn, ev_i)]);
+        let tr2_m = il.mp(tp, tr2, lt_evc_ilb);
+        let lt_evc_evi = il.mp(tp, tr2_m, le_ilb_evi);
+        let r_snap = tp.refl(v_snap);
+        let r_pmod = tp.refl(v_pmod);
+        let r_ppol = tp.refl(v_ppol);
+        let r_cmod = tp.refl(v_cmod);
+        let r_patch = tp.refl(v_patch);
+        let r_cert = tp.refl(v_cert);
+        let r_cur = tp.refl(v_cur);
+        let r_su = tp.refl(v_su);
+        let body_conj = il.conj_many(
+            tp,
+            &[
+                a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], le_evc_cub, a[13],
+                le_ilb_evi, lt_evc_evi, r_snap, r_pmod, r_ppol, r_cmod, r_patch, r_cert, r_cur,
+                r_su,
+            ],
+        );
+        let rclaim_th = tp.eq_mp_rev(rclaim_unfold, body_conj);
+        let intro = il.disch_many(tp, &hyps, rclaim_th);
+
+        let a_rc = tp.assume(rclaim_tm);
+        let a_eqi = tp.assume(eq_i_tm);
+        let a_eqc = tp.assume(eq_c_tm);
+        let mut cur = tp.eq_mp(rclaim_unfold, a_rc);
+        let c_mig = il.conj_l(tp, cur); cur = il.conj_r(tp, cur);
+        let c_chk = il.conj_l(tp, cur); cur = il.conj_r(tp, cur);
+        let c_bud = il.conj_l(tp, cur); cur = il.conj_r(tp, cur);
+        for _ in 0..7 { cur = il.conj_r(tp, cur); }
+        let c_evc_cub = il.conj_l(tp, cur); cur = il.conj_r(tp, cur);
+        let c_cub_ilb = il.conj_l(tp, cur); cur = il.conj_r(tp, cur);
+        let c_ilb_evi = il.conj_l(tp, cur);
+        let eq_c2 = tp.app2_eq(le_c, a_eqc, r_cub);
+        let c_cv_cub = tp.eq_mp(eq_c2, c_evc_cub);
+        let eq_i2 = tp.app2_eq(le_c, r_ilb, a_eqi);
+        let c_ilb_iv = tp.eq_mp(eq_i2, c_ilb_evi);
+        let g_intro = tp.inst_term(
+            ctx.sw_switch_gate_intro,
+            vec![
+                (0, th, v_snap), (1, th, v_pmod), (2, th, v_ppol), (3, th, v_cmod), (4, th, v_patch),
+                (5, th, v_cert), (6, sn, v_cur), (7, sn, v_hor), (8, sn, v_chk), (9, sn, v_app),
+                (10, sn, v_cs), (11, sn, v_ilb), (12, sn, v_cub), (13, sn, v_iv), (14, sn, v_cv),
+                (15, b, v_mig), (16, b, v_su),
+            ],
+        );
+        let mut g = il.mp(tp, g_intro, c_mig);
+        g = il.mp(tp, g, c_chk);
+        g = il.mp(tp, g, c_bud);
+        g = il.mp(tp, g, c_cv_cub);
+        g = il.mp(tp, g, c_cub_ilb);
+        g = il.mp(tp, g, c_ilb_iv);
+        let to_gate = il.disch_many(tp, &[rclaim_tm, eq_i_tm, eq_c_tm], g);
+        (intro, to_gate)
+    };
+
+    let rollout_bundle = il.conj_many(
+        tp,
+        &[
+            sw_sub_of_add,
+            sw_mul_zero_l,
+            sw_mul_zero_r,
+            sw_mul_one_r,
+            sw_mul_bit0_l,
+            sw_mul_bit1_l,
+            sw_mul_comm,
+            sw_div_of_mul_add,
+            sw_eval_rollout_install_eq,
+            sw_eval_rollout_continue_eq,
+            sw_switch_rollout_intro,
+            sw_switch_rollout_to_gate_claim,
+        ],
+    );
+    Ok((rollout_bundle, rollout_claim_def_rhs_hash))
 }
 
 fn build_sw_bundle_term(a: &mut HolArena) -> TermId {
@@ -3191,6 +5440,23 @@ struct SwBundleSteps {
     suc_neq_zero: Step,
     suc_inj: Step,
     add_suc_l: Step,
+    rollout_bundle: Step,
+}
+
+#[allow(dead_code)]
+struct SwRolloutSteps {
+    sub_of_add: Step,
+    mul_zero_l: Step,
+    mul_zero_r: Step,
+    mul_one_r: Step,
+    mul_bit0_l: Step,
+    mul_bit1_l: Step,
+    mul_comm: Step,
+    div_of_mul_add: Step,
+    eval_rollout_install_eq: Step,
+    eval_rollout_continue_eq: Step,
+    switch_rollout_intro: Step,
+    switch_rollout_to_gate_claim: Step,
 }
 
 impl SwBundleSteps {
@@ -3255,6 +5521,7 @@ impl SwBundleSteps {
             suc_neq_zero: dummy,
             suc_inj: dummy,
             add_suc_l: dummy,
+            rollout_bundle: dummy,
         };
         let mut take = |tp: &mut TheoryProof<'_>| -> Step {
             let l = base.conj_l(tp, cur);
@@ -3277,7 +5544,8 @@ impl SwBundleSteps {
         let nat_induction = take(tp);
         let suc_neq_zero = take(tp);
         let suc_inj = take(tp);
-        let add_suc_l = cur;
+        let add_suc_l = take(tp);
+        let rollout_bundle = cur;
         Self {
             truth,
             and_elim_l,
@@ -3300,7 +5568,135 @@ impl SwBundleSteps {
             suc_neq_zero,
             suc_inj,
             add_suc_l,
+            rollout_bundle,
         }
+    }
+
+    fn unpack_rollout(&self, tp: &mut TheoryProof<'_>) -> SwRolloutSteps {
+        let mut cur = self.rollout_bundle;
+        let mut take = |tp: &mut TheoryProof<'_>| -> Step {
+            let l = self.conj_l(tp, cur);
+            cur = self.conj_r(tp, cur);
+            l
+        };
+        let sub_of_add = take(tp);
+        let mul_zero_l = take(tp);
+        let mul_zero_r = take(tp);
+        let mul_one_r = take(tp);
+        let mul_bit0_l = take(tp);
+        let mul_bit1_l = take(tp);
+        let mul_comm = take(tp);
+        let div_of_mul_add = take(tp);
+        let eval_rollout_install_eq = take(tp);
+        let eval_rollout_continue_eq = take(tp);
+        let switch_rollout_intro = take(tp);
+        let switch_rollout_to_gate_claim = cur;
+        SwRolloutSteps {
+            sub_of_add,
+            mul_zero_l,
+            mul_zero_r,
+            mul_one_r,
+            mul_bit0_l,
+            mul_bit1_l,
+            mul_comm,
+            div_of_mul_add,
+            eval_rollout_install_eq,
+            eval_rollout_continue_eq,
+            switch_rollout_intro,
+            switch_rollout_to_gate_claim,
+        }
+    }
+
+    /// Prove `⊢ SW_MUL (num a) (num b) = num (a * b)` in O(log(min(a, b)) * log(max(a, b))) ops.
+    fn prove_mul(&self, tp: &mut TheoryProof<'_>, rs: &SwRolloutSteps, a: u128, b_val: u128) -> Step {
+        let sn = ty_sw_nat(tp.arena_mut());
+        if a == 0 {
+            let tb = mk_sw_numeral(tp.arena_mut(), b_val);
+            return tp.inst_term(rs.mul_zero_l, vec![(1, sn, tb)]);
+        }
+        if b_val == 0 {
+            let ta = mk_sw_numeral(tp.arena_mut(), a);
+            return tp.inst_term(rs.mul_zero_r, vec![(0, sn, ta)]);
+        }
+        if b_val == 1 {
+            let ta = mk_sw_numeral(tp.arena_mut(), a);
+            return tp.inst_term(rs.mul_one_r, vec![(0, sn, ta)]);
+        }
+        if a == 1 {
+            let ta = mk_sw_numeral(tp.arena_mut(), 1);
+            let tb = mk_sw_numeral(tp.arena_mut(), b_val);
+            let c1 = tp.inst_term(rs.mul_comm, vec![(0, sn, ta), (1, sn, tb)]);
+            let c2 = tp.inst_term(rs.mul_one_r, vec![(0, sn, tb)]);
+            return tp.trans(c1, c2);
+        }
+        if b_val < a {
+            let ta = mk_sw_numeral(tp.arena_mut(), a);
+            let tb = mk_sw_numeral(tp.arena_mut(), b_val);
+            let c1 = tp.inst_term(rs.mul_comm, vec![(0, sn, ta), (1, sn, tb)]);
+            let c2 = self.prove_mul_left(tp, rs, b_val, a);
+            return tp.trans(c1, c2);
+        }
+        self.prove_mul_left(tp, rs, a, b_val)
+    }
+
+    fn prove_mul_left(&self, tp: &mut TheoryProof<'_>, rs: &SwRolloutSteps, a: u128, b_val: u128) -> Step {
+        let sn = ty_sw_nat(tp.arena_mut());
+        if a == 0 {
+            let tb = mk_sw_numeral(tp.arena_mut(), b_val);
+            return tp.inst_term(rs.mul_zero_l, vec![(1, sn, tb)]);
+        }
+        if a == 1 {
+            let ta = mk_sw_numeral(tp.arena_mut(), 1);
+            let tb = mk_sw_numeral(tp.arena_mut(), b_val);
+            let c1 = tp.inst_term(rs.mul_comm, vec![(0, sn, ta), (1, sn, tb)]);
+            let c2 = tp.inst_term(rs.mul_one_r, vec![(0, sn, tb)]);
+            return tp.trans(c1, c2);
+        }
+        let ha = a >> 1;
+        let tha = mk_sw_numeral(tp.arena_mut(), ha);
+        let tb = mk_sw_numeral(tp.arena_mut(), b_val);
+        let rec = self.prove_mul_left(tp, rs, ha, b_val);
+        let b0_c = tp.arena_mut().mk_const0(C_SW_BIT0);
+        if (a & 1) == 0 {
+            let t1 = tp.inst_term(rs.mul_bit0_l, vec![(0, sn, tha), (1, sn, tb)]);
+            let t2 = tp.app_eq(b0_c, rec);
+            tp.trans(t1, t2)
+        } else {
+            let t1 = tp.inst_term(rs.mul_bit1_l, vec![(0, sn, tha), (1, sn, tb)]);
+            let add_c = tp.arena_mut().mk_const0(C_SW_ADD);
+            let b0_rec = tp.app_eq(b0_c, rec);
+            let r_tb = tp.refl(tb);
+            let t2 = tp.app2_eq(add_c, r_tb, b0_rec);
+            let prod_ha = ha * b_val;
+            let t3 = self.prove_add(tp, b_val, prod_ha * 2);
+            tp.trans_chain(&[t1, t2, t3])
+        }
+    }
+
+    /// Prove `⊢ SW_DIV (num n) (num d) = num (n / d)` when `d > 0`.
+    fn prove_div(&self, tp: &mut TheoryProof<'_>, rs: &SwRolloutSteps, n: u128, d: u128) -> Step {
+        assert!(d > 0);
+        let q = n / d;
+        let r = n % d;
+        let qd = q * d;
+        let lt_rd = self.prove_lt(tp, r, d);
+        let mul_eq = self.prove_mul(tp, rs, q, d);
+        let add_eq = self.prove_add(tp, qd, r);
+        let add_c = tp.arena_mut().mk_const0(C_SW_ADD);
+        let tr = mk_sw_numeral(tp.arena_mut(), r);
+        let r_tr = tp.refl(tr);
+        let eq_mul_r = tp.app2_eq(add_c, mul_eq, r_tr);
+        let eq_n = tp.trans(eq_mul_r, add_eq);
+        let sn = ty_sw_nat(tp.arena_mut());
+        let tn = mk_sw_numeral(tp.arena_mut(), n);
+        let td = mk_sw_numeral(tp.arena_mut(), d);
+        let tq = mk_sw_numeral(tp.arena_mut(), q);
+        let imp = tp.inst_term(
+            rs.div_of_mul_add,
+            vec![(1, sn, tn), (2, sn, td), (3, sn, tr), (4, sn, tq)],
+        );
+        let imp2 = self.mp(tp, imp, lt_rd);
+        self.mp(tp, imp2, eq_n)
     }
 
     /// Prove `⊢ SW_SUC (num n) = num (n + 1)` in O(log n) ops.
@@ -3601,6 +5997,465 @@ pub fn verify_switch_gate_claim(
         return Err(SwitchProofError::ForbiddenAxioms {
             thm_hash: offered_thm_hash,
             bad_mask,
+        });
+    }
+    Ok(())
+}
+
+/// Deterministically compute the exact expected HOL-W conclusion hash for `C_SWITCH_ROLLOUT_CLAIM`.
+pub fn expected_switch_rollout_thm_hash(
+    spec: &SwitchRolloutProofSpec,
+) -> Result<Hash, SwitchProofError> {
+    let mut ta = TheoryArena::new();
+    register_sw_base_sigs(&mut ta);
+    let concl = mk_switch_rollout_claim_app(&mut ta, spec);
+    hash_thm_concl(&ta, concl).map_err(|e| SwitchProofError::Hol(format!("{e:?}")))
+}
+
+fn validate_rollout_spec(spec: &SwitchRolloutProofSpec) -> Result<(u128, u128), SwitchProofError> {
+    if !spec.migration_verified {
+        return Err(SwitchProofError::InvalidPremise(
+            "migration_verified must be true".to_owned(),
+        ));
+    }
+    if spec.check_overhead_fuel == 0 {
+        return Err(SwitchProofError::InvalidPremise(
+            "check_overhead_fuel must be >= 1".to_owned(),
+        ));
+    }
+    if spec.candidate_jobs_per_sweep == 0 || spec.candidate_cost_per_sweep == 0 {
+        return Err(SwitchProofError::InvalidPremise(
+            "candidate worker jobs_per_sweep and cost_per_sweep must be >= 1".to_owned(),
+        ));
+    }
+    if spec.current_jobs_per_sweep == 0 || spec.current_cost_per_sweep == 0 {
+        return Err(SwitchProofError::InvalidPremise(
+            "current worker jobs_per_sweep and cost_per_sweep must be >= 1".to_owned(),
+        ));
+    }
+    if spec.job_reward == 0 {
+        return Err(SwitchProofError::InvalidPremise(
+            "job_reward must be >= 1".to_owned(),
+        ));
+    }
+    let iv = spec.eval_install_now().ok_or_else(|| {
+        SwitchProofError::InvalidPremise("install arm cost exceeds remaining_horizon".to_owned())
+    })?;
+    let cv = spec.eval_continue_current().ok_or_else(|| {
+        SwitchProofError::InvalidPremise("continue arm cost exceeds remaining_horizon".to_owned())
+    })?;
+    let cub = u128::from(spec.proven_continue_upper_bound);
+    let ilb = u128::from(spec.proven_install_lower_bound);
+    if cv > cub {
+        return Err(SwitchProofError::InvalidPremise(format!(
+            "evalRollout(continueCurrent)={cv} > proven_continue_upper_bound={cub}"
+        )));
+    }
+    if cub >= ilb {
+        return Err(SwitchProofError::InvalidPremise(format!(
+            "strict dominance violated: cub={cub} >= ilb={ilb}"
+        )));
+    }
+    if ilb > iv {
+        return Err(SwitchProofError::InvalidPremise(format!(
+            "proven_install_lower_bound={ilb} > evalRollout(installNow)={iv}"
+        )));
+    }
+    Ok((iv, cv))
+}
+
+fn prove_eval_rollout_arms(
+    tp: &mut TheoryProof<'_>,
+    sb: &SwBundleSteps,
+    rs: &SwRolloutSteps,
+    spec: &SwitchRolloutProofSpec,
+) -> (Step, Step, u128, u128) {
+    let sn = ty_sw_nat(tp.arena_mut());
+    let hor = u128::from(spec.remaining_horizon);
+    let chk = u128::from(spec.check_overhead_fuel);
+    let app = u128::from(spec.install_apply_cost);
+    let cand_ex = u128::from(spec.install_extra_cost);
+    let cand_j = u128::from(spec.candidate_jobs_per_sweep);
+    let cand_c = u128::from(spec.candidate_cost_per_sweep);
+    let cont_ex = u128::from(spec.continue_extra_cost);
+    let cur_j = u128::from(spec.current_jobs_per_sweep);
+    let cur_c = u128::from(spec.current_cost_per_sweep);
+    let rew = u128::from(spec.job_reward);
+
+    let t_hor = mk_sw_numeral(tp.arena_mut(), hor);
+    let t_chk = mk_sw_numeral(tp.arena_mut(), chk);
+    let t_app = mk_sw_numeral(tp.arena_mut(), app);
+    let t_cand_ex = mk_sw_numeral(tp.arena_mut(), cand_ex);
+    let t_cand_j = mk_sw_numeral(tp.arena_mut(), cand_j);
+    let t_cand_c = mk_sw_numeral(tp.arena_mut(), cand_c);
+    let t_cont_ex = mk_sw_numeral(tp.arena_mut(), cont_ex);
+    let t_cur_j = mk_sw_numeral(tp.arena_mut(), cur_j);
+    let t_cur_c = mk_sw_numeral(tp.arena_mut(), cur_c);
+    let t_rew = mk_sw_numeral(tp.arena_mut(), rew);
+    let add_c = tp.arena_mut().mk_const0(C_SW_ADD);
+
+    // Install arm: C_SW_EVAL_ROLLOUT ... TRUE = iv
+    let chk_app = chk + app;
+    let inst_tc = chk_app + cand_ex;
+    let inst_rem = hor - inst_tc;
+    let inst_num = inst_rem * cand_j;
+    let inst_q = inst_num / cand_c;
+    let iv = inst_q * rew;
+    let eq_inst = {
+        let e1a = sb.prove_add(tp, chk, app);
+        let e1b = sb.prove_add(tp, chk_app, cand_ex);
+        let r_cex = tp.refl(t_cand_ex);
+        let e1_eq = tp.app2_eq(add_c, e1a, r_cex);
+        let e1 = tp.trans(e1_eq, e1b);
+        let e2 = sb.prove_add(tp, inst_tc, inst_rem);
+        let e3 = sb.prove_mul(tp, rs, inst_rem, cand_j);
+        let e4 = sb.prove_div(tp, rs, inst_num, cand_c);
+        let e5 = sb.prove_mul(tp, rs, inst_q, rew);
+        let t_tc = mk_sw_numeral(tp.arena_mut(), inst_tc);
+        let t_rem = mk_sw_numeral(tp.arena_mut(), inst_rem);
+        let t_num = mk_sw_numeral(tp.arena_mut(), inst_num);
+        let t_q = mk_sw_numeral(tp.arena_mut(), inst_q);
+        let t_iv = mk_sw_numeral(tp.arena_mut(), iv);
+        let lem = tp.inst_term(
+            rs.eval_rollout_install_eq,
+            vec![
+                (0, sn, t_hor),
+                (1, sn, t_chk),
+                (2, sn, t_app),
+                (3, sn, t_cand_ex),
+                (4, sn, t_cand_j),
+                (5, sn, t_cand_c),
+                (6, sn, t_cont_ex),
+                (7, sn, t_cur_j),
+                (8, sn, t_cur_c),
+                (9, sn, t_rew),
+                (10, sn, t_tc),
+                (11, sn, t_rem),
+                (12, sn, t_num),
+                (13, sn, t_q),
+                (14, sn, t_iv),
+            ],
+        );
+        let mut s = sb.mp(tp, lem, e1);
+        s = sb.mp(tp, s, e2);
+        s = sb.mp(tp, s, e3);
+        s = sb.mp(tp, s, e4);
+        sb.mp(tp, s, e5)
+    };
+
+    // Continue arm: C_SW_EVAL_ROLLOUT ... FALSE = cv
+    let cont_tc = chk + cont_ex;
+    let cont_rem = hor - cont_tc;
+    let cont_num = cont_rem * cur_j;
+    let cont_q = cont_num / cur_c;
+    let cv = cont_q * rew;
+    let eq_cont = {
+        let e1 = sb.prove_add(tp, chk, cont_ex);
+        let e2 = sb.prove_add(tp, cont_tc, cont_rem);
+        let e3 = sb.prove_mul(tp, rs, cont_rem, cur_j);
+        let e4 = sb.prove_div(tp, rs, cont_num, cur_c);
+        let e5 = sb.prove_mul(tp, rs, cont_q, rew);
+        let t_tc = mk_sw_numeral(tp.arena_mut(), cont_tc);
+        let t_rem = mk_sw_numeral(tp.arena_mut(), cont_rem);
+        let t_num = mk_sw_numeral(tp.arena_mut(), cont_num);
+        let t_q = mk_sw_numeral(tp.arena_mut(), cont_q);
+        let t_cv = mk_sw_numeral(tp.arena_mut(), cv);
+        let lem = tp.inst_term(
+            rs.eval_rollout_continue_eq,
+            vec![
+                (0, sn, t_hor),
+                (1, sn, t_chk),
+                (2, sn, t_app),
+                (3, sn, t_cand_ex),
+                (4, sn, t_cand_j),
+                (5, sn, t_cand_c),
+                (6, sn, t_cont_ex),
+                (7, sn, t_cur_j),
+                (8, sn, t_cur_c),
+                (9, sn, t_rew),
+                (10, sn, t_tc),
+                (11, sn, t_rem),
+                (12, sn, t_num),
+                (13, sn, t_q),
+                (14, sn, t_cv),
+            ],
+        );
+        let mut s = sb.mp(tp, lem, e1);
+        s = sb.mp(tp, s, e2);
+        s = sb.mp(tp, s, e3);
+        s = sb.mp(tp, s, e4);
+        sb.mp(tp, s, e5)
+    };
+
+    (eq_inst, eq_cont, iv, cv)
+}
+
+/// Real HOL-W `evalRollout` switch-gate proof builder (`C_SWITCH_ROLLOUT_CLAIM`).
+///
+/// Proves BOTH `C_SW_EVAL_ROLLOUT ... SW_TRUE = iv` and `C_SW_EVAL_ROLLOUT ... SW_FALSE = cv`
+/// inside HOL-W using canonical `TY_SW_NAT` arithmetic (`SUB`, `MUL`, `DIV`), and derives
+/// `evalRollout(continue) <= cub < ilb <= evalRollout(installNow)` with zero unchecked
+/// host-supplied value literals.
+pub fn prove_eval_rollout_switch_gate(
+    base: &SwitchGateBaseHashes,
+    spec: &SwitchRolloutProofSpec,
+) -> Result<(Vec<u8>, Hash), SwitchProofError> {
+    let (iv, cv) = validate_rollout_spec(spec)?;
+    let hor = u128::from(spec.remaining_horizon);
+    let chk = u128::from(spec.check_overhead_fuel);
+    let app = u128::from(spec.install_apply_cost);
+    let cand_ex = u128::from(spec.install_extra_cost);
+    let cand_j = u128::from(spec.candidate_jobs_per_sweep);
+    let cand_c = u128::from(spec.candidate_cost_per_sweep);
+    let cont_ex = u128::from(spec.continue_extra_cost);
+    let cur_j = u128::from(spec.current_jobs_per_sweep);
+    let cur_c = u128::from(spec.current_cost_per_sweep);
+    let rew = u128::from(spec.job_reward);
+    let ilb = u128::from(spec.proven_install_lower_bound);
+    let cub = u128::from(spec.proven_continue_upper_bound);
+
+    let mut ta = TheoryArena::new();
+    register_sw_base_sigs(&mut ta);
+    let (th, sn, b) = (ta.ty_hash(), ty_sw_nat(&mut ta), ta.ty_bool());
+
+    let mut tp = TheoryProof::new(&mut ta);
+    let sb = SwBundleSteps::unpack(&mut tp, base.bundle_thm_hash);
+    let rs = sb.unpack_rollout(&mut tp);
+    let (eq_inst, eq_cont, _, _) = prove_eval_rollout_arms(&mut tp, &sb, &rs, spec);
+
+    let ct = mk_sw_true(tp.arena_mut());
+    let le_c = tp.arena_mut().mk_const0(C_SW_LE);
+    let add_c = tp.arena_mut().mk_const0(C_SW_ADD);
+    let t_hor = mk_sw_numeral(tp.arena_mut(), hor);
+
+    let h0 = tp.refl(ct);
+    let h1 = sb.prove_lt(&mut tp, 0, chk);
+    let eq_chk_app = sb.prove_add(&mut tp, chk, app);
+    let r_hor = tp.refl(t_hor);
+    let h2 = {
+        let le = sb.prove_le(&mut tp, chk + app, hor);
+        let eq_le = tp.app2_eq(le_c, eq_chk_app, r_hor);
+        tp.eq_mp_rev(eq_le, le)
+    };
+    let h3 = {
+        let t_cex = mk_sw_numeral(tp.arena_mut(), cand_ex);
+        let r_cex = tp.refl(t_cex);
+        let eq_ca_cex = tp.app2_eq(add_c, eq_chk_app, r_cex);
+        let eq_sum = sb.prove_add(&mut tp, chk + app, cand_ex);
+        let eq_tc = tp.trans(eq_ca_cex, eq_sum);
+        let le = sb.prove_le(&mut tp, chk + app + cand_ex, hor);
+        let eq_le = tp.app2_eq(le_c, eq_tc, r_hor);
+        tp.eq_mp_rev(eq_le, le)
+    };
+    let h4 = {
+        let eq_tc = sb.prove_add(&mut tp, chk, cont_ex);
+        let le = sb.prove_le(&mut tp, chk + cont_ex, hor);
+        let eq_le = tp.app2_eq(le_c, eq_tc, r_hor);
+        tp.eq_mp_rev(eq_le, le)
+    };
+    let h5 = sb.prove_lt(&mut tp, 0, cand_j);
+    let h6 = sb.prove_lt(&mut tp, 0, cand_c);
+    let h7 = sb.prove_lt(&mut tp, 0, cur_j);
+    let h8 = sb.prove_lt(&mut tp, 0, cur_c);
+    let h9 = sb.prove_lt(&mut tp, 0, rew);
+    let h12 = sb.prove_le(&mut tp, cv, cub);
+    let h13 = sb.prove_lt(&mut tp, cub, ilb);
+    let h14 = sb.prove_le(&mut tp, ilb, iv);
+
+    let subst = vec![
+        (0, th, tp.arena_mut().intern_term(TermKind::HashLit(spec.prev_snapshot_id))),
+        (1, th, tp.arena_mut().intern_term(TermKind::HashLit(spec.prev_module_hash))),
+        (2, th, tp.arena_mut().intern_term(TermKind::HashLit(spec.prev_policy_hash))),
+        (3, th, tp.arena_mut().intern_term(TermKind::HashLit(spec.candidate_module_hash))),
+        (4, th, tp.arena_mut().intern_term(TermKind::HashLit(spec.patch_hash))),
+        (5, th, tp.arena_mut().intern_term(TermKind::HashLit(spec.cert_digest))),
+        (6, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.search_cursor))),
+        (7, sn, t_hor),
+        (8, sn, mk_sw_numeral(tp.arena_mut(), chk)),
+        (9, sn, mk_sw_numeral(tp.arena_mut(), app)),
+        (10, sn, mk_sw_numeral(tp.arena_mut(), cand_ex)),
+        (11, sn, mk_sw_numeral(tp.arena_mut(), cand_j)),
+        (12, sn, mk_sw_numeral(tp.arena_mut(), cand_c)),
+        (13, sn, mk_sw_numeral(tp.arena_mut(), cont_ex)),
+        (14, sn, mk_sw_numeral(tp.arena_mut(), cur_j)),
+        (15, sn, mk_sw_numeral(tp.arena_mut(), cur_c)),
+        (16, sn, mk_sw_numeral(tp.arena_mut(), rew)),
+        (17, sn, mk_sw_numeral(tp.arena_mut(), ilb)),
+        (18, sn, mk_sw_numeral(tp.arena_mut(), cub)),
+        (19, b, mk_sw_bool(tp.arena_mut(), spec.migration_verified)),
+        (20, b, mk_sw_bool(tp.arena_mut(), spec.is_policy_self_upgrade)),
+        (21, sn, mk_sw_numeral(tp.arena_mut(), iv)),
+        (22, sn, mk_sw_numeral(tp.arena_mut(), cv)),
+    ];
+    let mut step = tp.inst_term(rs.switch_rollout_intro, subst);
+    for arg in [h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, eq_inst, eq_cont, h12, h13, h14] {
+        step = sb.mp(&mut tp, step, arg);
+    }
+
+    let thm_hash = hash_thm_concl(tp.arena(), step.concl)
+        .map_err(|e| SwitchProofError::Hol(format!("{e:?}")))?;
+    let holb = tp
+        .encode_holb()
+        .map_err(|e| SwitchProofError::Hol(format!("{e:?}")))?;
+    Ok((holb, thm_hash))
+}
+
+/// Admit `SwitchGateBase` (if needed) and emit + admit the real HOL-W `evalRollout`
+/// switch-gate theorem (`C_SWITCH_ROLLOUT_CLAIM`), returning its admitted `thm_hash`.
+pub fn admit_eval_rollout_switch_gate(
+    core: &mut Core,
+    spec: &SwitchRolloutProofSpec,
+) -> Result<Hash, SwitchProofError> {
+    let base =
+        admit_switch_gate_base(core).map_err(|e| SwitchProofError::Core(format!("{e}")))?;
+    let (holb, expected_hash) = prove_eval_rollout_switch_gate(&base, spec)?;
+    let entry = core
+        .admit(&holb, Relationship::Theorem)
+        .map_err(|e| SwitchProofError::Core(format!("{e}")))?;
+    if entry.thm_hash != expected_hash {
+        return Err(SwitchProofError::ConclusionMismatch {
+            expected: expected_hash,
+            got: entry.thm_hash,
+        });
+    }
+    verify_eval_rollout_switch_gate(core, spec, entry.thm_hash)?;
+    Ok(entry.thm_hash)
+}
+
+/// Admit the real HOL-W `C_SWITCH_ROLLOUT_CLAIM` theorem AND derive `C_SWITCH_GATE_CLAIM`
+/// directly from it (so `switch_thm_hash` cryptographically cites the `evalRollout` theorem
+/// in `used_thms` while preserving `verify_switch_gate_claim` audit compatibility!).
+pub fn admit_eval_rollout_and_gate_claim(
+    core: &mut Core,
+    spec: &SwitchRolloutProofSpec,
+    gate_params: &SwitchGateInstanceParams,
+) -> Result<(Hash, Hash), SwitchProofError> {
+    let (iv, cv) = validate_rollout_spec(spec)?;
+    if iv != u128::from(gate_params.install_now_value)
+        || cv != u128::from(gate_params.continue_current_value)
+    {
+        return Err(SwitchProofError::InvalidPremise(format!(
+            "gate_params (iv={}, cv={}) disagree with HOL-W evalRollout (iv={iv}, cv={cv})",
+            gate_params.install_now_value, gate_params.continue_current_value
+        )));
+    }
+    let base =
+        admit_switch_gate_base(core).map_err(|e| SwitchProofError::Core(format!("{e}")))?;
+    let rollout_thm_hash = admit_eval_rollout_switch_gate(core, spec)?;
+
+    let mut ta = TheoryArena::new();
+    register_sw_base_sigs(&mut ta);
+    let (th, sn, b) = (ta.ty_hash(), ty_sw_nat(&mut ta), ta.ty_bool());
+    let rollout_concl = mk_switch_rollout_claim_app(&mut ta, spec);
+
+    let mut tp = TheoryProof::new(&mut ta);
+    let sb = SwBundleSteps::unpack(&mut tp, base.bundle_thm_hash);
+    let rs = sb.unpack_rollout(&mut tp);
+    let r_rollout = tp.ref_thm_concl(rollout_thm_hash, rollout_concl);
+    let (eq_inst, eq_cont, _, _) = prove_eval_rollout_arms(&mut tp, &sb, &rs, spec);
+
+    let subst = vec![
+        (0, th, tp.arena_mut().intern_term(TermKind::HashLit(spec.prev_snapshot_id))),
+        (1, th, tp.arena_mut().intern_term(TermKind::HashLit(spec.prev_module_hash))),
+        (2, th, tp.arena_mut().intern_term(TermKind::HashLit(spec.prev_policy_hash))),
+        (3, th, tp.arena_mut().intern_term(TermKind::HashLit(spec.candidate_module_hash))),
+        (4, th, tp.arena_mut().intern_term(TermKind::HashLit(spec.patch_hash))),
+        (5, th, tp.arena_mut().intern_term(TermKind::HashLit(spec.cert_digest))),
+        (6, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.search_cursor))),
+        (7, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.remaining_horizon))),
+        (8, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.check_overhead_fuel))),
+        (9, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.install_apply_cost))),
+        (10, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.install_extra_cost))),
+        (11, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.candidate_jobs_per_sweep))),
+        (12, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.candidate_cost_per_sweep))),
+        (13, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.continue_extra_cost))),
+        (14, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.current_jobs_per_sweep))),
+        (15, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.current_cost_per_sweep))),
+        (16, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.job_reward))),
+        (17, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.proven_install_lower_bound))),
+        (18, sn, mk_sw_numeral(tp.arena_mut(), u128::from(spec.proven_continue_upper_bound))),
+        (19, b, mk_sw_bool(tp.arena_mut(), spec.migration_verified)),
+        (20, b, mk_sw_bool(tp.arena_mut(), spec.is_policy_self_upgrade)),
+        (21, sn, mk_sw_numeral(tp.arena_mut(), iv)),
+        (22, sn, mk_sw_numeral(tp.arena_mut(), cv)),
+        (23, sn, mk_sw_numeral(tp.arena_mut(), u128::from(gate_params.continue_search_cost))),
+    ];
+    let to_g = tp.inst_term(rs.switch_rollout_to_gate_claim, subst);
+    let s1 = sb.mp(&mut tp, to_g, r_rollout);
+    let s2 = sb.mp(&mut tp, s1, eq_inst);
+    let step = sb.mp(&mut tp, s2, eq_cont);
+    let expected_gate = hash_thm_concl(tp.arena(), step.concl)
+        .map_err(|e| SwitchProofError::Hol(format!("{e:?}")))?;
+    let holb = tp
+        .encode_holb()
+        .map_err(|e| SwitchProofError::Hol(format!("{e:?}")))?;
+    let entry = core
+        .admit(&holb, Relationship::Theorem)
+        .map_err(|e| SwitchProofError::Core(format!("{e}")))?;
+    if entry.thm_hash != expected_gate {
+        return Err(SwitchProofError::ConclusionMismatch {
+            expected: expected_gate,
+            got: entry.thm_hash,
+        });
+    }
+    verify_switch_gate_claim(core, gate_params, entry.thm_hash)?;
+    Ok((rollout_thm_hash, entry.thm_hash))
+}
+
+/// Independently verify that `offered_thm_hash` is a closed `C_SWITCH_ROLLOUT_CLAIM`
+/// theorem admitted in `core` using canonical `SwitchGateBase` and zero Wasm axioms.
+pub fn verify_eval_rollout_switch_gate(
+    core: &Core,
+    spec: &SwitchRolloutProofSpec,
+    offered_thm_hash: Hash,
+) -> Result<(), SwitchProofError> {
+    let base = expected_switch_gate_base_hashes();
+    let Some(base_entry) = core.by_thm(&base.bundle_thm_hash) else {
+        return Err(SwitchProofError::MissingBaseBundle);
+    };
+    if (base_entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS) != 0 {
+        return Err(SwitchProofError::ForbiddenAxioms {
+            thm_hash: base.bundle_thm_hash,
+            bad_mask: base_entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS,
+        });
+    }
+    let Some(claim_rhs) = core.kernel().const_def(C_SWITCH_ROLLOUT_CLAIM) else {
+        return Err(SwitchProofError::TamperedClaimDefinition);
+    };
+    let actual_rhs_hash = hash_thm_concl(core.kernel().arena(), claim_rhs)
+        .map_err(|e| SwitchProofError::Hol(format!("{e:?}")))?;
+    if actual_rhs_hash != base.rollout_claim_def_rhs_hash {
+        return Err(SwitchProofError::TamperedClaimDefinition);
+    }
+    let expected = expected_switch_rollout_thm_hash(spec)?;
+    if offered_thm_hash != expected {
+        return Err(SwitchProofError::ConclusionMismatch {
+            expected,
+            got: offered_thm_hash,
+        });
+    }
+    let entries = core.entries_by_thm(&offered_thm_hash);
+    if entries.is_empty() {
+        return Err(SwitchProofError::MissingTheorem(offered_thm_hash));
+    }
+    let Some(thm) = core.kernel().get_thm(&offered_thm_hash) else {
+        return Err(SwitchProofError::MissingTheorem(offered_thm_hash));
+    };
+    if !thm.hyps.is_empty() {
+        return Err(SwitchProofError::OpenHypotheses(offered_thm_hash));
+    }
+    let valid_entry = entries.iter().find(|e| {
+        let bad = e.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS;
+        let wasm_bits = e.used_axioms
+            & (AxiomSet::WASM_EVAL_REFL.0
+                | AxiomSet::WASM_SMALL_STEP.0
+                | AxiomSet::WASM_BYTECODE_BRIDGE.0);
+        bad == 0 && wasm_bits == 0
+    });
+    if valid_entry.is_none() {
+        return Err(SwitchProofError::ForbiddenAxioms {
+            thm_hash: offered_thm_hash,
+            bad_mask: entries[0].used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS,
         });
     }
     Ok(())
@@ -21456,10 +24311,11 @@ mod tests {
     use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 
     use super::{
+        admit_eval_rollout_and_gate_claim, admit_eval_rollout_switch_gate,
         admit_godel_switch_core_theorems, admit_godel_switch_model, admit_godel_switch_theory,
         admit_nat_arith, admit_switch_gate_base, admit_switch_gate_instance,
-        godel_switch_inventory, verify_switch_gate_claim, SwitchGateInstanceParams,
-        LEAN_GODEL_SWITCH_DEFINITION_INVENTORY,
+        godel_switch_inventory, verify_eval_rollout_switch_gate, verify_switch_gate_claim,
+        SwitchGateInstanceParams, SwitchRolloutProofSpec, LEAN_GODEL_SWITCH_DEFINITION_INVENTORY,
     };
 
     #[test]
@@ -21614,5 +24470,79 @@ mod tests {
         let mut tampered = params;
         tampered.remaining_horizon -= 1;
         assert!(verify_switch_gate_claim(&core, &tampered, thm_hash).is_err());
+    }
+
+    #[test]
+    fn fast_eval_rollout_switch_gate_admits_and_rejects_forged_values() {
+        let mut core = Core::in_memory();
+        let spec = SwitchRolloutProofSpec {
+            prev_snapshot_id: [1u8; 32],
+            prev_module_hash: [2u8; 32],
+            prev_policy_hash: [3u8; 32],
+            candidate_module_hash: [4u8; 32],
+            patch_hash: [5u8; 32],
+            cert_digest: [6u8; 32],
+            search_cursor: 3,
+            remaining_horizon: 10_000_000,
+            check_overhead_fuel: 250,
+            install_apply_cost: 50_000,
+            install_extra_cost: 0,
+            candidate_jobs_per_sweep: 30,
+            candidate_cost_per_sweep: 40_000,
+            continue_extra_cost: 0,
+            current_jobs_per_sweep: 30,
+            current_cost_per_sweep: 400_000,
+            job_reward: 1,
+            proven_install_lower_bound: 7_000,
+            proven_continue_upper_bound: 800,
+            migration_verified: true,
+            is_policy_self_upgrade: false,
+        };
+        let iv = spec.eval_install_now().expect("eval install") as u64;
+        let cv = spec.eval_continue_current().expect("eval continue") as u64;
+        assert_eq!(iv, 7_462);
+        assert_eq!(cv, 749);
+
+        let t0 = Instant::now();
+        let rollout_thm = admit_eval_rollout_switch_gate(&mut core, &spec).expect("admit evalRollout");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        verify_eval_rollout_switch_gate(&core, &spec, rollout_thm).expect("verify evalRollout");
+        println!("evalRollout switch gate admitted in {ms:.3} ms (iv={iv}, cv={cv})");
+
+        let gate_params = SwitchGateInstanceParams {
+            prev_snapshot_id: spec.prev_snapshot_id,
+            prev_module_hash: spec.prev_module_hash,
+            prev_policy_hash: spec.prev_policy_hash,
+            candidate_module_hash: spec.candidate_module_hash,
+            patch_hash: spec.patch_hash,
+            cert_digest: spec.cert_digest,
+            search_cursor: spec.search_cursor,
+            remaining_horizon: spec.remaining_horizon,
+            check_overhead_fuel: spec.check_overhead_fuel,
+            install_apply_cost: spec.install_apply_cost,
+            continue_search_cost: 1,
+            proven_install_lower_bound: spec.proven_install_lower_bound,
+            proven_continue_upper_bound: spec.proven_continue_upper_bound,
+            install_now_value: iv,
+            continue_current_value: cv,
+            migration_verified: true,
+            is_policy_self_upgrade: false,
+        };
+        let (r_h, g_h) = admit_eval_rollout_and_gate_claim(&mut core, &spec, &gate_params)
+            .expect("admit evalRollout + derived gate claim");
+        assert_eq!(r_h, rollout_thm);
+        verify_switch_gate_claim(&core, &gate_params, g_h).expect("verify derived gate claim");
+        let g_entry = core.by_thm(&g_h).expect("gate entry");
+        assert!(g_entry.used_thms.contains(&r_h), "derived gate claim must cite evalRollout thm");
+
+        // Negative: forged disconnected gate_params value MUST fail!
+        let mut forged = gate_params;
+        forged.install_now_value = iv + 1;
+        assert!(admit_eval_rollout_and_gate_claim(&mut core, &spec, &forged).is_err());
+
+        // Negative: forged lower bound > evalRollout(installNow) MUST fail!
+        let mut forged_spec = spec;
+        forged_spec.proven_install_lower_bound = iv + 1;
+        assert!(admit_eval_rollout_switch_gate(&mut core, &forged_spec).is_err());
     }
 }

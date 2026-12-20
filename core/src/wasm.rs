@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use crate::isa::{decode_alu, eval_alu_floor, AluOp};
-use crate::wasm_axioms::SymbolicAluOp;
+use crate::wasm_axioms::{BlockAluOp, SymbolicAluOp};
 
 pub const MAX_MEM_PAGES: u32 = 4096;
 pub const DEFAULT_MAX_MEM_PAGES: u32 = 64;
@@ -368,6 +368,16 @@ pub struct DetModule {
 }
 
 impl DetModule {
+    #[inline]
+    pub fn func_count(&self) -> usize {
+        self.funcs.len()
+    }
+
+    #[inline]
+    pub fn func_op_count(&self, func_idx: usize) -> Option<usize> {
+        self.funcs.get(func_idx).map(|f| f.ops_len as usize)
+    }
+
     #[inline(always)]
     fn params_of(&self, ft: FuncType) -> &[ValType] {
         let s = ft.params_start as usize;
@@ -1928,4 +1938,740 @@ fn push_bridge_node(
     depths.push(d);
     sizes.push(sz);
     Ok(id)
+}
+
+// ============================================================================
+// PR-25 Option B: Stateful + Looping + Linear-Memory DetVm Basic-Block Lifter
+// ============================================================================
+
+const MAX_REFL_CTRL_DEPTH: usize = 32;
+const MAX_REFL_STACK_DEPTH: usize = 64;
+const MAX_REFL_LOCALS: usize = 64;
+const MAX_REFL_GLOBALS: usize = 64;
+const MAX_REFL_FUNCS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmExprNode {
+    Const(u32),
+    Local(u32),
+    Global(u32),
+    Mem8 { base: usize, offset: u32 },
+    Mem32 { base: usize, offset: u32 },
+    Alu { op: BlockAluOp, lhs: usize, rhs: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmBoundsGuard {
+    pub base: usize,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmMemWrite {
+    pub base: usize,
+    pub offset: u32,
+    pub val: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallPost {
+    LocalSet { dst: u32, next_pc: u32 },
+    Return,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmBlockTerm {
+    Jump { target_pc: u32 },
+    Branch { cond: usize, taken_pc: u32, fallthrough_pc: u32 },
+    Return { val: usize },
+    Call {
+        callee_idx: u32,
+        callee_extra_locals: u32,
+        args: Vec<usize>,
+        post: CallPost,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetVmInitLift {
+    pub entry_func: u32,
+    pub mem_len: u32,
+    pub alloc_fuel: u64,
+    pub total_locals: u32,
+    pub global_inits: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetVmBlockLift {
+    pub func_idx: u32,
+    pub start_pc: u32,
+    pub end_pc: u32,
+    pub mem_len: u32,
+    pub cost: u64,
+    pub num_locals: u32,
+    pub num_globals: u32,
+    pub nodes: Vec<VmExprNode>,
+    pub guards: Vec<VmBoundsGuard>,
+    pub locals: Vec<usize>,
+    pub globals: Vec<usize>,
+    pub mem_write: Option<VmMemWrite>,
+    pub term: VmBlockTerm,
+}
+
+#[derive(Clone, Copy)]
+enum ReflCtrl {
+    Func,
+    Block { target_pc: u32 },
+    Loop { target_pc: u32 },
+    If { target_pc: u32 },
+}
+
+struct ValidatedFuncCfg {
+    entry_ok: Vec<bool>,
+    br_targets: Vec<Option<u32>>,
+    num_locals: u32,
+}
+
+fn find_entry_export(module: &DetModule) -> Result<usize, &'static str> {
+    let find = |n: &str| module.exports.iter().find(|e| e.kind == ExportKind::Func && e.name == n);
+    let exp = find("check")
+        .or_else(|| find("run"))
+        .or_else(|| find("search"))
+        .or_else(|| module.exports.iter().find(|e| e.kind == ExportKind::Func))
+        .ok_or("wasm step refl: no exported function")?;
+    Ok(exp.index as usize)
+}
+
+fn validate_func_cfg(module: &DetModule, func_idx: usize) -> Result<ValidatedFuncCfg, &'static str> {
+    let func = *module.funcs.get(func_idx).ok_or("wasm step refl: bad func index")?;
+    let ft = *module.types.get(func.type_idx as usize).ok_or("wasm step refl: bad func type")?;
+    let params = module.params_of(ft);
+    let extra_locals = module.locals_of(func);
+    if !params.iter().all(|&t| t == ValType::I32)
+        || !extra_locals.iter().all(|&t| t == ValType::I32)
+        || ft.result != Some(ValType::I32)
+    {
+        return Err("wasm step refl: only pure-i32 functions returning i32 supported");
+    }
+    let total_locals = params.len().saturating_add(extra_locals.len());
+    if total_locals > MAX_REFL_LOCALS {
+        return Err("wasm step refl: too many locals");
+    }
+    let ops = module.ops_of(func);
+    if ops.is_empty() || ops.len() > MAX_BRIDGE_OPS || !matches!(ops.last(), Some(Op::End)) {
+        return Err("wasm step refl: invalid function body");
+    }
+
+    let mut entry_ok = vec![false; ops.len()];
+    let mut br_targets: Vec<Option<u32>> = vec![None; ops.len()];
+    let mut ctrl: Vec<ReflCtrl> = Vec::with_capacity(16);
+    ctrl.push(ReflCtrl::Func);
+    let mut stack_h = 0usize;
+    let mut unreachable = false;
+
+    for (pc, &op) in ops.iter().enumerate() {
+        if !unreachable && stack_h == 0 {
+            entry_ok[pc] = true;
+        }
+        match op {
+            Op::Nop => {}
+            Op::Block { end_pc, result } => {
+                if result.is_some() || ctrl.len() >= MAX_REFL_CTRL_DEPTH {
+                    return Err("wasm step refl: non-void or over-nested block");
+                }
+                if !unreachable && stack_h != 0 {
+                    return Err("wasm step refl: non-empty stack at block");
+                }
+                ctrl.push(ReflCtrl::Block { target_pc: end_pc.saturating_add(1) });
+            }
+            Op::Loop { result } => {
+                if result.is_some() || ctrl.len() >= MAX_REFL_CTRL_DEPTH {
+                    return Err("wasm step refl: non-void or over-nested loop");
+                }
+                if !unreachable && stack_h != 0 {
+                    return Err("wasm step refl: non-empty stack at loop");
+                }
+                ctrl.push(ReflCtrl::Loop { target_pc: (pc as u32).saturating_add(1) });
+            }
+            Op::If { end_pc, result, .. } => {
+                if result.is_some() || ctrl.len() >= MAX_REFL_CTRL_DEPTH {
+                    return Err("wasm step refl: non-void or over-nested if");
+                }
+                if !unreachable {
+                    if stack_h != 1 {
+                        return Err("wasm step refl: stack height must be 1 at if");
+                    }
+                    stack_h = 0;
+                }
+                ctrl.push(ReflCtrl::If { target_pc: end_pc.saturating_add(1) });
+            }
+            Op::Else { .. } => {
+                if !matches!(ctrl.last(), Some(ReflCtrl::If { .. })) {
+                    return Err("wasm step refl: misplaced else");
+                }
+                if !unreachable && stack_h != 0 {
+                    return Err("wasm step refl: non-empty stack at else");
+                }
+                stack_h = 0;
+                unreachable = false;
+            }
+            Op::End => {
+                let Some(top) = ctrl.pop() else {
+                    return Err("wasm step refl: ctrl underflow");
+                };
+                match top {
+                    ReflCtrl::Func => {
+                        if !unreachable && stack_h != 1 {
+                            return Err("wasm step refl: function end stack mismatch");
+                        }
+                        if pc + 1 != ops.len() {
+                            return Err("wasm step refl: trailing ops after func end");
+                        }
+                    }
+                    ReflCtrl::Block { .. } | ReflCtrl::Loop { .. } | ReflCtrl::If { .. } => {
+                        if !unreachable && stack_h != 0 {
+                            return Err("wasm step refl: non-empty stack at block end");
+                        }
+                        stack_h = 0;
+                        unreachable = false;
+                    }
+                }
+            }
+            Op::Br(depth) => {
+                let d = depth as usize;
+                let Some(idx) = ctrl.len().checked_sub(1 + d) else {
+                    return Err("wasm step refl: invalid br depth");
+                };
+                match ctrl[idx] {
+                    ReflCtrl::Func => {
+                        if !unreachable && stack_h != 1 {
+                            return Err("wasm step refl: br to func needs 1 i32");
+                        }
+                        br_targets[pc] = None;
+                    }
+                    ReflCtrl::Block { target_pc }
+                    | ReflCtrl::Loop { target_pc }
+                    | ReflCtrl::If { target_pc } => {
+                        if !unreachable && stack_h != 0 {
+                            return Err("wasm step refl: br to block needs empty stack");
+                        }
+                        br_targets[pc] = Some(target_pc);
+                    }
+                }
+                stack_h = 0;
+                unreachable = true;
+            }
+            Op::BrIf(depth) => {
+                let d = depth as usize;
+                let Some(idx) = ctrl.len().checked_sub(1 + d) else {
+                    return Err("wasm step refl: invalid br_if depth");
+                };
+                let target_pc = match ctrl[idx] {
+                    ReflCtrl::Func => return Err("wasm step refl: br_if to func unsupported"),
+                    ReflCtrl::Block { target_pc }
+                    | ReflCtrl::Loop { target_pc }
+                    | ReflCtrl::If { target_pc } => target_pc,
+                };
+                if !unreachable {
+                    if stack_h != 1 {
+                        return Err("wasm step refl: stack height must be 1 at br_if");
+                    }
+                    stack_h = 0;
+                }
+                br_targets[pc] = Some(target_pc);
+            }
+            Op::Return => {
+                if !unreachable && stack_h != 1 {
+                    return Err("wasm step refl: return needs 1 i32");
+                }
+                stack_h = 0;
+                unreachable = true;
+            }
+            Op::Call(callee) => {
+                let cf = *module.funcs.get(callee as usize).ok_or("wasm step refl: bad call index")?;
+                let cft = *module.types.get(cf.type_idx as usize).ok_or("wasm step refl: bad callee type")?;
+                let cp = module.params_of(cft);
+                if !cp.iter().all(|&t| t == ValType::I32) || cft.result != Some(ValType::I32) {
+                    return Err("wasm step refl: non-i32 callee unsupported");
+                }
+                if !unreachable {
+                    if stack_h < cp.len() {
+                        return Err("wasm step refl: call stack underflow");
+                    }
+                    stack_h = stack_h - cp.len() + 1;
+                    if stack_h > MAX_REFL_STACK_DEPTH {
+                        return Err("wasm step refl: stack depth exceeded");
+                    }
+                }
+            }
+            Op::Drop => {
+                if !unreachable {
+                    stack_h = stack_h.checked_sub(1).ok_or("wasm step refl: stack underflow")?;
+                }
+            }
+            Op::I32Const(_) => {
+                if !unreachable {
+                    stack_h += 1;
+                    if stack_h > MAX_REFL_STACK_DEPTH {
+                        return Err("wasm step refl: stack depth exceeded");
+                    }
+                }
+            }
+            Op::LocalGet(idx) => {
+                if (idx as usize) >= total_locals {
+                    return Err("wasm step refl: bad local");
+                }
+                if !unreachable {
+                    stack_h += 1;
+                    if stack_h > MAX_REFL_STACK_DEPTH {
+                        return Err("wasm step refl: stack depth exceeded");
+                    }
+                }
+            }
+            Op::LocalSet(idx) => {
+                if (idx as usize) >= total_locals {
+                    return Err("wasm step refl: bad local");
+                }
+                if !unreachable {
+                    stack_h = stack_h.checked_sub(1).ok_or("wasm step refl: stack underflow")?;
+                }
+            }
+            Op::LocalTee(idx) => {
+                if (idx as usize) >= total_locals {
+                    return Err("wasm step refl: bad local");
+                }
+                if !unreachable && stack_h == 0 {
+                    return Err("wasm step refl: stack underflow");
+                }
+            }
+            Op::GlobalGet(idx) => {
+                if (idx as usize) >= module.globals.len() {
+                    return Err("wasm step refl: bad global");
+                }
+                if !unreachable {
+                    stack_h += 1;
+                    if stack_h > MAX_REFL_STACK_DEPTH {
+                        return Err("wasm step refl: stack depth exceeded");
+                    }
+                }
+            }
+            Op::GlobalSet(idx) => {
+                let g = module.globals.get(idx as usize).ok_or("wasm step refl: bad global")?;
+                if !g.mutable {
+                    return Err("wasm step refl: immutable global set");
+                }
+                if !unreachable {
+                    stack_h = stack_h.checked_sub(1).ok_or("wasm step refl: stack underflow")?;
+                }
+            }
+            Op::Load(LoadKind::I32 | LoadKind::I32U8, _) => {
+                if !module.has_memory {
+                    return Err("wasm step refl: load without memory");
+                }
+                if !unreachable && stack_h == 0 {
+                    return Err("wasm step refl: stack underflow");
+                }
+            }
+            Op::Store(StoreKind::I32, _) => {
+                if !module.has_memory {
+                    return Err("wasm step refl: store without memory");
+                }
+                if !unreachable {
+                    stack_h = stack_h.checked_sub(2).ok_or("wasm step refl: stack underflow")?;
+                }
+            }
+            Op::Alu(alu) => {
+                let Some(bop) = BlockAluOp::from_alu_op(alu) else {
+                    return Err("wasm step refl: unsupported alu op");
+                };
+                if !unreachable {
+                    if bop.is_unary() {
+                        if stack_h == 0 {
+                            return Err("wasm step refl: stack underflow");
+                        }
+                    } else {
+                        if stack_h < 2 {
+                            return Err("wasm step refl: stack underflow");
+                        }
+                        stack_h -= 1;
+                    }
+                }
+            }
+            _ => return Err("wasm step refl: unsupported opcode"),
+        }
+    }
+    if !ctrl.is_empty() {
+        return Err("wasm step refl: unclosed control frame");
+    }
+    Ok(ValidatedFuncCfg { entry_ok, br_targets, num_locals: total_locals as u32 })
+}
+
+fn validate_module_for_refl(
+    module: &DetModule,
+    cfg: VmMemoryConfig,
+) -> Result<(u32, u32, u64, Vec<u32>), &'static str> {
+    let eff_max_pages = cfg.max_mem_pages.min(MAX_MEM_PAGES);
+    if !module.has_memory || module.mem_min == 0 || module.mem_min > eff_max_pages {
+        return Err("wasm step refl: module must have valid non-zero linear memory");
+    }
+    if !module.data_segments.is_empty() {
+        return Err("wasm step refl: data segments unsupported");
+    }
+    if module.funcs.is_empty() || module.funcs.len() > MAX_REFL_FUNCS {
+        return Err("wasm step refl: invalid function count");
+    }
+    if module.globals.len() > MAX_REFL_GLOBALS {
+        return Err("wasm step refl: too many globals");
+    }
+    let mut global_inits = Vec::with_capacity(module.globals.len());
+    for g in &module.globals {
+        match g.init {
+            Val::I32(v) => global_inits.push(v),
+            _ => return Err("wasm step refl: non-i32 global unsupported"),
+        }
+    }
+    for fidx in 0..module.funcs.len() {
+        let _ = validate_func_cfg(module, fidx)?;
+    }
+    let entry_func = find_entry_export(module)?;
+    let ef = *module.funcs.get(entry_func).ok_or("wasm step refl: bad entry func")?;
+    let eft = *module.types.get(ef.type_idx as usize).ok_or("wasm step refl: bad entry type")?;
+    if module.params_of(eft) != [ValType::I32] || eft.result != Some(ValType::I32) {
+        return Err("wasm step refl: entry must have signature (i32) -> (i32)");
+    }
+    let mem_len = module
+        .mem_min
+        .checked_mul(PAGE_SIZE as u32)
+        .ok_or("wasm step refl: mem_len overflow")?;
+    let alloc_fuel = u64::from(module.mem_min).saturating_mul(cfg.page_alloc_fuel);
+    Ok((entry_func as u32, mem_len, alloc_fuel, global_inits))
+}
+
+pub fn lift_detvm_init(
+    module: &DetModule,
+    cfg: VmMemoryConfig,
+) -> Result<DetVmInitLift, &'static str> {
+    let (entry_func, mem_len, alloc_fuel, global_inits) = validate_module_for_refl(module, cfg)?;
+    let ef = *module.funcs.get(entry_func as usize).ok_or("wasm step refl: bad entry func")?;
+    let total_locals = 1u32.saturating_add(module.locals_of(ef).len() as u32);
+    Ok(DetVmInitLift { entry_func, mem_len, alloc_fuel, total_locals, global_inits })
+}
+
+#[inline]
+fn push_vm_node(
+    nodes: &mut Vec<VmExprNode>,
+    depths: &mut Vec<u16>,
+    sizes: &mut Vec<u32>,
+    node: VmExprNode,
+    d: u16,
+    sz: u32,
+) -> Result<usize, &'static str> {
+    if nodes.len() >= MAX_BRIDGE_NODES || d > MAX_BRIDGE_DEPTH || sz > MAX_BRIDGE_TREE_SIZE {
+        return Err("wasm step refl: expression exceeds complexity bound");
+    }
+    let id = nodes.len();
+    nodes.push(node);
+    depths.push(d);
+    sizes.push(sz);
+    Ok(id)
+}
+
+pub fn lift_detvm_block(
+    module: &DetModule,
+    func_idx: u32,
+    start_pc: u32,
+    end_pc: u32,
+    cfg: VmMemoryConfig,
+) -> Result<DetVmBlockLift, &'static str> {
+    let (_, mem_len, _, _) = validate_module_for_refl(module, cfg)?;
+    let fidx = func_idx as usize;
+    let validated = validate_func_cfg(module, fidx)?;
+    let func = *module.funcs.get(fidx).ok_or("wasm step refl: bad func index")?;
+    let ops = module.ops_of(func);
+    let spc = start_pc as usize;
+    let epc = end_pc as usize;
+    if spc >= epc || epc > ops.len() {
+        return Err("wasm step refl: invalid pc range");
+    }
+    if !validated.entry_ok.get(spc).copied().unwrap_or(false) {
+        return Err("wasm step refl: start_pc is not a valid stack-empty CFG entry");
+    }
+
+    let num_locals = validated.num_locals;
+    let num_globals = module.globals.len() as u32;
+    let mut nodes: Vec<VmExprNode> = Vec::with_capacity(64);
+    let mut depths: Vec<u16> = Vec::with_capacity(64);
+    let mut sizes: Vec<u32> = Vec::with_capacity(64);
+    let mut locals: Vec<usize> = Vec::with_capacity(num_locals as usize);
+    for i in 0..num_locals {
+        locals.push(push_vm_node(&mut nodes, &mut depths, &mut sizes, VmExprNode::Local(i), 1, 1)?);
+    }
+    let mut globals: Vec<usize> = Vec::with_capacity(num_globals as usize);
+    for g in 0..num_globals {
+        globals.push(push_vm_node(&mut nodes, &mut depths, &mut sizes, VmExprNode::Global(g), 1, 1)?);
+    }
+    let mut guards: Vec<VmBoundsGuard> = Vec::new();
+    let mut mem_write: Option<VmMemWrite> = None;
+    let mut stack: Vec<usize> = Vec::with_capacity(16);
+
+    let mut pc = spc;
+    let mut term: Option<VmBlockTerm> = None;
+    let mut cost: u64 = (epc - spc) as u64;
+
+    while pc < epc {
+        let op = ops[pc];
+        let is_last = pc + 1 == epc;
+        match op {
+            Op::Nop | Op::Block { .. } | Op::Loop { .. } => {}
+            Op::End => {
+                if pc + 1 == ops.len() {
+                    if !is_last {
+                        return Err("wasm step refl: func end before end_pc");
+                    }
+                    let &[val] = stack.as_slice() else {
+                        return Err("wasm step refl: func end needs single i32 result");
+                    };
+                    term = Some(VmBlockTerm::Return { val });
+                } else if !stack.is_empty() {
+                    return Err("wasm step refl: non-empty stack at inner end");
+                }
+            }
+            Op::Else { end_pc: else_end } => {
+                if !is_last || !stack.is_empty() {
+                    return Err("wasm step refl: else must terminate block with empty stack");
+                }
+                term = Some(VmBlockTerm::Jump { target_pc: else_end.saturating_add(1) });
+            }
+            Op::If { else_pc, end_pc: if_end, .. } => {
+                if !is_last {
+                    return Err("wasm step refl: if must terminate block");
+                }
+                let &[cond] = stack.as_slice() else {
+                    return Err("wasm step refl: if needs single cond on stack");
+                };
+                let taken_pc = (pc as u32).saturating_add(1);
+                let fallthrough_pc = if else_pc != 0 {
+                    else_pc.saturating_add(1)
+                } else {
+                    if_end.saturating_add(1)
+                };
+                term = Some(VmBlockTerm::Branch { cond, taken_pc, fallthrough_pc });
+            }
+            Op::Br(_) => {
+                if !is_last {
+                    return Err("wasm step refl: br must terminate block");
+                }
+                match validated.br_targets[pc] {
+                    Some(target_pc) => {
+                        if !stack.is_empty() {
+                            return Err("wasm step refl: br target needs empty stack");
+                        }
+                        term = Some(VmBlockTerm::Jump { target_pc });
+                    }
+                    None => {
+                        let &[val] = stack.as_slice() else {
+                            return Err("wasm step refl: br to func needs single i32");
+                        };
+                        term = Some(VmBlockTerm::Return { val });
+                    }
+                }
+            }
+            Op::BrIf(_) => {
+                if !is_last {
+                    return Err("wasm step refl: br_if must terminate block");
+                }
+                let Some(taken_pc) = validated.br_targets[pc] else {
+                    return Err("wasm step refl: br_if to func unsupported");
+                };
+                let &[cond] = stack.as_slice() else {
+                    return Err("wasm step refl: br_if needs single cond");
+                };
+                term = Some(VmBlockTerm::Branch {
+                    cond,
+                    taken_pc,
+                    fallthrough_pc: (pc as u32).saturating_add(1),
+                });
+            }
+            Op::Return => {
+                if !is_last {
+                    return Err("wasm step refl: return must terminate block");
+                }
+                let &[val] = stack.as_slice() else {
+                    return Err("wasm step refl: return needs single i32");
+                };
+                term = Some(VmBlockTerm::Return { val });
+            }
+            Op::Call(callee) => {
+                if pc + 2 != epc {
+                    return Err("wasm step refl: call must be at end_pc - 2 followed by local.set/return/end");
+                }
+                if mem_write.is_some() {
+                    return Err("wasm step refl: split block between store and call");
+                }
+                let cf = *module.funcs.get(callee as usize).ok_or("wasm step refl: bad callee")?;
+                let cft = *module.types.get(cf.type_idx as usize).ok_or("wasm step refl: bad callee type")?;
+                let p_cnt = module.params_of(cft).len();
+                if stack.len() != p_cnt {
+                    return Err("wasm step refl: call must consume entire operand stack");
+                }
+                let args = std::mem::take(&mut stack);
+                let post_op = ops[pc + 1];
+                let post = match post_op {
+                    Op::LocalSet(dst) => {
+                        if (dst as usize) >= (num_locals as usize) {
+                            return Err("wasm step refl: bad post-call local.set");
+                        }
+                        if epc >= ops.len() || !validated.entry_ok.get(epc).copied().unwrap_or(false) {
+                            return Err("wasm step refl: post-call next_pc invalid");
+                        }
+                        CallPost::LocalSet { dst, next_pc: epc as u32 }
+                    }
+                    Op::Return => CallPost::Return,
+                    Op::End if pc + 2 == ops.len() => CallPost::Return,
+                    _ => return Err("wasm step refl: call must be followed by local.set, return, or func end"),
+                };
+                cost = (pc + 1 - spc) as u64;
+                term = Some(VmBlockTerm::Call {
+                    callee_idx: callee,
+                    callee_extra_locals: module.locals_of(cf).len() as u32,
+                    args,
+                    post,
+                });
+                break;
+            }
+            Op::Drop => {
+                stack.pop().ok_or("wasm step refl: stack underflow")?;
+            }
+            Op::I32Const(v) => {
+                let id = push_vm_node(&mut nodes, &mut depths, &mut sizes, VmExprNode::Const(v), 1, 1)?;
+                stack.push(id);
+            }
+            Op::LocalGet(idx) => {
+                let &id = locals.get(idx as usize).ok_or("wasm step refl: bad local")?;
+                stack.push(id);
+            }
+            Op::LocalSet(idx) => {
+                let id = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                let slot = locals.get_mut(idx as usize).ok_or("wasm step refl: bad local")?;
+                *slot = id;
+            }
+            Op::LocalTee(idx) => {
+                let &id = stack.last().ok_or("wasm step refl: stack underflow")?;
+                let slot = locals.get_mut(idx as usize).ok_or("wasm step refl: bad local")?;
+                *slot = id;
+            }
+            Op::GlobalGet(idx) => {
+                let &id = globals.get(idx as usize).ok_or("wasm step refl: bad global")?;
+                stack.push(id);
+            }
+            Op::GlobalSet(idx) => {
+                let id = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                let slot = globals.get_mut(idx as usize).ok_or("wasm step refl: bad global")?;
+                *slot = id;
+            }
+            Op::Load(kind, off) => {
+                if mem_write.is_some() {
+                    return Err("wasm step refl: load after store in same block; split block");
+                }
+                let base = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                let width: u64 = match kind {
+                    LoadKind::I32U8 => 1,
+                    LoadKind::I32 => 4,
+                    _ => return Err("wasm step refl: unsupported load kind"),
+                };
+                let needed = u64::from(off).saturating_add(width);
+                if needed > u64::from(mem_len) {
+                    return Err("wasm step refl: load offset exceeds memory length");
+                }
+                let limit = (u64::from(mem_len) - needed) as u32;
+                guards.push(VmBoundsGuard { base, limit });
+                let bd = *depths.get(base).ok_or("wasm step refl: invalid node")?;
+                let bs = *sizes.get(base).ok_or("wasm step refl: invalid node")?;
+                let node = match kind {
+                    LoadKind::I32U8 => VmExprNode::Mem8 { base, offset: off },
+                    LoadKind::I32 => VmExprNode::Mem32 { base, offset: off },
+                    _ => return Err("wasm step refl: unsupported load kind"),
+                };
+                let id = push_vm_node(
+                    &mut nodes,
+                    &mut depths,
+                    &mut sizes,
+                    node,
+                    bd.saturating_add(2),
+                    bs.saturating_add(3),
+                )?;
+                stack.push(id);
+            }
+            Op::Store(StoreKind::I32, off) => {
+                if mem_write.is_some() {
+                    return Err("wasm step refl: at most one store per lifted block; split block");
+                }
+                let val = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                let base = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                let needed = u64::from(off).saturating_add(4);
+                if needed > u64::from(mem_len) {
+                    return Err("wasm step refl: store offset exceeds memory length");
+                }
+                let limit = (u64::from(mem_len) - needed) as u32;
+                guards.push(VmBoundsGuard { base, limit });
+                mem_write = Some(VmMemWrite { base, offset: off, val });
+            }
+            Op::Alu(alu_op) => {
+                let bop = BlockAluOp::from_alu_op(alu_op).ok_or("wasm step refl: unsupported alu")?;
+                let (lhs, rhs) = if bop.is_unary() {
+                    let a = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                    let z = push_vm_node(&mut nodes, &mut depths, &mut sizes, VmExprNode::Const(0), 1, 1)?;
+                    (a, z)
+                } else {
+                    let b = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                    let a = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                    (a, b)
+                };
+                let dl = *depths.get(lhs).ok_or("wasm step refl: invalid node")?;
+                let dr = *depths.get(rhs).ok_or("wasm step refl: invalid node")?;
+                let sl = *sizes.get(lhs).ok_or("wasm step refl: invalid node")?;
+                let sr = *sizes.get(rhs).ok_or("wasm step refl: invalid node")?;
+                let id = push_vm_node(
+                    &mut nodes,
+                    &mut depths,
+                    &mut sizes,
+                    VmExprNode::Alu { op: bop, lhs, rhs },
+                    dl.max(dr).saturating_add(1),
+                    sl.saturating_add(sr).saturating_add(1),
+                )?;
+                stack.push(id);
+            }
+            _ => return Err("wasm step refl: unsupported opcode"),
+        }
+        pc += 1;
+    }
+
+    let term = match term {
+        Some(t) => t,
+        None => {
+            if !stack.is_empty() {
+                return Err("wasm step refl: fallthrough block must end with empty stack");
+            }
+            if epc >= ops.len() || !validated.entry_ok.get(epc).copied().unwrap_or(false) {
+                return Err("wasm step refl: fallthrough end_pc is not a valid CFG entry");
+            }
+            VmBlockTerm::Jump { target_pc: end_pc }
+        }
+    };
+
+    Ok(DetVmBlockLift {
+        func_idx,
+        start_pc,
+        end_pc,
+        mem_len,
+        cost,
+        num_locals,
+        num_globals,
+        nodes,
+        guards,
+        locals,
+        globals,
+        mem_write,
+        term,
+    })
 }

@@ -896,6 +896,23 @@ impl<'a> TheoryProof<'a> {
         Step { id, concl }
     }
 
+    pub fn wasm_bytes(&mut self, module_hash: Hash, concl: TermId) -> Step {
+        let id = self.pb.wasm_bytes(module_hash);
+        Step { id, concl }
+    }
+
+    pub fn wasm_step_refl(
+        &mut self,
+        module_hash: Hash,
+        func_idx: u32,
+        start_pc: u32,
+        end_pc: u32,
+        concl: TermId,
+    ) -> Step {
+        let id = self.pb.wasm_step_refl(module_hash, func_idx, start_pc, end_pc);
+        Step { id, concl }
+    }
+
     /// Leibniz rewrite: from `eq_ab : a = b` and a lambda `ctx = \x. body[x]`, derive `body[a] = body[b]`.
     pub fn rewrite_ctx(&mut self, ctx_abs: TermId, eq_ab: Step) -> Step {
         let (_, a, b) = self.pb.arena().dest_eq(eq_ab.concl).expect("rewrite_ctx eq");
