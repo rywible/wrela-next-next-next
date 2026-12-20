@@ -7,6 +7,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use archive_discovery::{
+    benchmark_recursive_policy_perf, run_recursive_policy_evolution, RecursiveEvolutionConfig,
+};
 use archive_policy::{
     calibrate_cost_model_native, certify_and_admit_checker, default_prog2_calibration_cases,
     held_out_pairs, mine_all_families, prepare_verification_domain, run_levin_search,
@@ -194,11 +197,16 @@ pub enum CliCommand {
         rounds: usize,
     },
     Theory(TheoryAction),
+    Evolve {
+        cas_dir: PathBuf,
+        generations: u32,
+        bench_runs: Option<usize>,
+    },
 }
 
 pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let sub = args.get(1).map(String::as_str).ok_or_else(|| {
-        "usage: wrela <compile|mine|search|explain|deploy|replay|calibrate|theory> [options]"
+        "usage: wrela <compile|mine|search|explain|deploy|replay|calibrate|theory|evolve> [options]"
             .to_owned()
     })?;
 
@@ -295,7 +303,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 }
             }
             let machine = machine.ok_or(
-                "usage: wrela mine --machine <seats|store|universe|prog2> [--cas <dir>]",
+                "usage: wrela mine --machine <seats|store|universe|prog2|discovery> [--cas <dir>]",
             )?;
             Ok(CliCommand::Mine { machine, cas_dir })
         }
@@ -544,6 +552,44 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 )),
             }
         }
+        "evolve" => {
+            let mut cas_dir = None;
+            let mut generations = 2u32;
+            let mut bench_runs = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--cas" => {
+                        let v = args.get(i + 1).ok_or("missing value for --cas")?;
+                        cas_dir = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--generations" => {
+                        let v = args.get(i + 1).ok_or("missing value for --generations")?;
+                        generations = v
+                            .parse()
+                            .map_err(|_| format!("invalid --generations `{v}`"))?;
+                        i += 2;
+                    }
+                    "--bench-runs" => {
+                        let v = args.get(i + 1).ok_or("missing value for --bench-runs")?;
+                        bench_runs = Some(
+                            v.parse()
+                                .map_err(|_| format!("invalid --bench-runs `{v}`"))?,
+                        );
+                        i += 2;
+                    }
+                    other => return Err(format!("unexpected argument `{other}` for evolve")),
+                }
+            }
+            let cas_dir = cas_dir
+                .ok_or("usage: wrela evolve --cas <dir> [--generations <1|2>] [--bench-runs <usize>]")?;
+            Ok(CliCommand::Evolve {
+                cas_dir,
+                generations,
+                bench_runs,
+            })
+        }
         other => Err(format!("unknown subcommand `{other}`")),
     }
 }
@@ -702,6 +748,11 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             Ok(report.format_table())
         }
         CliCommand::Theory(action) => cmd_theory(action),
+        CliCommand::Evolve {
+            cas_dir,
+            generations,
+            bench_runs,
+        } => cmd_evolve(cas_dir, *generations, *bench_runs),
     }
 }
 
@@ -1168,7 +1219,98 @@ fn cmd_compile_joint(
     Ok(out)
 }
 
+fn cmd_evolve(cas_dir: &Path, generations: u32, bench_runs: Option<usize>) -> Result<String, String> {
+    let cfg = RecursiveEvolutionConfig {
+        generations,
+        ..RecursiveEvolutionConfig::default()
+    };
+    let report = run_recursive_policy_evolution(cas_dir, cfg)?;
+    let inc = &report.held_out_incumbent_horizon;
+    let g1 = &report.held_out_gen1_horizon;
+    let fin = &report.held_out_final_horizon;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "EVOLVE_OK cas={} generations={} initial_policy={} final_policy={} util_anchor={} wasm_modules={} ledger_entries={} activations_verified={} non_foundational_axioms={} elapsed_ms={:.3}",
+        cas_dir.display(),
+        report.upgrades.len(),
+        &to_hex(&report.initial_policy_hash)[..16],
+        &to_hex(&report.final_policy_hash)[..16],
+        &to_hex(&report.pinned_anchor.anchor_digest)[..16],
+        report.cas_wasm_modules,
+        report.cas_ledger_entries,
+        report.replayed_activations,
+        report.non_foundational_axioms,
+        report.elapsed_ms,
+    );
+    for up in &report.upgrades {
+        let _ = writeln!(
+            out,
+            "  policy_upgrade: gen={} label={} from={} to={} install_now={} > continue={} switch_thm={} upfront_fuel={}",
+            up.generation,
+            up.label,
+            &to_hex(&up.from_policy_hash)[..16],
+            &to_hex(&up.to_policy_hash)[..16],
+            up.rollout_outcome.install_now,
+            up.rollout_outcome.continue_current,
+            &to_hex(&up.switch_thm_hash)[..16],
+            up.overhead.total(),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  held_out_horizon: horizon={} | incumbent_v0: utility={} eff={:.3}/1M sweep_fuel={} | gen1_v1: utility={} eff={:.3}/1M upfront={} sweep_fuel={} | final: utility={} eff={:.3}/1M upfront={} sweep_fuel={} | gain={:.2}x",
+        inc.horizon_fuel,
+        inc.total_horizon_utility,
+        inc.certified_plus_obligations_per_million_fuel,
+        report.held_out_incumbent_sweep.total_sweep_fuel,
+        g1.total_horizon_utility,
+        g1.certified_plus_obligations_per_million_fuel,
+        g1.upfront_overhead.total(),
+        report.held_out_gen1_sweep.total_sweep_fuel,
+        fin.total_horizon_utility,
+        fin.certified_plus_obligations_per_million_fuel,
+        fin.upfront_overhead.total(),
+        report.held_out_final_sweep.total_sweep_fuel,
+        fin.total_horizon_utility as f64 / inc.total_horizon_utility.max(1) as f64,
+    );
+    if let Some(runs) = bench_runs {
+        let perf_root = std::env::temp_dir().join(format!("wrela_cli_pr31_perf_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&perf_root);
+        fs::create_dir_all(&perf_root)
+            .map_err(|e| format!("create perf temp dir {}: {e}", perf_root.display()))?;
+        let perf = benchmark_recursive_policy_perf(&perf_root, runs, cfg)?;
+        let _ = fs::remove_dir_all(&perf_root);
+        let range = |v: &[f64]| -> (f64, f64) {
+            let min = v.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            (min, max)
+        };
+        let (i_lo, i_hi) = range(&perf.incumbent_wall_ms);
+        let (g2_lo, g2_hi) = range(&perf.gen2_wall_ms);
+        let _ = writeln!(
+            out,
+            "  perf: runs={} incumbent_ms={:.3}[{:.3}..{:.3}] upgraded_ms={:.3}[{:.3}..{:.3}] wall_speedup={:.2}x",
+            perf.runs,
+            perf.incumbent_median_ms,
+            i_lo,
+            i_hi,
+            perf.gen2_median_ms,
+            g2_lo,
+            g2_hi,
+            perf.incumbent_median_ms / perf.gen2_median_ms.max(0.001),
+        );
+    }
+    Ok(out)
+}
+
 fn cmd_mine(machine: &str, cas_dir: Option<&Path>) -> Result<String, String> {
+    if machine == "discovery" {
+        let dir = cas_dir.ok_or(
+            "wrela mine --machine discovery requires --cas <dir> (or use `wrela evolve --cas <dir>`)",
+        )?;
+        return cmd_evolve(dir, 2, None);
+    }
     let mut out = String::new();
     if machine == "prog2" {
         let train = training_pairs();
@@ -3098,9 +3240,13 @@ fn cmd_replay(cas_dir: &Path) -> Result<String, String> {
                 );
             }
             ActivationMode::ProvedUpgrade => {
+                let anchor_str = rec
+                    .pinned_utility_anchor
+                    .as_ref()
+                    .map_or_else(|| "none".to_owned(), |a| to_hex(&a.anchor_digest)[..16].to_owned());
                 let _ = writeln!(
                     out,
-                    "  activation: mode=proved_upgrade label={} kind={} policy_ver={} scope={} thm_hash={} active={} install_now={} > continue={} switch_thm={} refines={} migration={}",
+                    "  activation: mode=proved_upgrade label={} kind={} policy_ver={} scope={} thm_hash={} active={} install_now={} > continue={} switch_thm={} refines={} migration={} util_anchor={}",
                     rec.label,
                     rec.kind_tag,
                     rec.policy_ver,
@@ -3117,7 +3263,8 @@ fn cmd_replay(cas_dir: &Path) -> Result<String, String> {
                         .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned()),
                     rec.migration_thm_hash
                         .as_ref()
-                        .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned())
+                        .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned()),
+                    anchor_str
                 );
             }
         }
@@ -4609,5 +4756,53 @@ mod tests {
         let _ = fs::remove_dir_all(&cas_w32);
         let _ = fs::remove_dir_all(&cas_bv8);
         let _ = fs::remove_dir_all(&cas_dm);
+    }
+
+    #[test]
+    fn pr31_cli_evolve_and_mine_discovery_replay_end_to_end() {
+        let cas_ev = temp_dir("pr31_cli_evolve");
+        let cas_mine = temp_dir("pr31_cli_mine_discovery");
+
+        let cmd_ev = parse_cli_args(&[
+            "wrela".to_owned(),
+            "evolve".to_owned(),
+            "--cas".to_owned(),
+            cas_ev.to_string_lossy().into_owned(),
+        ])
+        .expect("parse evolve");
+        let out_ev = execute_command(&cmd_ev).expect("exec evolve");
+        assert!(out_ev.contains("EVOLVE_OK"));
+        assert!(out_ev.contains("generations=2"));
+        assert!(out_ev.contains("activations_verified=2"));
+        assert!(out_ev.contains("non_foundational_axioms=0"));
+
+        let cmd_rep = parse_cli_args(&[
+            "wrela".to_owned(),
+            "replay".to_owned(),
+            "--cas".to_owned(),
+            cas_ev.to_string_lossy().into_owned(),
+        ])
+        .expect("parse replay");
+        let out_rep = execute_command(&cmd_rep).expect("exec replay");
+        assert!(out_rep.contains("REPLAY_OK"));
+        assert!(out_rep.contains("activations_verified=2"));
+        assert!(out_rep.contains("non_foundational_axioms=0"));
+        assert!(out_rep.contains("util_anchor="));
+
+        let cmd_mine = parse_cli_args(&[
+            "wrela".to_owned(),
+            "mine".to_owned(),
+            "--machine".to_owned(),
+            "discovery".to_owned(),
+            "--cas".to_owned(),
+            cas_mine.to_string_lossy().into_owned(),
+        ])
+        .expect("parse mine discovery");
+        let out_mine = execute_command(&cmd_mine).expect("exec mine discovery");
+        assert!(out_mine.contains("EVOLVE_OK"));
+        assert!(out_mine.contains("activations_verified=2"));
+
+        let _ = fs::remove_dir_all(&cas_ev);
+        let _ = fs::remove_dir_all(&cas_mine);
     }
 }

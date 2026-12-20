@@ -17,6 +17,7 @@ pub mod filter;
 pub mod generator;
 pub mod invention;
 pub mod mining;
+pub mod policy;
 pub mod probes;
 pub mod separating;
 pub mod store;
@@ -52,6 +53,23 @@ pub use mining::{
     downstream_benchmark_wrapping_i32_expr, run_autonomous_lemma_mining,
     seed_fresh_store_with_theories, DownstreamReuseComparison, MinedLemmaRecord, MiningConfig,
     MiningPerfReport, MiningReport,
+};
+pub use policy::{
+    adversarial_tamper_policy_wasm, assert_disjoint_suites, benchmark_recursive_policy_perf,
+    build_policy_upgrade_rollout, build_pr31_pinned_anchor, compute_horizon_arm,
+    discovery_base_worker_wasm, held_out_benchmark_suite, held_out_identity_motif,
+    malformed_out_of_range_policy_wasm, out_of_fuel_policy_wasm, pr31_contract_rules_digest,
+    run_policy_isolated, run_policy_on_suite, run_recursive_policy_evolution,
+    seed_pr31_archive_core, training_discovery_suite, trapping_policy_wasm,
+    v0_uniform_policy_params, v0_uniform_policy_wasm, v1_adaptive_policy_param_sets,
+    v1_adaptive_policy_wasm, v2_recursive_policy_param_sets, v2_recursive_policy_wasm,
+    Bv8BenchmarkJob, DiscoveryBenchmarkSuite, DiscoveryPolicyUpgradeError,
+    DiscoveryPolicyUpgradeGate, DiscoveryUtilitySpec, HorizonUtilityArm, PolicyGenerationUpgrade,
+    PolicyJobResult, PolicyPerfBenchmarkReport, PolicySweepReport, PolicyUpgradeOverhead,
+    ProbeBatchCandidate, Quad32BenchmarkJob, RecursiveEvolutionConfig,
+    RecursivePolicyEvolutionReport, SeededArchiveContext, WrappingI32BenchmarkJob,
+    DEFAULT_HELD_OUT_HORIZON_FUEL, DEFAULT_ROLLOUT_HORIZON_FUEL, HELD_OUT_BENCHMARK_SEED,
+    TRAIN_POLICY_SEED,
 };
 pub use probes::{
     check_equivalence_probes, compare_output_vectors, eval_expr_outputs, eval_expr_probe,

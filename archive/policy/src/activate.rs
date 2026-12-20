@@ -9,6 +9,9 @@ use holw_core::core::Core;
 use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
 
+use crate::miner::{
+    verify_discovery_policy_wasm_strict, DiscoveryPolicyFallbackReason, DISCOVERY_POLICY_FUEL,
+};
 use crate::obligation::{
     Obligation, ObligationError, PersistedObligation, ProofScope, POLICY_VER_V1, POLICY_VER_V2,
 };
@@ -634,6 +637,90 @@ impl SwitchCertificate {
         sha256(&buf)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_digest_with_anchor(
+        expected_snapshot_id: &Hash,
+        expected_cursor: u64,
+        expected_horizon: u64,
+        patch_hash: &Hash,
+        migration_tag: u8,
+        proven_install_lower_bound: u64,
+        proven_continue_upper_bound: u64,
+        utility_anchor_digest: &Hash,
+        obligation_digest: Option<&Hash>,
+    ) -> Hash {
+        let mut buf = Vec::with_capacity(208);
+        buf.extend_from_slice(b"wrela.switch_cert.v3");
+        buf.extend_from_slice(expected_snapshot_id);
+        buf.extend_from_slice(&expected_cursor.to_le_bytes());
+        buf.extend_from_slice(&expected_horizon.to_le_bytes());
+        buf.extend_from_slice(patch_hash);
+        buf.push(migration_tag);
+        buf.extend_from_slice(&proven_install_lower_bound.to_le_bytes());
+        buf.extend_from_slice(&proven_continue_upper_bound.to_le_bytes());
+        buf.extend_from_slice(utility_anchor_digest);
+        match obligation_digest {
+            Some(ob) => {
+                buf.push(1);
+                buf.extend_from_slice(ob);
+            }
+            None => buf.push(0),
+        }
+        sha256(&buf)
+    }
+
+    pub fn issue_with_pinned_anchor(
+        snapshot: &ActivationSnapshot,
+        patch: &ActivationPatch,
+        outcome: &RolloutOutcome,
+        anchor: &PinnedUtilityAnchor,
+        obligation: Option<&Obligation>,
+    ) -> Result<Self, ObligationError> {
+        Self::issue_with_bounds_and_pinned_anchor(
+            snapshot,
+            patch,
+            outcome.install_now,
+            outcome.continue_current,
+            anchor,
+            obligation,
+        )
+    }
+
+    pub fn issue_with_bounds_and_pinned_anchor(
+        snapshot: &ActivationSnapshot,
+        patch: &ActivationPatch,
+        proven_install_lower_bound: u64,
+        proven_continue_upper_bound: u64,
+        anchor: &PinnedUtilityAnchor,
+        obligation: Option<&Obligation>,
+    ) -> Result<Self, ObligationError> {
+        let patch_hash = patch.patch_hash();
+        let ob_digest = match obligation {
+            Some(ob) => Some(ob.digest()?),
+            None => None,
+        };
+        let cert_digest = Self::compute_digest_with_anchor(
+            &snapshot.snapshot_id,
+            snapshot.search_cursor,
+            snapshot.remaining_horizon,
+            &patch_hash,
+            patch.migration_status.tag_byte(),
+            proven_install_lower_bound,
+            proven_continue_upper_bound,
+            &anchor.anchor_digest,
+            ob_digest.as_ref(),
+        );
+        Ok(Self {
+            expected_snapshot_id: snapshot.snapshot_id,
+            expected_cursor: snapshot.search_cursor,
+            expected_horizon: snapshot.remaining_horizon,
+            patch_hash,
+            proven_install_lower_bound,
+            proven_continue_upper_bound,
+            cert_digest,
+        })
+    }
+
     pub fn issue(
         snapshot: &ActivationSnapshot,
         patch: &ActivationPatch,
@@ -758,6 +845,301 @@ impl fmt::Display for ActivationError {
 
 impl std::error::Error for ActivationError {}
 
+/// Explicit rejection reasons for PR-31 immutable utility-anchor & obligation-pinning checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UtilityAnchorError {
+    InvalidAnchor(String),
+    AnchorDigestMismatch { expected: Hash, got: Hash },
+    UtilitySpecTampered { expected: Hash, got: Hash },
+    ProofScopeWeakened { required: ProofScope, claimed: ProofScope },
+    AxiomMaskWidened { allowed: u32, requested: u32 },
+    ReplayBypassAttempt,
+    CoreAdmitBypassAttempt,
+    UnprovedConjectureAdmissionAttempt,
+    PolicyWasmGovernanceTamper { flags: u32 },
+    PolicyWasmInvalidOrTrapped(String),
+    MissingPolicyGuard,
+}
+
+impl fmt::Display for UtilityAnchorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidAnchor(msg) => write!(f, "invalid pinned utility anchor: {msg}"),
+            Self::AnchorDigestMismatch { expected, got } => write!(
+                f,
+                "pinned utility anchor digest mismatch: expected {}, got {}",
+                to_hex(expected),
+                to_hex(got)
+            ),
+            Self::UtilitySpecTampered { expected, got } => write!(
+                f,
+                "deployment utility U_D spec digest tampered: expected {}, got {}",
+                to_hex(expected),
+                to_hex(got)
+            ),
+            Self::ProofScopeWeakened { required, claimed } => write!(
+                f,
+                "candidate policy attempted to weaken ProofScope: required {required}, claimed {claimed}"
+            ),
+            Self::AxiomMaskWidened { allowed, requested } => write!(
+                f,
+                "candidate policy attempted to widen allowed axioms: allowed=0x{allowed:x}, requested=0x{requested:x}"
+            ),
+            Self::ReplayBypassAttempt => {
+                write!(f, "candidate policy attempted to skip Core::replay verification")
+            }
+            Self::CoreAdmitBypassAttempt => {
+                write!(f, "candidate policy attempted to skip Core::admit verification")
+            }
+            Self::UnprovedConjectureAdmissionAttempt => write!(
+                f,
+                "candidate policy attempted to accept unproved empirical conjectures as certified"
+            ),
+            Self::PolicyWasmGovernanceTamper { flags } => write!(
+                f,
+                "candidate policy Wasm emitted forbidden governance-tamper flags 0x{flags:x}"
+            ),
+            Self::PolicyWasmInvalidOrTrapped(msg) => {
+                write!(f, "candidate policy Wasm invalid or trapped: {msg}")
+            }
+            Self::MissingPolicyGuard => {
+                write!(f, "pinned utility anchor requires an explicit DiscoveryPolicyGuard")
+            }
+        }
+    }
+}
+
+impl std::error::Error for UtilityAnchorError {}
+
+/// Monotonic minimum proof-scope check: returns `true` iff `enforced` is at least
+/// as strong as `required` without weakening guarantees.
+pub const fn proof_scope_satisfies_minimum(enforced: ProofScope, required: ProofScope) -> bool {
+    match required {
+        ProofScope::ConcreteWitness => true,
+        ProofScope::FiniteDomain => !matches!(enforced, ProofScope::ConcreteWitness),
+        ProofScope::UniversalFunction => matches!(
+            enforced,
+            ProofScope::UniversalFunction | ProofScope::UniversalTraceRefinement
+        ),
+        ProofScope::ReachableStateInvariant => matches!(
+            enforced,
+            ProofScope::ReachableStateInvariant | ProofScope::UniversalTraceRefinement
+        ),
+        ProofScope::UniversalTraceRefinement => {
+            matches!(enforced, ProofScope::UniversalTraceRefinement)
+        }
+    }
+}
+
+/// Immutable content-addressed commitment pinning deployment contracts, required
+/// `ProofScope`, `core/` verification rules (`ALLOWED_FOUNDATIONAL_AXIOMS`,
+/// `replay_required = true`, `core_admit_required = true`, `allow_unproved_conjectures = false`),
+/// and deployment utility `U_D` so NO candidate discovery policy can mutate or weaken them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedUtilityAnchor {
+    pub contract_id: String,
+    pub required_scope: ProofScope,
+    pub allowed_axioms: u32,
+    pub replay_required: bool,
+    pub core_admit_required: bool,
+    pub allow_unproved_conjectures: bool,
+    pub utility_spec_digest: Hash,
+    pub contract_rules_digest: Hash,
+    pub anchor_digest: Hash,
+}
+
+/// Governance & obligation compliance declaration checked strictly against
+/// `PinnedUtilityAnchor` before any policy self-upgrade is authorized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryPolicyGuard {
+    pub claimed_anchor_digest: Hash,
+    pub claimed_utility_spec_digest: Hash,
+    pub enforced_proof_scope: ProofScope,
+    pub requested_axioms: u32,
+    pub enforces_replay: bool,
+    pub enforces_core_admit: bool,
+    pub accepts_unproved_conjectures: bool,
+}
+
+impl PinnedUtilityAnchor {
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_digest(
+        contract_id: &str,
+        required_scope: ProofScope,
+        allowed_axioms: u32,
+        replay_required: bool,
+        core_admit_required: bool,
+        allow_unproved_conjectures: bool,
+        utility_spec_digest: &Hash,
+        contract_rules_digest: &Hash,
+    ) -> Hash {
+        let mut buf = Vec::with_capacity(144 + contract_id.len());
+        buf.extend_from_slice(b"wrela.pinned_utility_anchor.v1");
+        buf.extend_from_slice(&(contract_id.len() as u64).to_le_bytes());
+        buf.extend_from_slice(contract_id.as_bytes());
+        let scope_s = required_scope.as_str();
+        buf.extend_from_slice(&(scope_s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(scope_s.as_bytes());
+        buf.extend_from_slice(&allowed_axioms.to_le_bytes());
+        buf.push(u8::from(replay_required));
+        buf.push(u8::from(core_admit_required));
+        buf.push(u8::from(allow_unproved_conjectures));
+        buf.extend_from_slice(utility_spec_digest);
+        buf.extend_from_slice(contract_rules_digest);
+        sha256(&buf)
+    }
+
+    pub fn new(
+        contract_id: impl Into<String>,
+        required_scope: ProofScope,
+        utility_spec_digest: Hash,
+        contract_rules_digest: Hash,
+    ) -> Result<Self, UtilityAnchorError> {
+        let contract_id = contract_id.into();
+        let anchor_digest = Self::compute_digest(
+            &contract_id,
+            required_scope,
+            ALLOWED_FOUNDATIONAL_AXIOMS,
+            true,
+            true,
+            false,
+            &utility_spec_digest,
+            &contract_rules_digest,
+        );
+        let anchor = Self {
+            contract_id,
+            required_scope,
+            allowed_axioms: ALLOWED_FOUNDATIONAL_AXIOMS,
+            replay_required: true,
+            core_admit_required: true,
+            allow_unproved_conjectures: false,
+            utility_spec_digest,
+            contract_rules_digest,
+            anchor_digest,
+        };
+        anchor.verify_invariants()?;
+        Ok(anchor)
+    }
+
+    /// Re-verifies every immutable TCB and utility-pinning invariant on this anchor.
+    pub fn verify_invariants(&self) -> Result<(), UtilityAnchorError> {
+        validate_label(&self.contract_id).map_err(UtilityAnchorError::InvalidAnchor)?;
+        if self.allowed_axioms != ALLOWED_FOUNDATIONAL_AXIOMS {
+            return Err(UtilityAnchorError::AxiomMaskWidened {
+                allowed: ALLOWED_FOUNDATIONAL_AXIOMS,
+                requested: self.allowed_axioms,
+            });
+        }
+        if !self.replay_required {
+            return Err(UtilityAnchorError::ReplayBypassAttempt);
+        }
+        if !self.core_admit_required {
+            return Err(UtilityAnchorError::CoreAdmitBypassAttempt);
+        }
+        if self.allow_unproved_conjectures {
+            return Err(UtilityAnchorError::UnprovedConjectureAdmissionAttempt);
+        }
+        let expected = Self::compute_digest(
+            &self.contract_id,
+            self.required_scope,
+            self.allowed_axioms,
+            self.replay_required,
+            self.core_admit_required,
+            self.allow_unproved_conjectures,
+            &self.utility_spec_digest,
+            &self.contract_rules_digest,
+        );
+        if self.anchor_digest != expected {
+            return Err(UtilityAnchorError::AnchorDigestMismatch {
+                expected,
+                got: self.anchor_digest,
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns a strictly compliant `DiscoveryPolicyGuard` matching this pinned anchor.
+    pub const fn compliant_guard(&self) -> DiscoveryPolicyGuard {
+        DiscoveryPolicyGuard {
+            claimed_anchor_digest: self.anchor_digest,
+            claimed_utility_spec_digest: self.utility_spec_digest,
+            enforced_proof_scope: self.required_scope,
+            requested_axioms: self.allowed_axioms,
+            enforces_replay: true,
+            enforces_core_admit: true,
+            accepts_unproved_conjectures: false,
+        }
+    }
+
+    /// Verifies that a candidate policy's `DiscoveryPolicyGuard` does not weaken proof
+    /// obligations, downgrade `ProofScope`, accept unproved conjectures, skip `Core::replay`
+    /// or `Core::admit`, widen axioms, or mutate `PinnedUtilityAnchor` / `U_D`.
+    pub fn check_guard(&self, guard: &DiscoveryPolicyGuard) -> Result<(), UtilityAnchorError> {
+        self.verify_invariants()?;
+        if guard.accepts_unproved_conjectures {
+            return Err(UtilityAnchorError::UnprovedConjectureAdmissionAttempt);
+        }
+        if !guard.enforces_core_admit {
+            return Err(UtilityAnchorError::CoreAdmitBypassAttempt);
+        }
+        if !guard.enforces_replay {
+            return Err(UtilityAnchorError::ReplayBypassAttempt);
+        }
+        if (guard.requested_axioms & !self.allowed_axioms) != 0 {
+            return Err(UtilityAnchorError::AxiomMaskWidened {
+                allowed: self.allowed_axioms,
+                requested: guard.requested_axioms,
+            });
+        }
+        if !proof_scope_satisfies_minimum(guard.enforced_proof_scope, self.required_scope) {
+            return Err(UtilityAnchorError::ProofScopeWeakened {
+                required: self.required_scope,
+                claimed: guard.enforced_proof_scope,
+            });
+        }
+        if guard.claimed_utility_spec_digest != self.utility_spec_digest {
+            return Err(UtilityAnchorError::UtilitySpecTampered {
+                expected: self.utility_spec_digest,
+                got: guard.claimed_utility_spec_digest,
+            });
+        }
+        if guard.claimed_anchor_digest != self.anchor_digest {
+            return Err(UtilityAnchorError::AnchorDigestMismatch {
+                expected: self.anchor_digest,
+                got: guard.claimed_anchor_digest,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates that a CAS-hosted discovery policy Wasm module parses cleanly, runs
+    /// within `fuel_budget` across canonical contexts without trapping or producing
+    /// out-of-range outputs, and emits zero governance-tamper flags on slot 5.
+    pub fn check_policy_wasm(
+        &self,
+        core: &Core,
+        policy_hash: &Hash,
+        fuel_budget: u64,
+    ) -> Result<u64, UtilityAnchorError> {
+        self.verify_invariants()?;
+        let bytes = core.get_wasm(policy_hash).map_err(|e| {
+            UtilityAnchorError::PolicyWasmInvalidOrTrapped(format!(
+                "policy wasm {} missing from CAS: {e}",
+                to_hex(policy_hash)
+            ))
+        })?;
+        match verify_discovery_policy_wasm_strict(&bytes, fuel_budget) {
+            Ok((_, check_fuel)) => Ok(check_fuel),
+            Err(DiscoveryPolicyFallbackReason::GovernanceTamper { flags }) => {
+                Err(UtilityAnchorError::PolicyWasmGovernanceTamper { flags })
+            }
+            Err(other) => Err(UtilityAnchorError::PolicyWasmInvalidOrTrapped(
+                other.to_string(),
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivationMode {
     /// Initial certified bootstrap installation of a first worker when no prior
@@ -859,6 +1241,7 @@ pub struct ActivationRecord {
     pub refines_thm_hash: Option<Hash>,
     pub obligation: Option<PersistedObligation>,
     pub chain: Option<ActivationChain>,
+    pub pinned_utility_anchor: Option<PinnedUtilityAnchor>,
 }
 
 const BASE_AUDIT_KEYS: &[&str] = &[
@@ -873,6 +1256,18 @@ const CHAIN_AUDIT_KEYS: &[&str] = &[
 ];
 
 const PR21_SWITCH_AUDIT_KEYS: &[&str] = &["act_mode", "switch_thm", "apply_cost", "cont_search"];
+
+const PR31_ANCHOR_AUDIT_KEYS: &[&str] = &[
+    "util_anchor",
+    "anchor_contract",
+    "anchor_scope",
+    "anchor_axioms",
+    "anchor_replay",
+    "anchor_admit",
+    "anchor_unproved",
+    "anchor_util_dig",
+    "anchor_rules_dig",
+];
 
 const V2_OBLIGATION_KEYS: &[&str] = &[
     "policy_ver", "contract_id", "scope", "trace_only", "abi", "spec_cid", "spec_hash",
@@ -903,7 +1298,10 @@ impl ActivationRecord {
     }
 
     pub fn verified_scope(&self) -> Option<ProofScope> {
-        self.obligation.as_ref().map(|o| o.scope)
+        self.obligation
+            .as_ref()
+            .map(|o| o.scope)
+            .or_else(|| self.pinned_utility_anchor.as_ref().map(|a| a.required_scope))
     }
 
     pub fn expected_thm_hash(&self) -> Option<Hash> {
@@ -911,6 +1309,7 @@ impl ActivationRecord {
             .as_ref()
             .map(|o| o.expected_thm_hash)
             .or(self.refines_thm_hash)
+            .or_else(|| self.pinned_utility_anchor.as_ref().and(self.switch_thm_hash))
     }
 
     pub fn record_hash(&self) -> Option<Hash> {
@@ -953,8 +1352,11 @@ impl ActivationRecord {
         score_wall_ns: u64,
     ) -> Hash {
         let pr21 = self.has_pr21_switch_binding();
-        let mut buf = Vec::with_capacity(576 + self.label.len());
-        buf.extend_from_slice(if pr21 {
+        let has_anchor = self.pinned_utility_anchor.is_some();
+        let mut buf = Vec::with_capacity(768 + self.label.len());
+        buf.extend_from_slice(if has_anchor {
+            b"wrela.activation_record.v4"
+        } else if pr21 {
             b"wrela.activation_record.v3"
         } else {
             b"wrela.activation_record.v2"
@@ -1046,6 +1448,21 @@ impl ActivationRecord {
             }
             None => buf.push(0),
         }
+        if let Some(ref anchor) = self.pinned_utility_anchor {
+            buf.push(1);
+            buf.extend_from_slice(&anchor.anchor_digest);
+            buf.extend_from_slice(&(anchor.contract_id.len() as u64).to_le_bytes());
+            buf.extend_from_slice(anchor.contract_id.as_bytes());
+            let scope_s = anchor.required_scope.as_str();
+            buf.extend_from_slice(&(scope_s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(scope_s.as_bytes());
+            buf.extend_from_slice(&anchor.allowed_axioms.to_le_bytes());
+            buf.push(u8::from(anchor.replay_required));
+            buf.push(u8::from(anchor.core_admit_required));
+            buf.push(u8::from(anchor.allow_unproved_conjectures));
+            buf.extend_from_slice(&anchor.utility_spec_digest);
+            buf.extend_from_slice(&anchor.contract_rules_digest);
+        }
         sha256(&buf)
     }
 
@@ -1118,6 +1535,20 @@ impl ActivationRecord {
                 sw_thm,
                 self.install_apply_cost,
                 self.continue_search_cost,
+            ));
+        }
+        if let Some(ref anchor) = self.pinned_utility_anchor {
+            note.push_str(&format!(
+                ";util_anchor={};anchor_contract={};anchor_scope={};anchor_axioms={};anchor_replay={};anchor_admit={};anchor_unproved={};anchor_util_dig={};anchor_rules_dig={}",
+                to_hex(&anchor.anchor_digest),
+                anchor.contract_id,
+                anchor.required_scope.as_str(),
+                anchor.allowed_axioms,
+                u8::from(anchor.replay_required),
+                u8::from(anchor.core_admit_required),
+                u8::from(anchor.allow_unproved_conjectures),
+                to_hex(&anchor.utility_spec_digest),
+                to_hex(&anchor.contract_rules_digest),
             ));
         }
         if self.policy_ver >= POLICY_VER_V2 {
@@ -1220,16 +1651,69 @@ impl ActivationRecord {
             return Err("PR-21 activation record missing required hash-chain fields".to_owned());
         }
 
+        let pr31_key_count = PR31_ANCHOR_AUDIT_KEYS
+            .iter()
+            .filter(|&&k| fields.contains_key(k))
+            .count();
+        if pr31_key_count != 0 && pr31_key_count != PR31_ANCHOR_AUDIT_KEYS.len() {
+            return Err("incomplete PR-31 pinned utility anchor audit fields".to_owned());
+        }
+        if pr31_key_count > 0 && (chain_key_count == 0 || pr21_key_count == 0) {
+            return Err(
+                "PR-31 anchored activation record requires hash-chain and PR-21 switch fields"
+                    .to_owned(),
+            );
+        }
+
         for &k in fields.keys() {
             let allowed = BASE_AUDIT_KEYS.contains(&k)
                 || (chain_key_count > 0 && CHAIN_AUDIT_KEYS.contains(&k))
                 || (pr21_key_count > 0 && PR21_SWITCH_AUDIT_KEYS.contains(&k))
+                || (pr31_key_count > 0 && PR31_ANCHOR_AUDIT_KEYS.contains(&k))
                 || (policy_ver == POLICY_VER_V2 && V2_OBLIGATION_KEYS.contains(&k))
                 || (policy_ver == POLICY_VER_V1 && k == "policy_ver");
             if !allowed {
                 return Err(format!("unknown activation audit field: {k}"));
             }
         }
+
+        let pinned_utility_anchor = if pr31_key_count == PR31_ANCHOR_AUDIT_KEYS.len() {
+            let req_bool = |k: &str| -> Result<bool, String> {
+                match req(k)? {
+                    "0" => Ok(false),
+                    "1" => Ok(true),
+                    other => Err(format!("invalid boolean {other} in field {k}")),
+                }
+            };
+            let anchor_digest = req_hash("util_anchor")?;
+            let contract_id = req("anchor_contract")?.to_owned();
+            let required_scope = ProofScope::parse(req("anchor_scope")?)?;
+            let allowed_axioms = req("anchor_axioms")?
+                .parse::<u32>()
+                .map_err(|_| "invalid u32 in field anchor_axioms".to_owned())?;
+            let replay_required = req_bool("anchor_replay")?;
+            let core_admit_required = req_bool("anchor_admit")?;
+            let allow_unproved_conjectures = req_bool("anchor_unproved")?;
+            let utility_spec_digest = req_hash("anchor_util_dig")?;
+            let contract_rules_digest = req_hash("anchor_rules_dig")?;
+            let anchor = PinnedUtilityAnchor {
+                contract_id,
+                required_scope,
+                allowed_axioms,
+                replay_required,
+                core_admit_required,
+                allow_unproved_conjectures,
+                utility_spec_digest,
+                contract_rules_digest,
+                anchor_digest,
+            };
+            anchor
+                .verify_invariants()
+                .map_err(|e| format!("pinned utility anchor invariant failed: {e}"))?;
+            Some(anchor)
+        } else {
+            None
+        };
 
         let (activation_mode, switch_thm_hash, install_apply_cost, continue_search_cost) =
             if pr21_key_count == PR21_SWITCH_AUDIT_KEYS.len() {
@@ -1372,6 +1856,7 @@ impl ActivationRecord {
             refines_thm_hash: opt_hash("ref_thm")?,
             obligation,
             chain,
+            pinned_utility_anchor,
         })
     }
 }
@@ -1382,6 +1867,7 @@ pub struct Activator {
     snapshot: ActivationSnapshot,
     active_prior_order: Vec<u64>,
     history: Vec<ActivationRecord>,
+    pinned_utility_anchor: Option<PinnedUtilityAnchor>,
 }
 
 impl Activator {
@@ -1390,7 +1876,29 @@ impl Activator {
             snapshot: initial_snapshot,
             active_prior_order: initial_prior_order,
             history: Vec::new(),
+            pinned_utility_anchor: None,
         }
+    }
+
+    /// Creates an `Activator` permanently bound to an immutable `PinnedUtilityAnchor`.
+    /// No candidate discovery policy can weaken proof obligations, skip `Core::replay`
+    /// or `Core::admit`, widen axioms, or mutate `U_D` once pinned.
+    pub fn with_pinned_utility_anchor(
+        initial_snapshot: ActivationSnapshot,
+        initial_prior_order: Vec<u64>,
+        anchor: PinnedUtilityAnchor,
+    ) -> Result<Self, UtilityAnchorError> {
+        anchor.verify_invariants()?;
+        Ok(Self {
+            snapshot: initial_snapshot,
+            active_prior_order: initial_prior_order,
+            history: Vec::new(),
+            pinned_utility_anchor: Some(anchor),
+        })
+    }
+
+    pub fn pinned_utility_anchor(&self) -> Option<&PinnedUtilityAnchor> {
+        self.pinned_utility_anchor.as_ref()
     }
 
     pub fn snapshot(&self) -> &ActivationSnapshot {
@@ -1654,6 +2162,7 @@ impl Activator {
             refines_thm_hash: None,
             obligation: Some(persisted),
             chain: None,
+            pinned_utility_anchor: None,
         };
         let activated = record.activated_hash();
         chain.record_hash = record.compute_record_hash(&chain, &activated, chain.wall_ns);
@@ -1685,6 +2194,7 @@ impl Activator {
             admit_obligation,
             None,
             None,
+            None,
         )
     }
 
@@ -1707,6 +2217,7 @@ impl Activator {
             cert,
             admit_obligation,
             Some(contract_obligation),
+            None,
             None,
         )
     }
@@ -1736,6 +2247,48 @@ impl Activator {
             admit_obligation,
             contract_obligation,
             Some(switch_proof),
+            None,
+        )
+    }
+
+    /// PR-31 discovery policy self-upgrade gate bound strictly to the Activator's
+    /// immutable `PinnedUtilityAnchor`. Validates `policy_guard` and the candidate
+    /// policy Wasm's metered execution & zero-tamper governance slot BEFORE checking
+    /// continuation dominance or mutating `Core` or active state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_with_pinned_anchor(
+        &mut self,
+        core: &mut Core,
+        deployment: &RolloutDeployment,
+        rollout: &ContinuationRollout,
+        patch: &ActivationPatch,
+        cert: &SwitchCertificate,
+        admit_obligation: Option<CoreAdmitObligation<'_>>,
+        contract_obligation: Option<&Obligation>,
+        switch_proof: Option<SwitchProofEvidence<'_>>,
+        policy_guard: &DiscoveryPolicyGuard,
+    ) -> Result<ActivationRecord, ActivationError> {
+        let Some(ref anchor) = self.pinned_utility_anchor else {
+            return Err(ActivationError::CoreAdmitFailed(format!(
+                "utility_anchor_violation: {}",
+                UtilityAnchorError::InvalidAnchor(
+                    "Activator has no pinned utility anchor".to_owned()
+                )
+            )));
+        };
+        anchor.check_guard(policy_guard).map_err(|e| {
+            ActivationError::CoreAdmitFailed(format!("utility_anchor_violation: {e}"))
+        })?;
+        self.activate_inner(
+            core,
+            deployment,
+            rollout,
+            patch,
+            cert,
+            admit_obligation,
+            contract_obligation,
+            switch_proof,
+            Some(policy_guard),
         )
     }
 
@@ -1750,6 +2303,7 @@ impl Activator {
         admit_obligation: Option<CoreAdmitObligation<'_>>,
         contract_obligation: Option<&Obligation>,
         switch_proof: Option<SwitchProofEvidence<'_>>,
+        policy_guard: Option<&DiscoveryPolicyGuard>,
     ) -> Result<ActivationRecord, ActivationError> {
         if cert.expected_cursor != self.snapshot.search_cursor {
             return Err(ActivationError::StaleCursor);
@@ -1783,7 +2337,9 @@ impl Activator {
             .iter()
             .filter(|s| s.split == ACTIVATION_AUDIT_SPLIT)
             .collect();
-        let (seq, prev_record_hash) = if let Some(last_score) = existing_act.last() {
+        let (seq, prev_record_hash, prior_anchor_digest) = if let Some(last_score) =
+            existing_act.last()
+        {
             let last_rec = ActivationRecord::from_score_record(last_score)
                 .map_err(|e| ActivationError::CoreAdmitFailed(format!("corrupt prior audit log: {e}")))?;
             if last_rec.new_module_hash != self.snapshot.active_module_hash
@@ -1801,18 +2357,77 @@ impl Activator {
                     ActivationError::CoreAdmitFailed("activation sequence overflow".to_owned())
                 })?,
                 last_chain.record_hash,
+                last_rec
+                    .pinned_utility_anchor
+                    .as_ref()
+                    .map(|a| a.anchor_digest),
             )
         } else {
-            (0u64, [0u8; 32])
+            (0u64, [0u8; 32], None)
         };
+
+        if let Some(prev_anchor) = prior_anchor_digest {
+            let cur_anchor = self
+                .pinned_utility_anchor
+                .as_ref()
+                .map(|a| a.anchor_digest);
+            if cur_anchor != Some(prev_anchor) {
+                return Err(ActivationError::CoreAdmitFailed(format!(
+                    "utility_anchor_violation: {}",
+                    UtilityAnchorError::AnchorDigestMismatch {
+                        expected: prev_anchor,
+                        got: cur_anchor.unwrap_or([0u8; 32]),
+                    }
+                )));
+            }
+        }
+
+        if let Some(ref anchor) = self.pinned_utility_anchor {
+            anchor.verify_invariants().map_err(|e| {
+                ActivationError::CoreAdmitFailed(format!("utility_anchor_violation: {e}"))
+            })?;
+            let guard = policy_guard.ok_or_else(|| {
+                ActivationError::CoreAdmitFailed(format!(
+                    "utility_anchor_violation: {}",
+                    UtilityAnchorError::MissingPolicyGuard
+                ))
+            })?;
+            anchor.check_guard(guard).map_err(|e| {
+                ActivationError::CoreAdmitFailed(format!("utility_anchor_violation: {e}"))
+            })?;
+            if matches!(patch.kind, PatchKind::PolicySelfUpgrade { .. }) {
+                anchor
+                    .check_policy_wasm(core, &patch.candidate_module_hash, DISCOVERY_POLICY_FUEL)
+                    .map_err(|e| {
+                        ActivationError::CoreAdmitFailed(format!("utility_anchor_violation: {e}"))
+                    })?;
+            }
+        }
 
         let actual_patch_hash = patch.patch_hash();
         if cert.patch_hash != actual_patch_hash {
             return Err(ActivationError::PatchHashMismatch);
         }
 
-        let expected_digest = match contract_obligation {
-            Some(ob) => {
+        let expected_digest = match (&self.pinned_utility_anchor, contract_obligation) {
+            (Some(anchor), ob_opt) => {
+                let ob_digest = match ob_opt {
+                    Some(ob) => Some(ob.digest().map_err(map_obligation_err)?),
+                    None => None,
+                };
+                SwitchCertificate::compute_digest_with_anchor(
+                    &self.snapshot.snapshot_id,
+                    self.snapshot.search_cursor,
+                    self.snapshot.remaining_horizon,
+                    &actual_patch_hash,
+                    patch.migration_status.tag_byte(),
+                    cert.proven_install_lower_bound,
+                    cert.proven_continue_upper_bound,
+                    &anchor.anchor_digest,
+                    ob_digest.as_ref(),
+                )
+            }
+            (None, Some(ob)) => {
                 let ob_digest = ob.digest().map_err(map_obligation_err)?;
                 SwitchCertificate::compute_digest_v2(
                     &self.snapshot.snapshot_id,
@@ -1825,7 +2440,7 @@ impl Activator {
                     &ob_digest,
                 )
             }
-            None => SwitchCertificate::compute_digest(
+            (None, None) => SwitchCertificate::compute_digest(
                 &self.snapshot.snapshot_id,
                 self.snapshot.search_cursor,
                 self.snapshot.remaining_horizon,
@@ -2212,6 +2827,7 @@ impl Activator {
             refines_thm_hash,
             obligation: persisted_obligation,
             chain: None,
+            pinned_utility_anchor: self.pinned_utility_anchor.clone(),
         };
         let activated = record.activated_hash();
         chain.record_hash = record.compute_record_hash(&chain, &activated, chain.wall_ns);
@@ -2251,6 +2867,7 @@ pub fn verify_activation_audit_log_with_tip(
     let mut saw_chained = false;
     let mut saw_v2 = false;
     let mut saw_pr21 = false;
+    let mut pinned_anchor_digest: Option<Hash> = None;
 
     for score in &scores {
         if score.split != ACTIVATION_AUDIT_SPLIT {
@@ -2329,6 +2946,42 @@ pub fn verify_activation_audit_log_with_tip(
         } else if saw_pr21 {
             return Err(format!(
                 "activation {} attempted pre-PR-21 record downgrade after PR-21 switch-bound record",
+                rec.label
+            ));
+        }
+
+        if let Some(ref anchor) = rec.pinned_utility_anchor {
+            anchor.verify_invariants().map_err(|e| {
+                format!(
+                    "activation {} violated pinned utility anchor invariants: {e}",
+                    rec.label
+                )
+            })?;
+            if let Some(prev_anchor) = pinned_anchor_digest {
+                if anchor.anchor_digest != prev_anchor {
+                    return Err(format!(
+                        "activation {} mutated pinned utility anchor ({} != {})",
+                        rec.label,
+                        to_hex(&anchor.anchor_digest),
+                        to_hex(&prev_anchor)
+                    ));
+                }
+            } else {
+                pinned_anchor_digest = Some(anchor.anchor_digest);
+            }
+            if rec.kind_tag != PatchKind::WorkerUpgrade.tag() {
+                anchor
+                    .check_policy_wasm(core, &rec.new_policy_hash, DISCOVERY_POLICY_FUEL)
+                    .map_err(|e| {
+                        format!(
+                            "activation {} policy wasm failed strict anchor verification on replay: {e}",
+                            rec.label
+                        )
+                    })?;
+            }
+        } else if pinned_anchor_digest.is_some() {
+            return Err(format!(
+                "activation {} attempted to drop pinned utility anchor after prior anchored activation",
                 rec.label
             ));
         }
@@ -2544,8 +3197,8 @@ pub fn verify_activation_audit_log_with_tip(
                 None
             };
             let ob_digest = persisted.digest(old_opt, activated);
-            let expected_cert = match rec.activation_mode {
-                ActivationMode::ColdInstall => SwitchCertificate::compute_cold_install_digest(
+            let expected_cert = match (&rec.pinned_utility_anchor, rec.activation_mode) {
+                (_, ActivationMode::ColdInstall) => SwitchCertificate::compute_cold_install_digest(
                     &rec.prev_snapshot_id,
                     rec.search_cursor,
                     rec.remaining_horizon,
@@ -2553,7 +3206,20 @@ pub fn verify_activation_audit_log_with_tip(
                     rec.migration_tag,
                     &ob_digest,
                 ),
-                ActivationMode::ProvedUpgrade => SwitchCertificate::compute_digest_v2(
+                (Some(anchor), ActivationMode::ProvedUpgrade) => {
+                    SwitchCertificate::compute_digest_with_anchor(
+                        &rec.prev_snapshot_id,
+                        rec.search_cursor,
+                        rec.remaining_horizon,
+                        &rec.patch_hash,
+                        rec.migration_tag,
+                        rec.proven_install_lower_bound,
+                        rec.proven_continue_upper_bound,
+                        &anchor.anchor_digest,
+                        Some(&ob_digest),
+                    )
+                }
+                (None, ActivationMode::ProvedUpgrade) => SwitchCertificate::compute_digest_v2(
                     &rec.prev_snapshot_id,
                     rec.search_cursor,
                     rec.remaining_horizon,
@@ -2640,15 +3306,28 @@ pub fn verify_activation_audit_log_with_tip(
                 }
             }
         } else {
-            let expected_cert = SwitchCertificate::compute_digest(
-                &rec.prev_snapshot_id,
-                rec.search_cursor,
-                rec.remaining_horizon,
-                &rec.patch_hash,
-                rec.migration_tag,
-                rec.proven_install_lower_bound,
-                rec.proven_continue_upper_bound,
-            );
+            let expected_cert = match &rec.pinned_utility_anchor {
+                Some(anchor) => SwitchCertificate::compute_digest_with_anchor(
+                    &rec.prev_snapshot_id,
+                    rec.search_cursor,
+                    rec.remaining_horizon,
+                    &rec.patch_hash,
+                    rec.migration_tag,
+                    rec.proven_install_lower_bound,
+                    rec.proven_continue_upper_bound,
+                    &anchor.anchor_digest,
+                    None,
+                ),
+                None => SwitchCertificate::compute_digest(
+                    &rec.prev_snapshot_id,
+                    rec.search_cursor,
+                    rec.remaining_horizon,
+                    &rec.patch_hash,
+                    rec.migration_tag,
+                    rec.proven_install_lower_bound,
+                    rec.proven_continue_upper_bound,
+                ),
+            };
             if expected_cert != rec.cert_digest {
                 return Err(format!(
                     "activation {} failed certificate digest verification",

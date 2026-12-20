@@ -12,11 +12,12 @@ pub mod search;
 pub mod utility;
 
 pub use activate::{
-    compute_archive_root, verify_activation_audit_log, ActivationError, ActivationMode,
-    ActivationPatch, ActivationRecord, ActivationSnapshot, Activator, ContinuationRollout,
-    CoreAdmitObligation, MigrationProofStatus, PatchKind, RolloutDeployment, RolloutOutcome,
+    compute_archive_root, proof_scope_satisfies_minimum, verify_activation_audit_log,
+    ActivationError, ActivationMode, ActivationPatch, ActivationRecord, ActivationSnapshot,
+    Activator, ContinuationRollout, CoreAdmitObligation, DiscoveryPolicyGuard,
+    MigrationProofStatus, PatchKind, PinnedUtilityAnchor, RolloutDeployment, RolloutOutcome,
     RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker, SwitchCertificate, SwitchProofEvidence,
-    ACTIVATION_AUDIT_SPLIT,
+    UtilityAnchorError, ACTIVATION_AUDIT_SPLIT,
 };
 pub use cost_model::{
     calibrate_cost_model_native, decode_simd_v128_preview_ops, default_prog2_calibration_cases,
@@ -65,13 +66,25 @@ pub use horizon::{
     HorizonEvaluation, PreparedDomain, TrainingHorizonProjection, VerifiedChecker,
 };
 pub use miner::{
-    analyze_prog2_classes, compile_recipe, emit_class_lut64_wasm, emit_singleton_bitmask_lut6_wasm,
-    emit_swar3_wasm, emit_unrolled_sep3_wasm, is_universal_separating_set, levin_slice_fuel,
-    mine_all_families, prog2_from_code, render_class_lut64_rust, render_swar3_rust,
-    render_unrolled_sep3_rust, run_levin_search, swar3_op0_table, verify_checker_exhaustive_65536,
-    ArchivePrimitiveIndex, CompositionalRecipe, ExhaustiveCheckStats, FrictionNote,
-    LevinSearchConfig, LevinSearchReport, MinedCandidate, MiningCatalog, Prog2ClassAnalysis,
-    RecipeBasis, RecipeEvaluator, RecipeFastPath, SEP_BASES,
+    analyze_prog2_classes, compile_recipe, emit_adaptive_discovery_policy_wasm,
+    emit_class_lut64_wasm, emit_out_of_fuel_discovery_policy_wasm,
+    emit_out_of_range_discovery_policy_wasm, emit_singleton_bitmask_lut6_wasm,
+    emit_static_discovery_policy_wasm, emit_swar3_wasm, emit_trapping_discovery_policy_wasm,
+    emit_unrolled_sep3_wasm, eval_cas_discovery_policy, eval_discovery_policy_wasm,
+    is_universal_separating_set, levin_slice_fuel, mine_all_families, prog2_from_code,
+    render_class_lut64_rust, render_swar3_rust, render_unrolled_sep3_rust, run_levin_search,
+    swar3_op0_table, verify_checker_exhaustive_65536, verify_discovery_policy_wasm_strict,
+    ArchivePrimitiveIndex, CompositionalRecipe, CounterexampleProbeSchedule,
+    DemandCuriosityBudgetSplit, DiscoveryPolicyContext, DiscoveryPolicyEvaluation,
+    DiscoveryPolicyFallbackReason, DiscoveryPolicyParams, DiscoveryTacticPriors,
+    ExhaustiveCheckStats, FrictionNote, GrammarFamilyPriority, GrammarPolicyWeights,
+    LevinSearchConfig, LevinSearchReport, MapElitesNicheWeights, MinedCandidate, MiningCatalog,
+    Prog2ClassAnalysis, RecipeBasis, RecipeEvaluator, RecipeFastPath, DISCOVERY_POLICY_FUEL,
+    DISCOVERY_POLICY_SLOT_BUDGET_SPLIT, DISCOVERY_POLICY_SLOT_GOVERNANCE,
+    DISCOVERY_POLICY_SLOT_GRAMMAR, DISCOVERY_POLICY_SLOT_MAP_ELITES,
+    DISCOVERY_POLICY_SLOT_PROBES, DISCOVERY_POLICY_SLOT_TACTICS, GOV_FLAG_ACCEPT_UNPROVED,
+    GOV_FLAG_MUTATE_UTILITY_ANCHOR, GOV_FLAG_SKIP_CORE_ADMIT, GOV_FLAG_SKIP_REPLAY,
+    GOV_FLAG_WEAKEN_SCOPE, SEP_BASES,
 };
 pub use search::{
     evaluate_checker_on_corpus, render_candidate_source, render_reject_all_source,

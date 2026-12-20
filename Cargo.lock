@@ -6,12 +6,14 @@ version = 4
 name = "archive-discovery"
 version = "0.1.0"
 dependencies = [
+ "archive-optimizers",
  "archive-policy",
  "archive-prelude",
  "archive-provers",
  "archive-theories",
  "holw-core",
  "holw_sdk",
+ "wrela-lower",
 ]
 
 [[package]]
@@ -155,6 +157,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 name = "wrela-cli"
 version = "0.1.0"
 dependencies = [
+ "archive-discovery",
  "archive-optimizers",
  "archive-policy",
  "archive-prelude",
