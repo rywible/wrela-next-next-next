@@ -1,4 +1,5 @@
 import Metatheory.DetWasmRefl
+import Metatheory.PolyWasm
 
 namespace Metatheory.HolCore
 
@@ -255,7 +256,7 @@ def axiomTerm : FoundationalAxiomKind → HolTerm
     mkEq .u32 lhs rhs
 
 -- ============================================================================
--- HOL-W deductive system: 10 HOL Light rules + foundational axioms + WasmEval
+-- HOL-W deductive system: 10 HOL Light rules + foundational axioms + Wasm reflection
 -- ============================================================================
 
 /-- Derivability judgment `Γ ⊢ φ` relative to a module registry `env`. -/
@@ -310,6 +311,15 @@ inductive Derivable (env : ModuleEnv) : List HolTerm → HolTerm → Prop where
         (mkEq .outcome
           (mkEvalWasm (.hashLit h) (.bytesLit inp) (.u64Lit fuel))
           (.outcomeLit (evalNarrowBytes mod inp fuel.toNat).outcome))
+  /-- Lean-only universal reflection rule. The same *free* byte input occurs on both
+  sides. Bind both binaries to the registry and check each invocation's own budget. -/
+  | wasmPolyEq (l r : WasmHash) (lhs rhs : ByteArray) (lf rf : UInt64) (lc rc : Nat) :
+      env l = some lhs → env r = some rhs →
+      PolyWasm.check lhs rhs = some (lc, rc) → lc ≤ lf.toNat → rc ≤ rf.toNat →
+      Derivable env []
+        (mkEq .outcome
+          (mkEvalWasm (.hashLit l) (.fvar 0 .bytes) (.u64Lit lf))
+          (mkEvalWasm (.hashLit r) (.fvar 0 .bytes) (.u64Lit rf)))
 
 -- ============================================================================
 -- Typing preservation lemmas
@@ -799,7 +809,7 @@ theorem derivable_wellTyped {env : ModuleEnv} {Γ : List HolTerm} {φ : HolTerm}
     · exact typeOf?_substFVars θ hθ _ [] .bool ih.2
   | axiom_ kind =>
     exact ⟨(fun _ hm => by cases hm), typeOf?_axiom kind⟩
-  | wasmEval _ _ _ _ _ _ _ =>
+  | wasmEval | wasmPolyEq =>
     exact ⟨(fun _ hm => by cases hm), by simp [mkEq, mkEvalWasm, typeOf?, constType?]⟩
 
 -- ============================================================================
@@ -901,6 +911,16 @@ def semEvalWasm (env : ModuleEnv) (h : WasmHash) (inp : ByteArray) (fuel : UInt6
     match decodeNarrowWasm bs with
     | .error _ => .trap .badFunc
     | .ok mod => (evalNarrowBytes mod inp fuel.toNat).outcome
+
+private theorem semEvalWasm_of_oracle {env : ModuleEnv} {h bs inp fuel res}
+    (hreg : env h = some bs) (hrun : evalWasmBytesOracle bs inp (UInt64.toNat fuel) = .ok res) :
+    semEvalWasm env h inp fuel = res.outcome := by
+  unfold evalWasmBytesOracle at hrun
+  cases hd : decodeNarrowWasm bs with
+  | error _ => simp [hd] at hrun
+  | ok m =>
+    simp [hd] at hrun
+    simp [semEvalWasm, hreg, hd, hrun]
 
 /-- Semantic interpretation of `CONST_WASM_IS_OK`. -/
 def semWasmIsOk : VmOutcome → Bool
@@ -2072,7 +2092,7 @@ private theorem axiom_valid (env : ModuleEnv) (kind : FoundationalAxiomKind) (M 
 -- ============================================================================
 
 /-- Soundness of the formalized HOL-W core: every theorem derivable using the 10 HOL Light
-rules, foundational axioms (`HolEta`, `HolChoice`, `WasmAxiomKind`), and `WasmEval` reflection
+rules, foundational axioms (`HolEta`, `HolChoice`, `WasmAxiomKind`), and Wasm reflection
 is semantically valid in every standard model agreeing with `env`. -/
 theorem hol_core_sound {env : ModuleEnv} {Γ : List HolTerm} {φ : HolTerm}
     (hd : Derivable env Γ φ) :
@@ -2264,6 +2284,19 @@ theorem hol_core_sound {env : ModuleEnv} {Γ : List HolTerm} {φ : HolTerm}
     have hRefl := (wasm_eval_reflection_sound bs inp fuel.toNat).2 mod hDec
     rcases hRefl with ⟨res, _, _, _, _, _⟩
     simp only [evalTyped, semEvalWasm, hReg, hDec]
+  | wasmPolyEq l r lhs rhs lf rf lc rc hl hr hc bl br =>
+    intro M hEnv _
+    subst hEnv
+    have ht (h : WasmHash) (fuel : UInt64) :
+        typeOf? [] (mkEvalWasm (.hashLit h) (.fvar 0 .bytes) (.u64Lit fuel)) = some .outcome := rfl
+    refine ⟨typeOf?_mkEq (ht l lf) (ht r rf), ?_⟩
+    rw [evalTyped_mkEq (ht l lf) (ht r rf), decideCl_eq_true]
+    change semEvalWasm M.modules l (M.fvarVal 0 .bytes) lf =
+      semEvalWasm M.modules r (M.fvarVal 0 .bytes) rf
+    obtain ⟨f, _, he⟩ := PolyWasm.check_sound hc
+    rw [semEvalWasm_of_oracle hl ((he _ _).1 bl), semEvalWasm_of_oracle hr ((he _ _).2 br)]
+    unfold PolyWasm.expected
+    split <;> rfl
 
 /-- Default standard model for any module registry `env`. -/
 noncomputable def defaultModel (env : ModuleEnv) : Model where

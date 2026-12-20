@@ -3,6 +3,8 @@ import Metatheory.EqCheckerSpec
 import Metatheory.GodelSwitch
 import Metatheory.HolCore
 import Metatheory.MachineRefinement
+import Metatheory.PolyWasm
+import Metatheory.WordPolynomial
 
 namespace Metatheory
 
@@ -55,6 +57,14 @@ export Metatheory.GodelSwitch (
   forged_bounds_cert_rejected
   unverified_migration_rejected
 )
+
+export Metatheory.WordPolynomial (
+  eq_of_agree34
+  prefix33_insufficient
+  fewer_than_34_insufficient
+)
+
+export Metatheory.PolyWasm (check_sound)
 
 export Metatheory.HolCore (
   hol_core_sound

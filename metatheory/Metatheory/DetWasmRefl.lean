@@ -847,13 +847,13 @@ def runSteps (ops : Array NarrowOp) (hasResult : Bool) : Nat → VmState → Nat
 private def findExportByName (exports : Array Export) (name : String) : Option Export :=
   exports.find? fun e => e.kind == .func && e.name == name
 
-private def resolveEntryExport (exports : Array Export) : Option Export :=
+def resolveEntryExport (exports : Array Export) : Option Export :=
   (findExportByName exports "check")
     <|> (findExportByName exports "run")
     <|> (findExportByName exports "search")
     <|> (exports.find? fun e => e.kind == .func)
 
-private def readU32Le (input : ByteArray) : Option UInt32 :=
+def readU32Le (input : ByteArray) : Option UInt32 :=
   if h : input.size = 4 then
     let b0 := input[0]'(by omega)
     let b1 := input[1]'(by omega)
