@@ -2,6 +2,7 @@ import Metatheory.DetWasmRefl
 import Metatheory.EqCheckerSpec
 import Metatheory.GodelSwitch
 import Metatheory.HolCore
+import Metatheory.MachineRefinement
 
 namespace Metatheory
 
@@ -52,6 +53,32 @@ export Metatheory.GodelSwitch (
 export Metatheory.HolCore (
   hol_core_sound
   no_false_derivable
+)
+
+export Metatheory.MachineRefinement (
+  forward_simulation_trace_refines
+  forward_simulation_trace_refines_state
+  live_migration_trace_refines
+  live_migration_trace_refines_state
+  underspec_choose_allows_distinct_refinements
+  seats_ref_step_128
+  seats_ref_forward_sim
+  seats_ref_trace_refines
+  seats_bitset_step_128
+  seats_bitset_forward_sim
+  seats_bitset_trace_refines
+  seats_migrate_ref_to_bitset_16
+  seats_migrate_preserves_abs
+  seats_live_migration_refines
+  seats_migrate_bitset_to_ref_16
+  seats_migrate_back_preserves_abs
+  seats_live_migration_back_refines
+  seatsMigrateNarrowMod_exact_16
+  seatsBitsetNarrowMod_exact_128
+  buggy_double_booking_violates_trace_refinement
+  buggy_double_booking_violates_refinement
+  buggy_migration_violates_preservation
+  buggy_migration_violates_trace_refinement
 )
 
 end Metatheory

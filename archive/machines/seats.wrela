@@ -1,0 +1,22 @@
+machine Seats {
+  type Seat = 0..3
+  state taken: Set<Seat> = {}
+  view free = Seat.all - taken
+  invariant taken <= Seat.all
+
+  on reserve(s: Seat) {
+    require s in free else Busy
+    next taken = taken + {s}
+    reply Booked
+  }
+
+  on release(s: Seat) {
+    next taken = taken - {s}
+    reply Released
+  }
+}
+
+deploy Seats on wasm.narrow {
+  require code_size <= 2 KiB
+  maximize completed_requests over box_office_trace within 1_000_000 fuel
+}

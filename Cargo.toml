@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "core",
     "tools/spec_compiler",
+    "tools/wrela_ir",
+    "tools/wrela_lower",
     "archive/sdk/holw_sdk",
     "archive/prelude",
     "archive/experiment",
