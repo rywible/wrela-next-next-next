@@ -7,6 +7,7 @@
 
 pub mod deciders;
 pub mod def_compress;
+pub mod las_vegas;
 pub mod proof_compress;
 pub mod proof_search;
 pub mod seats;
@@ -44,6 +45,12 @@ pub use def_compress::{
     prove_expr_with_def_consts, scan_admitted_wasm_step_corpus,
     simplify_wrapping_i32_foundational, AdmittedWasmStepTheorem, CompressedProofArtifact,
     DefConstAbstraction, DefConstRegistry,
+};
+pub use las_vegas::{
+    certify_and_admit_las_vegas_wrapper, expected_concrete_lv_wrap_safe_thm_hash,
+    expected_fallback_wasm_sound_thm_hash, prove_and_admit_isqrt_fallback_soundness,
+    AdmittedLasVegasWrapper, FallbackSoundnessBundle, LasVegasProverError, C_ISQRT_IO_SPEC,
+    C_ISQRT_SPEC_FB, C_ISQRT_WORKLOAD_DOM,
 };
 pub use proof_compress::{
     admit_io_table_certified, benchmark_corpus_replay, compress_cas_corpus, compress_holb_ops,

@@ -5,6 +5,7 @@ pub mod cost_model;
 pub mod domain;
 pub mod frontier;
 pub mod horizon;
+pub mod las_vegas_cost;
 pub mod miner;
 pub mod obligation;
 pub mod proof_cost;
@@ -64,6 +65,11 @@ pub use horizon::{
     project_switch_overhead_costs, run_workload_stream_budgeted, switch_overhead_costs,
     CertContext, CheckerStack, CostBreakdown, HorizonArmResult, HorizonDecision,
     HorizonEvaluation, PreparedDomain, TrainingHorizonProjection, VerifiedChecker,
+};
+pub use las_vegas_cost::{
+    compute_las_vegas_expected_fuel_x10000, compute_las_vegas_worst_case_fuel,
+    measure_wrapper_with_cost_model, score_and_verify_las_vegas_wrapper, LasVegasComponentCosts,
+    LasVegasCostConfig, LasVegasCostSummary, LasVegasProofBundle, LasVegasRejection, BPS_SCALE,
 };
 pub use miner::{
     analyze_prog2_classes, compile_recipe, emit_adaptive_discovery_policy_wasm,
