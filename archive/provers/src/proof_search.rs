@@ -2465,8 +2465,8 @@ mod tests {
 
     #[test]
     fn negative_2_rejects_forbidden_axiom_bits() {
-        // 2a. Explicit axiom-mask check rejects any bit outside ALLOWED_FOUNDATIONAL_AXIOMS (0x1f).
-        let forbidden_bit = 1u32 << 5;
+        // 2a. Explicit axiom-mask check rejects any bit outside ALLOWED_FOUNDATIONAL_AXIOMS (0x3f).
+        let forbidden_bit = 1u32 << 6;
         assert_eq!(forbidden_bit & ALLOWED_FOUNDATIONAL_AXIOMS, 0);
         let err_mask = validate_admission_invariants(ALLOWED_FOUNDATIONAL_AXIOMS | forbidden_bit, 0)
             .expect_err("bit outside ALLOWED_FOUNDATIONAL_AXIOMS must be rejected");

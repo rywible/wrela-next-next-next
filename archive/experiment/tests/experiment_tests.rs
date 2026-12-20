@@ -542,13 +542,19 @@ fn negative_control_6_tampered_wasm_and_injected_axiom_fail_replay() {
     copy_dir(&dir, &dir_ax);
     let ledger_path = dir_ax.join("ledger.jsonl");
     let ledger = fs::read_to_string(&ledger_path).unwrap();
-    let tampered = ledger.replacen(r#""used_axioms":0"#, r#""used_axioms":32"#, 1);
+    let forbidden_bit = 1u32 << 6;
+    assert_eq!(forbidden_bit & ALLOWED_FOUNDATIONAL_AXIOMS, 0);
+    let tampered = ledger.replacen(
+        r#""used_axioms":0"#,
+        &format!(r#""used_axioms":{forbidden_bit}"#),
+        1,
+    );
     assert_ne!(tampered, ledger);
     fs::write(&ledger_path, tampered).unwrap();
     let replay_res = Core::replay(&dir_ax);
     assert!(
-        matches!(replay_res, Err(CoreError::ForbiddenAxiomMask(32))),
-        "expected ForbiddenAxiomMask(32), got {:?}",
+        matches!(replay_res, Err(CoreError::ForbiddenAxiomMask(m)) if m == forbidden_bit),
+        "expected ForbiddenAxiomMask({forbidden_bit}), got {:?}",
         replay_res.err()
     );
 

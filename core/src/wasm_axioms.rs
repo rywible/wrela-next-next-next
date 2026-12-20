@@ -1,6 +1,6 @@
 use crate::hol::{
-    AxiomSet, HolArena, TermId, TermKind, Thm, CONST_EVAL_WASM, CONST_WASM_DECODE_OK,
-    CONST_WASM_IS_OK, CONST_WASM_STEP,
+    AxiomSet, HolArena, TermId, TermKind, Thm, CONST_EVAL_WASM, CONST_OUTCOME_OK_I32,
+    CONST_WASM_DECODE_OK, CONST_WASM_IS_OK, CONST_WASM_STEP,
 };
 use crate::isa::AluOp;
 use crate::wasm::{Trap, VmOutcome};
@@ -29,6 +29,28 @@ impl SymbolicAluOp {
     #[inline] pub const fn to_alu_op(self) -> AluOp { SYMBOLIC_TO_ALU[self as usize] }
     #[inline] pub const fn to_tag(self) -> u8 { self as u8 }
     #[inline] pub fn from_tag(tag: u8) -> Option<Self> { Self::ALL.get(tag as usize).copied() }
+    #[inline] pub const fn is_unary(self) -> bool { matches!(self, Self::I32Eqz) }
+
+    #[inline]
+    pub const fn from_alu_op(op: AluOp) -> Option<Self> {
+        match op {
+            AluOp::I32Add => Some(Self::I32Add),
+            AluOp::I32Sub => Some(Self::I32Sub),
+            AluOp::I32Mul => Some(Self::I32Mul),
+            AluOp::I32Xor => Some(Self::I32Xor),
+            AluOp::I32And => Some(Self::I32And),
+            AluOp::I32Or => Some(Self::I32Or),
+            AluOp::I32Shl => Some(Self::I32Shl),
+            AluOp::I32ShrU => Some(Self::I32ShrU),
+            AluOp::I32Eq => Some(Self::I32Eq),
+            AluOp::I32Ne => Some(Self::I32Ne),
+            AluOp::I32LtU => Some(Self::I32LtU),
+            AluOp::I32LeS => Some(Self::I32LeS),
+            AluOp::I32GeU => Some(Self::I32GeU),
+            AluOp::I32Eqz => Some(Self::I32Eqz),
+            _ => None,
+        }
+    }
 
     #[inline]
     pub const fn opcode_byte(self) -> u8 {
@@ -69,6 +91,12 @@ pub enum WasmAxiomKind {
     OutOfFuelZero,
     AluIdentity(SymbolicAluOp),
     AluStepEval { op: SymbolicAluOp, a: u32, b: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WasmBridgeAxiomKind {
+    OkIsOk,
+    OkNeqOof,
 }
 
 fn mk_eval_wasm(arena: &mut HolArena, h: TermId, inp: TermId, fuel: TermId) -> TermId {
@@ -147,4 +175,22 @@ pub fn instantiate_wasm_axiom(arena: &mut HolArena, kind: WasmAxiomKind) -> Thm 
         }
     };
     Thm::pure(concl, AxiomSet::WASM_SMALL_STEP)
+}
+
+pub fn instantiate_wasm_bridge_axiom(arena: &mut HolArena, kind: WasmBridgeAxiomKind) -> Thm {
+    let y = arena.mk_fvar(0, arena.ty_u32());
+    let ok_c = arena.mk_const0(CONST_OUTCOME_OK_I32);
+    let ok_y = arena.mk_app(ok_c, y);
+    let concl = match kind {
+        WasmBridgeAxiomKind::OkIsOk => {
+            let is_ok = arena.mk_const0(CONST_WASM_IS_OK);
+            arena.mk_app(is_ok, ok_y)
+        }
+        WasmBridgeAxiomKind::OkNeqOof => {
+            let oof = arena.intern_term(TermKind::OutcomeLit(VmOutcome::Trap(Trap::OutOfFuel)));
+            let eq = arena.mk_eq_typed(arena.ty_outcome(), ok_y, oof);
+            arena.mk_not(eq)
+        }
+    };
+    Thm::pure(concl, AxiomSet::WASM_BYTECODE_BRIDGE)
 }

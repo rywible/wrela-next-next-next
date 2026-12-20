@@ -1,5 +1,5 @@
 use std::{fmt, io::{Error as IoError, ErrorKind}, path::Path};
-use crate::{cas::CasStore, hol::{FxMap, FxSet, HolArena, HolError, Kernel, TermId, TermKind, Thm, TypeId, CONST_EQ, CONST_EVAL_WASM, MAX_AST_DEPTH}, relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS}, sha256::{sha256, to_hex, Hash}, wasm::{parse_det_wasm, ParseError, Trap, Val, VmMemoryConfig, VmOutcome, DEFAULT_MAX_MEM_PAGES}};
+use crate::{cas::CasStore, hol::{FxMap, FxSet, HolArena, HolError, Kernel, TermId, TermKind, Thm, TypeId, TypeKind, CONST_ENCODE_I32_LE, CONST_EQ, CONST_EVAL_WASM, CONST_OUTCOME_OK_I32, CONST_WASM_IS_OK, MAX_AST_DEPTH}, relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS}, sha256::{sha256, to_hex, Hash}, wasm::{parse_det_wasm, ParseError, Trap, Val, VmMemoryConfig, VmOutcome, DEFAULT_MAX_MEM_PAGES}};
 
 #[derive(Debug)]
 pub enum CoreError {
@@ -25,11 +25,88 @@ impl From<ParseError> for CoreError { fn from(e: ParseError) -> Self { Self::Was
 fn check_axioms(mask: u32) -> Result<(), CoreError> { let bad = mask & !ALLOWED_FOUNDATIONAL_AXIOMS; if bad == 0 { Ok(()) } else { Err(CoreError::ForbiddenAxiomMask(bad)) } }
 fn is_bvar(a: &HolArena, t: TermId, idx: u32, ty: TypeId) -> bool { matches!(a.terms.get(t), Ok(TermKind::BVar(i, bt)) if *i == idx && *bt == ty) }
 fn is_prim_true(a: &HolArena, t: TermId) -> bool { let b = a.ty_bool(); matches!(a.dest_eq(t), Ok((ty, l, r)) if l == r && a.dest_fun(ty) == Ok((b, b)) && matches!(a.terms.get(l), Ok(TermKind::Abs(at, bd)) if *at == b && is_bvar(a, *bd, 0, b))) }
-fn is_true_term(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> bool { is_prim_true(a, t) || matches!(a.terms.get(t), Ok(TermKind::Const(c, args)) if args.is_empty() && defs.get(c).is_some_and(|&r| is_prim_true(a, r))) }
+fn is_true_term(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> bool { is_prim_true(a, t) || matches!(a.terms.get(t), Ok(TermKind::Const(c, args)) if args.is_empty() && a.const_arity(*c) == Some(0) && defs.get(c).is_some_and(|&r| is_prim_true(a, r))) }
 fn dest_app2_const(a: &HolArena, t: TermId) -> Option<(u32, TermId, TermId)> {
     let &TermKind::App(ap, q) = a.terms.get(t).ok()? else { return None };
     let &TermKind::App(ac, p) = a.terms.get(ap).ok()? else { return None };
     match a.terms.get(ac).ok()? { TermKind::Const(c, args) if args.is_empty() => Some((*c, p, q)), _ => None }
+}
+fn dest_app1_const0(a: &HolArena, t: TermId, expected_const: u32) -> Option<TermId> {
+    let &TermKind::App(f, x) = a.terms.get(t).ok()? else { return None };
+    matches!(a.terms.get(f).ok()?, TermKind::Const(c, args) if *c == expected_const && args.is_empty()).then_some(x)
+}
+fn is_encode_u32_bvar(a: &HolArena, t: TermId, idx: u32) -> bool {
+    dest_app1_const0(a, t, CONST_ENCODE_I32_LE).is_some_and(|arg| is_bvar(a, arg, idx, a.ty_u32()))
+}
+fn is_forall_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32) -> bool {
+    if a.const_arity(c) != Some(1) { return false; }
+    let Some(&rhs) = defs.get(&c) else { return false };
+    let Ok(&TermKind::Abs(pty, eq)) = a.terms.get(rhs) else { return false };
+    let Ok((dom, cod)) = a.dest_fun(pty) else { return false };
+    if cod != a.ty_bool() || !matches!(a.types.get(dom), Ok(TypeKind::Var(0))) { return false; }
+    let Ok((eq_ty, l, r)) = a.dest_eq(eq) else { return false };
+    eq_ty == pty && is_bvar(a, l, 0, pty) && matches!(a.terms.get(r), Ok(&TermKind::Abs(at, tr)) if at == dom && is_true_term(a, defs, tr))
+}
+fn dest_forall_u32(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> Option<TermId> {
+    let u32_ty = a.ty_u32();
+    if let Ok((eq_ty, l, r)) = a.dest_eq(t) {
+        if a.dest_fun(eq_ty) == Ok((u32_ty, a.ty_bool())) {
+            if let (Ok(&TermKind::Abs(lt, body)), Ok(&TermKind::Abs(rt, tr))) = (a.terms.get(l), a.terms.get(r)) {
+                if lt == u32_ty && rt == u32_ty && is_true_term(a, defs, tr) { return Some(body); }
+            }
+        }
+    }
+    let &TermKind::App(f, pred) = a.terms.get(t).ok()? else { return None };
+    let TermKind::Const(c, args) = a.terms.get(f).ok()? else { return None };
+    if args.as_slice() != [u32_ty] || !is_forall_const(a, defs, *c) { return None; }
+    match a.terms.get(pred).ok()? { &TermKind::Abs(at, body) if at == u32_ty => Some(body), _ => None }
+}
+fn dest_conj_under_binder(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> Option<(TermId, TermId, u32)> {
+    dest_app2_const(a, t)
+        .and_then(|(c, p, q)| is_conj_const(a, defs, c).then_some((p, q, 0)))
+        .or_else(|| dest_prim_and(a, defs, t).map(|(p, q)| (p, q, 1)))
+}
+fn dest_bridge_eval_ok(a: &HolArena, t: TermId, bvar_idx: u32) -> Option<(Hash, u64)> {
+    let (ty, l, r) = a.dest_eq(t).ok()?;
+    if ty != a.ty_outcome() { return None; }
+    let (h, inp, f) = dest_eval_wasm(a, l)?;
+    (f > 0 && is_encode_u32_bvar(a, inp, bvar_idx) && dest_app1_const0(a, r, CONST_OUTCOME_OK_I32).is_some()).then_some((h, f))
+}
+fn dest_univ_resource_bound(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> Option<(Hash, u64)> {
+    let u32_ty = a.ty_u32();
+    if let Ok((eq_ty, l, r)) = a.dest_eq(t) {
+        if a.dest_fun(eq_ty) == Ok((u32_ty, a.ty_outcome())) {
+            if let (Ok(&TermKind::Abs(lt, lb)), Ok(&TermKind::Abs(rt, rb))) = (a.terms.get(l), a.terms.get(r)) {
+                if lt == u32_ty && rt == u32_ty {
+                    let (h, inp, f) = dest_eval_wasm(a, lb)?;
+                    if f > 0 && is_encode_u32_bvar(a, inp, 0) && dest_app1_const0(a, rb, CONST_OUTCOME_OK_I32).is_some() {
+                        return Some((h, f));
+                    }
+                }
+            }
+        }
+    }
+    let body = dest_forall_u32(a, defs, t)?;
+    let (eq_tm, shift) = match dest_conj_under_binder(a, defs, body) {
+        Some((p, q, shift)) => {
+            let (ty, l, _) = a.dest_eq(p).ok()?;
+            if ty != a.ty_outcome() || dest_app1_const0(a, q, CONST_WASM_IS_OK) != Some(l) { return None; }
+            (p, shift)
+        }
+        None => (body, 0),
+    };
+    dest_bridge_eval_ok(a, eq_tm, shift)
+}
+fn dest_univ_productive_equiv(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> Option<(Hash, u64, Hash, u64)> {
+    let body = dest_forall_u32(a, defs, t)?;
+    let (eq_tm, ok_tm, shift) = dest_conj_under_binder(a, defs, body)?;
+    let (ty, l, r) = a.dest_eq(eq_tm).ok()?;
+    if ty != a.ty_outcome() || l == r { return None; }
+    let ((hl, il, fl), (hr, ir, fr)) = (dest_eval_wasm(a, l)?, dest_eval_wasm(a, r)?);
+    if il != ir || !is_encode_u32_bvar(a, il, shift) || fl == 0 || fr == 0 { return None; }
+    let ok_arg = dest_app1_const0(a, ok_tm, CONST_WASM_IS_OK)
+        .or_else(|| dest_conj_under_binder(a, defs, ok_tm).and_then(|(p, _, s2)| (s2 == 0).then(|| dest_app1_const0(a, p, CONST_WASM_IS_OK)).flatten()))?;
+    (ok_arg == l || ok_arg == r).then_some((hl, fl, hr, fr))
 }
 fn dest_prim_and(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> Option<(TermId, TermId)> {
     let ((ty, l, r), b) = (a.dest_eq(t).ok()?, a.ty_bool());
@@ -44,10 +121,10 @@ fn dest_bool_binop(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32) -> Option<Te
     let (b, &TermKind::Abs(t1, b1)) = (a.ty_bool(), a.terms.get(*defs.get(&c)?).ok()?) else { return None };
     match a.terms.get(b1).ok()? { &TermKind::Abs(t2, b2) if t1 == b && t2 == b => Some(b2), _ => None }
 }
-fn is_conj_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32) -> bool { let b = a.ty_bool(); dest_bool_binop(a, defs, c).and_then(|bd| dest_prim_and(a, defs, bd)).is_some_and(|(p, q)| is_bvar(a, p, 2, b) && is_bvar(a, q, 1, b)) }
+fn is_conj_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32) -> bool { let b = a.ty_bool(); a.const_arity(c) == Some(0) && dest_bool_binop(a, defs, c).and_then(|bd| dest_prim_and(a, defs, bd)).is_some_and(|(p, q)| is_bvar(a, p, 2, b) && is_bvar(a, q, 1, b)) }
 fn is_imp_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32) -> bool {
     let b = a.ty_bool();
-    dest_bool_binop(a, defs, c).is_some_and(|bd| matches!(a.dest_eq(bd), Ok((et, l, r)) if et == b && is_bvar(a, r, 1, b) && matches!(dest_app2_const(a, l), Some((ac, p, q)) if is_conj_const(a, defs, ac) && is_bvar(a, p, 1, b) && is_bvar(a, q, 0, b))))
+    a.const_arity(c) == Some(0) && dest_bool_binop(a, defs, c).is_some_and(|bd| matches!(a.dest_eq(bd), Ok((et, l, r)) if et == b && is_bvar(a, r, 1, b) && matches!(dest_app2_const(a, l), Some((ac, p, q)) if is_conj_const(a, defs, ac) && is_bvar(a, p, 1, b) && is_bvar(a, q, 0, b))))
 }
 fn dest_conj(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> Option<(TermId, TermId)> {
     dest_app2_const(a, t).and_then(|(c, p, q)| is_conj_const(a, defs, c).then_some((p, q))).or_else(|| dest_prim_and(a, defs, t).filter(|&(p, q)| a.terms.bvar_depth(p) == 0 && a.terms.bvar_depth(q) == 0))
@@ -147,6 +224,7 @@ impl Core {
     }
     fn check_rel_binding(&mut self, thm: &Thm, rel: &Relationship) -> Result<(), CoreError> {
         let mut eval_checks = Vec::new();
+        let mut u32_ok_checks = Vec::new();
         let ok = {
             let (a, defs) = (self.kernel.arena(), self.kernel.const_defs());
             match rel {
@@ -156,26 +234,48 @@ impl Core {
                 Relationship::Refines { old_module_hash: o, new_module_hash: n, spec_hash: s } => thm.used_thms.contains(s)
                     && self.kernel.get_thm(s).zip(dest_conj(a, defs, thm.concl)).is_some_and(|(st, (po, pn))| spec_matches_module(a, defs, st.concl, po, *o, true) && spec_matches_module(a, defs, st.concl, pn, *n, true)),
                 Relationship::ResourceBound { module_hash: m, max_fuel } => {
-                    let mut saw_ok = false;
-                    visit_conjuncts(a, defs, thm.concl, |c| {
-                        let Some((h, _, f, out)) = dest_eval_eq(a, c) else { return false };
-                        if h != *m || f > *max_fuel || (f == *max_fuel && out == VmOutcome::Trap(Trap::OutOfFuel)) { return false; }
-                        if f == *max_fuel && matches!(out, VmOutcome::Ok(_)) { saw_ok = true; }
-                        true
-                    }) && saw_ok
-                }
-                Relationship::Equivalent { lhs_hash: lh, rhs_hash: rh } => visit_conjuncts(a, defs, thm.concl, |c| {
-                    let Ok((_, l, r)) = a.dest_eq(c) else { return false };
-                    l != r && match (dest_eval_wasm(a, l), dest_eval_wasm(a, r)) {
-                        (Some((hl, il, fl)), Some((hr, ir, fr))) if hl == *lh && hr == *rh && il == ir && fl == fr && fl > 0 => {
-                            if matches!(a.terms.get(il), Ok(TermKind::BytesLit(_))) { eval_checks.push((hl, il, fl)); }
+                    if let Some((h, f)) = dest_univ_resource_bound(a, defs, thm.concl) {
+                        if h == *m && f <= *max_fuel {
+                            u32_ok_checks.push((h, f));
                             true
+                        } else {
+                            false
                         }
-                        _ => self.kernel.get_thm(lh).zip(self.kernel.get_thm(rh)).is_some_and(|(t1, t2)| l == t1.concl && r == t2.concl),
+                    } else {
+                        let mut saw_ok = false;
+                        visit_conjuncts(a, defs, thm.concl, |c| {
+                            let Some((h, _, f, out)) = dest_eval_eq(a, c) else { return false };
+                            if h != *m || f > *max_fuel || (f == *max_fuel && out == VmOutcome::Trap(Trap::OutOfFuel)) { return false; }
+                            if f == *max_fuel && matches!(out, VmOutcome::Ok(_)) { saw_ok = true; }
+                            true
+                        }) && saw_ok
                     }
-                }),
+                }
+                Relationship::Equivalent { lhs_hash: lh, rhs_hash: rh } => {
+                    if let Some((hl, fl, hr, fr)) = dest_univ_productive_equiv(a, defs, thm.concl) {
+                        if hl == *lh && hr == *rh {
+                            u32_ok_checks.push((hl, fl));
+                            u32_ok_checks.push((hr, fr));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        visit_conjuncts(a, defs, thm.concl, |c| {
+                            let Ok((_, l, r)) = a.dest_eq(c) else { return false };
+                            l != r && match (dest_eval_wasm(a, l), dest_eval_wasm(a, r)) {
+                                (Some((hl, il, fl)), Some((hr, ir, fr))) if hl == *lh && hr == *rh && il == ir && fl == fr && fl > 0 => {
+                                    if matches!(a.terms.get(il), Ok(TermKind::BytesLit(_))) { eval_checks.push((hl, il, fl)); }
+                                    true
+                                }
+                                _ => self.kernel.get_thm(lh).zip(self.kernel.get_thm(rh)).is_some_and(|(t1, t2)| l == t1.concl && r == t2.concl),
+                            }
+                        })
+                    }
+                }
             }
-        } && eval_checks.into_iter().all(|(hl, il, fl)| self.kernel.eval_registered_bytes_term(&hl, il, fl).is_some_and(|out| out != VmOutcome::Trap(Trap::OutOfFuel)));
+        } && eval_checks.into_iter().all(|(hl, il, fl)| self.kernel.eval_registered_bytes_term(&hl, il, fl).is_some_and(|out| out != VmOutcome::Trap(Trap::OutOfFuel)))
+          && u32_ok_checks.into_iter().all(|(h, f)| self.kernel.eval_registered_probe_u32(&h, 0, f).is_some_and(|out| matches!(out, VmOutcome::Ok(_))));
         if ok { Ok(()) } else { Err(CoreError::UnboundRelationship("theorem conclusion does not structurally satisfy relationship")) }
     }
     fn index_entry(&mut self, entry: AdmitEntry) {

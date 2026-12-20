@@ -352,6 +352,7 @@ enum CseKey {
     FoundationalAxiom(FoundationalAxiomKind),
     RefThm(Hash),
     WasmEval(Hash, Vec<u8>, u64),
+    WasmBridge(Hash, u64),
 }
 
 fn is_side_effecting(op: &ProofOp) -> bool {
@@ -385,6 +386,7 @@ fn cse_key_for_op(op: &ProofOp) -> Option<CseKey> {
             input_bytes,
             fuel,
         } => Some(CseKey::WasmEval(*wasm_hash, input_bytes.clone(), *fuel)),
+        ProofOp::WasmBridge { module_hash, fuel } => Some(CseKey::WasmBridge(*module_hash, *fuel)),
         ProofOp::DefConst { .. } | ProofOp::DefType { .. } => None,
     }
 }
@@ -528,6 +530,10 @@ fn cse_and_peephole_pass(
                 input_bytes: input_bytes.clone(),
                 fuel: *fuel,
             }),
+            ProofOp::WasmBridge { module_hash, fuel } => Ok(ProofOp::WasmBridge {
+                module_hash: *module_hash,
+                fuel: *fuel,
+            }),
         };
 
         let mapped_id = match simplified {
@@ -654,6 +660,10 @@ fn remap_op_verbatim(op: &ProofOp, remap: &[u32]) -> Result<ProofOp, Compression
             input_bytes: input_bytes.clone(),
             fuel: *fuel,
         },
+        ProofOp::WasmBridge { module_hash, fuel } => ProofOp::WasmBridge {
+            module_hash: *module_hash,
+            fuel: *fuel,
+        },
     })
 }
 
@@ -737,7 +747,8 @@ fn dead_op_elimination_pass(
             | ProofOp::DefConst { .. }
             | ProofOp::FoundationalAxiom(_)
             | ProofOp::RefThm(_)
-            | ProofOp::WasmEval { .. } => {}
+            | ProofOp::WasmEval { .. }
+            | ProofOp::WasmBridge { .. } => {}
         }
     }
 
@@ -841,6 +852,7 @@ fn static_used_axioms_of_ops(
                 FoundationalAxiomKind::HolChoice => AxiomSet::HOL_CHOICE.0,
                 FoundationalAxiomKind::HolInfinity => AxiomSet::HOL_INFINITY.0,
                 FoundationalAxiomKind::Wasm(_) => AxiomSet::WASM_SMALL_STEP.0,
+                FoundationalAxiomKind::WasmBridge(_) => AxiomSet::WASM_BYTECODE_BRIDGE.0,
             },
             ProofOp::RefThm(h) => {
                 let Some(thm) = pre_kernel.get_thm(h) else {
@@ -852,6 +864,7 @@ fn static_used_axioms_of_ops(
                 thm.used_axioms.0
             }
             ProofOp::WasmEval { .. } => AxiomSet::WASM_EVAL_REFL.0,
+            ProofOp::WasmBridge { .. } => AxiomSet::WASM_BYTECODE_BRIDGE.0,
         };
         step_axioms.push(mask);
     }

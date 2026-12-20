@@ -20,7 +20,7 @@ use holw_core::wasm::{
     eval_export, eval_module_bytes, parse_det_wasm, ParseError, Trap, Val, VmOutcome,
     DEFAULT_MAX_MEM_PAGES,
 };
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind, WasmBridgeAxiomKind};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -120,6 +120,34 @@ fn build_seed_holbs() -> Vec<Vec<u8>> {
     seeds.push(
         encode_holb(&a, &[ProofOp::FoundationalAxiom(FoundationalAxiomKind::HolInfinity)])
             .unwrap(),
+    );
+    seeds.push(
+        encode_holb(
+            &a,
+            &[ProofOp::FoundationalAxiom(FoundationalAxiomKind::WasmBridge(
+                WasmBridgeAxiomKind::OkIsOk,
+            ))],
+        )
+        .unwrap(),
+    );
+    seeds.push(
+        encode_holb(
+            &a,
+            &[ProofOp::FoundationalAxiom(FoundationalAxiomKind::WasmBridge(
+                WasmBridgeAxiomKind::OkNeqOof,
+            ))],
+        )
+        .unwrap(),
+    );
+    seeds.push(
+        encode_holb(
+            &a,
+            &[ProofOp::WasmBridge {
+                module_hash: [0x11; 32],
+                fuel: 11,
+            }],
+        )
+        .unwrap(),
     );
     seeds
 }

@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use crate::{hol::AxiomSet, sha256::{from_hex, to_hex, Hash}};
 
-pub const ALLOWED_FOUNDATIONAL_AXIOMS: u32 = AxiomSet::HOL_ETA.0 | AxiomSet::HOL_CHOICE.0 | AxiomSet::HOL_INFINITY.0 | AxiomSet::WASM_EVAL_REFL.0 | AxiomSet::WASM_SMALL_STEP.0;
+pub const ALLOWED_FOUNDATIONAL_AXIOMS: u32 = AxiomSet::HOL_ETA.0 | AxiomSet::HOL_CHOICE.0 | AxiomSet::HOL_INFINITY.0 | AxiomSet::WASM_EVAL_REFL.0 | AxiomSet::WASM_SMALL_STEP.0 | AxiomSet::WASM_BYTECODE_BRIDGE.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Relationship { Theorem, Implements { spec_hash: Hash, module_hash: Hash }, Refines { old_module_hash: Hash, new_module_hash: Hash, spec_hash: Hash }, Equivalent { lhs_hash: Hash, rhs_hash: Hash }, SoundChecker { checker_hash: Hash, spec_hash: Hash }, ResourceBound { module_hash: Hash, max_fuel: u64 } }

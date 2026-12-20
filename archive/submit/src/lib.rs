@@ -1408,8 +1408,8 @@ mod tests {
             "docs/tcb.lock must be present"
         );
         assert_eq!(
-            ALLOWED_FOUNDATIONAL_AXIOMS, 0x1f,
-            "ALLOWED_FOUNDATIONAL_AXIOMS must remain unchanged from trunk"
+            ALLOWED_FOUNDATIONAL_AXIOMS, 0x3f,
+            "ALLOWED_FOUNDATIONAL_AXIOMS must match the 6 approved foundational axiom bits"
         );
 
         // Scan active source, scripts, tests, and CI workflows for dangling references.
