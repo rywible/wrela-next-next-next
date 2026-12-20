@@ -424,7 +424,9 @@ bool wasmtime_instance_export_get(wasmtime_context_t *, const wasmtime_instance_
 wasm_functype_t *wasmtime_func_type(const wasmtime_context_t *, const wasmtime_func_t *);
 uint8_t *wasmtime_memory_data(const wasmtime_context_t *, const wasmtime_memory_t *);
 size_t wasmtime_memory_data_size(const wasmtime_context_t *, const wasmtime_memory_t *);
+typedef union { int32_t i32; int64_t i64; } wasmtime_val_raw_t;
 wasmtime_error_t *wasmtime_func_call(wasmtime_context_t *, const wasmtime_func_t *, const wasmtime_val_t *, size_t, wasmtime_val_t *, size_t, wasm_trap_t **);
+wasmtime_error_t *wasmtime_func_call_unchecked(wasmtime_context_t *, const wasmtime_func_t *, wasmtime_val_raw_t *, size_t, wasm_trap_t **);
 #endif
 "#,
     )
@@ -482,6 +484,13 @@ uint8_t *wasmtime_memory_data(const wasmtime_context_t *c, const wasmtime_memory
 }
 size_t wasmtime_memory_data_size(const wasmtime_context_t *c, const wasmtime_memory_t *m) {
     (void)c; (void)m; return 65536;
+}
+wasmtime_error_t *wasmtime_func_call_unchecked(wasmtime_context_t *c, const wasmtime_func_t *f, wasmtime_val_raw_t *vals, size_t nvals, wasm_trap_t **tr) {
+    (void)c; (void)f; *tr = NULL;
+    if (nvals > 0 && vals != NULL) {
+        vals[0].i32 = vals[0].i32 + 7;
+    }
+    return NULL;
 }
 wasmtime_error_t *wasmtime_func_call(wasmtime_context_t *c, const wasmtime_func_t *f, const wasmtime_val_t *args, size_t nargs, wasmtime_val_t *res, size_t nres, wasm_trap_t **tr) {
     (void)c; (void)f; *tr = NULL;

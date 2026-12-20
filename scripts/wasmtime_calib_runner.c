@@ -575,33 +575,27 @@ static void restore_and_write_mem(CaseSpec *cs, const InputBuf *inp) {
 }
 
 static uint32_t invoke_single_mem_prepared(CaseSpec *cs, const InputBuf *inp) {
-    wasmtime_val_t args[2];
-    size_t nargs = 0;
+    wasmtime_val_raw_t raw[2];
+    size_t nvals = 0;
     if (cs->arity == 0) {
-        nargs = 0;
+        nvals = cs->n_results;
+        raw[0].i32 = 0;
     } else if (cs->arity == 2) {
-        args[0].kind = WASMTIME_I32;
-        args[0].of.i32 = 0;
-        args[1].kind = WASMTIME_I32;
-        args[1].of.i32 = (int32_t)inp->len;
-        nargs = 2;
+        raw[0].i32 = 0;
+        raw[1].i32 = (int32_t)inp->len;
+        nvals = 2;
     } else {
-        args[0].kind = WASMTIME_I32;
-        args[0].of.i32 = (int32_t)inp->len;
-        nargs = 1;
+        raw[0].i32 = (int32_t)inp->len;
+        nvals = 1;
     }
 
-    wasmtime_val_t results[1];
-    results[0].kind = WASMTIME_I32;
-    results[0].of.i32 = 0;
     wasm_trap_t *trap = NULL;
-    wasmtime_error_t *err = wasmtime_func_call(
-        cs->ctx, &cs->func, nargs > 0 ? args : NULL, nargs,
-        cs->n_results > 0 ? results : NULL, cs->n_results, &trap);
+    wasmtime_error_t *err = wasmtime_func_call_unchecked(
+        cs->ctx, &cs->func, nvals > 0 ? raw : NULL, nvals, &trap);
     if (err != NULL || trap != NULL) {
-        die_wasmtime("wasmtime_func_call failed (memory module)", err, trap);
+        die_wasmtime("wasmtime_func_call_unchecked failed (memory module)", err, trap);
     }
-    return cs->n_results > 0 ? (uint32_t)results[0].of.i32 : 0u;
+    return cs->n_results > 0 ? (uint32_t)raw[0].i32 : 0u;
 }
 
 static uint32_t run_case_once(CaseSpec *cs, bool collect_outputs) {
@@ -613,24 +607,20 @@ static uint32_t run_case_once(CaseSpec *cs, bool collect_outputs) {
             restore_and_write_mem(cs, inp);
             res_u32 = invoke_single_mem_prepared(cs, inp);
         } else {
-            wasmtime_val_t args[1];
-            size_t nargs = 0;
+            wasmtime_val_raw_t raw[1];
+            size_t nvals = cs->n_results;
+            raw[0].i32 = 0;
             if (inp->len == 4) {
-                args[0].kind = WASMTIME_I32;
-                args[0].of.i32 = inp->arg_i32;
-                nargs = 1;
+                raw[0].i32 = inp->arg_i32;
+                nvals = 1;
             }
-            wasmtime_val_t results[1];
-            results[0].kind = WASMTIME_I32;
-            results[0].of.i32 = 0;
             wasm_trap_t *trap = NULL;
-            wasmtime_error_t *err = wasmtime_func_call(
-                cs->ctx, &cs->func, nargs > 0 ? args : NULL, nargs,
-                cs->n_results > 0 ? results : NULL, cs->n_results, &trap);
+            wasmtime_error_t *err = wasmtime_func_call_unchecked(
+                cs->ctx, &cs->func, nvals > 0 ? raw : NULL, nvals, &trap);
             if (err != NULL || trap != NULL) {
-                die_wasmtime("wasmtime_func_call failed (scalar module)", err, trap);
+                die_wasmtime("wasmtime_func_call_unchecked failed (scalar module)", err, trap);
             }
-            res_u32 = cs->n_results > 0 ? (uint32_t)results[0].of.i32 : 0u;
+            res_u32 = cs->n_results > 0 ? (uint32_t)raw[0].i32 : 0u;
         }
         if (collect_outputs) {
             cs->outputs[i] = res_u32;
