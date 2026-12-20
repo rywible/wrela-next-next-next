@@ -42,7 +42,7 @@ use holw_core::hol::{
 use holw_core::holb::hash_thm_concl;
 use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
-use holw_core::wasm::{Val, VmOutcome};
+use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{C_AND, C_IMP, C_TRUE};
 
 use crate::obligation::ProofScope;
@@ -1058,6 +1058,26 @@ impl ChallengeReceipt {
             return Err(RiskLedgerError::PredictableOrReplayedEntropy(format!(
                 "challenge entropy nonce {} was already used",
                 to_hex(raw_host_entropy)
+            )));
+        }
+        let mut seen = [false; 256];
+        let mut distinct = 0u32;
+        let mut popcount = 0u32;
+        for &b in raw_host_entropy {
+            if !seen[usize::from(b)] {
+                seen[usize::from(b)] = true;
+                distinct += 1;
+            }
+            popcount += b.count_ones();
+        }
+        if distinct < 8 {
+            return Err(RiskLedgerError::PredictableOrReplayedEntropy(format!(
+                "low-entropy challenge buffer rejected: only {distinct} distinct bytes (minimum 8)"
+            )));
+        }
+        if !(64..=192).contains(&popcount) {
+            return Err(RiskLedgerError::PredictableOrReplayedEntropy(format!(
+                "degenerate challenge bit-weight rejected: {popcount}/256 set bits (expected 64..=192)"
             )));
         }
         Ok(())
@@ -3433,6 +3453,160 @@ pub fn verify_probabilistic_checker_binding(
         }
     }
     Ok(())
+}
+
+fn term_mentions_candidate_eval_ok(
+    arena: &HolArena,
+    root: TermId,
+    candidate_module_hash: &Hash,
+) -> bool {
+    let mut stack = vec![root];
+    let mut seen = BTreeSet::new();
+    let mut saw_eval_of_candidate = false;
+    let mut saw_ok_outcome = false;
+    while let Some(t) = stack.pop() {
+        if !seen.insert(t) {
+            continue;
+        }
+        let Ok(kind) = arena.terms.get(t) else {
+            continue;
+        };
+        match kind {
+            TermKind::App(f, a) => {
+                // Check for `CONST_EVAL_WASM HashLit(cand) ...` or `CONST_WASM_IS_OK`
+                let mut cur = t;
+                let mut args = Vec::new();
+                while let Ok(TermKind::App(ff, aa)) = arena.terms.get(cur) {
+                    args.push(*aa);
+                    cur = *ff;
+                }
+                if let Ok(TermKind::Const(cid, _)) = arena.terms.get(cur) {
+                    if *cid == CONST_EVAL_WASM {
+                        if let Some(&mod_arg) = args.last() {
+                            if matches!(
+                                arena.terms.get(mod_arg),
+                                Ok(TermKind::HashLit(h)) if h == candidate_module_hash
+                            ) {
+                                saw_eval_of_candidate = true;
+                            }
+                        }
+                    } else if *cid == CONST_OUTCOME_OK_I32 || *cid == CONST_WASM_IS_OK {
+                        saw_ok_outcome = true;
+                    }
+                }
+                stack.push(*f);
+                stack.push(*a);
+            }
+            TermKind::Abs(_, body) => stack.push(*body),
+            TermKind::OutcomeLit(VmOutcome::Ok(_)) => {
+                saw_ok_outcome = true;
+            }
+            TermKind::Const(cid, _) if *cid == CONST_OUTCOME_OK_I32 || *cid == CONST_WASM_IS_OK => {
+                saw_ok_outcome = true;
+            }
+            _ => {}
+        }
+    }
+    saw_eval_of_candidate && saw_ok_outcome
+}
+
+/// Verifies that `candidate_module_hash` is a valid, non-trapping DetWasm binary in CAS
+/// and is explicitly bound by an admitted, closed, foundational HOL-W theorem in `Core`
+/// (rejecting unbound binaries or always-trapping modules masquerading behind an unrelated
+/// polynomial or matrix proof).
+pub fn verify_candidate_module_binding(
+    core: &Core,
+    candidate_module_hash: Hash,
+    wasm_eval_thm_hash: Hash,
+) -> Result<(), RiskLedgerError> {
+    let wasm = core.get_wasm(&candidate_module_hash).map_err(|_| {
+        RiskLedgerError::ChallengeBindingMismatch(format!(
+            "candidate module {} is not registered in CAS",
+            to_hex(&candidate_module_hash)
+        ))
+    })?;
+    let parsed = parse_det_wasm(&wasm).map_err(|e| {
+        RiskLedgerError::ChallengeBindingMismatch(format!(
+            "candidate module {} failed DetWasm parse: {e:?}",
+            to_hex(&candidate_module_hash)
+        ))
+    })?;
+    for probe in [[0u8; 4], [1, 0, 0, 0]] {
+        let run = eval_module_bytes(&parsed, &probe, 100_000);
+        if let VmOutcome::Trap(trap) = run.outcome {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "candidate module {} trapped ({trap:?}) on canonical probe {probe:?}",
+                to_hex(&candidate_module_hash)
+            )));
+        }
+    }
+
+    let arena = core.kernel().arena();
+    // If `wasm_eval_thm_hash` itself evaluates `candidate_module_hash` cleanly, accept immediately.
+    if let Some(entry) = core.by_thm(&wasm_eval_thm_hash) {
+        if entry.used_modules.contains(&candidate_module_hash)
+            && (entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS) == 0
+        {
+            if let Some(thm) = core.kernel().get_thm(&wasm_eval_thm_hash) {
+                if thm.hyps.is_empty()
+                    && term_mentions_candidate_eval_ok(arena, thm.concl, &candidate_module_hash)
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // Otherwise require a distinct admitted closed foundational theorem in `Core`
+    // whose `used_modules` includes `candidate_module_hash` and whose conclusion proves
+    // a non-trapping `CONST_EVAL_WASM` / `Ok` binding for `candidate_module_hash`.
+    for entry in core.entries() {
+        if !entry.used_modules.contains(&candidate_module_hash) {
+            continue;
+        }
+        if (entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS) != 0 {
+            continue;
+        }
+        let Some(thm) = core.kernel().get_thm(&entry.thm_hash) else {
+            continue;
+        };
+        if !thm.hyps.is_empty() {
+            continue;
+        }
+        if term_mentions_candidate_eval_ok(arena, thm.concl, &candidate_module_hash) {
+            return Ok(());
+        }
+    }
+
+    Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+        "candidate module {} has no admitted closed foundational HOL-W evaluation/bridge binding theorem in Core",
+        to_hex(&candidate_module_hash)
+    )))
+}
+
+/// Shared structural probabilistic claim verifier binding BOTH the probabilistic checker
+/// claim AND `candidate_module_hash` to admitted foundational HOL-W theorems in `Core`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_probabilistic_claim_binding_for_candidate(
+    core: &Core,
+    candidate_module_hash: Hash,
+    checker_wasm_hash: Hash,
+    soundness_thm_hash: Hash,
+    target_bound_thm_hash: Hash,
+    wasm_eval_thm_hash: Hash,
+    challenge_digest: &Hash,
+    required_max_eps_neg_log2: u16,
+) -> Result<(), RiskLedgerError> {
+    verify_probabilistic_claim_binding(
+        core,
+        checker_wasm_hash,
+        soundness_thm_hash,
+        target_bound_thm_hash,
+        wasm_eval_thm_hash,
+        challenge_digest,
+        required_max_eps_neg_log2,
+    )?;
+    verify_candidate_module_binding(core, candidate_module_hash, wasm_eval_thm_hash)
 }
 
 /// Shared structural probabilistic claim verifier invoked by `Obligation::verify`

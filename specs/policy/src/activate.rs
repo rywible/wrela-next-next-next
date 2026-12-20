@@ -8,6 +8,7 @@ use archive_theories::godel_switch::{
 use holw_core::core::Core;
 use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
+use holw_core::wasm::{eval_module_bytes, parse_det_wasm, VmOutcome};
 
 use crate::cost_band::{cost_interval_bounds, CalibratedErrorBand, GoodhartSanityCheck};
 use crate::discovery_gate::{
@@ -18,13 +19,15 @@ use crate::obligation::{
     ProofScope, POLICY_VER_V1, POLICY_VER_V2,
 };
 use crate::risk_ledger::{
-    expected_continuation_utility_dominates_u64, verify_deductive_thm_isolation,
-    verify_holb_deductive_isolation, verify_probabilistic_checker_binding, CandidateCommitment,
-    ChallengeReceipt, DeployedArtifactRiskView, DyadicRisk, EscalationJobStatus, EscalationTrigger,
+    expected_continuation_utility_dominates_u64, verify_candidate_module_binding,
+    verify_deductive_thm_isolation, verify_holb_deductive_isolation,
+    verify_probabilistic_checker_binding, CandidateCommitment, ChallengeReceipt,
+    DeployedArtifactRiskView, DyadicRisk, EscalationJobStatus, EscalationTrigger,
     HostEntropySource, ProbabilisticPromotionEvidence, ProofEscalationJob, RiskAllocation,
     RiskAuditRecord, RiskLedger, RiskLedgerError, RiskLedgerReplaySummary, RiskPolicySpec,
     PR36_RISK_AUDIT_KEYS,
 };
+use crate::wasm_abi_check::inspect_wasm_abi;
 
 pub const ACTIVATION_AUDIT_SPLIT: &str = "godel_activation";
 
@@ -1083,6 +1086,23 @@ impl SwitchCertificate {
             patch,
             outcome.install_now,
             outcome.continue_current,
+            anchor,
+            obligation,
+        )
+    }
+
+    pub fn issue_with_pinned_anchor_and_band(
+        snapshot: &ActivationSnapshot,
+        patch: &ActivationPatch,
+        interval: &IntervalRolloutOutcome,
+        anchor: &PinnedUtilityAnchor,
+        obligation: Option<&Obligation>,
+    ) -> Result<Self, ObligationError> {
+        Self::issue_with_bounds_and_pinned_anchor(
+            snapshot,
+            patch,
+            interval.install_now_lower_bound,
+            interval.continue_current_upper_bound,
             anchor,
             obligation,
         )
@@ -2534,6 +2554,10 @@ impl Activator {
     /// Creates an `Activator` permanently bound to an immutable `PinnedUtilityAnchor`.
     /// No candidate discovery policy can weaken proof obligations, skip `Core::replay`
     /// or `Core::admit`, widen axioms, or mutate `U_D` once pinned.
+    ///
+    /// Enables a conservative default `CalibratedErrorBand` (`alpha_bps = 3035`, matching
+    /// the worst-case cell p99 distortion across calibrated silicon) so anchored activations
+    /// enforce interval dominance by default unless explicitly reconfigured.
     pub fn with_pinned_utility_anchor(
         initial_snapshot: ActivationSnapshot,
         initial_prior_order: Vec<u64>,
@@ -2545,7 +2569,10 @@ impl Activator {
             active_prior_order: initial_prior_order,
             history: Vec::new(),
             pinned_utility_anchor: Some(anchor),
-            calibrated_band: None,
+            calibrated_band: Some(CalibratedErrorBand::pinned_synthetic(
+                "throughput_x86",
+                3_035,
+            )),
             risk_ledger: None,
         })
     }
@@ -3339,6 +3366,15 @@ impl Activator {
             )));
         }
 
+        if matches!(patch.kind, PatchKind::WorkerUpgrade) {
+            verify_grounded_worker_rollout(
+                core,
+                &self.snapshot.active_module_hash,
+                &patch.candidate_module_hash,
+                rollout,
+            )?;
+        }
+
         let install_apply_cost = rollout.candidate_patch.apply_cost();
         let continue_search_cost = rollout.current_policy.step_cost;
         let switch_params = SwitchGateInstanceParams {
@@ -3879,7 +3915,8 @@ impl Activator {
         let l_bug = ledger.policy.l_bug;
         let policy_snapshot = ledger.policy.clone();
 
-        // Verify PR-35 checker theorems and exact post-commit challenge_digest vector binding!
+        // Verify PR-35 checker theorems, exact post-commit challenge_digest vector binding,
+        // explicit HOL-W binding of `patch.candidate_module_hash`, and grounded CAS rollout!
         verify_probabilistic_checker_binding(
             core,
             evidence.checker_kind,
@@ -3889,6 +3926,17 @@ impl Activator {
             evidence.wasm_eval_thm_hash,
             &evidence.challenge_receipt.challenge_digest,
             evidence.max_eps_neg_log2,
+        )?;
+        verify_candidate_module_binding(
+            core,
+            patch.candidate_module_hash,
+            evidence.wasm_eval_thm_hash,
+        )?;
+        verify_grounded_worker_rollout(
+            core,
+            &self.snapshot.active_module_hash,
+            &patch.candidate_module_hash,
+            rollout,
         )?;
 
         let actual_patch_hash = patch.patch_hash();
@@ -4017,6 +4065,15 @@ impl Activator {
                 "candidate wasm module {} is not registered in CAS",
                 to_hex(&patch.candidate_module_hash)
             )));
+        }
+
+        if matches!(patch.kind, PatchKind::WorkerUpgrade) {
+            verify_grounded_worker_rollout(
+                core,
+                &self.snapshot.active_module_hash,
+                &patch.candidate_module_hash,
+                rollout,
+            )?;
         }
         let verified = contract_obligation
             .verify(core)
@@ -5715,6 +5772,14 @@ fn verify_activation_audit_log_full(
                         rec.label
                     )
                 })?;
+                verify_candidate_module_binding(core, rec.new_module_hash, eval_thm).map_err(
+                    |e| {
+                        format!(
+                            "activation {} candidate module binding failed on replay: {e}",
+                            rec.label
+                        )
+                    },
+                )?;
 
                 // Verify exact expected continuation utility inequality!
                 let ok_point = expected_continuation_utility_dominates_u64(
@@ -6219,6 +6284,85 @@ pub fn verify_checker_registration_audit_log(
         verified.push(rec);
     }
     Ok(verified)
+}
+
+fn verify_grounded_worker_rollout(
+    core: &Core,
+    prev_module_hash: &Hash,
+    cand_module_hash: &Hash,
+    rollout: &ContinuationRollout,
+) -> Result<(), ActivationError> {
+    if *prev_module_hash == [0u8; 32] || prev_module_hash == cand_module_hash {
+        return Ok(());
+    }
+    let Ok(prev_wasm) = core.get_wasm(prev_module_hash) else {
+        return Ok(());
+    };
+    let Ok(cand_wasm) = core.get_wasm(cand_module_hash) else {
+        return Err(ActivationError::CoreAdmitFailed(format!(
+            "grounded_rollout: candidate wasm {} missing from CAS",
+            to_hex(cand_module_hash)
+        )));
+    };
+    let prev_mod = parse_det_wasm(&prev_wasm).map_err(|e| {
+        ActivationError::CoreAdmitFailed(format!("grounded_rollout: invalid incumbent wasm: {e:?}"))
+    })?;
+    let cand_mod = parse_det_wasm(&cand_wasm).map_err(|e| {
+        ActivationError::CoreAdmitFailed(format!("grounded_rollout: invalid candidate wasm: {e:?}"))
+    })?;
+    let cand_has_simd = inspect_wasm_abi(&cand_wasm)
+        .map(|s| s.has_simd)
+        .unwrap_or(false);
+
+    const PROBES: [[u8; 4]; 4] = [
+        0u32.to_le_bytes(),
+        1u32.to_le_bytes(),
+        7u32.to_le_bytes(),
+        15u32.to_le_bytes(),
+    ];
+    const PROBE_FUEL: u64 = 1_000_000;
+
+    let mut prev_fuel_total = 0u64;
+    let mut cand_fuel_total = 0u64;
+    let mut min_cand_probe_fuel = u64::MAX;
+    let mut matched_probes = 0u32;
+
+    for probe in PROBES {
+        let p_run = eval_module_bytes(&prev_mod, &probe, PROBE_FUEL);
+        let c_run = eval_module_bytes(&cand_mod, &probe, PROBE_FUEL);
+        match (&p_run.outcome, &c_run.outcome) {
+            (VmOutcome::Ok(_), VmOutcome::Trap(trap)) => {
+                return Err(ActivationError::CoreAdmitFailed(format!(
+                    "grounded_rollout: candidate trapped ({trap:?}) on probe {probe:?} where incumbent succeeded"
+                )));
+            }
+            (VmOutcome::Ok(_), VmOutcome::Ok(_)) => {
+                prev_fuel_total = prev_fuel_total.saturating_add(p_run.fuel_used);
+                cand_fuel_total = cand_fuel_total.saturating_add(c_run.fuel_used);
+                min_cand_probe_fuel = min_cand_probe_fuel.min(c_run.fuel_used);
+                matched_probes += 1;
+            }
+            _ => {}
+        }
+    }
+
+    if matched_probes > 0 && !cand_has_simd {
+        if let RolloutPatchSpec::WorkerUpgrade { new_worker, .. } = &rollout.candidate_patch {
+            let cand_cost = new_worker.cost_per_sweep;
+            let prev_cost = rollout.current_worker.cost_per_sweep;
+            if cand_fuel_total > prev_fuel_total && cand_cost < prev_cost {
+                return Err(ActivationError::CoreAdmitFailed(format!(
+                    "grounded_rollout: candidate DetVm fuel ({cand_fuel_total}) > incumbent ({prev_fuel_total}), contradicting claimed sweep cost reduction ({prev_cost} -> {cand_cost})"
+                )));
+            }
+            if min_cand_probe_fuel > 0 && cand_cost < min_cand_probe_fuel {
+                return Err(ActivationError::CoreAdmitFailed(format!(
+                    "grounded_rollout: claimed candidate cost_per_sweep ({cand_cost}) is below single-probe DetVm fuel ({min_cand_probe_fuel})"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -8272,5 +8416,156 @@ mod tests {
                 "PR-32 interval-bound switching added {delta_ms:.4}ms (> 2.0ms fail gate)"
             );
         }
+    }
+
+    #[test]
+    fn pr43b_rejects_slow_worker_with_fabricated_rollout_and_enables_default_anchor_band() {
+        use holw_core::sha256::sha256;
+        use holw_sdk::WasmBuilder;
+
+        use crate::cost_band::CalibratedErrorBand;
+        use crate::obligation::ProofScope;
+        use crate::PinnedUtilityAnchor;
+
+        // Build a fast incumbent and a >50x slower candidate (busy loop of 120 iterations).
+        let fast_wasm = dummy_wasm(7);
+        let slow_wasm = {
+            let mut wb = WasmBuilder::with_export("check");
+            wb.local_i32s(1); // local 1 = counter
+            wb.i32_const(120).local_set(1);
+            wb.block_void().loop_void();
+            wb.local_get(1).i32_eqz().br_if(1);
+            wb.local_get(1).i32_const(1).i32_sub().local_set(1);
+            wb.br(0);
+            wb.end().end();
+            wb.i32_const(7);
+            wb.finish_narrow_verified().expect("valid slow wasm")
+        };
+
+        let mut core = Core::in_memory();
+        let fast_h = core.put_wasm(&fast_wasm).expect("put fast");
+        let slow_h = core.put_wasm(&slow_wasm).expect("put slow");
+        let pol_h = core.put_wasm(&dummy_wasm(99)).expect("put pol");
+
+        let band = CalibratedErrorBand::pinned_synthetic("throughput_x86", 2_737);
+        let snap = ActivationSnapshot::from_core(&core, fast_h, pol_h, 0, 10_000_000);
+        let mut act = Activator::new(snap.clone(), vec![1]).with_calibrated_band(band.clone());
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 16,
+            search_step_fuel: 100,
+            cert_check_fuel: 100,
+            migration_fuel: 0,
+            install_fuel: 100,
+            workload_cost_per_job: 10_000,
+            job_reward: 1,
+        };
+        // Fabricate a huge speedup (10_000 -> 1_000) for the >50x slower worker!
+        let fabricated = ContinuationRollout::for_worker_upgrade(10_000, 1_000, 1, 100, 0, 100);
+        let iv = fabricated.evaluate_with_band(&deploy, &snap, &band);
+        assert!(iv.interval_strictly_dominates());
+        let patch = ActivationPatch {
+            candidate_module_hash: slow_h,
+            label: "fabricated_50x_slower_worker".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let cert = SwitchCertificate::issue_with_band(&snap, &patch, &iv);
+        let err = act
+            .activate(&mut core, &deploy, &fabricated, &patch, &cert, None)
+            .expect_err("50x slower worker with fabricated rollout must be rejected");
+        assert!(
+            matches!(err, ActivationError::CoreAdmitFailed(ref m) if m.contains("grounded_rollout")),
+            "expected grounded_rollout rejection, got {err:?}"
+        );
+        assert_eq!(act.active_module_hash(), fast_h);
+
+        // Verify Activator::with_pinned_utility_anchor enables a non-zero CalibratedErrorBand by default.
+        let anchor = PinnedUtilityAnchor::new(
+            "pr43b_contract",
+            ProofScope::FiniteDomain,
+            sha256(b"u"),
+            sha256(b"r"),
+        )
+        .expect("anchor");
+        let anchored = Activator::with_pinned_utility_anchor(snap, vec![1], anchor)
+            .expect("anchored activator");
+        let default_band = anchored
+            .calibrated_band()
+            .expect("with_pinned_utility_anchor must enable default calibrated_band");
+        assert!(default_band.alpha_bps >= 3_035);
+    }
+
+    #[test]
+    fn pr43b_rejects_degenerate_entropy_and_divzero_or_unbound_probabilistic_candidate() {
+        use std::collections::BTreeSet;
+
+        use holw_core::sha256::sha256;
+        use holw_core::wasm::VmOutcome;
+        use holw_sdk::{mk_eval_eq_term, ProofBuilder, WasmBuilder};
+
+        use crate::risk_ledger::{
+            verify_candidate_module_binding, CandidateCommitment, ChallengeReceipt,
+            RiskLedgerError,
+        };
+
+        // 1. Degenerate low-entropy [1, 0, ..., 0] rejected by ChallengeReceipt::validate_entropy
+        let mut core = Core::in_memory();
+        let ok_wasm = dummy_wasm(1);
+        let ok_h = core.put_wasm(&ok_wasm).expect("put ok");
+        let commit = CandidateCommitment::new(ok_h, 0, [0u8; 32]);
+        let mut degenerate = [0u8; 32];
+        degenerate[0] = 1;
+        let err_ent = ChallengeReceipt::validate_entropy(&commit, &degenerate, &BTreeSet::new())
+            .expect_err("low-entropy [1,0,...,0] must be rejected");
+        assert!(matches!(
+            err_ent,
+            RiskLedgerError::PredictableOrReplayedEntropy(_)
+        ));
+        let good_ent = sha256(b"pr43b_uniform_entropy_sample");
+        assert!(ChallengeReceipt::validate_entropy(&commit, &good_ent, &BTreeSet::new()).is_ok());
+
+        // 2. Always-trapping 1/0 (DivByZero) Wasm binary rejected by verify_candidate_module_binding
+        let divzero_wasm = {
+            let mut wb = WasmBuilder::with_export("check");
+            wb.i32_const(1).i32_const(0).i32_div_s();
+            wb.finish_verified().expect("valid divzero wasm")
+        };
+        let divzero_h = core.put_wasm(&divzero_wasm).expect("put divzero");
+        let err_dz = verify_candidate_module_binding(&core, divzero_h, [0u8; 32])
+            .expect_err("always-trapping DivByZero candidate must be rejected");
+        assert!(matches!(
+            err_dz,
+            RiskLedgerError::ChallengeBindingMismatch(ref m) if m.contains("trapped")
+        ));
+
+        // 3. Non-trapping but unbound Wasm binary rejected when no Core theorem binds it
+        let err_unbound = verify_candidate_module_binding(&core, ok_h, [0u8; 32])
+            .expect_err("unbound candidate without admitted HOL-W theorem must be rejected");
+        assert!(matches!(
+            err_unbound,
+            RiskLedgerError::ChallengeBindingMismatch(ref m) if m.contains("no admitted")
+        ));
+
+        // 4. Non-trapping Wasm binary WITH an admitted WasmEval Ok theorem accepted
+        let bind_holb = {
+            let mut arena = holw_core::hol::HolArena::new();
+            let h_lit = arena.intern_term(holw_core::hol::TermKind::HashLit(ok_h));
+            let inp = arena.intern_bytes(&[0u8; 4]);
+            let f_lit = arena.intern_term(holw_core::hol::TermKind::U64Lit(64));
+            let _ = mk_eval_eq_term(
+                &mut arena,
+                h_lit,
+                inp,
+                f_lit,
+                VmOutcome::Ok(Some(holw_core::wasm::Val::I32(1))),
+            );
+            let mut pb = ProofBuilder::new(&mut arena);
+            pb.wasm_eval(ok_h, vec![0u8; 4], 64);
+            pb.encode_holb().expect("encode bind holb")
+        };
+        let bind_entry = core
+            .admit(&bind_holb, Relationship::Theorem)
+            .expect("admit bind thm");
+        assert!(verify_candidate_module_binding(&core, ok_h, bind_entry.thm_hash).is_ok());
     }
 }

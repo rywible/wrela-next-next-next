@@ -1793,8 +1793,9 @@ impl Obligation {
                 if core.get_wasm(&actual_checker).is_err() {
                     return Err(ObligationError::MissingModule(actual_checker));
                 }
-                crate::risk_ledger::verify_probabilistic_claim_binding(
+                crate::risk_ledger::verify_probabilistic_claim_binding_for_candidate(
                     core,
+                    self.candidate_module_hash,
                     actual_checker,
                     *soundness_thm_hash,
                     *target_bound_thm_hash,
@@ -1809,10 +1810,16 @@ impl Obligation {
     }
 
     fn verify_implements_clause(&self, core: &Core) -> Result<(), ObligationError> {
-        if matches!(self.domain, ObligationDomain::ProbabilisticClaim { .. }) {
-            // Structural soundness, epsilon target bound, parameter equality, and WasmEval
-            // challenge binding are verified by `verify_spec_and_domain` via
-            // `risk_ledger::verify_probabilistic_claim_binding`.
+        if let ObligationDomain::ProbabilisticClaim {
+            wasm_eval_thm_hash, ..
+        } = &self.domain
+        {
+            crate::risk_ledger::verify_candidate_module_binding(
+                core,
+                self.candidate_module_hash,
+                *wasm_eval_thm_hash,
+            )
+            .map_err(|e| ObligationError::RelationshipMismatch(e.to_string()))?;
             return Ok(());
         }
         let expected_impl = self.expected_implements_thm_hash()?;
