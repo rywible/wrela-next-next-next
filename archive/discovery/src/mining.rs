@@ -22,14 +22,18 @@ use archive_policy::{
 use archive_prelude::admit_prelude;
 use archive_provers::{
     admit_proved_theorem, discover_admitted_theory_library, estimate_inline_proof_ops,
-    search_proof_levin, AdmissionRejection, AdmittedLemma, LemmaLibrary, LevinSearchBudget,
-    ProofGoal, ProofSearchOutcome, TacticKind, WrappingI32Expr,
+    search_proof_levin, AdmissionRejection, AdmittedLemma, CatalogPreloadFilter, LemmaLibrary,
+    LevinSearchBudget, ProofGoal, ProofSearchOutcome, TacticKind, WrappingI32Expr,
 };
 use archive_theories::rewrites::admit_rewrite_theory_package;
 use holw_core::core::Core;
 use holw_core::sha256::{to_hex, Hash};
 use holw_core::wasm_axioms::SymbolicAluOp;
 
+use crate::catalog::{
+    build_mechanical_catalog, format_curated_card_json, sync_mechanical_catalog, validate_catalog,
+    CuratedCard, CuratedCardStatus, CATALOG_SCHEMA_VERSION,
+};
 use crate::expr::{expr_description_length, expr_op_mask};
 use crate::filter::CandidateFilter;
 use crate::generator::{run_discovery, DiscoveryStats, ExplorationBudget};
@@ -945,5 +949,213 @@ pub fn benchmark_mining_before_vs_after(
         before_cas_replay_median_ms,
         after_cas_replay_median_ms,
         reused_mined_lemma_equations,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogPreloadedReuseReport {
+    pub goal_name: String,
+    pub goal_thm_hash: Hash,
+    pub catalog_preloaded_count: usize,
+    pub cold_proof_ops: usize,
+    pub preloaded_proof_ops: usize,
+    pub proof_ops_saved: i64,
+    pub cold_holb_bytes: usize,
+    pub preloaded_holb_bytes: usize,
+    pub cold_search_fuel: usize,
+    pub preloaded_search_fuel: usize,
+    pub cold_winning_tactic: TacticKind,
+    pub preloaded_winning_tactic: TacticKind,
+    pub reused_all_lemmas: Vec<Hash>,
+    pub reused_catalog_non_seed_lemmas: Vec<Hash>,
+    pub replay_after_catalog_delete_ok: bool,
+    pub replayed_entries: usize,
+}
+
+/// Benchmarks cold proof search (seed theories only) vs catalog-preloaded proof search
+/// on the downstream wrapping-`i32` reuse benchmark in a fresh CAS directory, then
+/// deletes the catalog directory and verifies genesis `Core::replay` succeeds.
+pub fn benchmark_catalog_preloaded_reuse(
+    work_dir: &Path,
+    config: &MiningConfig,
+) -> Result<CatalogPreloadedReuseReport, String> {
+    if work_dir.as_os_str().is_empty() || work_dir == Path::new("/") {
+        return Err("refusing to use root or empty work directory".to_owned());
+    }
+    let cas_dir = work_dir.join("cas");
+    let catalog_dir = work_dir.join("catalog");
+    if cas_dir.exists() {
+        std::fs::remove_dir_all(&cas_dir)
+            .map_err(|e| format!("remove_dir_all({}): {e}", cas_dir.display()))?;
+    }
+    if catalog_dir.exists() {
+        std::fs::remove_dir_all(&catalog_dir)
+            .map_err(|e| format!("remove_dir_all({}): {e}", catalog_dir.display()))?;
+    }
+    std::fs::create_dir_all(&cas_dir)
+        .map_err(|e| format!("create_dir_all({}): {e}", cas_dir.display()))?;
+
+    let mut mine_cfg = config.clone();
+    mine_cfg.run_downstream_benchmark = false;
+
+    let (seed_hash_set, mined_hashes): (BTreeSet<Hash>, Vec<Hash>) = {
+        let mut core =
+            Core::open(&cas_dir).map_err(|e| format!("Core::open({}): {e}", cas_dir.display()))?;
+        seed_fresh_store_with_theories(&mut core)?;
+        let mined_report = run_autonomous_lemma_mining(&mut core, &mine_cfg)?;
+        let seeds: BTreeSet<Hash> = mined_report.seed_rule_hashes.iter().copied().collect();
+        let mined: Vec<Hash> = mined_report
+            .mined_lemmas
+            .iter()
+            .map(|m| m.thm_hash)
+            .collect();
+        (seeds, mined)
+    };
+
+    let replayed =
+        Core::replay(&cas_dir).map_err(|e| format!("Core::replay({}): {e}", cas_dir.display()))?;
+    sync_mechanical_catalog(
+        &replayed,
+        &catalog_dir.join("mechanical.jsonl"),
+        false,
+        "",
+    )?;
+
+    let mech_rows = build_mechanical_catalog(&replayed, "")?;
+    let curated_arith_dir = catalog_dir.join("curated").join("arith");
+    std::fs::create_dir_all(&curated_arith_dir)
+        .map_err(|e| format!("create_dir_all({}): {e}", curated_arith_dir.display()))?;
+
+    let mined_set: BTreeSet<Hash> = mined_hashes.iter().copied().collect();
+    for row in &mech_rows {
+        if !mined_set.contains(&row.thm_hash) {
+            continue;
+        }
+        let hex = to_hex(&row.thm_hash);
+        let card = CuratedCard {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            digest_alg: row.digest_alg.clone(),
+            thm_hash: hex.clone(),
+            statement_digest: to_hex(&row.statement_digest),
+            canonical_name: format!("arith.mined.lemma_{}", &hex[..12]),
+            aliases: vec![format!("mined_alias_{}", &hex[..8])],
+            meaning: format!("Admitted wrapping-i32 identity {}.", row.canonical_statement),
+            tags: vec![
+                "arith".to_owned(),
+                "bv32".to_owned(),
+                "mined".to_owned(),
+            ],
+            status: CuratedCardStatus::Curated,
+            superseded_by: None,
+            curated_by: "blind-curator".to_owned(),
+            curated_commit: String::new(),
+        };
+        let card_path = curated_arith_dir.join(format!("{}.json", &hex[..16]));
+        std::fs::write(&card_path, format_curated_card_json(&card))
+            .map_err(|e| format!("write {}: {e}", card_path.display()))?;
+    }
+
+    let val = validate_catalog(&catalog_dir, Some(&replayed))?;
+    if !val.ok {
+        return Err(format!("catalog validation failed: {}", val.to_text()));
+    }
+
+    let theory_lib = discover_admitted_theory_library(&replayed)
+        .map_err(|e| format!("discover_admitted_theory_library failed: {e:?}"))?;
+    let seed_only_lib = LemmaLibrary::from_theory_library(&replayed, &theory_lib)
+        .map_err(|e| format!("seed LemmaLibrary failed: {e}"))?;
+
+    let mut catalog_lib = seed_only_lib.clone();
+    let preload_report = catalog_lib.preload_from_catalog_dir(
+        &replayed,
+        &catalog_dir,
+        &CatalogPreloadFilter::default(),
+    )?;
+
+    let goal = ProofGoal::demand(
+        "pr46_catalog_downstream_benchmark",
+        "demand_compiler",
+        vec![0],
+        downstream_benchmark_wrapping_i32_expr(),
+        WrappingI32Expr::var(0),
+    );
+
+    let ProofSearchOutcome::Proved(cold) =
+        search_proof_levin(&goal, &seed_only_lib, config.prover_budget)
+    else {
+        return Err("cold downstream benchmark proof search failed".to_owned());
+    };
+    let ProofSearchOutcome::Proved(preloaded) =
+        search_proof_levin(&goal, &catalog_lib, config.prover_budget)
+    else {
+        return Err("catalog-preloaded downstream benchmark proof search failed".to_owned());
+    };
+
+    if cold.artifact.expected_thm_hash != preloaded.artifact.expected_thm_hash {
+        return Err("cold vs catalog-preloaded theorem hash mismatch".to_owned());
+    }
+
+    let reused_catalog_non_seed_lemmas: Vec<Hash> = preloaded
+        .artifact
+        .used_prior_lemmas
+        .iter()
+        .copied()
+        .filter(|h| !seed_hash_set.contains(h))
+        .collect();
+
+    {
+        let mut open_core = Core::open(&cas_dir)
+            .map_err(|e| format!("Core::open({}): {e}", cas_dir.display()))?;
+        admit_proved_theorem(
+            &mut open_core,
+            &preloaded.artifact.holb,
+            Some(preloaded.artifact.expected_thm_hash),
+        )
+        .map_err(|e| format!("admit catalog-preloaded downstream theorem failed: {e}"))?;
+    }
+
+    std::fs::remove_dir_all(&catalog_dir)
+        .map_err(|e| format!("delete catalog {}: {e}", catalog_dir.display()))?;
+
+    let mut optional_lib = LemmaLibrary::new();
+    let missing_report = optional_lib.preload_from_catalog_dir(
+        &replayed,
+        &catalog_dir,
+        &CatalogPreloadFilter::default(),
+    )?;
+    if missing_report.catalog_present || missing_report.loaded_count() != 0 {
+        return Err("deleted catalog dir did not return missing_optional report".to_owned());
+    }
+
+    let replayed_after = Core::replay(&cas_dir)
+        .map_err(|e| format!("Core::replay after catalog deletion failed: {e}"))?;
+    let replay_after_catalog_delete_ok = replayed_after
+        .kernel()
+        .get_thm(&preloaded.artifact.expected_thm_hash)
+        .is_some();
+    if !replay_after_catalog_delete_ok {
+        return Err("admitted downstream theorem missing after genesis replay".to_owned());
+    }
+
+    let proof_ops_saved =
+        (cold.artifact.proof_op_count as i64) - (preloaded.artifact.proof_op_count as i64);
+
+    Ok(CatalogPreloadedReuseReport {
+        goal_name: "pr46_catalog_downstream_benchmark".to_owned(),
+        goal_thm_hash: preloaded.artifact.expected_thm_hash,
+        catalog_preloaded_count: preload_report.loaded_count(),
+        cold_proof_ops: cold.artifact.proof_op_count,
+        preloaded_proof_ops: preloaded.artifact.proof_op_count,
+        proof_ops_saved,
+        cold_holb_bytes: cold.artifact.holb.len(),
+        preloaded_holb_bytes: preloaded.artifact.holb.len(),
+        cold_search_fuel: cold.total_search_steps,
+        preloaded_search_fuel: preloaded.total_search_steps,
+        cold_winning_tactic: cold.winning_tactic,
+        preloaded_winning_tactic: preloaded.winning_tactic,
+        reused_all_lemmas: preloaded.artifact.used_prior_lemmas,
+        reused_catalog_non_seed_lemmas,
+        replay_after_catalog_delete_ok,
+        replayed_entries: replayed_after.entries().len(),
     })
 }

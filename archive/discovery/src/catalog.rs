@@ -2882,3 +2882,731 @@ pub fn validate_catalog(
         diagnostics,
     })
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CatalogRelationshipFilter {
+    Theorem,
+    Implements,
+    Refines,
+    Equivalent,
+    SoundChecker,
+    ResourceBound,
+    RegisterChecker,
+}
+
+impl CatalogRelationshipFilter {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Theorem => "theorem",
+            Self::Implements => "implements",
+            Self::Refines => "refines",
+            Self::Equivalent => "equivalent",
+            Self::SoundChecker => "sound_checker",
+            Self::ResourceBound => "resource_bound",
+            Self::RegisterChecker => "register_checker",
+        }
+    }
+
+    pub const fn from_relationship(rel: &Relationship) -> Self {
+        match rel {
+            Relationship::Theorem => Self::Theorem,
+            Relationship::Implements { .. } => Self::Implements,
+            Relationship::Refines { .. } => Self::Refines,
+            Relationship::Equivalent { .. } => Self::Equivalent,
+            Relationship::SoundChecker { .. } => Self::SoundChecker,
+            Relationship::ResourceBound { .. } => Self::ResourceBound,
+            Relationship::RegisterChecker { .. } => Self::RegisterChecker,
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let mut norm = String::with_capacity(s.len());
+        for ch in s.trim().chars() {
+            if ch != '_' && ch != '-' {
+                norm.push(ch.to_ascii_lowercase());
+            }
+        }
+        match norm.as_str() {
+            "theorem" => Ok(Self::Theorem),
+            "implements" => Ok(Self::Implements),
+            "refines" => Ok(Self::Refines),
+            "equivalent" => Ok(Self::Equivalent),
+            "soundchecker" => Ok(Self::SoundChecker),
+            "resourcebound" => Ok(Self::ResourceBound),
+            "registerchecker" => Ok(Self::RegisterChecker),
+            _ => Err(format!(
+                "unknown relationship `{s}` (expected theorem|implements|refines|equivalent|sound_checker|resource_bound|register_checker)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CatalogStatusFilter {
+    Active,
+    Deprecated,
+    Superseded,
+    Uncurated,
+}
+
+impl CatalogStatusFilter {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Deprecated => "deprecated",
+            Self::Superseded => "superseded",
+            Self::Uncurated => "uncurated",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active" | "curated" => Ok(Self::Active),
+            "deprecated" => Ok(Self::Deprecated),
+            "superseded" => Ok(Self::Superseded),
+            "uncurated" => Ok(Self::Uncurated),
+            _ => Err(format!(
+                "unknown status `{s}` (expected active|deprecated|superseded|uncurated)"
+            )),
+        }
+    }
+
+    pub fn matches_card(self, card: Option<&CuratedCard>) -> bool {
+        match self {
+            Self::Active => card.is_some_and(|c| {
+                c.status == CuratedCardStatus::Curated && c.superseded_by.is_none()
+            }),
+            Self::Deprecated => card.is_some_and(|c| {
+                c.status == CuratedCardStatus::Deprecated && c.superseded_by.is_none()
+            }),
+            Self::Superseded => card.is_some_and(|c| {
+                c.status == CuratedCardStatus::Superseded || c.superseded_by.is_some()
+            }),
+            Self::Uncurated => card.is_none(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogQuery {
+    pub text: Option<String>,
+    pub head_symbol: Option<String>,
+    pub max_axioms: Option<u32>,
+    pub proof_scope: Option<CatalogProofScope>,
+    pub relationship: Option<CatalogRelationshipFilter>,
+    pub status: Option<CatalogStatusFilter>,
+    pub min_reuse: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogQueryHit {
+    pub thm_hash: Hash,
+    pub digest_alg: String,
+    pub statement_digest: Hash,
+    pub entry_id: u64,
+    pub canonical_statement: String,
+    pub type_signature: String,
+    pub head_symbols: Vec<String>,
+    pub used_axioms: u32,
+    pub proof_scope: CatalogProofScope,
+    pub relationship: Relationship,
+    pub reuse_count: usize,
+    pub canonical_name: Option<String>,
+    pub domain: Option<String>,
+    pub status: Option<CuratedCardStatus>,
+    pub aliases: Vec<String>,
+    pub tags: Vec<String>,
+    pub meaning: Option<String>,
+    pub superseded_by: Option<String>,
+    pub score: u32,
+}
+
+impl CatalogQueryHit {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(512);
+        self.write_json_into(&mut out);
+        out
+    }
+
+    fn write_json_into(&self, out: &mut String) {
+        let _ = write!(out, r#"{{"thm_hash":"{}","digest_alg":"#, to_hex(&self.thm_hash));
+        push_json_str(out, &self.digest_alg);
+        let _ = write!(
+            out,
+            r#","statement_digest":"{}","entry_id":{},"canonical_statement":"#,
+            to_hex(&self.statement_digest),
+            self.entry_id,
+        );
+        push_json_str(out, &self.canonical_statement);
+        out.push_str(r#","type_signature":"#);
+        push_json_str(out, &self.type_signature);
+        out.push_str(r#","head_symbols":"#);
+        push_string_array(out, &self.head_symbols);
+        let _ = write!(
+            out,
+            r#","used_axioms":{},"proof_scope":"{}","relationship":"#,
+            self.used_axioms,
+            self.proof_scope.as_str(),
+        );
+        write_relationship_json(out, &self.relationship);
+        let _ = write!(out, r#","reuse_count":{},"canonical_name":"#, self.reuse_count);
+        push_opt_json_str(out, self.canonical_name.as_deref());
+        out.push_str(r#","domain":"#);
+        push_opt_json_str(out, self.domain.as_deref());
+        out.push_str(r#","status":"#);
+        push_opt_json_str(out, self.status.map(CuratedCardStatus::as_str));
+        out.push_str(r#","aliases":"#);
+        push_string_array(out, &self.aliases);
+        out.push_str(r#","tags":"#);
+        push_string_array(out, &self.tags);
+        out.push_str(r#","meaning":"#);
+        push_opt_json_str(out, self.meaning.as_deref());
+        out.push_str(r#","superseded_by":"#);
+        push_opt_json_str(out, self.superseded_by.as_deref());
+        let _ = write!(out, r#","score":{}}}"#, self.score);
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::with_capacity(320);
+        let hex = to_hex(&self.thm_hash);
+        let name_label = self.canonical_name.as_deref().unwrap_or("<uncurated>");
+        let status_label = self.status.map_or("uncurated", CuratedCardStatus::as_str);
+        let _ = writeln!(
+            out,
+            "OK: catalog entry {} (thm={}, entry_id={}, reuse={}, scope={}, axioms={}, rel={}, status={})",
+            name_label,
+            hex,
+            self.entry_id,
+            self.reuse_count,
+            self.proof_scope.as_str(),
+            self.used_axioms,
+            CatalogRelationshipFilter::from_relationship(&self.relationship).as_str(),
+            status_label,
+        );
+        if let Some(ref dom) = self.domain {
+            let _ = writeln!(out, "  domain: {dom}");
+        }
+        if !self.aliases.is_empty() {
+            let _ = writeln!(out, "  aliases: {}", self.aliases.join(", "));
+        }
+        if !self.tags.is_empty() {
+            let _ = writeln!(out, "  tags: {}", self.tags.join(", "));
+        }
+        if let Some(ref meaning) = self.meaning {
+            let _ = writeln!(out, "  meaning: {meaning}");
+        }
+        if let Some(ref sup) = self.superseded_by {
+            let _ = writeln!(out, "  superseded_by: {sup}");
+        }
+        let _ = writeln!(out, "  type: {}", self.type_signature);
+        let _ = writeln!(out, "  head_symbols: {}", self.head_symbols.join(", "));
+        let _ = writeln!(out, "  statement: {}", self.canonical_statement);
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogQueryReport {
+    pub schema_version: u32,
+    pub digest_alg: String,
+    pub total_mechanical: usize,
+    pub total_curated: usize,
+    pub total_matched: usize,
+    pub hits: Vec<CatalogQueryHit>,
+}
+
+impl CatalogQueryReport {
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(256 + self.hits.len() * 512);
+        let _ = write!(
+            out,
+            r#"{{"schema_version":{},"digest_alg":"#,
+            self.schema_version
+        );
+        push_json_str(&mut out, &self.digest_alg);
+        let _ = write!(
+            out,
+            r#","total_mechanical":{},"total_curated":{},"total_matched":{},"hits":["#,
+            self.total_mechanical, self.total_curated, self.total_matched,
+        );
+        for (i, hit) in self.hits.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            hit.write_json_into(&mut out);
+        }
+        out.push_str("]}");
+        out
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::with_capacity(128 + self.hits.len() * 160);
+        let _ = writeln!(
+            out,
+            "OK: catalog query total_mechanical={} total_curated={} matched={} shown={}",
+            self.total_mechanical,
+            self.total_curated,
+            self.total_matched,
+            self.hits.len(),
+        );
+        for (idx, hit) in self.hits.iter().enumerate() {
+            let hex = to_hex(&hit.thm_hash);
+            let name = hit.canonical_name.as_deref().unwrap_or("<uncurated>");
+            let status = hit.status.map_or("uncurated", CuratedCardStatus::as_str);
+            let _ = writeln!(
+                out,
+                "  [{}] score={} reuse={} entry_id={} thm={} name={} status={} scope={} axioms={} stmt=\"{}\"",
+                idx + 1,
+                hit.score,
+                hit.reuse_count,
+                hit.entry_id,
+                &hex[..16],
+                name,
+                status,
+                hit.proof_scope.as_str(),
+                hit.used_axioms,
+                hit.canonical_statement,
+            );
+        }
+        out
+    }
+}
+
+fn push_opt_json_str(out: &mut String, val: Option<&str>) {
+    match val {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+struct CuratedOverlay {
+    domain: Option<String>,
+    card: CuratedCard,
+}
+
+fn load_curated_overlay_map(catalog_dir: &Path) -> Result<HashMap<Hash, CuratedOverlay>, String> {
+    let curated_dir = catalog_dir.join("curated");
+    let entries = walk_curated_entries(&curated_dir)?;
+    let mut map: HashMap<Hash, CuratedOverlay> = HashMap::with_capacity(entries.len());
+
+    for entry in entries {
+        if entry.is_symlink {
+            return Err(format!(
+                "symlink not allowed under curated/: {}",
+                entry.rel_path
+            ));
+        }
+        if !entry.rel_path.ends_with(".json") {
+            continue;
+        }
+        let raw = fs::read_to_string(&entry.full_path)
+            .map_err(|e| format!("read curated card {}: {e}", entry.full_path.display()))?;
+        let card = parse_curated_card_json(&raw)
+            .map_err(|e| format!("parse curated card {}: {e}", entry.rel_path))?;
+        let Some(thm_hash) = from_hex(&card.thm_hash) else {
+            continue;
+        };
+        let domain = entry
+            .rel_path
+            .rsplit_once('/')
+            .map(|(dom, _)| dom.to_owned());
+        match map.get(&thm_hash) {
+            Some(prev) if prev.card.is_active() => {}
+            _ => {
+                map.insert(thm_hash, CuratedOverlay { domain, card });
+            }
+        }
+    }
+
+    Ok(map)
+}
+
+fn build_query_hit(
+    row: &MechanicalCatalogRow,
+    overlay: Option<&CuratedOverlay>,
+    score: u32,
+) -> CatalogQueryHit {
+    match overlay {
+        Some(ov) => CatalogQueryHit {
+            thm_hash: row.thm_hash,
+            digest_alg: row.digest_alg.clone(),
+            statement_digest: row.statement_digest,
+            entry_id: row.entry_id,
+            canonical_statement: row.canonical_statement.clone(),
+            type_signature: row.type_signature.clone(),
+            head_symbols: row.head_symbols.clone(),
+            used_axioms: row.used_axioms,
+            proof_scope: row.proof_scope,
+            relationship: row.relationship.clone(),
+            reuse_count: row.reuse_count,
+            canonical_name: Some(ov.card.canonical_name.clone()),
+            domain: ov.domain.clone(),
+            status: Some(ov.card.status),
+            aliases: ov.card.aliases.clone(),
+            tags: ov.card.tags.clone(),
+            meaning: Some(ov.card.meaning.clone()),
+            superseded_by: ov.card.superseded_by.clone(),
+            score,
+        },
+        None => CatalogQueryHit {
+            thm_hash: row.thm_hash,
+            digest_alg: row.digest_alg.clone(),
+            statement_digest: row.statement_digest,
+            entry_id: row.entry_id,
+            canonical_statement: row.canonical_statement.clone(),
+            type_signature: row.type_signature.clone(),
+            head_symbols: row.head_symbols.clone(),
+            used_axioms: row.used_axioms,
+            proof_scope: row.proof_scope,
+            relationship: row.relationship.clone(),
+            reuse_count: row.reuse_count,
+            canonical_name: None,
+            domain: None,
+            status: None,
+            aliases: Vec::new(),
+            tags: Vec::new(),
+            meaning: None,
+            superseded_by: None,
+            score,
+        },
+    }
+}
+
+struct PreparedTextQuery {
+    full_lower: String,
+    tokens: Vec<String>,
+}
+
+fn prepare_text_query(raw: Option<&str>) -> Option<PreparedTextQuery> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let full_lower = trimmed.to_lowercase();
+    let tokens: Vec<String> = full_lower
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(PreparedTextQuery { full_lower, tokens })
+    }
+}
+
+fn eq_ci(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        haystack.eq_ignore_ascii_case(needle_lower)
+    } else {
+        haystack.to_lowercase() == needle_lower
+    }
+}
+
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        hb.windows(nb.len())
+            .any(|w| w.iter().zip(nb.iter()).all(|(a, b)| a.to_ascii_lowercase() == *b))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn score_single_token(
+    token_lower: &str,
+    row: &MechanicalCatalogRow,
+    card: Option<&CuratedCard>,
+) -> u32 {
+    let mut curated_best = 0u32;
+    if let Some(c) = card {
+        if eq_ci(&c.canonical_name, token_lower) {
+            curated_best = curated_best.max(1000);
+        } else if contains_ci(&c.canonical_name, token_lower) {
+            curated_best = curated_best.max(500);
+        }
+        for alias in &c.aliases {
+            if eq_ci(alias, token_lower) {
+                curated_best = curated_best.max(400);
+            } else if contains_ci(alias, token_lower) {
+                curated_best = curated_best.max(250);
+            }
+        }
+        for tag in &c.tags {
+            if eq_ci(tag, token_lower) {
+                curated_best = curated_best.max(300);
+            } else if contains_ci(tag, token_lower) {
+                curated_best = curated_best.max(180);
+            }
+        }
+        if contains_ci(&c.meaning, token_lower) {
+            curated_best = curated_best.max(120);
+        }
+    }
+
+    let mut mech_best = 0u32;
+    for sym in &row.head_symbols {
+        if eq_ci(sym, token_lower) {
+            mech_best = mech_best.max(60);
+        } else if contains_ci(sym, token_lower) {
+            mech_best = mech_best.max(30);
+        }
+    }
+    if contains_ci(&row.canonical_statement, token_lower) {
+        mech_best = mech_best.max(20);
+    }
+
+    if curated_best > 0 {
+        curated_best + u32::from(mech_best > 0) * 10
+    } else {
+        mech_best
+    }
+}
+
+fn score_catalog_text_match(
+    q: &PreparedTextQuery,
+    row: &MechanicalCatalogRow,
+    card: Option<&CuratedCard>,
+) -> u32 {
+    if q.tokens.len() == 1 {
+        return score_single_token(&q.tokens[0], row, card);
+    }
+    let mut total = 0u32;
+    for tok in &q.tokens {
+        let s = score_single_token(tok, row, card);
+        if s == 0 {
+            return 0;
+        }
+        total = total.saturating_add(s);
+    }
+    if let Some(c) = card {
+        if contains_ci(&c.canonical_name, &q.full_lower)
+            || c.aliases.iter().any(|a| contains_ci(a, &q.full_lower))
+            || contains_ci(&c.meaning, &q.full_lower)
+        {
+            total = total.saturating_add(200);
+        }
+    } else if contains_ci(&row.canonical_statement, &q.full_lower) {
+        total = total.saturating_add(20);
+    }
+    total
+}
+
+fn load_mechanical_rows(catalog_dir: &Path) -> Result<Vec<MechanicalCatalogRow>, String> {
+    let mech_path = catalog_dir.join("mechanical.jsonl");
+    let raw = fs::read_to_string(&mech_path)
+        .map_err(|e| format!("cannot read {}: {e}", mech_path.display()))?;
+    parse_mechanical_jsonl(&raw)
+}
+
+/// Queries `<catalog_dir>/mechanical.jsonl` merged with `<catalog_dir>/curated/**/*.json`
+/// at read time, returning deterministic ranked results.
+pub fn query_catalog(
+    catalog_dir: &Path,
+    query: &CatalogQuery,
+) -> Result<CatalogQueryReport, String> {
+    let mech_rows = load_mechanical_rows(catalog_dir)?;
+    let curated_map = load_curated_overlay_map(catalog_dir)?;
+    let prepared_text = prepare_text_query(query.text.as_deref());
+
+    let digest_alg = mech_rows
+        .first()
+        .map_or_else(|| DEFAULT_DIGEST_ALG.to_owned(), |r| r.digest_alg.clone());
+    let total_mechanical = mech_rows.len();
+    let mut total_curated = 0usize;
+    let mut hits = Vec::new();
+
+    for row in &mech_rows {
+        let overlay = curated_map.get(&row.thm_hash);
+        if overlay.is_some() {
+            total_curated += 1;
+        }
+
+        if let Some(scope) = query.proof_scope {
+            if row.proof_scope != scope {
+                continue;
+            }
+        }
+        if let Some(rel) = query.relationship {
+            if CatalogRelationshipFilter::from_relationship(&row.relationship) != rel {
+                continue;
+            }
+        }
+        if let Some(max_ax) = query.max_axioms {
+            if row.used_axioms.count_ones() > max_ax {
+                continue;
+            }
+        }
+        if let Some(min_reuse) = query.min_reuse {
+            if row.reuse_count < min_reuse {
+                continue;
+            }
+        }
+        if let Some(ref head_sym) = query.head_symbol {
+            if !row
+                .head_symbols
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(head_sym))
+            {
+                continue;
+            }
+        }
+        if let Some(status_filter) = query.status {
+            if !status_filter.matches_card(overlay.map(|ov| &ov.card)) {
+                continue;
+            }
+        }
+
+        let score = if let Some(ref pq) = prepared_text {
+            let s = score_catalog_text_match(pq, row, overlay.map(|ov| &ov.card));
+            if s == 0 {
+                continue;
+            }
+            s
+        } else {
+            0
+        };
+
+        hits.push(build_query_hit(row, overlay, score));
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.reuse_count.cmp(&a.reuse_count))
+            .then_with(|| a.entry_id.cmp(&b.entry_id))
+            .then_with(|| a.thm_hash.cmp(&b.thm_hash))
+    });
+
+    let total_matched = hits.len();
+    if let Some(limit) = query.limit {
+        hits.truncate(limit);
+    }
+
+    Ok(CatalogQueryReport {
+        schema_version: CATALOG_SCHEMA_VERSION,
+        digest_alg,
+        total_mechanical,
+        total_curated,
+        total_matched,
+        hits,
+    })
+}
+
+fn select_unique_match(
+    kind: &str,
+    selector: &str,
+    matches: Vec<(&MechanicalCatalogRow, Option<&CuratedOverlay>)>,
+) -> Result<Option<CatalogQueryHit>, String> {
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    if matches.len() == 1 {
+        let (row, ov) = matches[0];
+        return Ok(Some(build_query_hit(row, ov, 0)));
+    }
+    let active: Vec<(&MechanicalCatalogRow, Option<&CuratedOverlay>)> = matches
+        .iter()
+        .copied()
+        .filter(|(_, ov)| ov.is_some_and(|o| o.card.is_active()))
+        .collect();
+    if active.len() == 1 {
+        let (row, ov) = active[0];
+        return Ok(Some(build_query_hit(row, ov, 0)));
+    }
+    let sample: Vec<String> = matches
+        .iter()
+        .take(5)
+        .map(|(r, _)| to_hex(&r.thm_hash)[..16].to_owned())
+        .collect();
+    Err(format!(
+        "ambiguous {kind} `{selector}` matches {} entries ({})",
+        matches.len(),
+        sample.join(", ")
+    ))
+}
+
+/// Resolves a single catalog entry by exact `canonical_name`, alias, exact `thm_hash`,
+/// or unique unambiguous `thm_hash` prefix.
+pub fn show_catalog_entry(
+    catalog_dir: &Path,
+    name_or_hash: &str,
+) -> Result<CatalogQueryHit, String> {
+    let selector = name_or_hash.trim();
+    if selector.is_empty() {
+        return Err("empty catalog entry selector".to_owned());
+    }
+
+    let mech_rows = load_mechanical_rows(catalog_dir)?;
+    let curated_map = load_curated_overlay_map(catalog_dir)?;
+
+    let by_name: Vec<(&MechanicalCatalogRow, Option<&CuratedOverlay>)> = mech_rows
+        .iter()
+        .filter_map(|row| {
+            let ov = curated_map.get(&row.thm_hash)?;
+            (ov.card.canonical_name == selector).then_some((row, Some(ov)))
+        })
+        .collect();
+    if let Some(hit) = select_unique_match("canonical_name", selector, by_name)? {
+        return Ok(hit);
+    }
+
+    let by_alias: Vec<(&MechanicalCatalogRow, Option<&CuratedOverlay>)> = mech_rows
+        .iter()
+        .filter_map(|row| {
+            let ov = curated_map.get(&row.thm_hash)?;
+            ov.card
+                .aliases
+                .iter()
+                .any(|a| a == selector)
+                .then_some((row, Some(ov)))
+        })
+        .collect();
+    if let Some(hit) = select_unique_match("alias", selector, by_alias)? {
+        return Ok(hit);
+    }
+
+    let lower = selector.to_ascii_lowercase();
+    if let Some(exact_hash) = from_hex(&lower) {
+        if let Some(row) = mech_rows.iter().find(|r| r.thm_hash == exact_hash) {
+            return Ok(build_query_hit(row, curated_map.get(&row.thm_hash), 0));
+        }
+    }
+
+    if lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut prefix_matches: Vec<&MechanicalCatalogRow> = Vec::new();
+        for row in &mech_rows {
+            if to_hex(&row.thm_hash).starts_with(&lower) {
+                prefix_matches.push(row);
+            }
+        }
+        if prefix_matches.len() == 1 {
+            let row = prefix_matches[0];
+            return Ok(build_query_hit(row, curated_map.get(&row.thm_hash), 0));
+        }
+        if prefix_matches.len() > 1 {
+            let sample: Vec<String> = prefix_matches
+                .iter()
+                .take(5)
+                .map(|r| to_hex(&r.thm_hash)[..16].to_owned())
+                .collect();
+            return Err(format!(
+                "ambiguous thm_hash prefix `{selector}` matches {} entries ({})",
+                prefix_matches.len(),
+                sample.join(", ")
+            ));
+        }
+    }
+
+    Err(format!(
+        "catalog entry `{selector}` not found in {}",
+        catalog_dir.display()
+    ))
+}

@@ -1,14 +1,18 @@
-//! CLI handlers for `wrela catalog` subcommands (Stage 4 PR-44 / PR-45).
+//! CLI handlers for `wrela catalog` subcommands (Stage 4 PR-44 / PR-45 / PR-46).
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use archive_discovery::{
-    build_curation_queue, build_seeded_catalog_cas, push_json_str, sync_mechanical_catalog,
-    validate_catalog, CATALOG_SCHEMA_VERSION, DEFAULT_CURATION_QUEUE_LIMIT,
+    build_curation_queue, build_seeded_catalog_cas, push_json_str, query_catalog,
+    show_catalog_entry, sync_mechanical_catalog, validate_catalog, CatalogProofScope, CatalogQuery,
+    CatalogRelationshipFilter, CatalogStatusFilter, CATALOG_SCHEMA_VERSION,
+    DEFAULT_CURATION_QUEUE_LIMIT,
 };
 use holw_core::core::Core;
 use holw_core::sha256::to_hex;
+
+const DEFAULT_CATALOG_DIR: &str = "archive/catalog";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogAction {
@@ -35,6 +39,16 @@ pub enum CatalogAction {
         cas_dir: Option<PathBuf>,
         json: bool,
     },
+    Query {
+        catalog_dir: PathBuf,
+        query: CatalogQuery,
+        json: bool,
+    },
+    Show {
+        catalog_dir: PathBuf,
+        name_or_hash: String,
+        json: bool,
+    },
 }
 
 pub const CATALOG_HELP_TEXT: &str = "\
@@ -49,6 +63,13 @@ subcommands:
             Emit blinded mathematical curation dossiers for uncurated theorems.
   validate  --catalog <dir> [--cas <dir>] [--json]
             Validate curated overlay cards against mechanical.jsonl (and optional CAS replay).
+  query     [--catalog <dir>] [--text <q>] [--head-symbol <sym>] [--max-axioms <n>]
+            [--proof-scope <deductive|probabilistic>] [--relationship <rel>]
+            [--status <active|deprecated|superseded|uncurated>] [--min-reuse <n>]
+            [--limit <n>] [--json]
+            Search mechanical.jsonl merged with curated/**/*.json at read time.
+  show      <name-or-hash> [--catalog <dir>] [--json]
+            Show a single catalog entry by canonical_name, alias, thm_hash, or unique prefix.
   --help
             Show this help message.
 ";
@@ -221,8 +242,126 @@ pub fn parse_catalog_args(rest: &[String]) -> Result<CatalogAction, String> {
                 json,
             })
         }
+        "query" => {
+            let mut catalog_dir = PathBuf::from(DEFAULT_CATALOG_DIR);
+            let mut query = CatalogQuery::default();
+            let mut json = false;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-h" | "--help" => return Ok(CatalogAction::Help),
+                    "--catalog" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --catalog")?;
+                        catalog_dir = PathBuf::from(v);
+                        i += 2;
+                    }
+                    "--text" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --text")?;
+                        query.text = Some(v.clone());
+                        i += 2;
+                    }
+                    "--head-symbol" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --head-symbol")?;
+                        query.head_symbol = Some(v.clone());
+                        i += 2;
+                    }
+                    "--max-axioms" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --max-axioms")?;
+                        let parsed = v.parse::<u32>().map_err(|_| {
+                            format!("invalid --max-axioms `{v}` (expected non-negative integer)")
+                        })?;
+                        query.max_axioms = Some(parsed);
+                        i += 2;
+                    }
+                    "--proof-scope" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --proof-scope")?;
+                        let lower = v.trim().to_ascii_lowercase();
+                        query.proof_scope = Some(CatalogProofScope::parse(&lower)?);
+                        i += 2;
+                    }
+                    "--relationship" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --relationship")?;
+                        query.relationship = Some(CatalogRelationshipFilter::parse(v)?);
+                        i += 2;
+                    }
+                    "--status" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --status")?;
+                        query.status = Some(CatalogStatusFilter::parse(v)?);
+                        i += 2;
+                    }
+                    "--min-reuse" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --min-reuse")?;
+                        let parsed = v.parse::<usize>().map_err(|_| {
+                            format!("invalid --min-reuse `{v}` (expected non-negative integer)")
+                        })?;
+                        query.min_reuse = Some(parsed);
+                        i += 2;
+                    }
+                    "--limit" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --limit")?;
+                        let parsed = v.parse::<usize>().map_err(|_| {
+                            format!("invalid --limit `{v}` (expected non-negative integer)")
+                        })?;
+                        query.limit = Some(parsed);
+                        i += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!("unexpected argument `{other}` for catalog query"));
+                    }
+                }
+            }
+            Ok(CatalogAction::Query {
+                catalog_dir,
+                query,
+                json,
+            })
+        }
+        "show" => {
+            let mut catalog_dir = PathBuf::from(DEFAULT_CATALOG_DIR);
+            let mut name_or_hash: Option<String> = None;
+            let mut json = false;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-h" | "--help" => return Ok(CatalogAction::Help),
+                    "--catalog" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --catalog")?;
+                        catalog_dir = PathBuf::from(v);
+                        i += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unexpected argument `{other}` for catalog show"));
+                    }
+                    other => {
+                        if name_or_hash.is_some() {
+                            return Err(format!(
+                                "unexpected extra positional argument `{other}` for catalog show"
+                            ));
+                        }
+                        name_or_hash = Some(other.to_owned());
+                        i += 1;
+                    }
+                }
+            }
+            let name_or_hash = name_or_hash.ok_or(
+                "usage: wrela catalog show <name-or-hash> [--catalog <dir>] [--json]",
+            )?;
+            Ok(CatalogAction::Show {
+                catalog_dir,
+                name_or_hash,
+                json,
+            })
+        }
         other => Err(format!(
-            "unknown catalog subcommand `{other}` (expected sync|seed|queue|validate|--help)"
+            "unknown catalog subcommand `{other}` (expected sync|seed|queue|validate|query|show|--help)"
         )),
     }
 }
@@ -320,6 +459,34 @@ pub fn execute_catalog_action(action: &CatalogAction) -> Result<String, String> 
                 Err(report.to_json())
             } else {
                 Err(report.to_text())
+            }
+        }
+        CatalogAction::Query {
+            catalog_dir,
+            query,
+            json,
+        } => {
+            let report = query_catalog(catalog_dir, query)?;
+            if *json {
+                let mut out = report.to_json();
+                out.push('\n');
+                Ok(out)
+            } else {
+                Ok(report.to_text())
+            }
+        }
+        CatalogAction::Show {
+            catalog_dir,
+            name_or_hash,
+            json,
+        } => {
+            let hit = show_catalog_entry(catalog_dir, name_or_hash)?;
+            if *json {
+                let mut out = hit.to_json();
+                out.push('\n');
+                Ok(out)
+            } else {
+                Ok(hit.to_text())
             }
         }
     }
