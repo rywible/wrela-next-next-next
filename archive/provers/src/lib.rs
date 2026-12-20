@@ -5,6 +5,7 @@
 //! Producers in this crate emit `.holb` proof artifacts from read-only inputs and
 //! never mutate `Core`'s CAS store or admission ledger.
 
+pub mod constraint_relax;
 pub mod deciders;
 pub mod def_compress;
 pub mod las_vegas;
@@ -20,6 +21,12 @@ use holw_core::holb::hash_thm_concl;
 use holw_core::sha256::Hash;
 use holw_sdk::ProofBuilder;
 
+pub use constraint_relax::{
+    invalid_forged_proof_claim, prove_conjunct_guard_relaxation, prove_dirty_rect_relaxation,
+    prove_durable_before_reply_relaxation, prove_numeric_bound_relaxation,
+    verify_relaxation_proof_claim_isolated, RelaxationProofClaim, RelaxationProofError,
+    VerifiedRelaxationProofBundle,
+};
 pub use deciders::{
     admit_decider_proof_artifact, build_certified_decision_procedures,
     decide_mask_xor_bv8_untrusted, decide_quad_poly_mod32_untrusted,

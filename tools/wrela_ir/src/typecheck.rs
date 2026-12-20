@@ -13,6 +13,7 @@ use crate::ir::{
     ProgramIr, ProofObligation, ResourceLimit, StateField, Transition, TransitionUpdate,
     UnderspecChoice, ViewDecl,
 };
+use crate::lexer::Span;
 
 const WASM_PAGE_BYTES: u64 = 65_536;
 const MAX_WASM_MEM_PAGES: u32 = 4096;
@@ -21,13 +22,29 @@ const MAX_BUFFER_BYTES: u64 = (MAX_WASM_MEM_PAGES as u64) * WASM_PAGE_BYTES;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeError {
     pub message: String,
+    pub span: Option<Span>,
 }
 
 impl TypeError {
     fn new(msg: impl Into<String>) -> Self {
         Self {
             message: msg.into(),
+            span: None,
         }
+    }
+
+    fn at(span: Span, msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            span: Some(span),
+        }
+    }
+
+    fn with_span(mut self, span: Span) -> Self {
+        if self.span.is_none() {
+            self.span = Some(span);
+        }
+        self
     }
 }
 
@@ -123,6 +140,7 @@ fn elaborate_deploy(ast: &DeployAst) -> Result<DeploySpec, TypeError> {
     let mut limits = Vec::new();
     let mut objective = None;
     let mut effect_equiv = None;
+    let mut effect_equiv_span = None;
     for clause in &ast.clauses {
         match clause {
             DeployClauseAst::Require {
@@ -130,19 +148,21 @@ fn elaborate_deploy(ast: &DeployAst) -> Result<DeploySpec, TypeError> {
                 op,
                 limit,
                 unit,
+                span,
             } => {
                 let mult = match unit.as_deref() {
                     Some("KiB") => 1024u64,
                     Some("MiB") => 1024 * 1024,
                     Some("B") | Some("fuel") | Some("ms") | Some("us") | None => 1,
                     Some(u) => {
-                        return Err(TypeError::new(format!(
-                            "unknown unit `{u}` in deploy limit for `{metric}`"
-                        )));
+                        return Err(TypeError::at(
+                            *span,
+                            format!("unknown unit `{u}` in deploy limit for `{metric}`"),
+                        ));
                     }
                 };
                 let normalized_value = limit.checked_mul(mult).ok_or_else(|| {
-                    TypeError::new(format!("resource limit overflow for `{metric}`"))
+                    TypeError::at(*span, format!("resource limit overflow for `{metric}`"))
                 })?;
                 limits.push(ResourceLimit {
                     metric: metric.clone(),
@@ -157,19 +177,21 @@ fn elaborate_deploy(ast: &DeployAst) -> Result<DeploySpec, TypeError> {
                 metric,
                 workload,
                 budget,
+                span,
             } => {
                 if objective.is_some() {
-                    return Err(TypeError::new(format!(
-                        "multiple optimization objectives in deploy for `{}`",
-                        ast.machine
-                    )));
+                    return Err(TypeError::at(
+                        *span,
+                        format!("multiple optimization objectives in deploy for `{}`", ast.machine),
+                    ));
                 }
                 let budget_fuel = match budget {
                     Some((v, unit)) if unit == "fuel" => Some(*v),
                     Some((_, unit)) => {
-                        return Err(TypeError::new(format!(
-                            "unsupported objective budget unit `{unit}` (expected `fuel`)"
-                        )));
+                        return Err(TypeError::at(
+                            *span,
+                            format!("unsupported objective budget unit `{unit}` (expected `fuel`)"),
+                        ));
                     }
                     None => None,
                 };
@@ -180,14 +202,15 @@ fn elaborate_deploy(ast: &DeployAst) -> Result<DeploySpec, TypeError> {
                     budget_fuel,
                 });
             }
-            DeployClauseAst::EffectEquiv(eq_ast) => {
+            DeployClauseAst::EffectEquiv { policy, span } => {
                 if effect_equiv.is_some() {
-                    return Err(TypeError::new(format!(
-                        "duplicate `effect_equiv` clause in deploy for `{}`",
-                        ast.machine
-                    )));
+                    return Err(TypeError::at(
+                        *span,
+                        format!("duplicate `effect_equiv` clause in deploy for `{}`", ast.machine),
+                    ));
                 }
-                effect_equiv = Some(lower_effect_equiv(*eq_ast)?);
+                effect_equiv = Some(lower_effect_equiv(*policy).map_err(|e| e.with_span(*span))?);
+                effect_equiv_span = Some(*span);
             }
         }
     }
@@ -198,6 +221,8 @@ fn elaborate_deploy(ast: &DeployAst) -> Result<DeploySpec, TypeError> {
         limits,
         objective,
         effect_equiv,
+        effect_equiv_span,
+        span: ast.span,
     })
 }
 
@@ -1322,19 +1347,15 @@ fn elaborate_machine(
 
     for item in &ast.items {
         match item {
-            MachineItemAst::InvariantDecl { name, expr, .. } => {
-                let te = env.typecheck_expr(
-                    expr,
-                    Some(&IrType::Bool),
-                    &empty_env,
-                    &empty_env,
-                    false,
-                )?;
+            MachineItemAst::InvariantDecl { name, expr, span } => {
+                let te = env
+                    .typecheck_expr(expr, Some(&IrType::Bool), &empty_env, &empty_env, false)
+                    .map_err(|e| e.with_span(*span))?;
                 if te.ty != IrType::Bool {
-                    return Err(TypeError::new(format!(
-                        "invariant must have type `Bool`, got `{}`",
-                        te.ty
-                    )));
+                    return Err(TypeError::at(
+                        *span,
+                        format!("invariant must have type `Bool`, got `{}`", te.ty),
+                    ));
                 }
                 let inv_name = name
                     .clone()
@@ -1342,6 +1363,7 @@ fn elaborate_machine(
                 invariants.push(Invariant {
                     name: inv_name,
                     expr: te,
+                    span: *span,
                 });
             }
             MachineItemAst::PartDecl {
@@ -1364,34 +1386,36 @@ fn elaborate_machine(
                 name,
                 clauses,
                 effect_equiv,
-                ..
+                effect_equiv_span,
+                span,
             } => {
                 let mut typed_clauses = Vec::with_capacity(clauses.len());
                 for c in clauses {
-                    let tc = env.typecheck_expr(
-                        c,
-                        Some(&IrType::Bool),
-                        &empty_env,
-                        &empty_env,
-                        false,
-                    )?;
+                    let tc = env
+                        .typecheck_expr(c, Some(&IrType::Bool), &empty_env, &empty_env, false)
+                        .map_err(|e| e.with_span(*span))?;
                     if tc.ty != IrType::Bool {
-                        return Err(TypeError::new(format!(
-                            "contract clause must have type `Bool`, got `{}`",
-                            tc.ty
-                        )));
+                        return Err(TypeError::at(
+                            *span,
+                            format!("contract clause must have type `Bool`, got `{}`", tc.ty),
+                        ));
                     }
                     typed_clauses.push(tc);
                 }
                 let ir_eq = match effect_equiv {
                     Some(eq) => {
-                        let lowered = lower_effect_equiv(*eq)?;
+                        let lowered = lower_effect_equiv(*eq).map_err(|e| {
+                            e.with_span(effect_equiv_span.unwrap_or(*span))
+                        })?;
                         if let Some(prev) = declared_effect_equiv {
                             if prev != lowered {
-                                return Err(TypeError::new(format!(
-                                    "conflicting effect_equiv declarations in machine `{}`: `{prev}` vs `{lowered}`",
-                                    env.name
-                                )));
+                                return Err(TypeError::at(
+                                    effect_equiv_span.unwrap_or(*span),
+                                    format!(
+                                        "conflicting effect_equiv declarations in machine `{}`: `{prev}` vs `{lowered}`",
+                                        env.name
+                                    ),
+                                ));
                             }
                         }
                         declared_effect_equiv = Some(lowered);
@@ -1406,13 +1430,15 @@ fn elaborate_machine(
                     name: cname,
                     clauses: typed_clauses,
                     effect_equiv: ir_eq,
+                    effect_equiv_span: *effect_equiv_span,
+                    span: *span,
                 });
             }
             MachineItemAst::EventDecl {
                 name,
                 params,
                 stmts,
-                ..
+                span: event_span,
             } => {
                 if !seen_events.insert(name.clone()) {
                     return Err(TypeError::new(format!("duplicate event `{name}`")));
@@ -1495,29 +1521,35 @@ fn elaborate_machine(
                             });
                         }
                         EventStmtAst::Require {
-                            cond, else_reply, ..
+                            cond,
+                            else_reply,
+                            span: stmt_span,
                         } => {
-                            let tc = env.typecheck_expr(
-                                cond,
-                                Some(&IrType::Bool),
-                                &param_map,
-                                &locals,
-                                false,
-                            )?;
-                            if tc.ty != IrType::Bool {
-                                return Err(TypeError::new(format!(
-                                    "`require` condition must be `Bool`, got `{}`",
-                                    tc.ty
-                                )));
-                            }
-                            let fail_reply = match else_reply {
-                                Some(er) => env.typecheck_expr(
-                                    er,
-                                    Some(&reply_ty),
+                            let tc = env
+                                .typecheck_expr(
+                                    cond,
+                                    Some(&IrType::Bool),
                                     &param_map,
                                     &locals,
-                                    true,
-                                )?,
+                                    false,
+                                )
+                                .map_err(|e| e.with_span(*stmt_span))?;
+                            if tc.ty != IrType::Bool {
+                                return Err(TypeError::at(
+                                    *stmt_span,
+                                    format!("`require` condition must be `Bool`, got `{}`", tc.ty),
+                                ));
+                            }
+                            let fail_reply = match else_reply {
+                                Some(er) => env
+                                    .typecheck_expr(
+                                        er,
+                                        Some(&reply_ty),
+                                        &param_map,
+                                        &locals,
+                                        true,
+                                    )
+                                    .map_err(|e| e.with_span(*stmt_span))?,
                                 None => IrExpr::new(
                                     IrExprKind::ReplyVariant("Rejected".to_owned()),
                                     reply_ty.clone(),
@@ -1526,101 +1558,118 @@ fn elaborate_machine(
                             guards.push(Guard {
                                 cond: tc,
                                 fail_reply,
+                                span: *stmt_span,
                             });
                         }
-                        EventStmtAst::Next { target, value, .. } => match target {
+                        EventStmtAst::Next {
+                            target,
+                            value,
+                            span: stmt_span,
+                        } => match target {
                             NextTargetAst::Field(field) => {
                                 let field_ty = env.state_types.get(field).ok_or_else(|| {
-                                    TypeError::new(format!(
-                                        "`next {field}` references unknown state field"
-                                    ))
+                                    TypeError::at(
+                                        *stmt_span,
+                                        format!("`next {field}` references unknown state field"),
+                                    )
                                 })?;
                                 if !assigned_fields.insert(field.clone()) {
-                                    return Err(TypeError::new(format!(
-                                        "duplicate `next {field}` update in event `{name}`"
-                                    )));
+                                    return Err(TypeError::at(
+                                        *stmt_span,
+                                        format!("duplicate `next {field}` update in event `{name}`"),
+                                    ));
                                 }
-                                let tv = env.typecheck_expr(
-                                    value,
-                                    Some(field_ty),
-                                    &param_map,
-                                    &locals,
-                                    false,
-                                )?;
+                                let tv = env
+                                    .typecheck_expr(
+                                        value,
+                                        Some(field_ty),
+                                        &param_map,
+                                        &locals,
+                                        false,
+                                    )
+                                    .map_err(|e| e.with_span(*stmt_span))?;
                                 if !MachineEnv::types_compatible(&tv.ty, field_ty) {
-                                    return Err(TypeError::new(format!(
-                                        "`next {field}` has type `{}`, expected `{field_ty}`",
-                                        tv.ty
-                                    )));
+                                    return Err(TypeError::at(
+                                        *stmt_span,
+                                        format!(
+                                            "`next {field}` has type `{}`, expected `{field_ty}`",
+                                            tv.ty
+                                        ),
+                                    ));
                                 }
                                 transitions.push(Transition {
                                     field: field.clone(),
                                     update: TransitionUpdate::Assign(tv),
+                                    span: *stmt_span,
                                 });
                             }
                             NextTargetAst::Index { field, key } => {
                                 let field_ty = env.state_types.get(field).ok_or_else(|| {
-                                    TypeError::new(format!(
-                                        "`next {field}[...]` references unknown state field"
-                                    ))
+                                    TypeError::at(
+                                        *stmt_span,
+                                        format!("`next {field}[...]` references unknown state field"),
+                                    )
                                 })?;
                                 let (kty, vty) = match field_ty {
                                     IrType::Map { key, value } => (key.as_ref(), value.as_ref()),
                                     other => {
-                                        return Err(TypeError::new(format!(
-                                            "`next {field}[...]` requires `Map`, got `{other}`"
-                                        )));
+                                        return Err(TypeError::at(
+                                            *stmt_span,
+                                            format!("`next {field}[...]` requires `Map`, got `{other}`"),
+                                        ));
                                     }
                                 };
-                                let tk = env.typecheck_expr(
-                                    key,
-                                    Some(kty),
-                                    &param_map,
-                                    &locals,
-                                    false,
-                                )?;
-                                let tv = env.typecheck_expr(
-                                    value,
-                                    Some(vty),
-                                    &param_map,
-                                    &locals,
-                                    false,
-                                )?;
+                                let tk = env
+                                    .typecheck_expr(key, Some(kty), &param_map, &locals, false)
+                                    .map_err(|e| e.with_span(*stmt_span))?;
+                                let tv = env
+                                    .typecheck_expr(value, Some(vty), &param_map, &locals, false)
+                                    .map_err(|e| e.with_span(*stmt_span))?;
                                 if !MachineEnv::types_compatible(&tk.ty, kty) {
-                                    return Err(TypeError::new(format!(
-                                        "map key mismatch in `next {field}[...]`: expected `{kty}`, got `{}`",
-                                        tk.ty
-                                    )));
+                                    return Err(TypeError::at(
+                                        *stmt_span,
+                                        format!(
+                                            "map key mismatch in `next {field}[...]`: expected `{kty}`, got `{}`",
+                                            tk.ty
+                                        ),
+                                    ));
                                 }
                                 if !MachineEnv::types_compatible(&tv.ty, vty) {
-                                    return Err(TypeError::new(format!(
-                                        "map value mismatch in `next {field}[...]`: expected `{vty}`, got `{}`",
-                                        tv.ty
-                                    )));
+                                    return Err(TypeError::at(
+                                        *stmt_span,
+                                        format!(
+                                            "map value mismatch in `next {field}[...]`: expected `{vty}`, got `{}`",
+                                            tv.ty
+                                        ),
+                                    ));
                                 }
                                 transitions.push(Transition {
                                     field: field.clone(),
                                     update: TransitionUpdate::MapPut { key: tk, value: tv },
+                                    span: *stmt_span,
                                 });
                             }
                             NextTargetAst::PartField { part, field } => {
                                 if !env.part_machines.contains_key(part) {
-                                    return Err(TypeError::new(format!(
-                                        "`next {part}.{field}` references unknown part `{part}`"
-                                    )));
+                                    return Err(TypeError::at(
+                                        *stmt_span,
+                                        format!("`next {part}.{field}` references unknown part `{part}`"),
+                                    ));
                                 }
                                 let field_hint = env
                                     .known_machines
                                     .get(&env.part_machines[part])
                                     .and_then(|cm| cm.state_fields.iter().find(|s| s.name == *field))
                                     .map(|s| s.ty.clone());
-                                let tv = env.typecheck_expr(
-                                    value,
-                                    field_hint.as_ref(),
-                                    &param_map,
-                                    &locals,
-                                    false,
-                                )?;
+                                let tv = env
+                                    .typecheck_expr(
+                                        value,
+                                        field_hint.as_ref(),
+                                        &param_map,
+                                        &locals,
+                                        false,
+                                    )
+                                    .map_err(|e| e.with_span(*stmt_span))?;
                                 transitions.push(Transition {
                                     field: format!("{part}.{field}"),
                                     update: TransitionUpdate::PartFieldAssign {
@@ -1628,6 +1677,7 @@ fn elaborate_machine(
                                         field: field.clone(),
                                         value: tv,
                                     },
+                                    span: *stmt_span,
                                 });
                             }
                         },
@@ -1690,54 +1740,62 @@ fn elaborate_machine(
                                 args: typed_args,
                             });
                         }
-                        EventStmtAst::Emit { effect, args, .. } => {
+                        EventStmtAst::Emit {
+                            effect,
+                            args,
+                            span: stmt_span,
+                        } => {
                             let sig = env.effect_sigs.get(effect).ok_or_else(|| {
-                                TypeError::new(format!(
-                                    "`emit {effect}` references undeclared effect `{effect}`"
-                                ))
+                                TypeError::at(
+                                    *stmt_span,
+                                    format!("`emit {effect}` references undeclared effect `{effect}`"),
+                                )
                             })?;
                             if args.len() != sig.len() {
-                                return Err(TypeError::new(format!(
-                                    "effect `{effect}` expects {} arguments, got {}",
-                                    sig.len(),
-                                    args.len()
-                                )));
+                                return Err(TypeError::at(
+                                    *stmt_span,
+                                    format!(
+                                        "effect `{effect}` expects {} arguments, got {}",
+                                        sig.len(),
+                                        args.len()
+                                    ),
+                                ));
                             }
                             let mut typed_args = Vec::with_capacity(args.len());
                             for (arg, (pname, pty)) in args.iter().zip(sig.iter()) {
-                                let ta = env.typecheck_expr(
-                                    arg,
-                                    Some(pty),
-                                    &param_map,
-                                    &locals,
-                                    false,
-                                )?;
+                                let ta = env
+                                    .typecheck_expr(arg, Some(pty), &param_map, &locals, false)
+                                    .map_err(|e| e.with_span(*stmt_span))?;
                                 if !MachineEnv::types_compatible(&ta.ty, pty) {
-                                    return Err(TypeError::new(format!(
-                                        "effect `{effect}` field `{pname}` mismatch: expected `{pty}`, got `{}`",
-                                        ta.ty
-                                    )));
+                                    return Err(TypeError::at(
+                                        *stmt_span,
+                                        format!(
+                                            "effect `{effect}` field `{pname}` mismatch: expected `{pty}`, got `{}`",
+                                            ta.ty
+                                        ),
+                                    ));
                                 }
                                 typed_args.push(ta);
                             }
                             emits.push(EmitStmt {
                                 effect: effect.clone(),
                                 args: typed_args,
+                                span: *stmt_span,
                             });
                         }
-                        EventStmtAst::Reply { value, .. } => {
+                        EventStmtAst::Reply {
+                            value,
+                            span: stmt_span,
+                        } => {
                             if reply_expr.is_some() {
-                                return Err(TypeError::new(format!(
-                                    "duplicate `reply` statement in event `{name}`"
-                                )));
+                                return Err(TypeError::at(
+                                    *stmt_span,
+                                    format!("duplicate `reply` statement in event `{name}`"),
+                                ));
                             }
-                            let tr = env.typecheck_expr(
-                                value,
-                                Some(&reply_ty),
-                                &param_map,
-                                &locals,
-                                true,
-                            )?;
+                            let tr = env
+                                .typecheck_expr(value, Some(&reply_ty), &param_map, &locals, true)
+                                .map_err(|e| e.with_span(*stmt_span))?;
                             reply_expr = Some(tr);
                         }
                     }
@@ -1754,6 +1812,7 @@ fn elaborate_machine(
                     transitions,
                     emits,
                     reply,
+                    span: *event_span,
                 });
             }
             MachineItemAst::TypeDecl { .. }
@@ -1780,6 +1839,7 @@ fn elaborate_machine(
         contracts,
         events,
         proof_obligations: Vec::new(),
+        span: ast.span,
     };
 
     let finite_states = ir.finite_state_count();

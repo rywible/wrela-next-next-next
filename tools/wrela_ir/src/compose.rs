@@ -620,6 +620,7 @@ fn check_event_ownership_and_resolve(
         guards.push(Guard {
             cond: resolve_part_refs_expr(&root.name, parts, &g.cond)?,
             fail_reply: resolve_part_refs_expr(&root.name, parts, &g.fail_reply)?,
+            span: g.span,
         });
     }
 
@@ -649,6 +650,7 @@ fn check_event_ownership_and_resolve(
                     update: TransitionUpdate::Assign(resolve_part_refs_expr(
                         &root.name, parts, val,
                     )?),
+                    span: tr.span,
                 });
             }
             TransitionUpdate::MapPut { key, value } => {
@@ -667,6 +669,7 @@ fn check_event_ownership_and_resolve(
                         key: resolve_part_refs_expr(&root.name, parts, key)?,
                         value: resolve_part_refs_expr(&root.name, parts, value)?,
                     },
+                    span: tr.span,
                 });
             }
         }
@@ -727,6 +730,7 @@ fn check_event_ownership_and_resolve(
         emits.push(EmitStmt {
             effect: em.effect.clone(),
             args: resolved_args,
+            span: em.span,
         });
     }
 
@@ -740,6 +744,7 @@ fn check_event_ownership_and_resolve(
         transitions,
         emits,
         reply,
+        span: ev.span,
     })
 }
 
@@ -776,6 +781,7 @@ fn namespace_event(prefix: &str, ev: &EventDecl) -> EventDecl {
             .map(|g| Guard {
                 cond: namespace_expr(prefix, &g.cond),
                 fail_reply: namespace_expr(prefix, &g.fail_reply),
+                span: g.span,
             })
             .collect(),
         part_calls: ev
@@ -808,6 +814,7 @@ fn namespace_event(prefix: &str, ev: &EventDecl) -> EventDecl {
                         }
                     }
                 },
+                span: tr.span,
             })
             .collect(),
         emits: ev
@@ -816,9 +823,11 @@ fn namespace_event(prefix: &str, ev: &EventDecl) -> EventDecl {
             .map(|em| EmitStmt {
                 effect: format!("{prefix}::{}", em.effect),
                 args: em.args.iter().map(|a| namespace_expr(prefix, a)).collect(),
+                span: em.span,
             })
             .collect(),
         reply: namespace_expr(prefix, &ev.reply),
+        span: ev.span,
     }
 }
 
@@ -934,6 +943,7 @@ fn compose_recursive(
             invariants.push(Invariant {
                 name: format!("{part_name}::{}", inv.name),
                 expr: namespace_expr(part_name, &inv.expr),
+                span: inv.span,
             });
         }
         for c in &child.flattened.contracts {
@@ -945,6 +955,8 @@ fn compose_recursive(
                     .map(|cl| namespace_expr(part_name, cl))
                     .collect(),
                 effect_equiv: c.effect_equiv,
+                effect_equiv_span: c.effect_equiv_span,
+                span: c.span,
             });
         }
         for rv in &child.flattened.reply_variants {
@@ -982,6 +994,7 @@ fn compose_recursive(
         invariants.push(Invariant {
             name: inv.name.clone(),
             expr: resolve_part_refs_expr(&root.name, &parts, &inv.expr)?,
+            span: inv.span,
         });
     }
 
@@ -994,6 +1007,8 @@ fn compose_recursive(
             name: c.name.clone(),
             clauses,
             effect_equiv: c.effect_equiv,
+            effect_equiv_span: c.effect_equiv_span,
+            span: c.span,
         });
     }
 
@@ -1022,6 +1037,7 @@ fn compose_recursive(
         contracts,
         events,
         proof_obligations: Vec::new(),
+        span: root.span,
     };
 
     let view_order = check_acyclic_views(&flattened)?;

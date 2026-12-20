@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::ast::{CmpOp, OptDirection};
+use crate::lexer::Span;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IrType {
@@ -190,6 +191,7 @@ pub struct ViewDecl {
 pub struct Guard {
     pub cond: IrExpr,
     pub fail_reply: IrExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,6 +219,7 @@ pub enum TransitionUpdate {
 pub struct Transition {
     pub field: String,
     pub update: TransitionUpdate,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +239,7 @@ pub struct EffectDecl {
 pub struct EmitStmt {
     pub effect: String,
     pub args: Vec<IrExpr>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -310,12 +314,14 @@ pub struct EventDecl {
     pub transitions: Vec<Transition>,
     pub emits: Vec<EmitStmt>,
     pub reply: IrExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invariant {
     pub name: String,
     pub expr: IrExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,6 +329,8 @@ pub struct AccuracyContract {
     pub name: String,
     pub clauses: Vec<IrExpr>,
     pub effect_equiv: Option<EffectEquivContract>,
+    pub effect_equiv_span: Option<Span>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,6 +383,8 @@ pub struct DeploySpec {
     pub limits: Vec<ResourceLimit>,
     pub objective: Option<DeployObjective>,
     pub effect_equiv: Option<EffectEquivContract>,
+    pub effect_equiv_span: Option<Span>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,6 +432,7 @@ pub struct MachineIr {
     pub contracts: Vec<AccuracyContract>,
     pub events: Vec<EventDecl>,
     pub proof_obligations: Vec<ProofObligation>,
+    pub span: Span,
 }
 
 impl MachineIr {

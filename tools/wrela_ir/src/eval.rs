@@ -107,20 +107,26 @@ pub fn eval_view(
 }
 
 pub fn eval_invariants(ir: &MachineIr, state: &MachineState) -> Result<bool, EvalError> {
-    let empty = BTreeMap::new();
     for inv in &ir.invariants {
-        match eval_expr(ir, state, &empty, &empty, &inv.expr)? {
-            Value::Bool(true) => {}
-            Value::Bool(false) => return Ok(false),
-            other => {
-                return Err(EvalError::new(format!(
-                    "invariant `{}` evaluated to non-bool `{other:?}`",
-                    inv.name
-                )));
-            }
+        if !eval_bool_expr(ir, state, &inv.expr)? {
+            return Ok(false);
         }
     }
     Ok(true)
+}
+
+pub fn eval_bool_expr(
+    ir: &MachineIr,
+    state: &MachineState,
+    expr: &IrExpr,
+) -> Result<bool, EvalError> {
+    let empty = BTreeMap::new();
+    match eval_expr(ir, state, &empty, &empty, expr)? {
+        Value::Bool(b) => Ok(b),
+        other => Err(EvalError::new(format!(
+            "boolean clause evaluated to non-bool `{other:?}`"
+        ))),
+    }
 }
 
 fn eval_nullary_views(

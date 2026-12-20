@@ -59,6 +59,7 @@ pub enum MachineItemAst {
         name: Option<String>,
         clauses: Vec<ExprAst>,
         effect_equiv: Option<EffectEquivAst>,
+        effect_equiv_span: Option<Span>,
         span: Span,
     },
     EventDecl {
@@ -255,12 +256,17 @@ pub enum DeployClauseAst {
         op: CmpOp,
         limit: u64,
         unit: Option<String>,
+        span: Span,
     },
     Objective {
         direction: OptDirection,
         metric: String,
         workload: String,
         budget: Option<(u64, String)>,
+        span: Span,
     },
-    EffectEquiv(EffectEquivAst),
+    EffectEquiv {
+        policy: EffectEquivAst,
+        span: Span,
+    },
 }
