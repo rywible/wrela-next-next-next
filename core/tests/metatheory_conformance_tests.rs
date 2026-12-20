@@ -105,9 +105,7 @@ fn build_single_func_module(
 
     let mut type_sec = vec![1, 0x60];
     push_u32_leb(&mut type_sec, param_count);
-    for _ in 0..param_count {
-        type_sec.push(WASM_I32);
-    }
+    type_sec.extend(std::iter::repeat_n(WASM_I32, param_count as usize));
     if has_result {
         type_sec.push(1);
         type_sec.push(WASM_I32);
@@ -1157,9 +1155,9 @@ fn negative_differential_catches_opcode_mutation_and_response_flip() {
         input: 40u32.to_le_bytes().to_vec(),
         fuel: 32,
     };
-    let lean_lines = run_lean_batch(&cli, &[orig_case.clone()]);
+    let lean_lines = run_lean_batch(&cli, std::slice::from_ref(&orig_case));
     assert_eq!(lean_lines, vec!["OK_I32 47 4".to_string()]);
-    assert!(compare_batch(&[orig_case.clone()], &lean_lines).is_ok());
+    assert!(compare_batch(std::slice::from_ref(&orig_case), &lean_lines).is_ok());
 
     // 1. Mutate 1 opcode byte (i32.add 0x6a -> i32.sub 0x6b) in the Rust-side binary.
     let mut mutated_wasm = wasm_add;
@@ -1183,7 +1181,7 @@ fn negative_differential_catches_opcode_mutation_and_response_flip() {
 
     // 2. Flip 1 Lean response's fuel_used (4 -> 5) while keeping outcome identical.
     let bad_fuel = vec!["OK_I32 47 5".to_string()];
-    let err_fuel = compare_batch(&[orig_case.clone()], &bad_fuel)
+    let err_fuel = compare_batch(std::slice::from_ref(&orig_case), &bad_fuel)
         .expect_err("comparator must reject fuel_used mismatch");
     assert!(
         err_fuel.contains("OK_I32 47 4") && err_fuel.contains("OK_I32 47 5"),
