@@ -2,7 +2,7 @@
 
 Follow-up plan built on top of `v1/holw-mvp` (`a691105`) plus the narrow-lowering and checker-specification fixes. Each phase is scoped as one reviewable PR with explicit verification gates and zero new trusted axioms in `core/`.
 
-**Next:** All undelivered work (PR-16 through PR-31, including the rigorous TCB audit, Lean retirement, elimination of `docs/trust-gap.md`, and autonomous mathematical discovery) now lives in [wrela-archive-evolution-plan.md](wrela-archive-evolution-plan.md). See [tcb.md](tcb.md) for the trusted computing base reference and [wrela-self-improving-architecture.md](wrela-self-improving-architecture.md) for the target architecture. PR-9 through PR-15 below record the completed first roadmap stage.
+**Next:** Stage 2 work (PR-16 through PR-31, including the PR-23 TCB audit, PR-24 Lean retirement, and autonomous mathematical discovery) lives in [wrela-archive-evolution-plan.md](wrela-archive-evolution-plan.md). See [tcb.md](tcb.md) for the sole trusted computing base reference and Lean Retirement Ledger, and [wrela-self-improving-architecture.md](wrela-self-improving-architecture.md) for the target architecture. PR-9 through PR-15 below record the completed Stage 1 history at revision `88d05ce` (prior to PR-20..PR-24 porting machine/switch proofs to `.holb`, replacing Lean test oracles with versioned fixtures, and retiring the Lean tree).
 
 ## Architectural Principles (Locked In)
 
@@ -48,49 +48,49 @@ PR-9  (Deranged Archive Mining Experiment + Pareto/QD Archive + Archive-Backed L
   - Perf: fuel, peak fuel over all 65,536 pairs, code size, and 7-round interleaved release wall-clock speedup vs `eq_checker_v0` (59,236 fuel) and the 5-rule winner (11,798 fuel); total search fuel for flat vs adaptive Levin search.
   - Review: log concrete friction notes feeding `PR-11`; confirm `core/` untouched (`./scripts/check-core-gate.sh`).
 
-### PR-10: Universal `Prog2` Checker Proof in Lean
-- **Goal:** Prove `Metatheory.EqCheckerSpec.EqCheckerCorrectAll` (all `2^16` `Prog2` pairs / `2^20` `(p, q, x)` words) for the best algebraic and SWAR/separating-set checkers from `PR-9`.
-- **Files:**
-  - `metatheory/Metatheory/EqCheckerSpec.lean` (machine-checked proofs of the 3-input separating set property, SWAR lane independence, and the 5 algebraic rules)
-- **Verification gates:**
-  - Unit + Live: `lake env leanchecker Metatheory` passes with standard axioms `[propext, Classical.choice, Quot.sound]` only (zero `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
+### PR-10: Universal `Prog2` Checker Proof in Lean *(Historical — retired in PR-24; see [tcb.md](tcb.md))*
+- **Goal:** Prove `EqCheckerCorrectAll` (all `2^16` `Prog2` pairs / `2^20` `(p, q, x)` words) for the best algebraic and SWAR/separating-set checkers from `PR-9`.
+- **Historical artifacts (preserved at `8522080`; byte vectors in `tests/fixtures/pr10_reference_vectors.tsv`):**
+  - Historical `EqCheckerSpec.lean` (machine-checked proofs of the 3-input separating set property, SWAR lane independence, and the 5 algebraic rules; retired in PR-24 and marked `LeanOnlyNotPortedToHolb` in `archive/theories/src/rewrites.rs` — see [tcb.md](tcb.md) and [bytecode-reflection-research.md](bytecode-reflection-research.md))
+- **Verification gates (at Stage 1):**
+  - Unit + Live: historical Lean 4.36 kernel check passed with standard axioms `[propext, Classical.choice, Quot.sound]` only (zero `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
 
 ### PR-11: `.wrela` Machine IR, Data Refinement & `Seats` Compiled Twice
-- **Goal:** Build the dedicated `.wrela` surface language and canonical `Machine<S, E, O>` IR (including intentional underspecification, `explain` dump, and exocompilation lowering primitives), prove general forward-simulation trace refinement in Lean, and compile `Seats` into two independently validated narrow-DetWasm plans (reference vs bitset) plus a verified live state-migration function `migrate`.
+- **Goal:** Build the dedicated `.wrela` surface language and canonical `Machine<S, E, O>` IR (including intentional underspecification, `explain` dump, and exocompilation lowering primitives), prove general forward-simulation trace refinement, and compile `Seats` into two independently validated narrow-DetWasm plans (reference vs bitset) plus a verified live state-migration function `migrate`.
 - **Files:**
   - `tools/wrela_ir/` (parser, typechecker, canonical `Machine` IR, `explain` printer)
   - `tools/wrela_lower/` (reference lowering + bitset data-refinement lowering + `migrate` emitter targeting `finish_narrow_verified`)
-  - `metatheory/Metatheory/MachineRefinement.lean` (general trace-refinement induction + live-migration preservation theorem)
+  - Historical `MachineRefinement.lean` (ported 28/28 to conservative HOL-W `.holb` proofs in `archive/theories/src/{simulation,seats}.rs` in PR-20; see [tcb.md](tcb.md))
   - `archive/machines/seats.wrela`
 - **Verification gates:**
   - Unit: exhaustive 128-case `(state, event)` refinement proof for both `Seats` plans; migration proof (`abs_bitset(migrate(ref)) == abs_ref(ref)`); negative controls rejecting double-booking and state-dropping migration.
-  - Live: both plans pass Lean `conformance_cli`, admit refinement + migration proofs in CAS, and replay cleanly.
+  - Live: both plans pass versioned fixture conformance (`tests/fixtures/lower_seats.tsv`), admit refinement + migration proofs in CAS, and replay cleanly.
   - Perf: bitset plan strictly lower fuel and code size than reference plan on box-office trace.
   - Review: domain rules stay outside `core/`; canonical IR printed by `explain` is auditable.
 
 ### PR-12: `part` Composition, DBSP-Style IVM (`Store`), Physics (`Universe`) & `wasm.mem`
-- **Goal:** Add `part` composition (strict state ownership, atomic multi-machine events, acyclic views), expand the verified target from `wasm.narrow` to `wasm.mem` (bounded linear memory + bulk ops in `DetWasmRefl.lean`), and validate two non-trivial vertical slices:
+- **Goal:** Add `part` composition (strict state ownership, atomic multi-machine events, acyclic views), expand the verified target from `wasm.narrow` to `wasm.mem` (bounded linear memory + bulk ops), and validate two non-trivial vertical slices:
   - `Store` (relational views + DBSP-style Incremental View Maintenance / maintained secondary index vs full scan).
   - `Universe` + `Observatory` (`Q16` physics with algorithm–schedule separation [AoS vs SoA, loop fusion], explicit `ε`-accuracy contract hook, and `History<T>` composition).
 - **Files:**
-  - `metatheory/Metatheory/DetWasmRefl.lean` & `core/tests/metatheory_conformance_tests.rs` (bounded linear memory semantics + bulk fuel monotonicity + differential conformance)
+  - `core/tests/metatheory_conformance_tests.rs` & `tests/fixtures/detwasm_mem.tsv` (historical `DetWasmRefl.lean` retired in PR-24; see [tcb.md](tcb.md))
   - `tools/wrela_ir/src/compose.rs` (flattening, ownership, acyclicity, atomic rollback)
   - `tools/wrela_lower/src/{ivm_plan.rs,physics_plan.rs}` (maintained index / IVM + AoS/SoA schedule lowering)
   - `archive/machines/{universe,store,history,observatory}.wrela`
 - **Verification gates:**
   - Unit: atomicity rollback tests; index maintenance on insert/update/delete/owner-change; `Q16` exact-step and `ε`-error contract negative control (reject approximate plan without explicit `contract`).
-  - Live: differential Lean-vs-Rust conformance on `wasm.mem` modules; randomized trace equivalence between reference and optimized plans.
+  - Live: differential conformance on `wasm.mem` modules (preserved in PR-22 fixtures); randomized trace equivalence between reference and optimized plans.
   - Perf: IVM/indexed `Store` beats full scan on read-heavy trace; fused SoA `Universe` beats AoS baseline.
 
-### PR-13: Bounded Self-Referential Gödel Switch Gate (Lean + Rust)
-- **Goal:** Formalize the continuation-comparing switch gate `checkSwitch(D, s, p, cert) = accept → Authorize(D, s, p)` in Lean comparing `V_D(s, installNow(p)) > V_D(s, continueCurrentPolicy)` over a metered finite-horizon rollout (including search, proof, check, migration, and install costs), where the search policy itself is an archive-hosted Levin/OOPS strategy whose prior/grammar is upgradable. Unify Rust promotion onto one snapshot-bound `activate` writer.
+### PR-13: Bounded Self-Referential Gödel Switch Gate
+- **Goal:** Formalize the continuation-comparing switch gate `checkSwitch(D, s, p, cert) = accept → Authorize(D, s, p)` comparing `V_D(s, installNow(p)) > V_D(s, continueCurrentPolicy)` over a metered finite-horizon rollout (including search, proof, check, migration, and install costs), where the search policy itself is an archive-hosted Levin/OOPS strategy whose prior/grammar is upgradable. Unify Rust promotion onto one snapshot-bound `activate` writer.
 - **Files:**
-  - `metatheory/Metatheory/GodelSwitch.lean` (snapshot `s`, deployment `D`, metered rollout semantics, executable `checkSwitch`, soundness theorem `checkSwitch_sound`, positive + negative examples)
+  - Historical `GodelSwitch.lean` (ported 23/23 to conservative HOL-W `.holb` proofs in `archive/theories/src/godel_switch.rs` in PR-21; see [tcb.md](tcb.md))
   - `archive/policy/src/activate.rs` (single snapshot-bound `activate` writer rejecting stale snapshot/cursor/horizon or unverified migration)
   - `archive/experiment/src/search.rs` & `archive/submit/src/lib.rs` (unify both promotion paths onto `activate`)
 - **Verification gates:**
   - Unit: positive self-modification test (policy upgrades its own enumeration order / Levin prior); negative test rejecting a faster candidate when continued search wins; negative tests for stale snapshot/cursor/horizon and forged cert.
-  - Live: `lake env leanchecker Metatheory` verifies `checkSwitch_sound` with standard axioms only; clean-slate CAS replay verifies every activation from genesis.
+  - Live: `checkSwitch_sound` replays from genesis in `holw-core` (`archive/theories/src/godel_switch.rs`, PR-21); clean-slate CAS replay verifies every activation from genesis.
   - Perf: switch check overhead charged inside rollout budget and stays under threshold.
 
 ### PR-14: Holistic Deterministic Wasm `CostModel` + E-Graph / OOPS Deployment Optimizer
@@ -105,15 +105,14 @@ PR-9  (Deranged Archive Mining Experiment + Pareto/QD Archive + Archive-Backed L
   - Live: end-to-end `wrela compile -> mine -> search -> explain -> replay` on `Seats`, `Store`, and `Universe`; calibration report comparing deterministic Wasm score vs native Wasmtime wall time.
   - Perf: Pareto/QD archive maintenance stays sub-millisecond at 1,000+ plans.
 
-### PR-15: Trust-Gap Closure (`HolCore` Conservativity + HOL Conformance + `wasm.simd`)
-- **Goal:** Mechanize the remaining high-priority gaps in `docs/trust-gap.md` and extend verified Wasm semantics to `wasm.simd`:
-  - `HolType.ind`, `HolInfinity`, and stateful `DefConst` / `DefType` conservativity in `HolCore.lean`.
-  - HOL proof-step differential conformance (`HolConformanceCli.lean` vs `core/src/hol.rs`).
-  - Verified deterministic `v128` integer SIMD subset in `DetWasmRefl.lean` paired with differential tests, plus explicit documentation of any optional Wasmtime/Cranelift native AOT execution hop in `docs/trust-gap.md`.
-- **Files:**
-  - `metatheory/Metatheory/HolCore.lean`
-  - `metatheory/Metatheory/DetWasmRefl.lean` (`v128` integer SIMD ops)
-  - `metatheory/Metatheory/HolConformanceCli.lean` & `core/tests/hol_conformance_tests.rs`
-  - `docs/trust-gap.md`
+### PR-15: Trust-Gap Closure (`HolCore` Conservativity + HOL Conformance + `wasm.simd`) *(Historical — superseded by [tcb.md](tcb.md) in PR-23..PR-24)*
+- **Goal:** Mechanize the remaining high-priority Stage 1 gaps and extend verified Wasm semantics to `wasm.simd`:
+  - `HolType.ind`, `HolInfinity`, and stateful `DefConst` / `DefType` conservativity in historical `HolCore.lean`.
+  - HOL proof-step differential conformance (1,206 cases preserved in `tests/fixtures/hol_conformance.tsv` in PR-22).
+  - Verified deterministic `v128` integer SIMD subset paired with differential tests (250 + 18 cases preserved in `tests/fixtures/detwasm_simd*.tsv`), plus explicit documentation of optional native AOT execution hops (now maintained in [tcb.md](tcb.md)).
+- **Files (active post-PR-24):**
+  - `core/tests/hol_conformance_tests.rs` & `tests/fixtures/hol_conformance.tsv`
+  - `core/tests/metatheory_conformance_tests.rs` & `tests/fixtures/detwasm_simd*.tsv`
+  - [tcb.md](tcb.md) (superseding the retired historical trust-gap document and Lean files preserved at `8522080`)
 - **Verification gates:**
-  - Unit + Live: `lake env leanchecker Metatheory` passes with standard axioms only; 1,000+ HOL proof-step differential conformance cases and SIMD differential cases match Rust identically; `./scripts/check-core-gate.sh` passes.
+  - Unit + Live: 1,206 HOL proof-step conformance cases and 250+18 SIMD conformance cases pass offline via versioned fixtures; `./scripts/check-core-gate.sh` passes.

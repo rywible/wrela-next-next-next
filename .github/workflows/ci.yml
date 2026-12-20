@@ -33,5 +33,11 @@ jobs:
       - name: Run zero-dependency core gate
         run: ./scripts/check-core-gate.sh
 
+      - name: Verify single TCB specification and build workspace
+        run: |
+          test -f docs/tcb.md
+          test -f docs/tcb.lock
+          cargo build --locked --workspace
+
       - name: Run workspace tests
         run: cargo test --locked --workspace

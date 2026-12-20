@@ -1155,7 +1155,7 @@ pub fn mine_all_families(
             topic: "narrow_fragment_missing_br_table_and_rotl".to_owned(),
             mini_rust_observation: "Narrow DetWasm excludes br_table, rotl/rotr, and function calls, requiring binary dispatch trees and shift-or masks.".to_owned(),
             direct_wasm_observation: format!(
-                "Even without br_table or calls, zero-loop 3-lane SWAR ({} fuel, peak {}) and 64-word packed LUT ({} fuel, peak {}) cut training fuel by >20x vs baseline v0 (59236 fuel) inside Lean's 34-opcode verified subset.",
+                "Even without br_table or calls, zero-loop 3-lane SWAR ({} fuel, peak {}) and 64-word packed LUT ({} fuel, peak {}) cut training fuel by >20x vs baseline v0 (59236 fuel) inside the 34-opcode narrow DetWasm subset.",
                 direct_swar3.train_eval.total_fuel,
                 direct_swar3.exhaustive.peak_pair_fuel,
                 direct_lut64_unrolled.train_eval.total_fuel,

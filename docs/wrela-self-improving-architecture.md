@@ -61,7 +61,7 @@ The ultimate optimization target is not just the programs Wrela compiles. It is 
    - `UniversalFunction` (all-input functional equivalence over a type/word domain)
    - `ReachableStateInvariant` (equivalence or safety relative to provably reachable states)
    - `UniversalTraceRefinement` (simulation and migration across arbitrary finite event traces)
-4. **Isolated TCB after Lean retirement:** After the rigorous TCB audit (PR-23) and Lean retirement (PR-24), `core/` is an explicit, scrutinized Trusted Computing Base documented in [tcb.md](tcb.md) and `docs/trust-gap.md` is deleted. Replaying `.holb` proofs in `core/` checks derivations against the kernel, not an independent metatheory proof of `core/` itself.
+4. **Isolated TCB (post-PR-24):** Following the PR-23 TCB audit and PR-24 Lean retirement, `core/` is an explicit, locked Trusted Computing Base documented solely in [tcb.md](tcb.md) (see the PR-24 Lean Retirement Ledger there). Replaying `.holb` proofs in `core/` checks derivations against the audited Rust kernel, not an independent metatheory proof of `core/` itself.
 
 ---
 
@@ -251,7 +251,7 @@ Three practical nuances keep this mathematical ceiling from limiting Wrela:
 | Stage | Scope | Fixed trust root | Self-improving surface |
 |---|---|---|---|
 | **Stage 1** *(PR-9..PR-15, landed)* | Contract-first `.wrela` machines (`Seats`, `Store`, `Universe`), staged `DetWasm` (`narrow`→`mem`→`simd`), Pareto/MAP-Elites/Levin search, bounded model-relative Gödel switch, Lean metatheory. | Rust `core/` + Lean 4.36 metatheory (audited and transitioned to [tcb.md](tcb.md) in PR-23..PR-24). | Implementation search, mined `Prog2` checkers, model-level Levin policy priors. |
-| **Stage 2** *(PR-16..PR-31, active plan)* | Archive-owned optimizers, provers, theories, decision procedures, autonomous mathematical discovery, joint program/proof search, and recursively improving discovery policies; rigorous TCB audit (PR-23); Lean and `docs/trust-gap.md` retired (PR-24). | Audited, zero-dependency Rust `core/` (`holw-core`) + fixed deployment contracts & `Activator::activate` invariants ([tcb.md](tcb.md)). | Everything above `core/`: mathematics, checking strategies, optimizers, lowerers, proof compression, and discovery policies. |
+| **Stage 2** *(PR-16..PR-31, active plan)* | Archive-owned optimizers, provers, theories, decision procedures, autonomous mathematical discovery, joint program/proof search, and recursively improving discovery policies; rigorous TCB audit (PR-23); Lean metatheory retired in favor of [tcb.md](tcb.md) (PR-24). | Audited, zero-dependency Rust `core/` (`holw-core`) + fixed deployment contracts & `Activator::activate` invariants ([tcb.md](tcb.md)). | Everything above `core/`: mathematics, checking strategies, optimizers, lowerers, proof compression, and discovery policies. |
 | **Stage 3** *(Post-PR-31 horizon)* | **Self-hosted reflective kernel** approaching a full Gödel machine. | Minimal immutable execution substrate (deterministic VM / hardware ISA + atomic swap) + initial axiom system `A_0` + fixed utility/contract anchor. | All software above the substrate, **including the HOL-W checker implementation, proof format, and certified built-in decision procedures**, upgraded via proved relative soundness + full-stack continuation dominance. |
 
 ### Concrete prerequisites to reach Stage 3

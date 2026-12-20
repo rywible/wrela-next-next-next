@@ -1,6 +1,5 @@
 /target
 /cas
-*.olean
 *.tmp
 *.swp
 *~

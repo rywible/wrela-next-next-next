@@ -1,8 +1,6 @@
 # Wrela trusted computing base
 
-This reference defines the trusted computing base (TCB) of Wrela and records the completed PR-23 adversarial security and soundness audit (branched from revision `e2cab5e` on `feat/archive-self-improvement`). A defect in any TCB component can cause Wrela to accept an invalid proof, miscompute a deterministic WebAssembly execution, or activate an uncertified artifact. Components outside the TCB cannot break soundness because `holw-core` verifies their outputs before admission.
-
-Until PR-24 retires Lean, `docs/trust-gap.md` still records the historical gap between the Lean 4.36 metatheory and `core/`. PR-23 completes the standalone audit of every Layer 1 and Layer 2 module below, locks Layer 1 (`core/src/*.rs` and `core/Cargo.toml`) in `docs/tcb.lock`, and adds `.github/CODEOWNERS` governance. PR-24 deletes `docs/trust-gap.md` and `metatheory/`, leaving this document as the single TCB reference.
+This reference is the sole trusted computing base (TCB) specification for Wrela. It records the completed PR-23 adversarial security and soundness audit (branched from revision `e2cab5e` on `feat/archive-self-improvement`), locks Layer 1 (`core/src/*.rs` and `core/Cargo.toml`) in `docs/tcb.lock` under `.github/CODEOWNERS` governance and `./scripts/check-core-gate.sh`, and records the PR-24 Lean Retirement Ledger following the deletion of `metatheory/` and the former `docs/trust-gap.md`. A defect in any TCB component can cause Wrela to accept an invalid proof, miscompute a deterministic WebAssembly execution, or activate an uncertified artifact. Components outside the TCB cannot break soundness because `holw-core` verifies their outputs before admission.
 
 ## TCB layers
 
@@ -97,7 +95,7 @@ PR-21 ports the bounded `GodelSwitch` continuation-comparison formalization into
 
 ## Explicitly outside the TCB
 
-Optimizers (`tools/wrela_opt/`, moving to `archive/optimizers/`), lowerers (`tools/wrela_lower/`, `archive/compilers/mini_rust_to_wasm/`), proof producers (`archive/provers/`, `archive/discovery/`, `archive/sdk/holw_sdk/`, `archive/experiment/`, `archive/submit/`), archive search/scoring (`archive/policy/src/{frontier,miner,search,cost_model,utility,horizon}.rs`), and unproved checkers cannot forge a theorem in `core/`.
+Optimizers (`archive/optimizers/`), lowerers (`tools/wrela_lower/`, `archive/compilers/mini_rust_to_wasm/`), proof producers (`archive/provers/`, `archive/discovery/`, `archive/sdk/holw_sdk/`, `archive/experiment/`, `archive/submit/`), archive search/scoring (`archive/policy/src/{frontier,miner,search,cost_model,utility,horizon}.rs`), and unproved checkers cannot forge a theorem in `core/`.
 
 ## PR-23 completed audit report & verification evidence
 
@@ -142,4 +140,36 @@ Measured on the same machine before (trunk `e2cab5e`) and after PR-23 hardening 
 
 - **Layer 1 lockfile:** `docs/tcb.lock` pins SHA-256 digests of `core/Cargo.toml` and all 11 files in `core/src/*.rs`.
 - **Code ownership:** `.github/CODEOWNERS` covers `/core/`, `/scripts/check-core-gate.sh`, `/docs/tcb.lock`, and `/archive/policy/src/activate.rs`.
-- **Status:** PR-23 implementation and automated verification complete; awaiting operator review and explicit sign-off before PR-24 retires Lean.
+- **Status:** PR-23 audit/lock complete; PR-24 Lean retirement complete (`metatheory/` and historical `docs/trust-gap.md` deleted; `docs/tcb.md` is now the sole TCB specification, awaiting final operator review sign-off on the explicit assurance trade-off below).
+
+## Lean Retirement Ledger (PR-24)
+
+PR-24 permanently retires the Lean 4.36.0 metatheory (`metatheory/`) and deletes the former `docs/trust-gap.md`, leaving `docs/tcb.md` as the sole TCB specification backed by `docs/tcb.lock` and `./scripts/check-core-gate.sh`. No hidden Lean binary, external proof service, or second trusted checker remains anywhere in the repository or CI.
+
+- **Preserved pre-removal git revision:** `8522080` (on `feat/archive-self-improvement`, containing full PR-16..PR-23 and PR-25..PR-27 alongside the complete historical `metatheory/` tree and `docs/trust-gap.md`).
+- **Original Stage 1 trunk revision:** `88d05ce` (completed PR-9..PR-15 baseline prior to archive evolution).
+
+### Complete disposition of exported Lean theorem families
+
+Every Lean module and exported theorem family present at revision `8522080` is accounted for below:
+
+| Historical Lean source (at `8522080`) | Exported scope | Disposition | Active replacement / proof & fixture IDs |
+| --- | --- | --- | --- |
+| `Metatheory/MachineRefinement.lean` | **28 / 28** exported theorems (23 root re-exports) and **49** definitions/types | **Ported to conservative `.holb` proofs (PR-20)** | `archive/theories/src/simulation.rs` (`SimulationHashes`: theorems #1–#8, `spec_trace_append`..`underspec_choose_allows_distinct_refinements`) and `archive/theories/src/seats.rs` (`SeatsHashes`: theorems #9–#28, `rep_ref_eq_encode`..`buggy_migration_violates_trace_refinement`; indexed by `machine_refinement_inventory` and `LEAN_DEFINITION_INVENTORY`), plus archive-native roundtrip and emitted-byte theorems (`seats_ref_narrow_mod_exact_128`, `seats_migrate_back_narrow_mod_exact_16`). Replays from genesis in `holw-core` using only `ALLOWED_FOUNDATIONAL_AXIOMS`. |
+| `Metatheory/GodelSwitch.lean` | **23 / 23** exported theorems (19 root re-exports) and **56** definitions/types | **Ported to conservative `.holb` proofs (PR-21)** | `archive/theories/src/godel_switch.rs` (`GodelSwitchHashes`: theorems #1–#23, `policy_well_formed_bool_eq_true_iff`..`unverified_migration_rejected`; indexed by `godel_switch_inventory` and `LEAN_GODEL_SWITCH_DEFINITION_INVENTORY`), plus `SwitchGateBase` / `C_SWITCH_GATE_CLAIM` (`prove_switch_gate_instance`) binding live `Activator::activate` upgrades and archive-native theorems (`switch_strict_improvement`, `switch_gate_optimal`, `single_sample_rollout_does_not_entail_dominance`, `frozen_baseline_does_not_entail_dominance`). Replays from genesis using only `HOL_ETA \| HOL_CHOICE \| HOL_INFINITY`. |
+| `Metatheory/DetWasmRefl.lean` & `Metatheory/ConformanceCli.lean` | **40** public theorems (22 root re-exports: `wasm.narrow`, `wasm.mem`, `wasm.simd` determinism, fuel monotonicity/bounds, `out_of_fuel_zero`, `alu_identity_sound`, `alu_step_eval_sound`, `wasm_eval_reflection_sound`, `v128_extract_splat`) + CLI oracle | **Versioned fixtures preserved (PR-22); independent Lean VM metatheory retired (PR-23/PR-24)** | SHA-256-verified fixtures in `tests/fixtures/` (`tests/fixtures/manifest.tsv`, Lean 4.36.0 oracle): **1,405** DetWasm execution cases (`1,000` `detwasm_narrow.tsv` + `155` `detwasm_mem.tsv` + `250` `detwasm_simd.tsv`), **18** SIMD decode rejections (`detwasm_simd_reject.tsv`), **2,352** policy cases (`1,536` `policy_compiled_32.tsv` + `816` `policy_mined.tsv`), and **315** lowerer machine cases (`288` `lower_seats.tsv` + `12` `lower_store.tsv` + `15` `lower_universe.tsv`), plus negative bases, replayed offline by `core/tests/metatheory_conformance_tests.rs`, `archive/policy/src/lib.rs`, and `tools/wrela_lower/src/lib.rs`. Independent Lean VM metatheory retired in favor of the audited, locked Layer 1 TCB (`core/src/wasm.rs`, `core/src/isa.rs`, `core/src/wasm_axioms.rs`, PR-23). |
+| `Metatheory/HolCore.lean` & `Metatheory/HolConformanceCli.lean` | **98** public theorems (13 root re-exports: `hol_core_sound`, `no_false_derivable`, `holInfinity_sound`, `sig_hol_core_sound`, `defConst_conservative`, `defType_conservative`, `defExtension_conservative`, `stateful_hol_sound`, `stateful_no_false_derivable`) + CLI oracle | **Versioned fixtures preserved (PR-22); independent Lean HOL metatheory retired (PR-23/PR-24)** | All **1,206** HOL proof-step conformance cases (plus 2 negative base cases) preserved in SHA-256-verified `tests/fixtures/hol_conformance.tsv` and `tests/fixtures/hol_negative_base.tsv`, replayed offline by `core/tests/hol_conformance_tests.rs`. Independent Lean soundness and conservativity metatheory retired in favor of the audited, locked Layer 1 TCB (`core/src/hol.rs`, `core/src/holb.rs`, PR-23). |
+| `Metatheory/EqCheckerSpec.lean` | **21** public theorems (20 root re-exports, including PR-10 universal `Prog2` theorems `swar3_fast_0_7_9_correct_all` and `algebraic_swar3_correct_all` over all `2^20 = 1,048,576` cases) | **Exact byte vectors preserved (PR-22); universal Lean byte proofs retired (not ported to `.holb`)** | Exact reference byte vectors (`swar3Fast079Wasm` 1,096 B, `algebraic5RuleWasm` 980 B) and digests preserved in `tests/fixtures/pr10_reference_vectors.tsv` and verified by `archive/policy/tests/pr10_lean_bytes.rs`. The universal byte-level theorems remain explicitly marked `TheoremPortStatus::LeanOnlyNotPortedToHolb` in `archive/theories/src/rewrites.rs::PR10_LEAN_ONLY_THEOREMS` (granting **zero** HOL-W `RefThm` authority). See [bytecode-reflection-research.md](bytecode-reflection-research.md) (PR-25) for the formal non-derivability proof under the frozen 5-axiom HOL-W foundation and the Stage-3 RFC path. |
+
+### Explicit assurance trade-off
+
+Retiring `metatheory/` and deleting `docs/trust-gap.md` makes an intentional, explicit assurance trade-off:
+
+1. **What is retired:** Wrela no longer maintains an independent Lean 4.36.0 model proving HOL-W soundness/conservativity (`HolCore.lean`), staged `DetWasm` VM semantics (`DetWasmRefl.lean`), or PR-10's universal byte-level `Prog2` checker theorems (`EqCheckerSpec.lean`). Note that even before PR-24, no proof-carrying extraction or translation validation connected Lean to Rust (`core/src/*.rs`), so soundness of the compiled binary always rested on the Rust implementation.
+2. **What carries full HOL-W proof authority post-PR-24:** All application machine refinement and migration proofs (`Seats`, PR-20) and bounded Gödel-switch continuation-comparison theorems (`GodelSwitch`, PR-21) now live inside the archive as conservative `.holb` derivations replayed directly by `holw-core` from genesis with zero Lean toolchain dependency.
+3. **What backs the trusted computing base:** `docs/tcb.md` is now the sole TCB specification, enforced mechanically on every build and CI run by:
+   - the PR-23 line-by-line audit of all 4,227 lines of Layer 1 (`core/src/*.rs`) and Layer 2 (`archive/policy/src/activate.rs`),
+   - `docs/tcb.lock` (SHA-256 pin of all 12 Layer 1 files) and `.github/CODEOWNERS`,
+   - `./scripts/check-core-gate.sh` (zero external deps, `#![forbid(unsafe_code)]`, 0 panic paths, 0 escape hatches, exact 5 foundational axioms `0x1f`, exact 15 `ProofOp` variants),
+   - the 120,000-input deterministic fuzz/audit suite (`core/tests/tcb_audit_tests.rs`) and 5,302+ SHA-256-locked PR-22 regression fixtures (`tests/fixtures/`).
+4. **Foundational honesty:** Replaying `.holb` proofs in `holw-core` checks derivations against the locked Rust kernel — it does **not** constitute an independent metatheory proof of `holw-core` itself. As documented in [bytecode-reflection-research.md](bytecode-reflection-research.md) (PR-25), Layer 1 remains frozen across PR-16..PR-31 with zero new foundational axioms or `ProofOp` variants.
