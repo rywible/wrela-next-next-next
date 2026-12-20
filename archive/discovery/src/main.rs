@@ -5,23 +5,28 @@ use std::time::Instant;
 use std::{env, fs, process};
 
 use archive_discovery::{
-    ensure_outside_cas_ledger, run_discovery, write_conjectures_jsonl, ExplorationBudget,
+    ensure_outside_cas_ledger, run_autonomous_lemma_mining, run_discovery,
+    seed_fresh_store_with_theories, write_conjectures_jsonl, ExplorationBudget, MiningConfig,
 };
 use archive_prelude::admit_prelude;
 use archive_theories::rewrites::admit_rewrite_theory_package;
 use holw_core::core::Core;
-use holw_core::sha256::{sha256, Hash};
+use holw_core::sha256::{sha256, to_hex, Hash};
 
 struct CliArgs {
     cas_dir: PathBuf,
-    out_path: PathBuf,
+    out_path: Option<PathBuf>,
     seed: u64,
     budget: ExplorationBudget,
     seed_theories: bool,
+    mine_mode: bool,
+    max_round1_attempts: usize,
+    max_round2_attempts: usize,
+    skip_downstream_bench: bool,
 }
 
 fn usage() -> &'static str {
-    "usage: wrela-discover --cas <dir> --out <conjectures.jsonl> --seed <u64> --budget <usize> [--seed-theories] [--max-depth <usize>] [--max-expressions <usize>] [--fuel <u64>] [--max-emitted <usize>] [--random-probes <usize>]"
+    "usage:\n  wrela-discover --cas <dir> --out <conjectures.jsonl> --seed <u64> --budget <usize> [--seed-theories] [--max-depth <usize>] [--max-expressions <usize>] [--fuel <u64>] [--max-emitted <usize>] [--random-probes <usize>]\n  wrela-discover [mine | --mine] --cas <dir> [--out <conjectures.jsonl>] [--seed <u64>] [--budget <usize>] [--seed-theories] [--max-round1 <usize>] [--max-round2 <usize>] [--no-downstream-bench]"
 }
 
 fn parse_args(args: &[String]) -> Result<CliArgs, String> {
@@ -30,18 +35,35 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut seed: u64 = 42;
     let mut max_candidates: usize = 10_000;
     let mut seed_theories = false;
+    let mut mine_mode = false;
     let mut max_depth: Option<usize> = None;
     let mut max_expressions: Option<usize> = None;
     let mut fuel: Option<u64> = None;
     let mut max_emitted: Option<usize> = None;
     let mut random_probes: Option<usize> = None;
+    let mut max_round1_attempts: usize = 2_000;
+    let mut max_round2_attempts: usize = 128;
+    let mut skip_downstream_bench = false;
 
     let mut i = 1usize;
+    if args.get(1).map(String::as_str) == Some("mine") {
+        mine_mode = true;
+        i = 2;
+    }
+
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!("{}", usage());
                 process::exit(0);
+            }
+            "--mine" => {
+                mine_mode = true;
+                i += 1;
+            }
+            "--no-downstream-bench" => {
+                skip_downstream_bench = true;
+                i += 1;
             }
             "--cas" => {
                 let v = args.get(i + 1).ok_or("missing value for --cas")?;
@@ -113,12 +135,28 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 );
                 i += 2;
             }
+            "--max-round1" => {
+                let v = args.get(i + 1).ok_or("missing value for --max-round1")?;
+                max_round1_attempts = v
+                    .parse()
+                    .map_err(|_| format!("invalid usize for --max-round1: `{v}`"))?;
+                i += 2;
+            }
+            "--max-round2" => {
+                let v = args.get(i + 1).ok_or("missing value for --max-round2")?;
+                max_round2_attempts = v
+                    .parse()
+                    .map_err(|_| format!("invalid usize for --max-round2: `{v}`"))?;
+                i += 2;
+            }
             other => return Err(format!("unexpected argument `{other}`\n{}", usage())),
         }
     }
 
     let cas_dir = cas_dir.ok_or_else(|| format!("missing required --cas\n{}", usage()))?;
-    let out_path = out_path.ok_or_else(|| format!("missing required --out\n{}", usage()))?;
+    if !mine_mode && out_path.is_none() {
+        return Err(format!("missing required --out\n{}", usage()));
+    }
 
     let mut budget = ExplorationBudget::for_candidates(max_candidates);
     if let Some(d) = max_depth {
@@ -143,6 +181,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         seed,
         budget,
         seed_theories,
+        mine_mode,
+        max_round1_attempts,
+        max_round2_attempts,
+        skip_downstream_bench,
     })
 }
 
@@ -154,17 +196,105 @@ fn hash_optional_file(path: &Path) -> Result<Option<Hash>, String> {
     }
 }
 
+fn run_mine(cfg: CliArgs) -> Result<(), String> {
+    if let Some(out) = &cfg.out_path {
+        ensure_outside_cas_ledger(out, Some(&cfg.cas_dir))?;
+    }
+
+    let mut core = Core::open(&cfg.cas_dir)
+        .map_err(|e| format!("Core::open({}) failed: {e}", cfg.cas_dir.display()))?;
+    if cfg.seed_theories {
+        seed_fresh_store_with_theories(&mut core)?;
+    }
+
+    let ledger_entries_before = core.entries().len();
+    let mining_cfg = MiningConfig {
+        seed: cfg.seed,
+        discovery_budget: cfg.budget,
+        max_round1_attempts: cfg.max_round1_attempts,
+        max_round2_attempts: cfg.max_round2_attempts,
+        run_downstream_benchmark: !cfg.skip_downstream_bench,
+        ..MiningConfig::default()
+    };
+
+    let t0 = Instant::now();
+    let report = run_autonomous_lemma_mining(&mut core, &mining_cfg)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+
+    if let Some(out) = &cfg.out_path {
+        write_conjectures_jsonl(out, Some(&cfg.cas_dir), &report.round1_conjectures)?;
+    }
+
+    let ledger_entries_after = core.entries().len();
+    let (before_ops, after_ops, ops_saved, reused_mined) = match &report.downstream_reuse {
+        Some(d) => (
+            d.before_proof_ops,
+            d.after_proof_ops,
+            d.proof_ops_saved,
+            d.reused_mined_lemmas.len(),
+        ),
+        None => (0, 0, 0, 0),
+    };
+
+    println!(
+        "MINING_OK seed={} seed_rules={} round1_attempted={} round1_mined={} round2_generated={} round2_mined={} total_mined={} pareto_frontier={} map_elites_niches={} retained={} before_proof_ops={} after_proof_ops={} ops_saved={} reused_mined_lemmas={} ledger_entries_before={} ledger_entries_after={} elapsed_ms={:.3}",
+        cfg.seed,
+        report.seed_rule_hashes.len(),
+        report.round1_conjectures_attempted,
+        report.round1_lemmas_mined,
+        report.round2_conjectures_generated,
+        report.round2_lemmas_mined,
+        report.mined_lemmas.len(),
+        report.lemma_archive.pareto_len(),
+        report.lemma_archive.niche_count(),
+        report.lemma_archive.retained_lemmas().len(),
+        before_ops,
+        after_ops,
+        ops_saved,
+        reused_mined,
+        ledger_entries_before,
+        ledger_entries_after,
+        elapsed_ms,
+    );
+
+    if let Some(d) = &report.downstream_reuse {
+        for h in &d.reused_mined_lemmas {
+            if let Some(rec) = report.mined_lemmas.iter().find(|m| m.thm_hash == *h) {
+                println!(
+                    "REUSED_MINED_LEMMA round={} tactic={} ops={} inline_ops={} thm_hash={} eq={} = {}",
+                    rec.round,
+                    rec.winning_tactic.as_str(),
+                    rec.proof_op_count,
+                    rec.inline_proof_ops,
+                    to_hex(&rec.thm_hash),
+                    rec.lhs,
+                    rec.rhs
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let cfg = parse_args(args)?;
+    if cfg.mine_mode {
+        return run_mine(cfg);
+    }
+
+    let out_path = cfg
+        .out_path
+        .as_ref()
+        .ok_or_else(|| format!("missing required --out\n{}", usage()))?;
 
     // Reject any output path targeting CAS ledger files before opening or writing.
-    ensure_outside_cas_ledger(&cfg.out_path, Some(&cfg.cas_dir))?;
+    ensure_outside_cas_ledger(out_path, Some(&cfg.cas_dir))?;
 
     let core = if cfg.seed_theories {
         let mut mutable_core = Core::open(&cfg.cas_dir)
             .map_err(|e| format!("Core::open({}) failed: {e}", cfg.cas_dir.display()))?;
-        admit_prelude(&mut mutable_core)
-            .map_err(|e| format!("admit_prelude failed: {e}"))?;
+        admit_prelude(&mut mutable_core).map_err(|e| format!("admit_prelude failed: {e}"))?;
         admit_rewrite_theory_package(&mut mutable_core)
             .map_err(|e| format!("admit_rewrite_theory_package failed: {e}"))?;
         mutable_core
@@ -185,7 +315,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let report = run_discovery(core_ref, cfg.seed, cfg.budget)?;
     let elapsed = t0.elapsed();
 
-    write_conjectures_jsonl(&cfg.out_path, Some(&cfg.cas_dir), &report.conjectures)?;
+    write_conjectures_jsonl(out_path, Some(&cfg.cas_dir), &report.conjectures)?;
 
     let ledger_entries_after = core_ref.entries().len();
     let ledger_hash_after = hash_optional_file(&ledger_path)?;
@@ -195,7 +325,9 @@ fn run(args: &[String]) -> Result<(), String> {
         && ledger_hash_before == ledger_hash_after
         && scores_hash_before == scores_hash_after;
     if !ledger_unchanged {
-        return Err("CAS isolation invariant violated: ledger or scores changed during discovery".to_owned());
+        return Err(
+            "CAS isolation invariant violated: ledger or scores changed during discovery".to_owned(),
+        );
     }
 
     let elapsed_secs = elapsed.as_secs_f64();
@@ -230,7 +362,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ledger_entries_before,
         ledger_entries_after,
         ledger_unchanged,
-        cfg.out_path.display(),
+        out_path.display(),
     );
 
     Ok(())

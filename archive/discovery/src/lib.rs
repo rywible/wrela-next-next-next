@@ -14,6 +14,7 @@
 pub mod expr;
 pub mod filter;
 pub mod generator;
+pub mod mining;
 pub mod probes;
 pub mod separating;
 pub mod store;
@@ -26,6 +27,12 @@ pub use filter::{CandidateFilter, FilterDecision, FilterStats};
 pub use generator::{
     inspect_theory_context, run_discovery, DiscoveryReport, DiscoveryStats, ExplorationBudget,
     TheoryContext,
+};
+pub use mining::{
+    benchmark_mining_before_vs_after, classify_lemma_niche, conjecture_to_proof_goal,
+    downstream_benchmark_wrapping_i32_expr, run_autonomous_lemma_mining,
+    seed_fresh_store_with_theories, DownstreamReuseComparison, MinedLemmaRecord, MiningConfig,
+    MiningPerfReport, MiningReport,
 };
 pub use probes::{
     check_equivalence_probes, compare_output_vectors, eval_expr_outputs, eval_expr_probe,
