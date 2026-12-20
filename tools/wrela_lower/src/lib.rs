@@ -2,6 +2,7 @@
 
 pub mod abi;
 pub mod cas_proofs;
+pub mod effects_wasm;
 pub mod expr_wasm;
 pub mod ivm_plan;
 pub mod physics_plan;
@@ -21,6 +22,21 @@ pub use cas_proofs::{
     prove_io_table_resource_bound, prove_seats_refines, prove_shared_seats_spec, AdmitError,
     SeatsAdmissionReport, SeatsSpecHashes, C_SEATS_BITSET_SPEC, C_SEATS_MIGRATE_BACK_SPEC,
     C_SEATS_MIGRATE_SPEC, C_SEATS_REF_SPEC, C_SEATS_SPEC, C_WRELA_OR,
+};
+pub use effects_wasm::{
+    burst_durable_store_trace, encode_durable_store_trace, encode_renderer_trace,
+    eval_renderer_reference, lower_durable_store_buggy_drop_fsync,
+    lower_durable_store_buggy_premature_respond, lower_durable_store_buggy_reorder_fsync,
+    lower_durable_store_exact, lower_durable_store_group_commit,
+    lower_renderer_buggy_stale_dirty_rect, lower_renderer_dirty_rect, lower_renderer_full_redraw,
+    run_durable_store_plan_wasm, run_renderer_plan_wasm, sparse_renderer_trace,
+    CompiledDurableStorePlan, CompiledRendererPlan, DurableEffect, DurableStoreEvent,
+    DurableStorePlanKind, DurableStoreRefModel, DurableStoreRunResult, PresentFrameEffect,
+    RendererFrameCmd, RendererPlanKind, RendererRunResult, DURABLE_EFFECT_OUT_BASE,
+    DURABLE_MAX_KEYS, DURABLE_MEM_PAGES, DURABLE_READ_OUT_BASE, EFFECT_TAG_FSYNC,
+    EFFECT_TAG_RESPOND, EFFECT_TAG_WAL_APPEND, RENDERER_EFFECT_OUT_BASE, RENDERER_FB_BASE,
+    RENDERER_FB_BYTES, RENDERER_HEIGHT, RENDERER_MAX_MEM_PAGES, RENDERER_MEM_PAGES,
+    RENDERER_PIXELS, RENDERER_WIDTH,
 };
 pub use expr_wasm::{
     admit_wrapping_i32_rewrite, decode_narrow_wasm_instructions,

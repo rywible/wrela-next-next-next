@@ -55,6 +55,7 @@
 pub mod bytecode_bridge;
 pub mod bytecode_reflection;
 pub mod deciders;
+pub mod effects;
 pub mod godel_switch;
 pub mod inventions;
 pub mod las_vegas;

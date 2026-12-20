@@ -3,6 +3,7 @@
 pub mod activate;
 pub mod cost_model;
 pub mod domain;
+pub mod effect_obligation;
 pub mod frontier;
 pub mod horizon;
 pub mod las_vegas_cost;
@@ -60,6 +61,17 @@ pub use utility::{
 
 pub use domain::{
     assert_disjoint_corpora, held_out_pairs, training_pairs, Op4, PairTask, Prog2, CHECKER_FUEL,
+};
+pub use effect_obligation::{
+    admit_effects_theory, audit_core_zero_host_io, expected_dirty_rect_preserves_pixel_equiv_hash,
+    expected_durable_before_reply_preserves_crash_safety_hash,
+    expected_exact_effect_refines_preserves_pred_hash, verify_dirty_rect_framebuffer,
+    verify_durable_before_reply_trace, verify_effect_obligation, verify_exact_effect_trace,
+    CoreIoAuditReport, DirtyRectPresentEffect, DurableTraceAudit, DurableTraceInputEvent,
+    DurableWalEffect, EffectEquivPolicy, EffectObligationError, EffectObligationSpec,
+    EffectRecord, EffectsTheoryHashes, FramebufferAudit, VerifiedEffectObligation,
+    C_DURABLE_STORE_EXACT_SPEC, C_DURABLE_STORE_QUOTIENT_SPEC, C_RENDERER_DIRTY_RECT_SPEC,
+    C_RENDERER_EXACT_SPEC,
 };
 pub use frontier::{
     ArchivePlanEntry, BehavioralNiche, CandidateFamily, DeploymentConstraints, EmitterKind,
