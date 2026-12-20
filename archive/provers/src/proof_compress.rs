@@ -353,6 +353,8 @@ enum CseKey {
     RefThm(Hash),
     WasmEval(Hash, Vec<u8>, u64),
     WasmBridge(Hash, u64),
+    WasmBytes(Hash),
+    WasmStepRefl(Hash, u32, u32, u32),
 }
 
 fn is_side_effecting(op: &ProofOp) -> bool {
@@ -387,6 +389,13 @@ fn cse_key_for_op(op: &ProofOp) -> Option<CseKey> {
             fuel,
         } => Some(CseKey::WasmEval(*wasm_hash, input_bytes.clone(), *fuel)),
         ProofOp::WasmBridge { module_hash, fuel } => Some(CseKey::WasmBridge(*module_hash, *fuel)),
+        ProofOp::WasmBytes { module_hash } => Some(CseKey::WasmBytes(*module_hash)),
+        ProofOp::WasmStepRefl {
+            module_hash,
+            func_idx,
+            start_pc,
+            end_pc,
+        } => Some(CseKey::WasmStepRefl(*module_hash, *func_idx, *start_pc, *end_pc)),
         ProofOp::DefConst { .. } | ProofOp::DefType { .. } => None,
     }
 }
@@ -534,6 +543,20 @@ fn cse_and_peephole_pass(
                 module_hash: *module_hash,
                 fuel: *fuel,
             }),
+            ProofOp::WasmBytes { module_hash } => Ok(ProofOp::WasmBytes {
+                module_hash: *module_hash,
+            }),
+            ProofOp::WasmStepRefl {
+                module_hash,
+                func_idx,
+                start_pc,
+                end_pc,
+            } => Ok(ProofOp::WasmStepRefl {
+                module_hash: *module_hash,
+                func_idx: *func_idx,
+                start_pc: *start_pc,
+                end_pc: *end_pc,
+            }),
         };
 
         let mapped_id = match simplified {
@@ -664,6 +687,20 @@ fn remap_op_verbatim(op: &ProofOp, remap: &[u32]) -> Result<ProofOp, Compression
             module_hash: *module_hash,
             fuel: *fuel,
         },
+        ProofOp::WasmBytes { module_hash } => ProofOp::WasmBytes {
+            module_hash: *module_hash,
+        },
+        ProofOp::WasmStepRefl {
+            module_hash,
+            func_idx,
+            start_pc,
+            end_pc,
+        } => ProofOp::WasmStepRefl {
+            module_hash: *module_hash,
+            func_idx: *func_idx,
+            start_pc: *start_pc,
+            end_pc: *end_pc,
+        },
     })
 }
 
@@ -748,7 +785,9 @@ fn dead_op_elimination_pass(
             | ProofOp::FoundationalAxiom(_)
             | ProofOp::RefThm(_)
             | ProofOp::WasmEval { .. }
-            | ProofOp::WasmBridge { .. } => {}
+            | ProofOp::WasmBridge { .. }
+            | ProofOp::WasmBytes { .. }
+            | ProofOp::WasmStepRefl { .. } => {}
         }
     }
 
@@ -864,7 +903,9 @@ fn static_used_axioms_of_ops(
                 thm.used_axioms.0
             }
             ProofOp::WasmEval { .. } => AxiomSet::WASM_EVAL_REFL.0,
-            ProofOp::WasmBridge { .. } => AxiomSet::WASM_BYTECODE_BRIDGE.0,
+            ProofOp::WasmBridge { .. }
+            | ProofOp::WasmBytes { .. }
+            | ProofOp::WasmStepRefl { .. } => AxiomSet::WASM_BYTECODE_BRIDGE.0,
         };
         step_axioms.push(mask);
     }

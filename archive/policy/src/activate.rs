@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use archive_theories::godel_switch::{
-    admit_switch_gate_base, admit_switch_gate_instance, verify_switch_gate_claim,
-    SwitchGateInstanceParams,
+    admit_eval_rollout_and_gate_claim, admit_switch_gate_base, admit_switch_gate_instance,
+    verify_switch_gate_claim, SwitchGateInstanceParams, SwitchRolloutProofSpec,
 };
 use holw_core::core::Core;
 use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
@@ -659,6 +659,205 @@ fn eval_rollout_bounded(
     } else {
         cont_val
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_eval_rollout_point_leaf(
+    deployment: &RolloutDeployment,
+    worker: &RolloutWorker,
+    policy: &RolloutSearchPolicy,
+    cursor: usize,
+    fuel: u64,
+    extra_spent: u64,
+    catalog: &BTreeMap<u64, RolloutPatchSpec>,
+    depth: usize,
+    nodes: &mut usize,
+) -> (RolloutWorker, u64, u64) {
+    let reward = deployment.eff_job_reward();
+    if depth >= MAX_ROLLOUT_DEPTH || *nodes == 0 {
+        return (*worker, extra_spent, worker.frozen_jobs(fuel, reward));
+    }
+    *nodes -= 1;
+    if cursor >= policy.search_budget_cap {
+        return (*worker, extra_spent, worker.frozen_jobs(fuel, reward));
+    }
+    let Some(&cand_id) = policy.order.get(cursor) else {
+        return (*worker, extra_spent, worker.frozen_jobs(fuel, reward));
+    };
+    let probe_cost = policy.step_cost.max(1);
+    if fuel < probe_cost {
+        return (*worker, extra_spent, worker.frozen_jobs(fuel, reward));
+    }
+    let rem1 = fuel - probe_cost;
+    let spent1 = extra_spent.saturating_add(probe_cost);
+    let Some(candidate) = catalog.get(&cand_id) else {
+        return trace_eval_rollout_point_leaf(
+            deployment,
+            worker,
+            policy,
+            cursor + 1,
+            rem1,
+            spent1,
+            catalog,
+            depth + 1,
+            nodes,
+        );
+    };
+
+    let chk = deployment.eff_check_overhead_fuel();
+    if rem1 < chk {
+        return (*worker, spent1, worker.frozen_jobs(rem1, reward));
+    }
+    let rem2 = rem1 - chk;
+    let spent2 = spent1.saturating_add(chk);
+    let cont_leaf = trace_eval_rollout_point_leaf(
+        deployment,
+        worker,
+        policy,
+        cursor + 1,
+        rem2,
+        spent2,
+        catalog,
+        depth + 1,
+        nodes,
+    );
+    let app_cost = candidate.apply_cost();
+    if candidate.is_safe(worker) && app_cost <= rem2 {
+        let (w_next, pol_next, cursor_next) = candidate.apply_state(worker, policy, cursor + 1);
+        let inst_leaf = trace_eval_rollout_point_leaf(
+            deployment,
+            &w_next,
+            &pol_next,
+            cursor_next,
+            rem2 - app_cost,
+            spent2.saturating_add(app_cost),
+            catalog,
+            depth + 1,
+            nodes,
+        );
+        if inst_leaf.2 > cont_leaf.2 {
+            inst_leaf
+        } else {
+            cont_leaf
+        }
+    } else {
+        cont_leaf
+    }
+}
+
+fn build_switch_rollout_proof_spec(
+    deployment: &RolloutDeployment,
+    rollout: &ContinuationRollout,
+    snapshot: &ActivationSnapshot,
+    params: &SwitchGateInstanceParams,
+) -> Option<SwitchRolloutProofSpec> {
+    let hor = snapshot.remaining_horizon;
+    let chk = deployment.eff_check_overhead_fuel();
+    if hor < chk {
+        return None;
+    }
+    let after_check = hor - chk;
+    let app_cost = rollout.candidate_patch.apply_cost();
+    if app_cost > after_check {
+        return None;
+    }
+    let mut cont_nodes = MAX_ROLLOUT_NODES;
+    let (cur_leaf, cont_extra, cont_val) = trace_eval_rollout_point_leaf(
+        deployment,
+        &rollout.current_worker,
+        &rollout.current_policy,
+        snapshot.search_cursor as usize,
+        after_check,
+        0,
+        &rollout.catalog,
+        0,
+        &mut cont_nodes,
+    );
+    let (w_next, pol_next, cursor_next) = rollout.candidate_patch.apply_state(
+        &rollout.current_worker,
+        &rollout.current_policy,
+        snapshot.search_cursor as usize,
+    );
+    let mut inst_nodes = MAX_ROLLOUT_NODES;
+    let (cand_leaf, inst_extra, inst_val) = trace_eval_rollout_point_leaf(
+        deployment,
+        &w_next,
+        &pol_next,
+        cursor_next,
+        after_check - app_cost,
+        0,
+        &rollout.catalog,
+        0,
+        &mut inst_nodes,
+    );
+    if cont_val != params.continue_current_value || inst_val != params.install_now_value {
+        return None;
+    }
+    if cur_leaf.cost_per_sweep == 0
+        || cur_leaf.jobs_per_sweep == 0
+        || cand_leaf.cost_per_sweep == 0
+        || cand_leaf.jobs_per_sweep == 0
+    {
+        return None;
+    }
+    let spec = SwitchRolloutProofSpec {
+        prev_snapshot_id: params.prev_snapshot_id,
+        prev_module_hash: params.prev_module_hash,
+        prev_policy_hash: params.prev_policy_hash,
+        candidate_module_hash: params.candidate_module_hash,
+        patch_hash: params.patch_hash,
+        cert_digest: params.cert_digest,
+        search_cursor: params.search_cursor,
+        remaining_horizon: params.remaining_horizon,
+        check_overhead_fuel: params.check_overhead_fuel,
+        install_apply_cost: params.install_apply_cost,
+        install_extra_cost: inst_extra,
+        candidate_jobs_per_sweep: cand_leaf.jobs_per_sweep,
+        candidate_cost_per_sweep: cand_leaf.cost_per_sweep,
+        continue_extra_cost: cont_extra,
+        current_jobs_per_sweep: cur_leaf.jobs_per_sweep,
+        current_cost_per_sweep: cur_leaf.cost_per_sweep,
+        job_reward: deployment.eff_job_reward(),
+        proven_install_lower_bound: params.proven_install_lower_bound,
+        proven_continue_upper_bound: params.proven_continue_upper_bound,
+        migration_verified: params.migration_verified,
+        is_policy_self_upgrade: params.is_policy_self_upgrade,
+    };
+    if spec.eval_install_now() == Some(u128::from(params.install_now_value))
+        && spec.eval_continue_current() == Some(u128::from(params.continue_current_value))
+    {
+        Some(spec)
+    } else {
+        None
+    }
+}
+
+fn admit_live_eval_rollout_switch_thm(
+    core: &mut Core,
+    deployment: &RolloutDeployment,
+    rollout: &ContinuationRollout,
+    snapshot: &ActivationSnapshot,
+    switch_params: &SwitchGateInstanceParams,
+) -> Result<Hash, ActivationError> {
+    let thm_hash = if let Some(spec) =
+        build_switch_rollout_proof_spec(deployment, rollout, snapshot, switch_params)
+    {
+        let (_rollout_thm, gate_thm) =
+            admit_eval_rollout_and_gate_claim(core, &spec, switch_params).map_err(|e| {
+                ActivationError::CoreAdmitFailed(format!(
+                    "admit evalRollout switch gate theorem failed: {e}"
+                ))
+            })?;
+        gate_thm
+    } else {
+        admit_switch_gate_instance(core, switch_params).map_err(|e| {
+            ActivationError::CoreAdmitFailed(format!("admit switch gate theorem failed: {e}"))
+        })?
+    };
+    verify_switch_gate_claim(core, switch_params, thm_hash).map_err(|e| {
+        ActivationError::CoreAdmitFailed(format!("verify admitted switch gate theorem failed: {e}"))
+    })?;
+    Ok(thm_hash)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3381,20 +3580,13 @@ impl Activator {
                 })?;
                 entry.thm_hash
             }
-            None => {
-                let thm_hash =
-                    admit_switch_gate_instance(core, &switch_params).map_err(|e| {
-                        ActivationError::CoreAdmitFailed(format!(
-                            "admit switch gate theorem failed: {e}"
-                        ))
-                    })?;
-                verify_switch_gate_claim(core, &switch_params, thm_hash).map_err(|e| {
-                    ActivationError::CoreAdmitFailed(format!(
-                        "verify admitted switch gate theorem failed: {e}"
-                    ))
-                })?;
-                thm_hash
-            }
+            None => admit_live_eval_rollout_switch_thm(
+                core,
+                deployment,
+                rollout,
+                &self.snapshot,
+                &switch_params,
+            )?,
         };
 
         let prev_snapshot = self.snapshot.clone();
@@ -3854,12 +4046,13 @@ impl Activator {
             migration_verified: true,
             is_policy_self_upgrade: false,
         };
-        let switch_thm_hash = admit_switch_gate_instance(core, &switch_params).map_err(|e| {
-            ActivationError::CoreAdmitFailed(format!("admit switch gate theorem failed: {e}"))
-        })?;
-        verify_switch_gate_claim(core, &switch_params, switch_thm_hash).map_err(|e| {
-            ActivationError::CoreAdmitFailed(format!("verify switch gate theorem failed: {e}"))
-        })?;
+        let switch_thm_hash = admit_live_eval_rollout_switch_thm(
+            core,
+            deployment,
+            rollout,
+            &self.snapshot,
+            &switch_params,
+        )?;
 
         let prev_snapshot = self.snapshot.clone();
         let spent = outcome
@@ -4487,12 +4680,13 @@ impl Activator {
             migration_verified: true,
             is_policy_self_upgrade: false,
         };
-        let switch_thm_hash = admit_switch_gate_instance(core, &switch_params).map_err(|e| {
-            ActivationError::CoreAdmitFailed(format!("admit switch gate theorem failed: {e}"))
-        })?;
-        verify_switch_gate_claim(core, &switch_params, switch_thm_hash).map_err(|e| {
-            ActivationError::CoreAdmitFailed(format!("verify switch gate theorem failed: {e}"))
-        })?;
+        let switch_thm_hash = admit_live_eval_rollout_switch_thm(
+            core,
+            deployment,
+            rollout,
+            &self.snapshot,
+            &switch_params,
+        )?;
 
         let (discharged_job, cum_before, cum_after) = self
             .risk_ledger

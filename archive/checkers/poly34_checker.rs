@@ -376,14 +376,16 @@ pub fn emit_k1_poly34_checker_wasm() -> Result<Vec<u8>, ParseError> {
         a.global_get(3).i32_const(1).i32_add().global_set(3);
 
         // Compile LHS
-        a.call(0).local_tee(4).i32_const(1).i32_ne();
+        a.call(0).local_set(4);
+        a.local_get(4).i32_const(1).i32_ne();
         a.if_void();
         a.global_get(3).i32_const(1).i32_sub().global_set(3);
         a.local_get(4).ret();
         a.end();
 
         // Compile RHS
-        a.call(0).local_tee(4).i32_const(1).i32_ne();
+        a.call(0).local_set(4);
+        a.local_get(4).i32_const(1).i32_ne();
         a.if_void();
         a.global_get(3).i32_const(1).i32_sub().global_set(3);
         a.local_get(4).ret();
@@ -497,14 +499,16 @@ pub fn emit_k1_poly34_checker_wasm() -> Result<Vec<u8>, ParseError> {
         // Compile p
         emit_expect_abs_u32(&mut a, 8);
         a.global_get(2).local_set(4);
-        a.call(0).local_tee(8).i32_const(1).i32_ne();
+        a.call(0).local_set(8);
+        a.local_get(8).i32_const(1).i32_ne();
         a.if_void().local_get(8).ret().end();
         a.global_get(2).local_set(5);
 
         // Compile q
         emit_expect_abs_u32(&mut a, 8);
         a.global_get(2).local_set(6);
-        a.call(0).local_tee(8).i32_const(1).i32_ne();
+        a.call(0).local_set(8);
+        a.local_get(8).i32_const(1).i32_ne();
         a.if_void().local_get(8).ret().end();
         a.global_get(2).local_set(7);
 
@@ -588,285 +592,607 @@ const Q_COEFF_BASE: i32 = 25_088;
 const TMP_COEFF_BASE: i32 = 25_600;
 const MAX_HORNER_COEFFS: i32 = 64;
 
-/// Emits `K_2.wasm`: a specialized fast-Horner polynomial checker registered as
+/// Parametric candidate schedules explored by the Archive `K_2.wasm` synthesizer.
+///
+/// Every schedule shares the same verified Horner AST frontend (`$parse_horner`
+/// and `$parse_poly`) and emits a self-contained 1-page `DetWasm` module whose
+/// every CFG basic block lifts cleanly via `ProofOp::WasmStepRefl` for
+/// unconditional HOL-W `CheckerSimulates(K_2, K_1)` certification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum K2Schedule {
+    /// Baseline indexed Horner helper `base + (i << 2)` called for both `P(x)` and `Q(x)`.
+    HornerIndexed,
+    /// Pointer-walking Horner helper (`ptr -= 4`) eliminating per-iteration shift+add.
+    HornerPtrWalk,
+    /// Inlined pointer-walking Horner loops inside `check` (zero per-probe `call`).
+    HornerInlinedPtrWalk,
+    /// Pointer-walking Horner helper + O(deg) canonical-coefficient equality pass
+    /// that skips `Q(x)` evaluation in the 34-probe loop whenever `P` and `Q` fold
+    /// to identical coefficient arrays.
+    HornerCoeffShortCircuit,
+    /// Combined canonical-coefficient short-circuit + inlined 2x-unrolled
+    /// pointer-walking Horner loop (zero `call`, half loop-branch overhead, skips `Q(x)`).
+    HornerCoeffShortCircuitUnroll2,
+}
+
+impl K2Schedule {
+    pub const ALL: [Self; 5] = [
+        Self::HornerIndexed,
+        Self::HornerPtrWalk,
+        Self::HornerInlinedPtrWalk,
+        Self::HornerCoeffShortCircuit,
+        Self::HornerCoeffShortCircuitUnroll2,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::HornerIndexed => "horner-indexed",
+            Self::HornerPtrWalk => "horner-ptr-walk",
+            Self::HornerInlinedPtrWalk => "horner-inlined-ptr-walk",
+            Self::HornerCoeffShortCircuit => "horner-coeff-short-circuit",
+            Self::HornerCoeffShortCircuitUnroll2 => "horner-coeff-short-circuit-unroll2",
+        }
+    }
+}
+
+/// Shared `$parse_horner(dst: i32) -> i32` body for all `K_2` schedules.
+fn build_k2_parse_horner_body() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // param 0 = dst
+    // extra locals: 1=count, 2=p, 3=tag
+    a.i32_const(0).local_set(1);
+    a.block_void().loop_void();
+    a.local_get(1).i32_const(MAX_HORNER_COEFFS).i32_ge_u();
+    a.if_void().i32_const(-2).ret().end();
+    a.global_get(0).local_tee(2).global_get(1).i32_ge_u();
+    a.if_void().i32_const(-1).ret().end();
+
+    a.local_get(2).i32_load8_u(0).local_set(3);
+
+    // Terminal constant: U32Lit(c) -> 5 bytes
+    a.local_get(3).i32_const(7).i32_eq().if_void();
+    a.local_get(2).i32_const(5).i32_add().global_get(1).i32_gt_u();
+    a.if_void().i32_const(-1).ret().end();
+    a.local_get(0)
+        .local_get(1)
+        .i32_const(2)
+        .i32_shl()
+        .i32_add()
+        .local_get(2)
+        .i32_load(1)
+        .i32_store(0);
+    a.local_get(2).i32_const(5).i32_add().global_set(0);
+    a.local_get(1).i32_const(1).i32_add().ret();
+    a.end();
+
+    // Horner step: WASM_STEP(ADD=0x6a, U32Lit(c_k), WASM_STEP(MUL=0x6c, BVar(0, U32), rest))
+    // Exact prefix size = 17 (ADD) + 5 (U32Lit) + 17 (MUL) + 14 (BVar(0, U32)) = 53 bytes!
+    a.local_get(3).i32_const(3).i32_ne().if_void().i32_const(-2).ret().end();
+    a.local_get(2).i32_const(53).i32_add().global_get(1).i32_gt_u();
+    a.if_void().i32_const(-2).ret().end();
+
+    // Verify ADD header at p+0..p+17
+    a.local_get(2).i32_load8_u(1).i32_const(3).i32_ne();
+    a.local_get(2).i32_load8_u(2).i32_const(3).i32_ne().i32_or();
+    a.local_get(2).i32_load8_u(3).i32_const(2).i32_ne().i32_or();
+    a.local_get(2).i32_load(4).i32_const(WASM_STEP_CONST_ID as i32).i32_ne().i32_or();
+    a.local_get(2).i32_load(8).i32_const(0).i32_ne().i32_or();
+    a.local_get(2).i32_load8_u(12).i32_const(7).i32_ne().i32_or();
+    a.local_get(2).i32_load(13).i32_const(0x6a).i32_ne().i32_or();
+    // Verify U32Lit(c_k) at p+17..p+22
+    a.local_get(2).i32_load8_u(17).i32_const(7).i32_ne().i32_or();
+    // Verify MUL header at p+22..p+39
+    a.local_get(2).i32_load8_u(22).i32_const(3).i32_ne().i32_or();
+    a.local_get(2).i32_load8_u(23).i32_const(3).i32_ne().i32_or();
+    a.local_get(2).i32_load8_u(24).i32_const(3).i32_ne().i32_or();
+    a.local_get(2).i32_load8_u(25).i32_const(2).i32_ne().i32_or();
+    a.local_get(2).i32_load(26).i32_const(WASM_STEP_CONST_ID as i32).i32_ne().i32_or();
+    a.local_get(2).i32_load(30).i32_const(0).i32_ne().i32_or();
+    a.local_get(2).i32_load8_u(34).i32_const(7).i32_ne().i32_or();
+    a.local_get(2).i32_load(35).i32_const(0x6c).i32_ne().i32_or();
+    // Verify BVar(0, U32) at p+39..p+53
+    a.local_get(2).i32_load8_u(39).i32_const(0).i32_ne().i32_or();
+    a.local_get(2).i32_load(40).i32_const(0).i32_ne().i32_or();
+    a.local_get(2).i32_load8_u(44).i32_const(1).i32_ne().i32_or();
+    a.local_get(2).i32_load(45).i32_const(TY_U32_ID as i32).i32_ne().i32_or();
+    a.local_get(2).i32_load(49).i32_const(0).i32_ne().i32_or();
+    a.if_void().i32_const(-2).ret().end();
+
+    // Store coeff c_k at dst[count]
+    a.local_get(0)
+        .local_get(1)
+        .i32_const(2)
+        .i32_shl()
+        .i32_add()
+        .local_get(2)
+        .i32_load(18)
+        .i32_store(0);
+    a.local_get(2).i32_const(53).i32_add().global_set(0);
+    a.local_get(1).i32_const(1).i32_add().local_set(1);
+    a.br(0);
+    a.end().end();
+    a.i32_const(-2);
+    encode_func_body(3, &a.buf)
+}
+
+/// Shared `$parse_poly(dst: i32) -> i32` body for all `K_2` schedules.
+fn build_k2_parse_poly_body() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // param 0 = dst
+    // extra locals: 1=p, 2=na, 3=nb, 4=i, 5=nmax, 6=va, 7=vb
+    a.global_get(0).local_set(1);
+    // Detect sum of two Horners: ADD header (17 bytes) followed by tag 3 (NOT tag 7 U32Lit!)
+    a.local_get(1).i32_const(18).i32_add().global_get(1).i32_gt_u().i32_const(0).i32_eq().if_void();
+    a.local_get(1).i32_load8_u(0).i32_const(3).i32_eq();
+    a.local_get(1).i32_load8_u(1).i32_const(3).i32_eq().i32_and();
+    a.local_get(1).i32_load8_u(2).i32_const(3).i32_eq().i32_and();
+    a.local_get(1).i32_load8_u(3).i32_const(2).i32_eq().i32_and();
+    a.local_get(1).i32_load(4).i32_const(WASM_STEP_CONST_ID as i32).i32_eq().i32_and();
+    a.local_get(1).i32_load(8).i32_const(0).i32_eq().i32_and();
+    a.local_get(1).i32_load8_u(12).i32_const(7).i32_eq().i32_and();
+    a.local_get(1).i32_load(13).i32_const(0x6a).i32_eq().i32_and();
+    a.local_get(1).i32_load8_u(17).i32_const(3).i32_eq().i32_and();
+    a.if_void();
+    // Advance past outer ADD header (17 bytes)
+    a.local_get(1).i32_const(17).i32_add().global_set(0);
+    // Parse left Horner into dst
+    a.local_get(0).call(0).local_set(2);
+    a.local_get(2).i32_const(0).i32_lt_s();
+    a.if_void().local_get(2).ret().end();
+    // Parse right Horner into TMP_COEFF_BASE
+    a.i32_const(TMP_COEFF_BASE).call(0).local_set(3);
+    a.local_get(3).i32_const(0).i32_lt_s();
+    a.if_void().local_get(3).ret().end();
+    // nmax = max(na, nb)
+    a.local_get(2).local_set(5);
+    a.local_get(3).local_get(5).i32_gt_u().if_void().local_get(3).local_set(5).end();
+    // Fold dst[i] = (i < na ? dst[i] : 0) + (i < nb ? tmp[i] : 0)
+    a.i32_const(0).local_set(4);
+    a.block_void().loop_void();
+    a.local_get(4).local_get(5).i32_ge_u().br_if(1);
+    a.i32_const(0).local_set(6);
+    a.local_get(4).local_get(2).i32_lt_u().if_void();
+    a.local_get(0).local_get(4).i32_const(2).i32_shl().i32_add().i32_load(0).local_set(6);
+    a.end();
+    a.i32_const(0).local_set(7);
+    a.local_get(4).local_get(3).i32_lt_u().if_void();
+    a.i32_const(TMP_COEFF_BASE).local_get(4).i32_const(2).i32_shl().i32_add().i32_load(0).local_set(7);
+    a.end();
+    a.local_get(0)
+        .local_get(4)
+        .i32_const(2)
+        .i32_shl()
+        .i32_add()
+        .local_get(6)
+        .local_get(7)
+        .i32_add()
+        .i32_store(0);
+    a.local_get(4).i32_const(1).i32_add().local_set(4);
+    a.br(0);
+    a.end().end();
+    a.local_get(5).ret();
+    a.end();
+    a.end();
+
+    // Plain single Horner chain
+    a.local_get(0).call(0);
+    encode_func_body(7, &a.buf)
+}
+
+/// Emits an inline pointer-walking Horner evaluator for `mem32[base..base+4*count]` at `x`.
+fn emit_inline_horner_ptr(
+    a: &mut WasmAsm,
+    base: i32,
+    count_local: u32,
+    x_local: u32,
+    ptr_local: u32,
+    acc_local: u32,
+) {
+    a.i32_const(base)
+        .local_get(count_local)
+        .i32_const(1)
+        .i32_sub()
+        .i32_const(2)
+        .i32_shl()
+        .i32_add()
+        .local_tee(ptr_local)
+        .i32_load(0)
+        .local_set(acc_local);
+    a.block_void().loop_void();
+    a.local_get(ptr_local).i32_const(base).i32_eq().br_if(1);
+    a.local_get(ptr_local).i32_const(4).i32_sub().local_tee(ptr_local);
+    a.i32_load(0)
+        .local_get(acc_local)
+        .local_get(x_local)
+        .i32_mul()
+        .i32_add()
+        .local_set(acc_local);
+    a.br(0);
+    a.end().end();
+}
+
+/// Emits an inline 2x-unrolled pointer-walking Horner evaluator for `mem32[base..base+4*count]` at `x`.
+fn emit_inline_horner_ptr_unroll2(
+    a: &mut WasmAsm,
+    base: i32,
+    count_local: u32,
+    x_local: u32,
+    ptr_local: u32,
+    acc_local: u32,
+) {
+    a.i32_const(base)
+        .local_get(count_local)
+        .i32_const(1)
+        .i32_sub()
+        .i32_const(2)
+        .i32_shl()
+        .i32_add()
+        .local_tee(ptr_local)
+        .i32_load(0)
+        .local_set(acc_local);
+    a.block_void().loop_void();
+    a.local_get(ptr_local).i32_const(base + 8).i32_lt_u().br_if(1);
+    a.local_get(ptr_local).i32_const(8).i32_sub().local_tee(ptr_local);
+    a.i32_load(4)
+        .local_get(acc_local)
+        .local_get(x_local)
+        .i32_mul()
+        .i32_add()
+        .local_get(x_local)
+        .i32_mul()
+        .local_get(ptr_local)
+        .i32_load(0)
+        .i32_add()
+        .local_set(acc_local);
+    a.br(0);
+    a.end().end();
+    // Optional 1-step tail if count was even
+    a.local_get(ptr_local).i32_const(base).i32_ne().if_void();
+    a.local_get(acc_local)
+        .local_get(x_local)
+        .i32_mul()
+        .i32_const(base)
+        .i32_load(0)
+        .i32_add()
+        .local_set(acc_local);
+    a.end();
+}
+
+/// Emits the shared `check` prologue (input bounds, outer `C_POLY34_AGREES` header,
+/// `$parse_poly(P)` -> local 4, `$parse_poly(Q)` -> local 5, exact consumption,
+/// and `P34\x01` 140-byte cert validation).
+fn emit_k2_check_prologue(a: &mut WasmAsm) {
+    // param 0 = total_len
+    // locals: 1=claim_len, 2=cert_len, 3=cert_ptr, 4=np, 5=nq, 6=tmp
+    a.local_get(0).i32_const(40).i32_lt_u();
+    a.local_get(0).i32_const(MAX_VM_INPUT_LEN).i32_gt_u().i32_or();
+    a.if_void().i32_const(0).ret().end();
+
+    a.i32_const(32).i32_load(0).local_set(1);
+    a.i32_const(36).i32_load(0).local_set(2);
+    a.local_get(1).i32_const(MAX_VM_INPUT_LEN).i32_gt_u();
+    a.local_get(2).i32_const(MAX_VM_INPUT_LEN).i32_gt_u().i32_or();
+    a.if_void().i32_const(0).ret().end();
+
+    a.i32_const(40).local_get(1).i32_add().local_tee(3);
+    a.local_get(2).i32_add().local_get(0).i32_ne();
+    a.if_void().i32_const(0).ret().end();
+
+    // Outer head check: C_POLY34_AGREES
+    a.local_get(1).i32_const(11).i32_lt_u();
+    a.if_void().i32_const(2).ret().end();
+    a.i32_const(40).i32_load8_u(0).i32_const(3).i32_ne();
+    a.i32_const(40).i32_load8_u(1).i32_const(3).i32_ne().i32_or();
+    a.i32_const(40).i32_load8_u(2).i32_const(2).i32_ne().i32_or();
+    a.i32_const(40).i32_load(3).i32_const(POLY34_AGREES_CONST_ID as i32).i32_ne().i32_or();
+    a.i32_const(40).i32_load(7).i32_const(0).i32_ne().i32_or();
+    a.if_void().i32_const(2).ret().end();
+
+    a.i32_const(51).global_set(0);
+    a.local_get(3).global_set(1);
+
+    // Parse P
+    emit_expect_abs_u32(a, 6);
+    a.i32_const(P_COEFF_BASE).call(1).local_set(4);
+    a.local_get(4).i32_const(0).i32_lt_s();
+    a.if_void();
+    a.local_get(4).i32_const(-2).i32_eq().if_void().i32_const(2).ret().end();
+    a.i32_const(0).ret();
+    a.end();
+
+    // Parse Q
+    emit_expect_abs_u32(a, 6);
+    a.i32_const(Q_COEFF_BASE).call(1).local_set(5);
+    a.local_get(5).i32_const(0).i32_lt_s();
+    a.if_void();
+    a.local_get(5).i32_const(-2).i32_eq().if_void().i32_const(2).ret().end();
+    a.i32_const(0).ret();
+    a.end();
+
+    // Exact consumption of claim_bytes
+    a.global_get(0).global_get(1).i32_ne();
+    a.if_void().i32_const(0).ret().end();
+
+    // Validate cert_bytes magic + length 140
+    a.local_get(2).i32_const(4).i32_lt_u();
+    a.if_void().i32_const(0).ret().end();
+    a.local_get(3).i32_load(0).i32_const(POLY34_CERT_MAGIC_U32 as i32).i32_ne();
+    a.if_void().i32_const(2).ret().end();
+    a.local_get(2).i32_const(POLY34_CERT_BYTES_LEN as i32).i32_ne();
+    a.if_void().i32_const(0).ret().end();
+}
+
+/// Emits the O(deg) canonical-coefficient equality check storing `1` into `same_local`
+/// iff `np == nq && ∀i < np. P[i] == Q[i]`, else `0`.
+fn emit_k2_same_coeffs_check(a: &mut WasmAsm, idx_local: u32, same_local: u32) {
+    a.i32_const(0).local_set(same_local);
+    a.local_get(4).local_get(5).i32_eq().if_void();
+    a.i32_const(1).local_set(same_local);
+    a.i32_const(0).local_set(idx_local);
+    a.block_void().loop_void();
+    a.local_get(idx_local).local_get(4).i32_ge_u().br_if(1);
+    a.i32_const(P_COEFF_BASE)
+        .local_get(idx_local)
+        .i32_const(2)
+        .i32_shl()
+        .i32_add()
+        .i32_load(0);
+    a.i32_const(Q_COEFF_BASE)
+        .local_get(idx_local)
+        .i32_const(2)
+        .i32_shl()
+        .i32_add()
+        .i32_load(0)
+        .i32_ne()
+        .if_void();
+    a.i32_const(0).local_set(same_local);
+    a.br(2);
+    a.end();
+    a.local_get(idx_local).i32_const(1).i32_add().local_set(idx_local);
+    a.br(0);
+    a.end().end();
+    a.end();
+}
+
+/// Parametric DetWasm emitter for all 5 `K2Schedule` checker variants.
+pub fn emit_k2_schedule_checker_wasm(schedule: K2Schedule) -> Result<Vec<u8>, ParseError> {
+    let func0 = build_k2_parse_horner_body();
+    let func1 = build_k2_parse_poly_body();
+
+    match schedule {
+        K2Schedule::HornerIndexed => {
+            // func 2: $eval_horner(base, count, x) -> i32 (indexed base + (i << 2))
+            let func2 = {
+                let mut a = WasmAsm::new();
+                a.local_get(1).i32_const(1).i32_sub().local_set(3);
+                a.local_get(0)
+                    .local_get(3)
+                    .i32_const(2)
+                    .i32_shl()
+                    .i32_add()
+                    .i32_load(0)
+                    .local_set(4);
+                a.block_void().loop_void();
+                a.local_get(3).i32_const(0).i32_eq().br_if(1);
+                a.local_get(3).i32_const(1).i32_sub().local_set(3);
+                a.local_get(4)
+                    .local_get(2)
+                    .i32_mul()
+                    .local_get(0)
+                    .local_get(3)
+                    .i32_const(2)
+                    .i32_shl()
+                    .i32_add()
+                    .i32_load(0)
+                    .i32_add()
+                    .local_set(4);
+                a.br(0);
+                a.end().end();
+                a.local_get(4);
+                encode_func_body(2, &a.buf)
+            };
+            let func3 = {
+                let mut a = WasmAsm::new();
+                emit_k2_check_prologue(&mut a);
+                a.i32_const(0).local_set(7);
+                a.block_void().loop_void();
+                a.local_get(7).i32_const(34).i32_ge_u().br_if(1);
+                a.i32_const(P_COEFF_BASE).local_get(4).local_get(7).call(2).local_set(8);
+                a.i32_const(Q_COEFF_BASE).local_get(5).local_get(7).call(2).local_set(9);
+                a.local_get(8).local_get(9).i32_ne();
+                a.local_get(8)
+                    .local_get(3)
+                    .i32_const(4)
+                    .i32_add()
+                    .local_get(7)
+                    .i32_const(2)
+                    .i32_shl()
+                    .i32_add()
+                    .i32_load(0)
+                    .i32_ne()
+                    .i32_or();
+                a.if_void().i32_const(0).ret().end();
+                a.local_get(7).i32_const(1).i32_add().local_set(7);
+                a.br(0);
+                a.end().end();
+                a.i32_const(1);
+                encode_func_body(9, &a.buf)
+            };
+            assemble_module(
+                &[(&[0x7f], &[0x7f]), (&[0x7f, 0x7f, 0x7f], &[0x7f])],
+                &[0, 0, 1, 0],
+                1,
+                2,
+                3,
+                &[func0, func1, func2, func3],
+            )
+        }
+        K2Schedule::HornerPtrWalk | K2Schedule::HornerCoeffShortCircuit => {
+            // func 2: $eval_horner_ptr(base, count, x) -> i32 (pointer walk ptr -= 4)
+            let func2 = {
+                let mut a = WasmAsm::new();
+                // params: 0=base, 1=count, 2=x; locals: 3=ptr, 4=acc
+                a.local_get(0)
+                    .local_get(1)
+                    .i32_const(1)
+                    .i32_sub()
+                    .i32_const(2)
+                    .i32_shl()
+                    .i32_add()
+                    .local_tee(3)
+                    .i32_load(0)
+                    .local_set(4);
+                a.block_void().loop_void();
+                a.local_get(3).local_get(0).i32_eq().br_if(1);
+                a.local_get(3).i32_const(4).i32_sub().local_tee(3);
+                a.i32_load(0)
+                    .local_get(4)
+                    .local_get(2)
+                    .i32_mul()
+                    .i32_add()
+                    .local_set(4);
+                a.br(0);
+                a.end().end();
+                a.local_get(4);
+                encode_func_body(2, &a.buf)
+            };
+            let func3 = {
+                let mut a = WasmAsm::new();
+                emit_k2_check_prologue(&mut a);
+                if matches!(schedule, K2Schedule::HornerCoeffShortCircuit) {
+                    // local 10 = same_coeffs (reuse local 6 as loop idx)
+                    emit_k2_same_coeffs_check(&mut a, 6, 10);
+                    a.i32_const(0).local_set(7);
+                    a.block_void().loop_void();
+                    a.local_get(7).i32_const(34).i32_ge_u().br_if(1);
+                    a.i32_const(P_COEFF_BASE).local_get(4).local_get(7).call(2).local_set(8);
+                    a.local_get(10).i32_const(1).i32_eq().if_void();
+                    a.local_get(8)
+                        .local_get(3)
+                        .i32_const(4)
+                        .i32_add()
+                        .local_get(7)
+                        .i32_const(2)
+                        .i32_shl()
+                        .i32_add()
+                        .i32_load(0)
+                        .i32_ne();
+                    a.if_void().i32_const(0).ret().end();
+                    a.else_();
+                    a.i32_const(Q_COEFF_BASE).local_get(5).local_get(7).call(2).local_set(9);
+                    a.local_get(8).local_get(9).i32_ne();
+                    a.local_get(8)
+                        .local_get(3)
+                        .i32_const(4)
+                        .i32_add()
+                        .local_get(7)
+                        .i32_const(2)
+                        .i32_shl()
+                        .i32_add()
+                        .i32_load(0)
+                        .i32_ne()
+                        .i32_or();
+                    a.if_void().i32_const(0).ret().end();
+                    a.end();
+                    a.local_get(7).i32_const(1).i32_add().local_set(7);
+                    a.br(0);
+                    a.end().end();
+                    a.i32_const(1);
+                    encode_func_body(10, &a.buf)
+                } else {
+                    a.i32_const(0).local_set(7);
+                    a.block_void().loop_void();
+                    a.local_get(7).i32_const(34).i32_ge_u().br_if(1);
+                    a.i32_const(P_COEFF_BASE).local_get(4).local_get(7).call(2).local_set(8);
+                    a.i32_const(Q_COEFF_BASE).local_get(5).local_get(7).call(2).local_set(9);
+                    a.local_get(8).local_get(9).i32_ne();
+                    a.local_get(8)
+                        .local_get(3)
+                        .i32_const(4)
+                        .i32_add()
+                        .local_get(7)
+                        .i32_const(2)
+                        .i32_shl()
+                        .i32_add()
+                        .i32_load(0)
+                        .i32_ne()
+                        .i32_or();
+                    a.if_void().i32_const(0).ret().end();
+                    a.local_get(7).i32_const(1).i32_add().local_set(7);
+                    a.br(0);
+                    a.end().end();
+                    a.i32_const(1);
+                    encode_func_body(9, &a.buf)
+                }
+            };
+            assemble_module(
+                &[(&[0x7f], &[0x7f]), (&[0x7f, 0x7f, 0x7f], &[0x7f])],
+                &[0, 0, 1, 0],
+                1,
+                2,
+                3,
+                &[func0, func1, func2, func3],
+            )
+        }
+        K2Schedule::HornerInlinedPtrWalk => {
+            // 3 funcs: $parse_horner, $parse_poly, export "check" (inlined ptr-walk loops)
+            let func2 = {
+                let mut a = WasmAsm::new();
+                emit_k2_check_prologue(&mut a);
+                // locals: 7=x, 8=vp, 9=vq, 10=ptr, 11=cert_p
+                a.local_get(3).i32_const(4).i32_add().local_set(11);
+                a.i32_const(0).local_set(7);
+                a.block_void().loop_void();
+                a.local_get(7).i32_const(34).i32_ge_u().br_if(1);
+                emit_inline_horner_ptr(&mut a, P_COEFF_BASE, 4, 7, 10, 8);
+                emit_inline_horner_ptr(&mut a, Q_COEFF_BASE, 5, 7, 10, 9);
+                a.local_get(8).local_get(9).i32_ne();
+                a.local_get(8).local_get(11).i32_load(0).i32_ne().i32_or();
+                a.if_void().i32_const(0).ret().end();
+                a.local_get(11).i32_const(4).i32_add().local_set(11);
+                a.local_get(7).i32_const(1).i32_add().local_set(7);
+                a.br(0);
+                a.end().end();
+                a.i32_const(1);
+                encode_func_body(11, &a.buf)
+            };
+            assemble_module(&[(&[0x7f], &[0x7f])], &[0, 0, 0], 1, 2, 2, &[func0, func1, func2])
+        }
+        K2Schedule::HornerCoeffShortCircuitUnroll2 => {
+            // 3 funcs: $parse_horner, $parse_poly, export "check" (coeff short-circuit + 2x unrolled inlined Horner)
+            let func2 = {
+                let mut a = WasmAsm::new();
+                emit_k2_check_prologue(&mut a);
+                // locals: 7=x, 8=vp, 9=vq, 10=ptr, 11=cert_p, 12=same_coeffs
+                emit_k2_same_coeffs_check(&mut a, 6, 12);
+                a.local_get(3).i32_const(4).i32_add().local_set(11);
+                a.i32_const(0).local_set(7);
+                a.block_void().loop_void();
+                a.local_get(7).i32_const(34).i32_ge_u().br_if(1);
+                emit_inline_horner_ptr_unroll2(&mut a, P_COEFF_BASE, 4, 7, 10, 8);
+                a.local_get(12).i32_const(1).i32_eq().if_void();
+                a.local_get(8).local_get(11).i32_load(0).i32_ne();
+                a.if_void().i32_const(0).ret().end();
+                a.else_();
+                emit_inline_horner_ptr_unroll2(&mut a, Q_COEFF_BASE, 5, 7, 10, 9);
+                a.local_get(8).local_get(9).i32_ne();
+                a.local_get(8).local_get(11).i32_load(0).i32_ne().i32_or();
+                a.if_void().i32_const(0).ret().end();
+                a.end();
+                a.local_get(11).i32_const(4).i32_add().local_set(11);
+                a.local_get(7).i32_const(1).i32_add().local_set(7);
+                a.br(0);
+                a.end().end();
+                a.i32_const(1);
+                encode_func_body(12, &a.buf)
+            };
+            assemble_module(&[(&[0x7f], &[0x7f])], &[0, 0, 0], 1, 2, 2, &[func0, func1, func2])
+        }
+    }
+}
+
+/// Emits the default winning `K_2.wasm` fast-Horner polynomial checker registered as
 /// Generation 2 (`parent_checker_id = 1`, `checker_id = 2`) over `K_1.wasm`.
 pub fn emit_k2_fast_horner_checker_wasm() -> Result<Vec<u8>, ParseError> {
-    // --- func 0: $parse_horner(dst: i32) -> i32 ---
-    // Parses `c_0 + x*(c_1 + x*(... + x*c_d))` (or constant `U32Lit(c_0)`) iteratively!
-    // Returns count of coefficients (1..=64), or negative error: -1 = malformed (0), -2 = fallback (2).
-    let func0 = {
-        let mut a = WasmAsm::new();
-        // param 0 = dst
-        // extra locals: 1=count, 2=p, 3=tag
-        a.i32_const(0).local_set(1);
-        a.block_void().loop_void();
-        a.local_get(1).i32_const(MAX_HORNER_COEFFS).i32_ge_u();
-        a.if_void().i32_const(-2).ret().end();
-        a.global_get(0).local_tee(2).global_get(1).i32_ge_u();
-        a.if_void().i32_const(-1).ret().end();
-
-        a.local_get(2).i32_load8_u(0).local_set(3);
-
-        // Terminal constant: U32Lit(c) -> 5 bytes
-        a.local_get(3).i32_const(7).i32_eq().if_void();
-        a.local_get(2).i32_const(5).i32_add().global_get(1).i32_gt_u();
-        a.if_void().i32_const(-1).ret().end();
-        a.local_get(0)
-            .local_get(1)
-            .i32_const(2)
-            .i32_shl()
-            .i32_add()
-            .local_get(2)
-            .i32_load(1)
-            .i32_store(0);
-        a.local_get(2).i32_const(5).i32_add().global_set(0);
-        a.local_get(1).i32_const(1).i32_add().ret();
-        a.end();
-
-        // Horner step: WASM_STEP(ADD=0x6a, U32Lit(c_k), WASM_STEP(MUL=0x6c, BVar(0, U32), rest))
-        // Exact prefix size = 17 (ADD) + 5 (U32Lit) + 17 (MUL) + 14 (BVar(0, U32)) = 53 bytes!
-        a.local_get(3).i32_const(3).i32_ne().if_void().i32_const(-2).ret().end();
-        a.local_get(2).i32_const(53).i32_add().global_get(1).i32_gt_u();
-        a.if_void().i32_const(-2).ret().end();
-
-        // Verify ADD header at p+0..p+17
-        a.local_get(2).i32_load8_u(1).i32_const(3).i32_ne();
-        a.local_get(2).i32_load8_u(2).i32_const(3).i32_ne().i32_or();
-        a.local_get(2).i32_load8_u(3).i32_const(2).i32_ne().i32_or();
-        a.local_get(2).i32_load(4).i32_const(WASM_STEP_CONST_ID as i32).i32_ne().i32_or();
-        a.local_get(2).i32_load(8).i32_const(0).i32_ne().i32_or();
-        a.local_get(2).i32_load8_u(12).i32_const(7).i32_ne().i32_or();
-        a.local_get(2).i32_load(13).i32_const(0x6a).i32_ne().i32_or();
-        // Verify U32Lit(c_k) at p+17..p+22
-        a.local_get(2).i32_load8_u(17).i32_const(7).i32_ne().i32_or();
-        // Verify MUL header at p+22..p+39
-        a.local_get(2).i32_load8_u(22).i32_const(3).i32_ne().i32_or();
-        a.local_get(2).i32_load8_u(23).i32_const(3).i32_ne().i32_or();
-        a.local_get(2).i32_load8_u(24).i32_const(3).i32_ne().i32_or();
-        a.local_get(2).i32_load8_u(25).i32_const(2).i32_ne().i32_or();
-        a.local_get(2).i32_load(26).i32_const(WASM_STEP_CONST_ID as i32).i32_ne().i32_or();
-        a.local_get(2).i32_load(30).i32_const(0).i32_ne().i32_or();
-        a.local_get(2).i32_load8_u(34).i32_const(7).i32_ne().i32_or();
-        a.local_get(2).i32_load(35).i32_const(0x6c).i32_ne().i32_or();
-        // Verify BVar(0, U32) at p+39..p+53
-        a.local_get(2).i32_load8_u(39).i32_const(0).i32_ne().i32_or();
-        a.local_get(2).i32_load(40).i32_const(0).i32_ne().i32_or();
-        a.local_get(2).i32_load8_u(44).i32_const(1).i32_ne().i32_or();
-        a.local_get(2).i32_load(45).i32_const(TY_U32_ID as i32).i32_ne().i32_or();
-        a.local_get(2).i32_load(49).i32_const(0).i32_ne().i32_or();
-        a.if_void().i32_const(-2).ret().end();
-
-        // Store coeff c_k at dst[count]
-        a.local_get(0)
-            .local_get(1)
-            .i32_const(2)
-            .i32_shl()
-            .i32_add()
-            .local_get(2)
-            .i32_load(18)
-            .i32_store(0);
-        a.local_get(2).i32_const(53).i32_add().global_set(0);
-        a.local_get(1).i32_const(1).i32_add().local_set(1);
-        a.br(0);
-        a.end().end();
-        a.i32_const(-2);
-        encode_func_body(3, &a.buf)
-    };
-
-    // --- func 1: $parse_poly(dst: i32) -> i32 ---
-    // Supports either `Horner(c)` OR `WASM_STEP(ADD, Horner(a), Horner(b))` (folding a+b)!
-    let func1 = {
-        let mut a = WasmAsm::new();
-        // param 0 = dst
-        // extra locals: 1=p, 2=na, 3=nb, 4=i, 5=nmax, 6=va, 7=vb
-        a.global_get(0).local_set(1);
-        // Detect sum of two Horners: ADD header (17 bytes) followed by tag 3 (NOT tag 7 U32Lit!)
-        a.local_get(1).i32_const(18).i32_add().global_get(1).i32_gt_u().i32_const(0).i32_eq().if_void();
-        a.local_get(1).i32_load8_u(0).i32_const(3).i32_eq();
-        a.local_get(1).i32_load8_u(1).i32_const(3).i32_eq().i32_and();
-        a.local_get(1).i32_load8_u(2).i32_const(3).i32_eq().i32_and();
-        a.local_get(1).i32_load8_u(3).i32_const(2).i32_eq().i32_and();
-        a.local_get(1).i32_load(4).i32_const(WASM_STEP_CONST_ID as i32).i32_eq().i32_and();
-        a.local_get(1).i32_load(8).i32_const(0).i32_eq().i32_and();
-        a.local_get(1).i32_load8_u(12).i32_const(7).i32_eq().i32_and();
-        a.local_get(1).i32_load(13).i32_const(0x6a).i32_eq().i32_and();
-        a.local_get(1).i32_load8_u(17).i32_const(3).i32_eq().i32_and();
-        a.if_void();
-        // Advance past outer ADD header (17 bytes)
-        a.local_get(1).i32_const(17).i32_add().global_set(0);
-        // Parse left Horner into dst
-        a.local_get(0).call(0).local_tee(2).i32_const(0).i32_lt_s();
-        a.if_void().local_get(2).ret().end();
-        // Parse right Horner into TMP_COEFF_BASE
-        a.i32_const(TMP_COEFF_BASE).call(0).local_tee(3).i32_const(0).i32_lt_s();
-        a.if_void().local_get(3).ret().end();
-        // nmax = max(na, nb)
-        a.local_get(2).local_set(5);
-        a.local_get(3).local_get(5).i32_gt_u().if_void().local_get(3).local_set(5).end();
-        // Fold dst[i] = (i < na ? dst[i] : 0) + (i < nb ? tmp[i] : 0)
-        a.i32_const(0).local_set(4);
-        a.block_void().loop_void();
-        a.local_get(4).local_get(5).i32_ge_u().br_if(1);
-        a.i32_const(0).local_set(6);
-        a.local_get(4).local_get(2).i32_lt_u().if_void();
-        a.local_get(0).local_get(4).i32_const(2).i32_shl().i32_add().i32_load(0).local_set(6);
-        a.end();
-        a.i32_const(0).local_set(7);
-        a.local_get(4).local_get(3).i32_lt_u().if_void();
-        a.i32_const(TMP_COEFF_BASE).local_get(4).i32_const(2).i32_shl().i32_add().i32_load(0).local_set(7);
-        a.end();
-        a.local_get(0)
-            .local_get(4)
-            .i32_const(2)
-            .i32_shl()
-            .i32_add()
-            .local_get(6)
-            .local_get(7)
-            .i32_add()
-            .i32_store(0);
-        a.local_get(4).i32_const(1).i32_add().local_set(4);
-        a.br(0);
-        a.end().end();
-        a.local_get(5).ret();
-        a.end();
-        a.end();
-
-        // Plain single Horner chain
-        a.local_get(0).call(0);
-        encode_func_body(7, &a.buf)
-    };
-
-    // --- func 2: $eval_horner(base: i32, count: i32, x: i32) -> i32 ---
-    let func2 = {
-        let mut a = WasmAsm::new();
-        // params: 0=base, 1=count, 2=x
-        // extra locals: 3=i, 4=acc
-        a.local_get(1).i32_const(1).i32_sub().local_set(3);
-        a.local_get(0)
-            .local_get(3)
-            .i32_const(2)
-            .i32_shl()
-            .i32_add()
-            .i32_load(0)
-            .local_set(4);
-        a.block_void().loop_void();
-        a.local_get(3).i32_const(0).i32_eq().br_if(1);
-        a.local_get(3).i32_const(1).i32_sub().local_set(3);
-        a.local_get(4)
-            .local_get(2)
-            .i32_mul()
-            .local_get(0)
-            .local_get(3)
-            .i32_const(2)
-            .i32_shl()
-            .i32_add()
-            .i32_load(0)
-            .i32_add()
-            .local_set(4);
-        a.br(0);
-        a.end().end();
-        a.local_get(4);
-        encode_func_body(2, &a.buf)
-    };
-
-    // --- func 3: export "check"(total_len: i32) -> i32 ---
-    let func3 = {
-        let mut a = WasmAsm::new();
-        // param 0 = total_len
-        // extra locals: 1=claim_len, 2=cert_len, 3=cert_ptr, 4=np, 5=nq, 6=tmp, 7=x, 8=vp, 9=vq
-        a.local_get(0).i32_const(40).i32_lt_u();
-        a.local_get(0).i32_const(MAX_VM_INPUT_LEN).i32_gt_u().i32_or();
-        a.if_void().i32_const(0).ret().end();
-
-        a.i32_const(32).i32_load(0).local_set(1);
-        a.i32_const(36).i32_load(0).local_set(2);
-        a.local_get(1).i32_const(MAX_VM_INPUT_LEN).i32_gt_u();
-        a.local_get(2).i32_const(MAX_VM_INPUT_LEN).i32_gt_u().i32_or();
-        a.if_void().i32_const(0).ret().end();
-
-        a.i32_const(40).local_get(1).i32_add().local_tee(3);
-        a.local_get(2).i32_add().local_get(0).i32_ne();
-        a.if_void().i32_const(0).ret().end();
-
-        // Outer head check: C_POLY34_AGREES
-        a.local_get(1).i32_const(11).i32_lt_u();
-        a.if_void().i32_const(2).ret().end();
-        a.i32_const(40).i32_load8_u(0).i32_const(3).i32_ne();
-        a.i32_const(40).i32_load8_u(1).i32_const(3).i32_ne().i32_or();
-        a.i32_const(40).i32_load8_u(2).i32_const(2).i32_ne().i32_or();
-        a.i32_const(40).i32_load(3).i32_const(POLY34_AGREES_CONST_ID as i32).i32_ne().i32_or();
-        a.i32_const(40).i32_load(7).i32_const(0).i32_ne().i32_or();
-        a.if_void().i32_const(2).ret().end();
-
-        a.i32_const(51).global_set(0);
-        a.local_get(3).global_set(1);
-
-        // Parse P
-        emit_expect_abs_u32(&mut a, 6);
-        a.i32_const(P_COEFF_BASE).call(1).local_tee(4).i32_const(0).i32_lt_s();
-        a.if_void();
-        a.local_get(4).i32_const(-2).i32_eq().if_void().i32_const(2).ret().end();
-        a.i32_const(0).ret();
-        a.end();
-
-        // Parse Q
-        emit_expect_abs_u32(&mut a, 6);
-        a.i32_const(Q_COEFF_BASE).call(1).local_tee(5).i32_const(0).i32_lt_s();
-        a.if_void();
-        a.local_get(5).i32_const(-2).i32_eq().if_void().i32_const(2).ret().end();
-        a.i32_const(0).ret();
-        a.end();
-
-        // Exact consumption of claim_bytes
-        a.global_get(0).global_get(1).i32_ne();
-        a.if_void().i32_const(0).ret().end();
-
-        // Validate cert_bytes magic + length 140
-        a.local_get(2).i32_const(4).i32_lt_u();
-        a.if_void().i32_const(0).ret().end();
-        a.local_get(3).i32_load(0).i32_const(POLY34_CERT_MAGIC_U32 as i32).i32_ne();
-        a.if_void().i32_const(2).ret().end();
-        a.local_get(2).i32_const(POLY34_CERT_BYTES_LEN as i32).i32_ne();
-        a.if_void().i32_const(0).ret().end();
-
-        // Ultra-tight 34-probe Horner loop: x = 0..34
-        a.i32_const(0).local_set(7);
-        a.block_void().loop_void();
-        a.local_get(7).i32_const(34).i32_ge_u().br_if(1);
-
-        a.i32_const(P_COEFF_BASE).local_get(4).local_get(7).call(2).local_set(8);
-        a.i32_const(Q_COEFF_BASE).local_get(5).local_get(7).call(2).local_set(9);
-        a.local_get(8).local_get(9).i32_ne();
-        a.local_get(8)
-            .local_get(3)
-            .i32_const(4)
-            .i32_add()
-            .local_get(7)
-            .i32_const(2)
-            .i32_shl()
-            .i32_add()
-            .i32_load(0)
-            .i32_ne()
-            .i32_or();
-        a.if_void().i32_const(0).ret().end();
-
-        a.local_get(7).i32_const(1).i32_add().local_set(7);
-        a.br(0);
-        a.end().end();
-
-        a.i32_const(1);
-        encode_func_body(9, &a.buf)
-    };
-
-    assemble_module(
-        &[
-            (&[0x7f], &[0x7f]),             // type 0: (i32) -> i32
-            (&[0x7f, 0x7f, 0x7f], &[0x7f]), // type 1: (i32, i32, i32) -> i32
-        ],
-        &[0, 0, 1, 0],
-        1, // 1 page (64 KiB)
-        2, // 2 mutable i32 globals (pos, end)
-        3, // export "check" = func 3
-        &[func0, func1, func2, func3],
-    )
+    emit_k2_schedule_checker_wasm(K2Schedule::HornerCoeffShortCircuitUnroll2)
 }

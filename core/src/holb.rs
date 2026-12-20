@@ -506,6 +506,31 @@ pub fn encode_holb(arena: &HolArena, ops: &[ProofOp]) -> Result<Vec<u8>, HolErro
                     }
                     FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkIsOk) => out.push(8),
                     FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkNeqOof) => out.push(9),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkI32LitEq { v }) => {
+                        out.push(10); write_var32(&mut out, *v);
+                    }
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::VmOkInj) => out.push(11),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::PackWchkInputInj) => out.push(12),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::PackWchkInputLayout) => out.push(13),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::BytesExt) => out.push(14),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::BytesGet32Le) => out.push(15),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::VmMem32Le) => out.push(16),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::EvalViaVmRun) => out.push(17),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::VmRunBasics) => out.push(18),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::VmFuelInd) => out.push(19),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::VmFuelTrans) => out.push(20),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::U32LogicCmp) => out.push(21),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::U32RingArith) => out.push(22),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::U64FuelLaws) => out.push(23),
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::U32LitNeq { a, b }) => {
+                        out.push(24); write_var32(&mut out, *a); write_var32(&mut out, *b);
+                    }
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::U32AluEval { op_byte, a, b }) => {
+                        out.push(25); out.push(*op_byte); write_var32(&mut out, *a); write_var32(&mut out, *b);
+                    }
+                    FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::U64FuelEval { a, b }) => {
+                        out.push(26); write_var64(&mut out, *a); write_var64(&mut out, *b);
+                    }
                 }
             }
             ProofOp::RefThm(h) => { out.push(13); out.extend_from_slice(h); }
@@ -520,6 +545,17 @@ pub fn encode_holb(arena: &HolArena, ops: &[ProofOp]) -> Result<Vec<u8>, HolErro
                 out.push(15);
                 out.extend_from_slice(module_hash);
                 write_var64(&mut out, *fuel);
+            }
+            ProofOp::WasmBytes { module_hash } => {
+                out.push(16);
+                out.extend_from_slice(module_hash);
+            }
+            ProofOp::WasmStepRefl { module_hash, func_idx, start_pc, end_pc } => {
+                out.push(17);
+                out.extend_from_slice(module_hash);
+                write_var32(&mut out, *func_idx);
+                write_var32(&mut out, *start_pc);
+                write_var32(&mut out, *end_pc);
             }
         }
     }
@@ -582,6 +618,23 @@ pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, H
                     }
                     8 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkIsOk),
                     9 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkNeqOof),
+                    10 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::OkI32LitEq { v: r.read_u32()? }),
+                    11 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::VmOkInj),
+                    12 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::PackWchkInputInj),
+                    13 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::PackWchkInputLayout),
+                    14 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::BytesExt),
+                    15 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::BytesGet32Le),
+                    16 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::VmMem32Le),
+                    17 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::EvalViaVmRun),
+                    18 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::VmRunBasics),
+                    19 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::VmFuelInd),
+                    20 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::VmFuelTrans),
+                    21 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::U32LogicCmp),
+                    22 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::U32RingArith),
+                    23 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::U64FuelLaws),
+                    24 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::U32LitNeq { a: r.read_u32()?, b: r.read_u32()? }),
+                    25 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::U32AluEval { op_byte: r.read_u8()?, a: r.read_u32()?, b: r.read_u32()? }),
+                    26 => FoundationalAxiomKind::WasmBridge(WasmBridgeAxiomKind::U64FuelEval { a: r.read_u64()?, b: r.read_u64()? }),
                     tag => return Err(HolError::UnknownAxiom(tag)),
                 };
                 ProofOp::FoundationalAxiom(ax)
@@ -594,6 +647,13 @@ pub fn decode_holb(arena: &mut HolArena, bytes: &[u8]) -> Result<Vec<ProofOp>, H
                 ProofOp::WasmEval { wasm_hash, input_bytes, fuel: r.read_u64()? }
             }
             15 => ProofOp::WasmBridge { module_hash: r.read_hash()?, fuel: r.read_u64()? },
+            16 => ProofOp::WasmBytes { module_hash: r.read_hash()? },
+            17 => ProofOp::WasmStepRefl {
+                module_hash: r.read_hash()?,
+                func_idx: r.read_u32()?,
+                start_pc: r.read_u32()?,
+                end_pc: r.read_u32()?,
+            },
             tag => return Err(HolError::UnknownTag(tag)),
         };
         ops.push(op);

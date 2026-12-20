@@ -7,11 +7,13 @@ use crate::holb::{
 };
 use crate::sha256::{sha256, Hash};
 use crate::wasm::{
-    eval_into_scratch, lift_straight_line_i32, parse_det_wasm, BridgeNode, DetModule, ParseError,
-    Trap, Val, VmMemoryConfig, VmOutcome, VmScratch,
+    eval_into_scratch, lift_detvm_block, lift_detvm_init, lift_straight_line_i32, parse_det_wasm,
+    BridgeNode, CallPost, DetModule, DetVmBlockLift, DetVmInitLift, ParseError, Trap, Val,
+    VmBlockTerm, VmExprNode, VmMemoryConfig, VmOutcome, VmScratch,
 };
 use crate::wasm_axioms::{
-    instantiate_wasm_axiom, instantiate_wasm_bridge_axiom, WasmAxiomKind, WasmBridgeAxiomKind,
+    instantiate_wasm_axiom, instantiate_wasm_bridge_axiom, BlockAluOp, WasmAxiomKind,
+    WasmBridgeAxiomKind,
 };
 
 pub const MAX_AST_DEPTH: u16 = 1024;
@@ -25,6 +27,7 @@ pub const TY_U64: u32 = 4;
 pub const TY_OUTCOME: u32 = 5;
 pub const TY_U32: u32 = 6;
 pub const CONST_IND_TYPE_ID: u32 = 7;
+pub const TY_VM_STATE: u32 = 8;
 
 pub const CONST_EQ: u32 = 0;
 pub const CONST_EVAL_WASM: u32 = 1;
@@ -34,6 +37,30 @@ pub const CONST_WASM_STEP: u32 = 4;
 pub const CONST_WASM_IS_OK: u32 = 5;
 pub const CONST_ENCODE_I32_LE: u32 = 6;
 pub const CONST_OUTCOME_OK_I32: u32 = 7;
+pub const CONST_PACK_WCHK_INPUT: u32 = 8;
+pub const CONST_WASM_BYTES: u32 = 9;
+pub const CONST_BYTES_LEN: u32 = 10;
+pub const CONST_BYTES_GET8: u32 = 11;
+pub const CONST_BYTES_GET32: u32 = 12;
+pub const CONST_VM_INIT: u32 = 13;
+pub const CONST_VM_RUN: u32 = 14;
+pub const CONST_VM_RESULT: u32 = 15;
+pub const CONST_VM_DONE: u32 = 16;
+pub const CONST_VM_RET_OK: u32 = 17;
+pub const CONST_VM_RET_VAL: u32 = 18;
+pub const CONST_VM_FUNC: u32 = 19;
+pub const CONST_VM_PC: u32 = 20;
+pub const CONST_VM_LOCAL: u32 = 21;
+pub const CONST_VM_GLOBAL: u32 = 22;
+pub const CONST_VM_MEM8: u32 = 23;
+pub const CONST_VM_MEM32: u32 = 24;
+pub const CONST_VM_MEM_LEN: u32 = 25;
+pub const CONST_VM_CALL_DEPTH: u32 = 26;
+pub const CONST_VM_FUEL: u32 = 27;
+pub const CONST_VM_FUEL_LT: u32 = 28;
+pub const CONST_U64_LE: u32 = 29;
+pub const CONST_U64_SUB: u32 = 30;
+pub const CONST_U64_ADD: u32 = 31;
 
 const TRAPS: [Trap; 12] = [
     Trap::Unreachable, Trap::OutOfFuel, Trap::StackUnderflow, Trap::TypeMismatch,
@@ -172,6 +199,8 @@ pub enum ProofOp {
     RefThm(Hash),
     WasmEval { wasm_hash: Hash, input_bytes: Vec<u8>, fuel: u64 },
     WasmBridge { module_hash: Hash, fuel: u64 },
+    WasmBytes { module_hash: Hash },
+    WasmStepRefl { module_hash: Hash, func_idx: u32, start_pc: u32, end_pc: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,7 +317,8 @@ pub struct HolArena {
     pub(crate) consts: HashMap<u32, ConstSig>,
     pub(crate) type_arities: HashMap<u32, u16>,
     ty_bool: TypeId, ty_bytes: TypeId, ty_hash: TypeId, ty_u64: TypeId,
-    ty_outcome: TypeId, ty_u32: TypeId, ty_ind: TypeId, eval_wasm_const: TermId,
+    ty_outcome: TypeId, ty_u32: TypeId, ty_ind: TypeId, ty_vm_state: TypeId,
+    eval_wasm_const: TermId,
 }
 
 impl Default for HolArena { fn default() -> Self { Self::new() } }
@@ -299,10 +329,12 @@ impl HolArena {
         let type_arities = [
             (TY_BOOL, 0), (TY_FUN, 2), (TY_BYTES, 0), (TY_HASH, 0),
             (TY_U64, 0), (TY_OUTCOME, 0), (TY_U32, 0), (CONST_IND_TYPE_ID, 0),
+            (TY_VM_STATE, 0),
         ].into_iter().collect();
         let mut t0 = |c| t.intern(TypeKind::App(c, Vec::new()));
-        let (ty_bool, ty_bytes, ty_hash, ty_u64, ty_outcome, ty_u32, ty_ind) = (
-            t0(TY_BOOL), t0(TY_BYTES), t0(TY_HASH), t0(TY_U64), t0(TY_OUTCOME), t0(TY_U32), t0(CONST_IND_TYPE_ID),
+        let (ty_bool, ty_bytes, ty_hash, ty_u64, ty_outcome, ty_u32, ty_ind, ty_vm_state) = (
+            t0(TY_BOOL), t0(TY_BYTES), t0(TY_HASH), t0(TY_U64),
+            t0(TY_OUTCOME), t0(TY_U32), t0(CONST_IND_TYPE_ID), t0(TY_VM_STATE),
         );
         let tv0 = t.intern(TypeKind::Var(0));
         let a_b = t.intern_fun(tv0, ty_bool);
@@ -316,6 +348,26 @@ impl HolArena {
         let is_ok_ty = t.intern_fun(ty_outcome, ty_bool);
         let enc_ty = t.intern_fun(ty_u32, ty_bytes);
         let ok_i32_ty = t.intern_fun(ty_u32, ty_outcome);
+        let b_b = t.intern_fun(ty_bytes, ty_bytes);
+        let pack_ty = t.intern_fun(ty_bytes, b_b);
+        let h_b = t.intern_fun(ty_hash, ty_bytes);
+        let b_u32 = t.intern_fun(ty_bytes, ty_u32);
+        let b_u32_u32 = t.intern_fun(ty_bytes, u1);
+        let u64_s = t.intern_fun(ty_u64, ty_vm_state);
+        let b_u64_s = t.intern_fun(ty_bytes, u64_s);
+        let vm_init_ty = t.intern_fun(ty_hash, b_u64_s);
+        let s_s = t.intern_fun(ty_vm_state, ty_vm_state);
+        let vm_run_ty = t.intern_fun(ty_hash, s_s);
+        let s_o = t.intern_fun(ty_vm_state, ty_outcome);
+        let s_bool = t.intern_fun(ty_vm_state, ty_bool);
+        let s_u32 = t.intern_fun(ty_vm_state, ty_u32);
+        let s_u32_u32 = t.intern_fun(ty_vm_state, u1);
+        let s_u64 = t.intern_fun(ty_vm_state, ty_u64);
+        let s_s_bool = t.intern_fun(ty_vm_state, s_bool);
+        let u64_bool = t.intern_fun(ty_u64, ty_bool);
+        let u64_u64_bool = t.intern_fun(ty_u64, u64_bool);
+        let u64_u64 = t.intern_fun(ty_u64, ty_u64);
+        let u64_u64_u64 = t.intern_fun(ty_u64, u64_u64);
         let consts = [
             (CONST_EQ, ConstSig { ty_arity: 1, ty: eq_ty }),
             (CONST_EVAL_WASM, ConstSig { ty_arity: 0, ty: eval_ty }),
@@ -325,10 +377,35 @@ impl HolArena {
             (CONST_WASM_IS_OK, ConstSig { ty_arity: 0, ty: is_ok_ty }),
             (CONST_ENCODE_I32_LE, ConstSig { ty_arity: 0, ty: enc_ty }),
             (CONST_OUTCOME_OK_I32, ConstSig { ty_arity: 0, ty: ok_i32_ty }),
+            (CONST_PACK_WCHK_INPUT, ConstSig { ty_arity: 0, ty: pack_ty }),
+            (CONST_WASM_BYTES, ConstSig { ty_arity: 0, ty: h_b }),
+            (CONST_BYTES_LEN, ConstSig { ty_arity: 0, ty: b_u32 }),
+            (CONST_BYTES_GET8, ConstSig { ty_arity: 0, ty: b_u32_u32 }),
+            (CONST_BYTES_GET32, ConstSig { ty_arity: 0, ty: b_u32_u32 }),
+            (CONST_VM_INIT, ConstSig { ty_arity: 0, ty: vm_init_ty }),
+            (CONST_VM_RUN, ConstSig { ty_arity: 0, ty: vm_run_ty }),
+            (CONST_VM_RESULT, ConstSig { ty_arity: 0, ty: s_o }),
+            (CONST_VM_DONE, ConstSig { ty_arity: 0, ty: s_bool }),
+            (CONST_VM_RET_OK, ConstSig { ty_arity: 0, ty: s_bool }),
+            (CONST_VM_RET_VAL, ConstSig { ty_arity: 0, ty: s_u32 }),
+            (CONST_VM_FUNC, ConstSig { ty_arity: 0, ty: s_u32 }),
+            (CONST_VM_PC, ConstSig { ty_arity: 0, ty: s_u32 }),
+            (CONST_VM_LOCAL, ConstSig { ty_arity: 0, ty: s_u32_u32 }),
+            (CONST_VM_GLOBAL, ConstSig { ty_arity: 0, ty: s_u32_u32 }),
+            (CONST_VM_MEM8, ConstSig { ty_arity: 0, ty: s_u32_u32 }),
+            (CONST_VM_MEM32, ConstSig { ty_arity: 0, ty: s_u32_u32 }),
+            (CONST_VM_MEM_LEN, ConstSig { ty_arity: 0, ty: s_u32 }),
+            (CONST_VM_CALL_DEPTH, ConstSig { ty_arity: 0, ty: s_u32 }),
+            (CONST_VM_FUEL, ConstSig { ty_arity: 0, ty: s_u64 }),
+            (CONST_VM_FUEL_LT, ConstSig { ty_arity: 0, ty: s_s_bool }),
+            (CONST_U64_LE, ConstSig { ty_arity: 0, ty: u64_u64_bool }),
+            (CONST_U64_SUB, ConstSig { ty_arity: 0, ty: u64_u64_u64 }),
+            (CONST_U64_ADD, ConstSig { ty_arity: 0, ty: u64_u64_u64 }),
         ].into_iter().collect();
         let mut a = Self {
             types: t, terms: TermArena::default(), consts, type_arities,
-            ty_bool, ty_bytes, ty_hash, ty_u64, ty_outcome, ty_u32, ty_ind, eval_wasm_const: TermId(0),
+            ty_bool, ty_bytes, ty_hash, ty_u64, ty_outcome, ty_u32, ty_ind, ty_vm_state,
+            eval_wasm_const: TermId(0),
         };
         a.eval_wasm_const = a.intern_term(TermKind::Const(CONST_EVAL_WASM, Vec::new()));
         a
@@ -341,6 +418,7 @@ impl HolArena {
     #[inline] pub fn ty_outcome(&self) -> TypeId { self.ty_outcome }
     #[inline] pub fn ty_u32(&self) -> TypeId { self.ty_u32 }
     #[inline] pub fn ty_ind(&self) -> TypeId { self.ty_ind }
+    #[inline] pub fn ty_vm_state(&self) -> TypeId { self.ty_vm_state }
     #[inline] pub fn has_const(&self, id: u32) -> bool { self.consts.contains_key(&id) }
     #[inline] pub fn const_sig(&self, id: u32) -> Option<ConstSig> { self.consts.get(&id).copied() }
     #[inline] pub fn const_arity(&self, id: u32) -> Option<u16> { self.consts.get(&id).map(|s| s.ty_arity) }
@@ -736,6 +814,7 @@ impl HolArena {
     }
     pub fn mk_imp(&mut self, p: TermId, q: TermId) -> TermId { let pq = self.mk_and(p, q); self.mk_eq_typed(self.ty_bool, pq, p) }
     pub fn mk_not(&mut self, p: TermId) -> TermId { let f = self.mk_false(); self.mk_imp(p, f) }
+    pub fn mk_or(&mut self, p: TermId, q: TermId) -> TermId { let np = self.mk_not(p); self.mk_imp(np, q) }
     pub fn mk_forall(&mut self, var_id: u32, var_ty: TypeId, body: TermId) -> TermId {
         let ab = self.abstract_fvar(body, var_id, var_ty, 0);
         let (abs_body, tr) = (self.mk_abs(var_ty, ab), self.mk_true());
@@ -836,7 +915,7 @@ impl ProofScratch {
     }
 }
 
-fn instantiate_foundational_axiom(arena: &mut HolArena, kind: FoundationalAxiomKind) -> Thm {
+fn instantiate_foundational_axiom(arena: &mut HolArena, kind: FoundationalAxiomKind) -> Result<Thm, HolError> {
     match kind {
         FoundationalAxiomKind::HolEta => {
             let (a, b) = (arena.ty_var(0), arena.ty_var(1));
@@ -844,7 +923,7 @@ fn instantiate_foundational_axiom(arena: &mut HolArena, kind: FoundationalAxiomK
             let (f, x) = (arena.mk_fvar(0, ab), arena.mk_bvar(0, a));
             let fx = arena.mk_app(f, x);
             let lhs = arena.mk_abs(a, fx);
-            Thm::pure(arena.mk_eq_typed(ab, lhs, f), AxiomSet::HOL_ETA)
+            Ok(Thm::pure(arena.mk_eq_typed(ab, lhs, f), AxiomSet::HOL_ETA))
         }
         FoundationalAxiomKind::HolChoice => {
             let a = arena.ty_var(0);
@@ -853,7 +932,7 @@ fn instantiate_foundational_axiom(arena: &mut HolArena, kind: FoundationalAxiomK
             let (px, choice) = (arena.mk_app(p, x), arena.mk_const(CONST_CHOICE, vec![a]));
             let cp = arena.mk_app(choice, p);
             let pcp = arena.mk_app(p, cp);
-            Thm::pure(arena.mk_imp(px, pcp), AxiomSet::HOL_CHOICE)
+            Ok(Thm::pure(arena.mk_imp(px, pcp), AxiomSet::HOL_CHOICE))
         }
         FoundationalAxiomKind::HolInfinity => {
             let ind = arena.ty_ind();
@@ -869,11 +948,37 @@ fn instantiate_foundational_axiom(arena: &mut HolArena, kind: FoundationalAxiomK
             let surj = arena.mk_forall(2, ind, ex_x);
             let not_surj = arena.mk_not(surj);
             let both = arena.mk_and(inj, not_surj);
-            Thm::pure(arena.mk_exists(0, ind_fn, both, 11), AxiomSet::HOL_INFINITY)
+            Ok(Thm::pure(arena.mk_exists(0, ind_fn, both, 11), AxiomSet::HOL_INFINITY))
         }
-        FoundationalAxiomKind::Wasm(wk) => instantiate_wasm_axiom(arena, wk),
+        FoundationalAxiomKind::Wasm(wk) => Ok(instantiate_wasm_axiom(arena, wk)),
         FoundationalAxiomKind::WasmBridge(bk) => instantiate_wasm_bridge_axiom(arena, bk),
     }
+}
+
+pub(crate) fn pack_wchk_input_into(
+    claim_bytes: &[u8],
+    cert_bytes: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Hash, HolError> {
+    let claim_hash = hash_canonical_term_bytes(claim_bytes);
+    let total_len = 40usize
+        .checked_add(claim_bytes.len())
+        .and_then(|n| n.checked_add(cert_bytes.len()))
+        .filter(|&n| n <= MAX_HOLB_BYTES && u32::try_from(n).is_ok())
+        .ok_or(HolError::InvalidHolb("wchk vm input too large"))?;
+    let (Ok(cl_u32), Ok(ce_u32)) = (u32::try_from(claim_bytes.len()), u32::try_from(cert_bytes.len())) else {
+        return Err(HolError::InvalidHolb("wchk vm input overflow"));
+    };
+    out.clear();
+    if out.capacity() < total_len {
+        out.reserve(total_len - out.len());
+    }
+    out.extend_from_slice(&claim_hash);
+    out.extend_from_slice(&cl_u32.to_le_bytes());
+    out.extend_from_slice(&ce_u32.to_le_bytes());
+    out.extend_from_slice(claim_bytes);
+    out.extend_from_slice(cert_bytes);
+    Ok(claim_hash)
 }
 
 pub(crate) struct KernelTx {
@@ -903,7 +1008,7 @@ pub(crate) enum WchkVerifyErr {
 
 pub struct Kernel {
     arena: HolArena,
-    modules: FxMap<Hash, Result<DetModule, ParseError>>,
+    modules: FxMap<Hash, (Vec<u8>, Result<DetModule, ParseError>)>,
     thms: FxMap<Hash, Thm>,
     type_rep_abs: HashMap<u32, Thm>,
     const_defs: FxMap<u32, TermId>,
@@ -934,26 +1039,29 @@ impl Kernel {
 
     pub fn register_wasm_module(&mut self, bytes: Vec<u8>) -> Hash {
         let hash = sha256(&bytes);
-        self.modules.entry(hash).or_insert_with(|| parse_det_wasm(&bytes));
+        self.modules.entry(hash).or_insert_with(|| {
+            let parsed = parse_det_wasm(&bytes);
+            (bytes, parsed)
+        });
         hash
     }
 
-    pub(crate) fn register_parsed_wasm(&mut self, hash: Hash, module: DetModule) {
-        self.modules.insert(hash, Ok(module));
+    pub(crate) fn register_parsed_wasm(&mut self, hash: Hash, bytes: Vec<u8>, module: DetModule) {
+        self.modules.insert(hash, (bytes, Ok(module)));
     }
 
     pub(crate) fn has_valid_wasm(&self, hash: &Hash) -> bool {
-        matches!(self.modules.get(hash), Some(Ok(_)))
+        matches!(self.modules.get(hash), Some((_, Ok(_))))
     }
 
     pub(crate) fn eval_registered_bytes_term(&mut self, wasm_hash: &Hash, input_term: TermId, fuel: u64) -> Option<VmOutcome> {
         let Ok(TermKind::BytesLit(inp)) = self.arena.terms.get(input_term) else { return None };
-        let module = self.modules.get(wasm_hash)?.as_ref().ok()?;
+        let module = self.modules.get(wasm_hash)?.1.as_ref().ok()?;
         Some(eval_into_scratch(&mut self.vm_scratch, module, inp, fuel, self.vm_mem_cfg).outcome)
     }
 
     pub(crate) fn eval_registered_probe_u32(&mut self, wasm_hash: &Hash, x: u32, fuel: u64) -> Option<VmOutcome> {
-        let module = self.modules.get(wasm_hash)?.as_ref().ok()?;
+        let module = self.modules.get(wasm_hash)?.1.as_ref().ok()?;
         Some(eval_into_scratch(&mut self.vm_scratch, module, &x.to_le_bytes(), fuel, self.vm_mem_cfg).outcome)
     }
 
@@ -1085,8 +1193,8 @@ impl Kernel {
         }
         for &m_hash in &decoded.used_modules {
             match self.modules.get(&m_hash) {
-                Some(Ok(_)) => used_modules.push(m_hash),
-                Some(Err(e)) => { let e = *e; return Err(rb(self, WchkVerifyErr::Hol(HolError::WasmParse(e)))); }
+                Some((_, Ok(_))) => used_modules.push(m_hash),
+                Some((_, Err(e))) => { let e = *e; return Err(rb(self, WchkVerifyErr::Hol(HolError::WasmParse(e)))); }
                 None => return Err(rb(self, WchkVerifyErr::Hol(HolError::UnknownWasmModule(m_hash)))),
             }
         }
@@ -1099,31 +1207,14 @@ impl Kernel {
             Ok(b) => b,
             Err(e) => return Err(rb(self, WchkVerifyErr::Hol(e))),
         };
-        let claim_hash = hash_canonical_term_bytes(&claim_bytes);
-        let total_len = match 40usize
-            .checked_add(claim_bytes.len())
-            .and_then(|n| n.checked_add(decoded.cert_bytes.len()))
-        {
-            Some(n) if n <= MAX_HOLB_BYTES && u32::try_from(n).is_ok() => n,
-            _ => return Err(rb(self, WchkVerifyErr::Hol(HolError::InvalidHolb("wchk vm input too large")))),
+        let claim_hash = match pack_wchk_input_into(&claim_bytes, decoded.cert_bytes, &mut self.wchk_input_buf) {
+            Ok(h) => h,
+            Err(e) => return Err(rb(self, WchkVerifyErr::Hol(e))),
         };
-        let (Ok(cl_u32), Ok(ce_u32)) = (u32::try_from(claim_bytes.len()), u32::try_from(decoded.cert_bytes.len())) else {
-            return Err(rb(self, WchkVerifyErr::Hol(HolError::InvalidHolb("wchk vm input overflow"))));
-        };
-
-        self.wchk_input_buf.clear();
-        if self.wchk_input_buf.capacity() < total_len {
-            self.wchk_input_buf.reserve(total_len - self.wchk_input_buf.len());
-        }
-        self.wchk_input_buf.extend_from_slice(&claim_hash);
-        self.wchk_input_buf.extend_from_slice(&cl_u32.to_le_bytes());
-        self.wchk_input_buf.extend_from_slice(&ce_u32.to_le_bytes());
-        self.wchk_input_buf.extend_from_slice(&claim_bytes);
-        self.wchk_input_buf.extend_from_slice(decoded.cert_bytes);
 
         let module = match self.modules.get(&spec.checker_hash) {
-            Some(Ok(m)) => m,
-            Some(Err(e)) => { let e = *e; return Err(rb(self, WchkVerifyErr::Hol(HolError::WasmParse(e)))); }
+            Some((_, Ok(m))) => m,
+            Some((_, Err(e))) => { let e = *e; return Err(rb(self, WchkVerifyErr::Hol(HolError::WasmParse(e)))); }
             None => return Err(rb(self, WchkVerifyErr::Hol(HolError::UnknownWasmModule(spec.checker_hash)))),
         };
 
@@ -1292,7 +1383,7 @@ impl Kernel {
                     return Err(HolError::FreeTypeVarInDef);
                 }
                 self.arena.consts.insert(*id, ConstSig { ty_arity: *ty_arity, ty: rhs_ty });
-                if *ty_arity <= 1 { self.const_defs.insert(*id, *rhs); }
+                self.const_defs.insert(*id, *rhs);
                 sc.consts.push(*id);
                 let ty_args = (0..*ty_arity).map(|v| self.arena.ty_var(v)).collect();
                 let lhs = self.arena.mk_const(*id, ty_args);
@@ -1344,7 +1435,7 @@ impl Kernel {
                 Ok(StepThm { concl: abs_rep_concl, ..wthm })
             }
             ProofOp::FoundationalAxiom(kind) => {
-                let ax = instantiate_foundational_axiom(&mut self.arena, *kind);
+                let ax = instantiate_foundational_axiom(&mut self.arena, *kind)?;
                 Ok(sc.pure(ax.concl, ax.used_axioms))
             }
             ProofOp::RefThm(hash) => {
@@ -1362,7 +1453,7 @@ impl Kernel {
             }
             ProofOp::WasmEval { wasm_hash, input_bytes, fuel } => {
                 let module = self.modules.get(wasm_hash).ok_or(HolError::UnknownWasmModule(*wasm_hash))?
-                    .as_ref().map_err(|&e| HolError::WasmParse(e))?;
+                    .1.as_ref().map_err(|&e| HolError::WasmParse(e))?;
                 let run = eval_into_scratch(&mut self.vm_scratch, module, input_bytes, *fuel, self.vm_mem_cfg);
                 let h_lit = self.arena.intern_term(TermKind::HashLit(*wasm_hash));
                 let b_lit = self.arena.intern_bytes(input_bytes);
@@ -1377,7 +1468,7 @@ impl Kernel {
             }
             ProofOp::WasmBridge { module_hash, fuel } => {
                 let module = self.modules.get(module_hash).ok_or(HolError::UnknownWasmModule(*module_hash))?
-                    .as_ref().map_err(|&e| HolError::WasmParse(e))?;
+                    .1.as_ref().map_err(|&e| HolError::WasmParse(e))?;
                 let lifted = lift_straight_line_i32(module, self.vm_mem_cfg).map_err(HolError::InvalidHolb)?;
                 if *fuel < lifted.required_fuel {
                     return Err(HolError::InvalidHolb("wasm bridge: insufficient fuel"));
@@ -1428,6 +1519,564 @@ impl Kernel {
                 let mods = push_span(&mut sc.mods, &[*module_hash])?;
                 Ok(StepThm { mods, ..sc.pure(concl, AxiomSet::WASM_BYTECODE_BRIDGE) })
             }
+            ProofOp::WasmBytes { module_hash } => {
+                let (raw_bytes, parsed) = self.modules.get(module_hash).ok_or(HolError::UnknownWasmModule(*module_hash))?;
+                if let Err(e) = parsed {
+                    return Err(HolError::WasmParse(*e));
+                }
+                let wb_c = self.arena.mk_const0(CONST_WASM_BYTES);
+                let h_lit = self.arena.intern_term(TermKind::HashLit(*module_hash));
+                let lhs = self.arena.mk_app(wb_c, h_lit);
+                let rhs = self.arena.intern_bytes(raw_bytes);
+                let concl = self.arena.mk_eq_typed(self.arena.ty_bytes(), lhs, rhs);
+                let mods = push_span(&mut sc.mods, &[*module_hash])?;
+                Ok(StepThm { mods, ..sc.pure(concl, AxiomSet::WASM_BYTECODE_BRIDGE) })
+            }
+            ProofOp::WasmStepRefl { module_hash, func_idx, start_pc, end_pc } => {
+                let module = self.modules.get(module_hash).ok_or(HolError::UnknownWasmModule(*module_hash))?
+                    .1.as_ref().map_err(|&e| HolError::WasmParse(e))?;
+                let concl = if *start_pc == u32::MAX && *end_pc == u32::MAX {
+                    let lift = lift_detvm_init(module, self.vm_mem_cfg).map_err(HolError::InvalidHolb)?;
+                    if *func_idx != lift.entry_func {
+                        return Err(HolError::InvalidHolb("wasm step refl: init func_idx mismatch"));
+                    }
+                    build_detvm_init_concl(&mut self.arena, *module_hash, &lift)?
+                } else {
+                    let lift = lift_detvm_block(module, *func_idx, *start_pc, *end_pc, self.vm_mem_cfg)
+                        .map_err(HolError::InvalidHolb)?;
+                    build_detvm_block_concl(&mut self.arena, *module_hash, &lift)?
+                };
+                let mods = push_span(&mut sc.mods, &[*module_hash])?;
+                Ok(StepThm { mods, ..sc.pure(concl, AxiomSet::WASM_BYTECODE_BRIDGE) })
+            }
         }
     }
+}
+
+fn refl_app1(a: &mut HolArena, c: u32, x: TermId) -> TermId {
+    let f = a.mk_const0(c);
+    a.mk_app(f, x)
+}
+
+fn refl_app2(a: &mut HolArena, c: u32, x: TermId, y: TermId) -> TermId {
+    let f = a.mk_const0(c);
+    let fx = a.mk_app(f, x);
+    a.mk_app(fx, y)
+}
+
+fn refl_app3(a: &mut HolArena, c: u32, x: TermId, y: TermId, z: TermId) -> TermId {
+    let f = a.mk_const0(c);
+    let fx = a.mk_app(f, x);
+    let fxy = a.mk_app(fx, y);
+    a.mk_app(fxy, z)
+}
+
+fn refl_step(a: &mut HolArena, op: BlockAluOp, x: TermId, y: TermId) -> TermId {
+    let op_lit = a.intern_term(TermKind::U32Lit(u32::from(op.opcode_byte())));
+    refl_app3(a, CONST_WASM_STEP, op_lit, x, y)
+}
+
+fn refl_step_is1(a: &mut HolArena, op: BlockAluOp, x: TermId, y: TermId) -> TermId {
+    let lhs = refl_step(a, op, x, y);
+    let one = a.intern_term(TermKind::U32Lit(1));
+    a.mk_eq_typed(a.ty_u32(), lhs, one)
+}
+
+fn refl_ea(a: &mut HolArena, base: TermId, offset: u32) -> TermId {
+    if offset == 0 {
+        base
+    } else {
+        let off_t = a.intern_term(TermKind::U32Lit(offset));
+        refl_step(a, BlockAluOp::I32Add, base, off_t)
+    }
+}
+
+fn refl_and_all(a: &mut HolArena, items: &[TermId]) -> Result<TermId, HolError> {
+    match items {
+        [] => Ok(a.mk_true()),
+        [single] => Ok(*single),
+        _ => {
+            let mid = items.len() / 2;
+            let l = refl_and_all(a, &items[..mid])?;
+            let r = refl_and_all(a, &items[mid..])?;
+            let cur = a.mk_and(l, r);
+            if a.terms.depth(cur) > MAX_AST_DEPTH - 16 {
+                return Err(HolError::InvalidHolb("wasm step refl: ast depth limit exceeded"));
+            }
+            Ok(cur)
+        }
+    }
+}
+
+pub fn build_detvm_init_concl(
+    a: &mut HolArena,
+    module_hash: Hash,
+    lift: &DetVmInitLift,
+) -> Result<TermId, HolError> {
+    let (tb, tu32, tu64) = (a.ty_bytes(), a.ty_u32(), a.ty_u64());
+    let (vinp, vfuel) = (a.mk_fvar(0, tb), a.mk_fvar(1, tu64));
+    let h_lit = a.intern_term(TermKind::HashLit(module_hash));
+    let s0 = refl_app3(a, CONST_VM_INIT, h_lit, vinp, vfuel);
+    let len_inp = refl_app1(a, CONST_BYTES_LEN, vinp);
+    let mem_len_t = a.intern_term(TermKind::U32Lit(lift.mem_len));
+    let alloc_t = a.intern_term(TermKind::U64Lit(lift.alloc_fuel));
+    let zero_u32 = a.intern_term(TermKind::U32Lit(0));
+
+    let fuel_ok = refl_app2(a, CONST_U64_LE, alloc_t, vfuel);
+    let len_ok = refl_step_is1(a, BlockAluOp::I32LeU, len_inp, mem_len_t);
+    let init_ok = a.mk_and(fuel_ok, len_ok);
+
+    let mut ok_items = Vec::with_capacity(10 + lift.total_locals as usize + lift.global_inits.len());
+    let done_s0 = refl_app1(a, CONST_VM_DONE, s0);
+    ok_items.push(a.mk_not(done_s0));
+    let f_s0 = refl_app1(a, CONST_VM_FUNC, s0);
+    let ef_t = a.intern_term(TermKind::U32Lit(lift.entry_func));
+    ok_items.push(a.mk_eq_typed(tu32, f_s0, ef_t));
+    let pc_s0 = refl_app1(a, CONST_VM_PC, s0);
+    ok_items.push(a.mk_eq_typed(tu32, pc_s0, zero_u32));
+    let ml_s0 = refl_app1(a, CONST_VM_MEM_LEN, s0);
+    ok_items.push(a.mk_eq_typed(tu32, ml_s0, mem_len_t));
+    let cd_s0 = refl_app1(a, CONST_VM_CALL_DEPTH, s0);
+    ok_items.push(a.mk_eq_typed(tu32, cd_s0, zero_u32));
+    let fuel_s0 = refl_app1(a, CONST_VM_FUEL, s0);
+    let rem_fuel = refl_app2(a, CONST_U64_SUB, vfuel, alloc_t);
+    ok_items.push(a.mk_eq_typed(tu64, fuel_s0, rem_fuel));
+
+    // Locals: local 0 = BYTES_LEN inp, locals 1..total = 0
+    let loc0 = refl_app2(a, CONST_VM_LOCAL, s0, zero_u32);
+    ok_items.push(a.mk_eq_typed(tu32, loc0, len_inp));
+    for i in 1..lift.total_locals {
+        let idx_t = a.intern_term(TermKind::U32Lit(i));
+        let li = refl_app2(a, CONST_VM_LOCAL, s0, idx_t);
+        ok_items.push(a.mk_eq_typed(tu32, li, zero_u32));
+    }
+    // Globals
+    for (g, &init_v) in lift.global_inits.iter().enumerate() {
+        let g_t = a.intern_term(TermKind::U32Lit(g as u32));
+        let gg = refl_app2(a, CONST_VM_GLOBAL, s0, g_t);
+        let iv = a.intern_term(TermKind::U32Lit(init_v));
+        ok_items.push(a.mk_eq_typed(tu32, gg, iv));
+    }
+    // Input memory bytes [0..len_inp) and zeroed tail [len_inp..mem_len)
+    let va = a.mk_fvar(10, tu32);
+    let mem8_a = refl_app2(a, CONST_VM_MEM8, s0, va);
+    let inp8_a = refl_app2(a, CONST_BYTES_GET8, vinp, va);
+    let in_bounds = refl_step_is1(a, BlockAluOp::I32LtU, va, len_inp);
+    let eq_inp = a.mk_eq_typed(tu32, mem8_a, inp8_a);
+    let imp_inp = a.mk_imp(in_bounds, eq_inp);
+    ok_items.push(a.mk_forall(10, tu32, imp_inp));
+
+    let tail_lo = refl_step_is1(a, BlockAluOp::I32LeU, len_inp, va);
+    let tail_hi = refl_step_is1(a, BlockAluOp::I32LtU, va, mem_len_t);
+    let tail_guard = a.mk_and(tail_lo, tail_hi);
+    let eq_zero = a.mk_eq_typed(tu32, mem8_a, zero_u32);
+    let imp_tail = a.mk_imp(tail_guard, eq_zero);
+    ok_items.push(a.mk_forall(10, tu32, imp_tail));
+
+    let ok_conj = refl_and_all(a, &ok_items)?;
+    let ok_branch = a.mk_imp(init_ok, ok_conj);
+
+    let ret_ok_s0 = refl_app1(a, CONST_VM_RET_OK, s0);
+    let not_ret_ok = a.mk_not(ret_ok_s0);
+    let fail_conj = a.mk_and(done_s0, not_ret_ok);
+    let not_init_ok = a.mk_not(init_ok);
+    let fail_branch = a.mk_imp(not_init_ok, fail_conj);
+
+    let body = a.mk_and(ok_branch, fail_branch);
+    let fa_f = a.mk_forall(1, tu64, body);
+    let concl = a.mk_forall(0, tb, fa_f);
+    if a.terms.depth(concl) > MAX_AST_DEPTH {
+        return Err(HolError::InvalidHolb("wasm step refl: init ast depth exceeded"));
+    }
+    Ok(concl)
+}
+
+fn push_mem_clauses(
+    a: &mut HolArena,
+    items: &mut Vec<TermId>,
+    dst_s: TermId,
+    src_s: TermId,
+    mem_write: Option<crate::wasm::VmMemWrite>,
+    node_terms: &[TermId],
+) -> Result<(), HolError> {
+    let tu32 = a.ty_u32();
+    let va = a.mk_fvar(10, tu32);
+    let dst_m8 = refl_app2(a, CONST_VM_MEM8, dst_s, va);
+    let src_m8 = refl_app2(a, CONST_VM_MEM8, src_s, va);
+    let dst_m32 = refl_app2(a, CONST_VM_MEM32, dst_s, va);
+    let src_m32 = refl_app2(a, CONST_VM_MEM32, src_s, va);
+    let eq_m8 = a.mk_eq_typed(tu32, dst_m8, src_m8);
+    let eq_m32 = a.mk_eq_typed(tu32, dst_m32, src_m32);
+
+    match mem_write {
+        None => {
+            items.push(a.mk_forall(10, tu32, eq_m8));
+            items.push(a.mk_forall(10, tu32, eq_m32));
+        }
+        Some(w) => {
+            let &base_t = node_terms.get(w.base).ok_or(HolError::InvalidHolb("wasm step refl: bad store base"))?;
+            let &val_t = node_terms.get(w.val).ok_or(HolError::InvalidHolb("wasm step refl: bad store val"))?;
+            let ea = refl_ea(a, base_t, w.offset);
+            let four = a.intern_term(TermKind::U32Lit(4));
+            let ea_p4 = refl_step(a, BlockAluOp::I32Add, ea, four);
+            // 1. Written 32-bit word
+            let wr = refl_app2(a, CONST_VM_MEM32, dst_s, ea);
+            items.push(a.mk_eq_typed(tu32, wr, val_t));
+            // 2. Byte-level frame: (a <u ea \/ ea + 4 <=u a) ==> MEM8 dst a = MEM8 src a
+            let lt_ea = refl_step_is1(a, BlockAluOp::I32LtU, va, ea);
+            let ge_ea4 = refl_step_is1(a, BlockAluOp::I32LeU, ea_p4, va);
+            let g8 = a.mk_or(lt_ea, ge_ea4);
+            let imp8 = a.mk_imp(g8, eq_m8);
+            items.push(a.mk_forall(10, tu32, imp8));
+            // 3. Word-level frame: ((a <u ea /\ 4 <=u (ea - a)) \/ ea + 4 <=u a) ==> MEM32 dst a = MEM32 src a
+            let diff = refl_step(a, BlockAluOp::I32Sub, ea, va);
+            let gap4 = refl_step_is1(a, BlockAluOp::I32LeU, four, diff);
+            let below4 = a.mk_and(lt_ea, gap4);
+            let g32 = a.mk_or(below4, ge_ea4);
+            let imp32 = a.mk_imp(g32, eq_m32);
+            items.push(a.mk_forall(10, tu32, imp32));
+        }
+    }
+    Ok(())
+}
+
+pub fn build_detvm_block_concl(
+    a: &mut HolArena,
+    module_hash: Hash,
+    lift: &DetVmBlockLift,
+) -> Result<TermId, HolError> {
+    let (ts, tu32, tu64) = (a.ty_vm_state(), a.ty_u32(), a.ty_u64());
+    let vs = a.mk_fvar(0, ts);
+    let h_lit = a.intern_term(TermKind::HashLit(module_hash));
+    let run_s = refl_app2(a, CONST_VM_RUN, h_lit, vs);
+
+    // Lower expression DAG in terms of pre-state `vs`
+    let mut node_terms = Vec::with_capacity(lift.nodes.len());
+    for &node in &lift.nodes {
+        let tm = match node {
+            VmExprNode::Const(v) => a.intern_term(TermKind::U32Lit(v)),
+            VmExprNode::Local(i) => {
+                let it = a.intern_term(TermKind::U32Lit(i));
+                refl_app2(a, CONST_VM_LOCAL, vs, it)
+            }
+            VmExprNode::Global(g) => {
+                let gt = a.intern_term(TermKind::U32Lit(g));
+                refl_app2(a, CONST_VM_GLOBAL, vs, gt)
+            }
+            VmExprNode::Mem8 { base, offset } => {
+                let &bt = node_terms.get(base).ok_or(HolError::InvalidHolb("wasm step refl: bad node"))?;
+                let ea = refl_ea(a, bt, offset);
+                refl_app2(a, CONST_VM_MEM8, vs, ea)
+            }
+            VmExprNode::Mem32 { base, offset } => {
+                let &bt = node_terms.get(base).ok_or(HolError::InvalidHolb("wasm step refl: bad node"))?;
+                let ea = refl_ea(a, bt, offset);
+                refl_app2(a, CONST_VM_MEM32, vs, ea)
+            }
+            VmExprNode::Alu { op, lhs, rhs } => {
+                let &lt = node_terms.get(lhs).ok_or(HolError::InvalidHolb("wasm step refl: bad node"))?;
+                let &rt = node_terms.get(rhs).ok_or(HolError::InvalidHolb("wasm step refl: bad node"))?;
+                refl_step(a, op, lt, rt)
+            }
+        };
+        if a.terms.depth(tm) > MAX_AST_DEPTH - 24 {
+            return Err(HolError::InvalidHolb("wasm step refl: node ast depth limit exceeded"));
+        }
+        node_terms.push(tm);
+    }
+
+    let func_t = a.intern_term(TermKind::U32Lit(lift.func_idx));
+    let spc_t = a.intern_term(TermKind::U32Lit(lift.start_pc));
+    let mem_len_t = a.intern_term(TermKind::U32Lit(lift.mem_len));
+    let cost_t = a.intern_term(TermKind::U64Lit(lift.cost));
+    let fuel_s = refl_app1(a, CONST_VM_FUEL, vs);
+    let rem_fuel = refl_app2(a, CONST_U64_SUB, fuel_s, cost_t);
+    let cd_s = refl_app1(a, CONST_VM_CALL_DEPTH, vs);
+
+    // Precondition: ~VM_DONE s /\ VM_FUNC s = f /\ VM_PC s = start_pc /\ VM_MEM_LEN s = mem_len
+    let pre = {
+        let d_s = refl_app1(a, CONST_VM_DONE, vs);
+        let nd_s = a.mk_not(d_s);
+        let f_s = refl_app1(a, CONST_VM_FUNC, vs);
+        let eq_f = a.mk_eq_typed(tu32, f_s, func_t);
+        let p_s = refl_app1(a, CONST_VM_PC, vs);
+        let eq_p = a.mk_eq_typed(tu32, p_s, spc_t);
+        let m_s = refl_app1(a, CONST_VM_MEM_LEN, vs);
+        let eq_m = a.mk_eq_typed(tu32, m_s, mem_len_t);
+        refl_and_all(a, &[nd_s, eq_f, eq_p, eq_m])?
+    };
+
+    // Guards: U64_LE cost (VM_FUEL s) /\ all mem bounds guards /\ (if Call: call_depth <u 255)
+    let mut guard_items = Vec::with_capacity(2 + lift.guards.len());
+    guard_items.push(refl_app2(a, CONST_U64_LE, cost_t, fuel_s));
+    for g in &lift.guards {
+        let &bt = node_terms.get(g.base).ok_or(HolError::InvalidHolb("wasm step refl: bad guard node"))?;
+        let lim_t = a.intern_term(TermKind::U32Lit(g.limit));
+        guard_items.push(refl_step_is1(a, BlockAluOp::I32LeU, bt, lim_t));
+    }
+    if matches!(lift.term, VmBlockTerm::Call { .. }) {
+        let max_cd = a.intern_term(TermKind::U32Lit(255));
+        guard_items.push(refl_step_is1(a, BlockAluOp::I32LtU, cd_s, max_cd));
+    }
+    let guards_ok = refl_and_all(a, &guard_items)?;
+
+    let trap_concl = {
+        let d_r = refl_app1(a, CONST_VM_DONE, run_s);
+        let ok_r = refl_app1(a, CONST_VM_RET_OK, run_s);
+        let nok_r = a.mk_not(ok_r);
+        a.mk_and(d_r, nok_r)
+    };
+
+    let post_ok = match &lift.term {
+        VmBlockTerm::Jump { target_pc } => {
+            let s1 = a.mk_fvar(1, ts);
+            let run_s1 = refl_app2(a, CONST_VM_RUN, h_lit, s1);
+            let mut items = Vec::with_capacity(12 + lift.locals.len() + lift.globals.len());
+            items.push(a.mk_eq_typed(ts, run_s, run_s1));
+            items.push(refl_app2(a, CONST_VM_FUEL_LT, s1, vs));
+            let d1 = refl_app1(a, CONST_VM_DONE, s1);
+            items.push(a.mk_not(d1));
+            let f1 = refl_app1(a, CONST_VM_FUNC, s1);
+            items.push(a.mk_eq_typed(tu32, f1, func_t));
+            let pc1 = refl_app1(a, CONST_VM_PC, s1);
+            let tpc_t = a.intern_term(TermKind::U32Lit(*target_pc));
+            items.push(a.mk_eq_typed(tu32, pc1, tpc_t));
+            let ml1 = refl_app1(a, CONST_VM_MEM_LEN, s1);
+            items.push(a.mk_eq_typed(tu32, ml1, mem_len_t));
+            let cd1 = refl_app1(a, CONST_VM_CALL_DEPTH, s1);
+            items.push(a.mk_eq_typed(tu32, cd1, cd_s));
+            let fl1 = refl_app1(a, CONST_VM_FUEL, s1);
+            items.push(a.mk_eq_typed(tu64, fl1, rem_fuel));
+            for (i, &nid) in lift.locals.iter().enumerate() {
+                let it = a.intern_term(TermKind::U32Lit(i as u32));
+                let li = refl_app2(a, CONST_VM_LOCAL, s1, it);
+                let &nt = node_terms.get(nid).ok_or(HolError::InvalidHolb("wasm step refl: bad local node"))?;
+                items.push(a.mk_eq_typed(tu32, li, nt));
+            }
+            for (g, &nid) in lift.globals.iter().enumerate() {
+                let gt = a.intern_term(TermKind::U32Lit(g as u32));
+                let gg = refl_app2(a, CONST_VM_GLOBAL, s1, gt);
+                let &nt = node_terms.get(nid).ok_or(HolError::InvalidHolb("wasm step refl: bad global node"))?;
+                items.push(a.mk_eq_typed(tu32, gg, nt));
+            }
+            push_mem_clauses(a, &mut items, s1, vs, lift.mem_write, &node_terms)?;
+            let conj = refl_and_all(a, &items)?;
+            a.mk_exists(1, ts, conj, 20)
+        }
+        VmBlockTerm::Branch { cond, taken_pc, fallthrough_pc } => {
+            let s1 = a.mk_fvar(1, ts);
+            let run_s1 = refl_app2(a, CONST_VM_RUN, h_lit, s1);
+            let &cond_t = node_terms.get(*cond).ok_or(HolError::InvalidHolb("wasm step refl: bad cond node"))?;
+            let zero_u32 = a.intern_term(TermKind::U32Lit(0));
+            let cond_eq0 = a.mk_eq_typed(tu32, cond_t, zero_u32);
+            let cond_ne0 = a.mk_not(cond_eq0);
+            let pc1 = refl_app1(a, CONST_VM_PC, s1);
+            let taken_t = a.intern_term(TermKind::U32Lit(*taken_pc));
+            let fall_t = a.intern_term(TermKind::U32Lit(*fallthrough_pc));
+            let eq_taken = a.mk_eq_typed(tu32, pc1, taken_t);
+            let eq_fall = a.mk_eq_typed(tu32, pc1, fall_t);
+            let imp_taken = a.mk_imp(cond_ne0, eq_taken);
+            let imp_fall = a.mk_imp(cond_eq0, eq_fall);
+
+            let mut items = Vec::with_capacity(14 + lift.locals.len() + lift.globals.len());
+            items.push(a.mk_eq_typed(ts, run_s, run_s1));
+            items.push(refl_app2(a, CONST_VM_FUEL_LT, s1, vs));
+            let d1 = refl_app1(a, CONST_VM_DONE, s1);
+            items.push(a.mk_not(d1));
+            let f1 = refl_app1(a, CONST_VM_FUNC, s1);
+            items.push(a.mk_eq_typed(tu32, f1, func_t));
+            items.push(imp_taken);
+            items.push(imp_fall);
+            let ml1 = refl_app1(a, CONST_VM_MEM_LEN, s1);
+            items.push(a.mk_eq_typed(tu32, ml1, mem_len_t));
+            let cd1 = refl_app1(a, CONST_VM_CALL_DEPTH, s1);
+            items.push(a.mk_eq_typed(tu32, cd1, cd_s));
+            let fl1 = refl_app1(a, CONST_VM_FUEL, s1);
+            items.push(a.mk_eq_typed(tu64, fl1, rem_fuel));
+            for (i, &nid) in lift.locals.iter().enumerate() {
+                let it = a.intern_term(TermKind::U32Lit(i as u32));
+                let li = refl_app2(a, CONST_VM_LOCAL, s1, it);
+                let &nt = node_terms.get(nid).ok_or(HolError::InvalidHolb("wasm step refl: bad local node"))?;
+                items.push(a.mk_eq_typed(tu32, li, nt));
+            }
+            for (g, &nid) in lift.globals.iter().enumerate() {
+                let gt = a.intern_term(TermKind::U32Lit(g as u32));
+                let gg = refl_app2(a, CONST_VM_GLOBAL, s1, gt);
+                let &nt = node_terms.get(nid).ok_or(HolError::InvalidHolb("wasm step refl: bad global node"))?;
+                items.push(a.mk_eq_typed(tu32, gg, nt));
+            }
+            push_mem_clauses(a, &mut items, s1, vs, lift.mem_write, &node_terms)?;
+            let conj = refl_and_all(a, &items)?;
+            a.mk_exists(1, ts, conj, 20)
+        }
+        VmBlockTerm::Return { val } => {
+            let &val_t = node_terms.get(*val).ok_or(HolError::InvalidHolb("wasm step refl: bad return node"))?;
+            let mut items = Vec::with_capacity(10 + lift.globals.len());
+            items.push(refl_app1(a, CONST_VM_DONE, run_s));
+            items.push(refl_app1(a, CONST_VM_RET_OK, run_s));
+            let rv = refl_app1(a, CONST_VM_RET_VAL, run_s);
+            items.push(a.mk_eq_typed(tu32, rv, val_t));
+            items.push(refl_app2(a, CONST_VM_FUEL_LT, run_s, vs));
+            let mlr = refl_app1(a, CONST_VM_MEM_LEN, run_s);
+            items.push(a.mk_eq_typed(tu32, mlr, mem_len_t));
+            let flr = refl_app1(a, CONST_VM_FUEL, run_s);
+            items.push(a.mk_eq_typed(tu64, flr, rem_fuel));
+            for (g, &nid) in lift.globals.iter().enumerate() {
+                let gt = a.intern_term(TermKind::U32Lit(g as u32));
+                let gg = refl_app2(a, CONST_VM_GLOBAL, run_s, gt);
+                let &nt = node_terms.get(nid).ok_or(HolError::InvalidHolb("wasm step refl: bad global node"))?;
+                items.push(a.mk_eq_typed(tu32, gg, nt));
+            }
+            push_mem_clauses(a, &mut items, run_s, vs, lift.mem_write, &node_terms)?;
+            refl_and_all(a, &items)?
+        }
+        VmBlockTerm::Call { callee_idx, callee_extra_locals, args, post } => {
+            let s_cal = a.mk_fvar(2, ts);
+            let r_cal = refl_app2(a, CONST_VM_RUN, h_lit, s_cal);
+            let zero_u32 = a.intern_term(TermKind::U32Lit(0));
+            let one_u32 = a.intern_term(TermKind::U32Lit(1));
+            let one_u64 = a.intern_term(TermKind::U64Lit(1));
+
+            let mut items = Vec::with_capacity(
+                16 + args.len() + (*callee_extra_locals as usize) + lift.globals.len(),
+            );
+            items.push(refl_app2(a, CONST_VM_FUEL_LT, s_cal, vs));
+            let d_cal = refl_app1(a, CONST_VM_DONE, s_cal);
+            items.push(a.mk_not(d_cal));
+            let f_cal = refl_app1(a, CONST_VM_FUNC, s_cal);
+            let cf_t = a.intern_term(TermKind::U32Lit(*callee_idx));
+            items.push(a.mk_eq_typed(tu32, f_cal, cf_t));
+            let pc_cal = refl_app1(a, CONST_VM_PC, s_cal);
+            items.push(a.mk_eq_typed(tu32, pc_cal, zero_u32));
+            let ml_cal = refl_app1(a, CONST_VM_MEM_LEN, s_cal);
+            items.push(a.mk_eq_typed(tu32, ml_cal, mem_len_t));
+            let cd_cal = refl_app1(a, CONST_VM_CALL_DEPTH, s_cal);
+            let cd_p1 = refl_step(a, BlockAluOp::I32Add, cd_s, one_u32);
+            items.push(a.mk_eq_typed(tu32, cd_cal, cd_p1));
+            let fl_cal = refl_app1(a, CONST_VM_FUEL, s_cal);
+            items.push(a.mk_eq_typed(tu64, fl_cal, rem_fuel));
+
+            for (i, &nid) in args.iter().enumerate() {
+                let it = a.intern_term(TermKind::U32Lit(i as u32));
+                let li = refl_app2(a, CONST_VM_LOCAL, s_cal, it);
+                let &nt = node_terms.get(nid).ok_or(HolError::InvalidHolb("wasm step refl: bad call arg"))?;
+                items.push(a.mk_eq_typed(tu32, li, nt));
+            }
+            for j in 0..*callee_extra_locals {
+                let it = a.intern_term(TermKind::U32Lit((args.len() as u32).saturating_add(j)));
+                let li = refl_app2(a, CONST_VM_LOCAL, s_cal, it);
+                items.push(a.mk_eq_typed(tu32, li, zero_u32));
+            }
+            for (g, &nid) in lift.globals.iter().enumerate() {
+                let gt = a.intern_term(TermKind::U32Lit(g as u32));
+                let gg = refl_app2(a, CONST_VM_GLOBAL, s_cal, gt);
+                let &nt = node_terms.get(nid).ok_or(HolError::InvalidHolb("wasm step refl: bad global node"))?;
+                items.push(a.mk_eq_typed(tu32, gg, nt));
+            }
+            push_mem_clauses(a, &mut items, s_cal, vs, None, &node_terms)?;
+
+            // Callee outcomes
+            let cal_ok = refl_app1(a, CONST_VM_RET_OK, r_cal);
+            let n_cal_ok = a.mk_not(cal_ok);
+            items.push(a.mk_imp(n_cal_ok, trap_concl));
+
+            let cal_fuel = refl_app1(a, CONST_VM_FUEL, r_cal);
+            let post_fuel_ok = refl_app2(a, CONST_U64_LE, one_u64, cal_fuel);
+            let n_post_fuel_ok = a.mk_not(post_fuel_ok);
+            let cal_ok_no_fuel = a.mk_and(cal_ok, n_post_fuel_ok);
+            items.push(a.mk_imp(cal_ok_no_fuel, trap_concl));
+
+            let cal_ok_with_fuel = a.mk_and(cal_ok, post_fuel_ok);
+            let cal_val = refl_app1(a, CONST_VM_RET_VAL, r_cal);
+            let rem_after = refl_app2(a, CONST_U64_SUB, cal_fuel, one_u64);
+            let vg = a.mk_fvar(11, tu32);
+            let va = a.mk_fvar(10, tu32);
+
+            let after_call = match post {
+                CallPost::LocalSet { dst, next_pc } => {
+                    let s1 = a.mk_fvar(1, ts);
+                    let run_s1 = refl_app2(a, CONST_VM_RUN, h_lit, s1);
+                    let mut pitems = Vec::with_capacity(14 + lift.locals.len());
+                    pitems.push(a.mk_eq_typed(ts, run_s, run_s1));
+                    pitems.push(refl_app2(a, CONST_VM_FUEL_LT, s1, vs));
+                    let d1 = refl_app1(a, CONST_VM_DONE, s1);
+                    pitems.push(a.mk_not(d1));
+                    let f1 = refl_app1(a, CONST_VM_FUNC, s1);
+                    pitems.push(a.mk_eq_typed(tu32, f1, func_t));
+                    let pc1 = refl_app1(a, CONST_VM_PC, s1);
+                    let npc_t = a.intern_term(TermKind::U32Lit(*next_pc));
+                    pitems.push(a.mk_eq_typed(tu32, pc1, npc_t));
+                    let ml1 = refl_app1(a, CONST_VM_MEM_LEN, s1);
+                    pitems.push(a.mk_eq_typed(tu32, ml1, mem_len_t));
+                    let cd1 = refl_app1(a, CONST_VM_CALL_DEPTH, s1);
+                    pitems.push(a.mk_eq_typed(tu32, cd1, cd_s));
+                    let fl1 = refl_app1(a, CONST_VM_FUEL, s1);
+                    pitems.push(a.mk_eq_typed(tu64, fl1, rem_after));
+                    for (i, &nid) in lift.locals.iter().enumerate() {
+                        let it = a.intern_term(TermKind::U32Lit(i as u32));
+                        let li = refl_app2(a, CONST_VM_LOCAL, s1, it);
+                        let val_i = if i as u32 == *dst {
+                            cal_val
+                        } else {
+                            *node_terms.get(nid).ok_or(HolError::InvalidHolb("wasm step refl: bad local node"))?
+                        };
+                        pitems.push(a.mk_eq_typed(tu32, li, val_i));
+                    }
+                    let g_s1 = refl_app2(a, CONST_VM_GLOBAL, s1, vg);
+                    let g_rc = refl_app2(a, CONST_VM_GLOBAL, r_cal, vg);
+                    let eq_g = a.mk_eq_typed(tu32, g_s1, g_rc);
+                    pitems.push(a.mk_forall(11, tu32, eq_g));
+                    let m8_s1 = refl_app2(a, CONST_VM_MEM8, s1, va);
+                    let m8_rc = refl_app2(a, CONST_VM_MEM8, r_cal, va);
+                    let eq_m8 = a.mk_eq_typed(tu32, m8_s1, m8_rc);
+                    pitems.push(a.mk_forall(10, tu32, eq_m8));
+                    let m32_s1 = refl_app2(a, CONST_VM_MEM32, s1, va);
+                    let m32_rc = refl_app2(a, CONST_VM_MEM32, r_cal, va);
+                    let eq_m32 = a.mk_eq_typed(tu32, m32_s1, m32_rc);
+                    pitems.push(a.mk_forall(10, tu32, eq_m32));
+                    let pconj = refl_and_all(a, &pitems)?;
+                    a.mk_exists(1, ts, pconj, 20)
+                }
+                CallPost::Return => {
+                    let mut pitems = Vec::with_capacity(10);
+                    pitems.push(refl_app1(a, CONST_VM_DONE, run_s));
+                    pitems.push(refl_app1(a, CONST_VM_RET_OK, run_s));
+                    let rv = refl_app1(a, CONST_VM_RET_VAL, run_s);
+                    pitems.push(a.mk_eq_typed(tu32, rv, cal_val));
+                    pitems.push(refl_app2(a, CONST_VM_FUEL_LT, run_s, vs));
+                    let mlr = refl_app1(a, CONST_VM_MEM_LEN, run_s);
+                    pitems.push(a.mk_eq_typed(tu32, mlr, mem_len_t));
+                    let flr = refl_app1(a, CONST_VM_FUEL, run_s);
+                    pitems.push(a.mk_eq_typed(tu64, flr, rem_after));
+                    let g_r = refl_app2(a, CONST_VM_GLOBAL, run_s, vg);
+                    let g_rc = refl_app2(a, CONST_VM_GLOBAL, r_cal, vg);
+                    let eq_g = a.mk_eq_typed(tu32, g_r, g_rc);
+                    pitems.push(a.mk_forall(11, tu32, eq_g));
+                    let m8_r = refl_app2(a, CONST_VM_MEM8, run_s, va);
+                    let m8_rc = refl_app2(a, CONST_VM_MEM8, r_cal, va);
+                    let eq_m8 = a.mk_eq_typed(tu32, m8_r, m8_rc);
+                    pitems.push(a.mk_forall(10, tu32, eq_m8));
+                    let m32_r = refl_app2(a, CONST_VM_MEM32, run_s, va);
+                    let m32_rc = refl_app2(a, CONST_VM_MEM32, r_cal, va);
+                    let eq_m32 = a.mk_eq_typed(tu32, m32_r, m32_rc);
+                    pitems.push(a.mk_forall(10, tu32, eq_m32));
+                    refl_and_all(a, &pitems)?
+                }
+            };
+            items.push(a.mk_imp(cal_ok_with_fuel, after_call));
+            let conj = refl_and_all(a, &items)?;
+            a.mk_exists(2, ts, conj, 21)
+        }
+    };
+
+    let ok_branch = a.mk_imp(guards_ok, post_ok);
+    let n_guards = a.mk_not(guards_ok);
+    let fail_branch = a.mk_imp(n_guards, trap_concl);
+    let both = a.mk_and(ok_branch, fail_branch);
+    let imp = a.mk_imp(pre, both);
+    let concl = a.mk_forall(0, ts, imp);
+    if a.terms.depth(concl) > MAX_AST_DEPTH {
+        return Err(HolError::InvalidHolb("wasm step refl: block ast depth exceeded"));
+    }
+    Ok(concl)
 }

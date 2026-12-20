@@ -1,5 +1,5 @@
 use std::{fmt, io::{Error as IoError, ErrorKind}, path::Path};
-use crate::{cas::CasStore, hol::{CheckedCheckerSpec, FxMap, FxSet, HolArena, HolError, Kernel, ProofOp, TermId, TermKind, Thm, TypeId, TypeKind, WchkVerifyErr, CONST_ENCODE_I32_LE, CONST_EQ, CONST_EVAL_WASM, CONST_OUTCOME_OK_I32, CONST_WASM_IS_OK, MAX_AST_DEPTH}, holb::{encode_holb, HOLB_MAGIC, WCHK_MAGIC}, relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS}, sha256::{sha256, to_hex, Hash}, wasm::{parse_det_wasm, ParseError, Trap, Val, VmMemoryConfig, VmOutcome, DEFAULT_MAX_MEM_PAGES}};
+use crate::{cas::CasStore, hol::{CheckedCheckerSpec, FxMap, FxSet, HolArena, HolError, Kernel, ProofOp, TermId, TermKind, Thm, TypeId, TypeKind, WchkVerifyErr, CONST_ENCODE_I32_LE, CONST_EQ, CONST_EVAL_WASM, CONST_OUTCOME_OK_I32, CONST_PACK_WCHK_INPUT, CONST_WASM_IS_OK, MAX_AST_DEPTH}, holb::{encode_holb, HOLB_MAGIC, WCHK_MAGIC}, relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS}, sha256::{sha256, to_hex, Hash}, wasm::{parse_det_wasm, ParseError, Trap, Val, VmMemoryConfig, VmOutcome, DEFAULT_MAX_MEM_PAGES}};
 
 #[derive(Debug)]
 pub enum CoreError {
@@ -315,12 +315,12 @@ fn dest_eval_wasm_terms(a: &HolArena, t: TermId) -> Option<(TermId, TermId, Term
     let (CONST_EVAL_WASM, ht, inp) = dest_app2_const(a, a2)? else { return None };
     Some((ht, inp, ft))
 }
-fn is_valid_pack_input(a: &HolArena, defs: &FxMap<u32, TermId>, inp: TermId) -> bool {
-    let Some((c_pack, _, _)) = dest_app2_const(a, inp) else { return true };
-    let Some(&rhs) = defs.get(&c_pack) else { return true };
-    let Some((tys, body)) = strip_abs_n(a, rhs, 2) else { return true };
-    if tys.as_slice() != [a.ty_bytes(), a.ty_bytes()] { return true; }
-    term_mentions_bvar(a, body, 1, 0) && term_mentions_bvar(a, body, 0, 0)
+fn is_exact_pack_wchk_input(a: &HolArena, inp: TermId, pi_idx: u32, phi_idx: u32) -> bool {
+    let tb = a.ty_bytes();
+    matches!(
+        dest_app2_const(a, inp),
+        Some((CONST_PACK_WCHK_INPUT, pi, phi)) if is_bvar(a, pi, pi_idx, tb) && is_bvar(a, phi, phi_idx, tb)
+    )
 }
 fn is_accept_eq_expr(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, k_tm: TermId, pi_idx: u32, phi_idx: u32, f_tm: TermId) -> bool {
     let (eq_tm, ok_opt) = match dest_conj_under_binder(a, defs, t) {
@@ -330,8 +330,7 @@ fn is_accept_eq_expr(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, k_tm: T
     let Ok((ty, l, r)) = a.dest_eq(eq_tm) else { return false };
     if ty != a.ty_outcome() || !matches!(a.terms.get(r), Ok(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))))) { return false; }
     let Some((ht, inp, ft)) = dest_eval_wasm_terms(a, l) else { return false };
-    if ht != k_tm || ft != f_tm { return false; }
-    if !term_mentions_bvar(a, inp, pi_idx, 0) || !term_mentions_bvar(a, inp, phi_idx, 0) || !is_valid_pack_input(a, defs, inp) { return false; }
+    if ht != k_tm || ft != f_tm || !is_exact_pack_wchk_input(a, inp, pi_idx, phi_idx) { return false; }
     ok_opt.is_none_or(|q| dest_app1_const0(a, q, CONST_WASM_IS_OK) == Some(l))
 }
 fn is_detvm_accepts_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32) -> bool {
@@ -348,9 +347,7 @@ fn is_detvm_accepts_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32) -> bo
     let Some((ht, inp, ft)) = dest_eval_wasm_terms(a, l) else { return false };
     is_bvar(a, ht, 3, a.ty_hash())
         && is_bvar(a, ft, 0, a.ty_u64())
-        && term_mentions_bvar(a, inp, 2, 0)
-        && term_mentions_bvar(a, inp, 1, 0)
-        && is_valid_pack_input(a, defs, inp)
+        && is_exact_pack_wchk_input(a, inp, 2, 1)
         && ok_opt.is_none_or(|q| dest_app1_const0(a, q, CONST_WASM_IS_OK) == Some(l))
 }
 fn is_detvm_accepts_app(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, k_tm: TermId, pi_tm: TermId, phi_tm: TermId, f_tm: TermId) -> bool {
@@ -753,7 +750,7 @@ impl Core {
     pub fn get_checker(&self, checker_id: u32) -> Option<&RegisteredChecker> { self.checker_registry.get(checker_id as usize) }
     fn replay_cas(cas: CasStore, vm_mem_cfg: VmMemoryConfig, approved_checker_bridges: FxSet<Hash>) -> Result<Self, CoreError> {
         let mut core = Self::from_empty(cas, vm_mem_cfg, approved_checker_bridges);
-        for h in core.cas.list_wasm_hashes()? { let b = core.cas.get_wasm(&h)?; let m = parse_det_wasm(&b)?; core.kernel.register_parsed_wasm(h, m); core.known_modules.insert(h); }
+        for h in core.cas.list_wasm_hashes()? { let b = core.cas.get_wasm(&h)?; let m = parse_det_wasm(&b)?; core.kernel.register_parsed_wasm(h, b, m); core.known_modules.insert(h); }
         for (idx, entry) in core.cas.read_ledger()?.into_iter().enumerate() {
             if entry.entry_id != idx as u64 { return Err(CoreError::ReplayMismatch("entry_id sequence")); }
             check_axioms(entry.used_axioms)?;
