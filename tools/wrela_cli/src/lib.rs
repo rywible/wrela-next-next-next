@@ -10,33 +10,38 @@ use std::path::{Path, PathBuf};
 use archive_policy::{
     calibrate_cost_model_native, certify_and_admit_checker, default_prog2_calibration_cases,
     held_out_pairs, mine_all_families, prepare_verification_domain, run_levin_search,
-    score_module_trace, select_for_deployment, training_pairs, verify_activation_audit_log,
-    ActivationPatch, ActivationSnapshot, Activator, ArchivePlanEntry, ArchivePrimitiveIndex,
-    CalibrationCase, CalibrationReport, CandidateFamily, CertContext, ContinuationRollout,
-    CoreAdmitObligation, CostModel, DeploymentSelection, DeploymentUtility, EmitterKind,
-    LevinSearchConfig, MigrationProofStatus, ParetoArchive, PatchKind, PlanMetrics,
-    RolloutDeployment, RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker, SwitchCertificate,
+    score_module_trace, select_for_deployment_checked, training_pairs,
+    verify_activation_audit_log, ActivationError, ActivationPatch, ActivationRecord,
+    ActivationSnapshot, Activator, ArchivePlanEntry, ArchivePrimitiveIndex, CalibrationCase,
+    CalibrationReport, CandidateFamily, CertContext, ContinuationRollout, CoreAdmitObligation,
+    CostModel, DeploymentSelection, DeploymentUtility, EmitterKind, LevinSearchConfig,
+    MigrationObligation, MigrationProofStatus, Obligation, ParetoArchive, PatchKind, PlanMetrics,
+    ProofScope, RolloutDeployment, RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker,
+    SeatsObligationSpec, SwitchCertificate, VerifiedObligation, WasmAbi,
 };
 use archive_prelude::admit_prelude;
 use holw_core::core::Core;
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{sha256, to_hex};
+use holw_core::sha256::{sha256, to_hex, Hash};
 use mini_rust_to_wasm::{admit_eq_checker_spec, load_eq_checker_spec};
-use wrela_ir::{compile_wrela_file, explain_program, DeploySpec, MachineIr, ProgramIr};
+use wrela_ir::{compile_wrela_file, explain_program, DeploySpec, DeployTarget, MachineIr, ProgramIr};
 use wrela_lower::{
-    admit_seats_refinement_and_migration, box_office_trace, encode_store_trace,
-    encode_universe_trace, eval_universe_reference, lower_seats_bitset, lower_seats_reference,
-    lower_store_full_scan, lower_store_ivm_indexed, lower_universe_aos, lower_universe_fused_soa,
-    particle_batch_trace, prove_seats_refines, read_heavy_store_trace, run_store_plan_wasm,
-    run_universe_plan_wasm, validate_universe_plan, verify_seats_plan_exhaustive, SeatsPlanKind,
-    StoreRefModel, DEFAULT_STEP_FUEL,
+    admit_seats_refinement_and_migration, all_128_cases, all_16_migration_cases, box_office_trace,
+    encode_store_trace, encode_universe_trace, eval_universe_reference, lower_seats_bitset,
+    lower_seats_reference, lower_store_full_scan, lower_store_ivm_indexed, lower_universe_aos,
+    lower_universe_fused_soa, particle_batch_trace, prove_seats_refines, read_heavy_store_trace,
+    run_store_plan_wasm, run_universe_plan_wasm, validate_universe_plan,
+    verify_seats_plan_exhaustive, SeatsPlanKind, StoreRefModel, DEFAULT_STEP_FUEL,
 };
 use wrela_opt::{
     search_machine_plans,
     search::build_seats_trace_inputs,
 };
 
-use crate::cas_admit::{admit_trace_pair_proofs, C_STORE_TRACE_SPEC, C_UNIVERSE_TRACE_SPEC};
+use crate::cas_admit::{
+    admit_trace_pair_proofs, build_trace_pair_obligations, C_STORE_TRACE_SPEC,
+    C_UNIVERSE_TRACE_SPEC,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanSelection {
@@ -77,6 +82,7 @@ pub enum CliCommand {
         machine_path: PathBuf,
         cost_model: CostModel,
         max_code_size: Option<usize>,
+        cas_dir: Option<PathBuf>,
     },
     Deploy {
         machine_path: PathBuf,
@@ -192,10 +198,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         }
         "explain" => {
             let machine_path = PathBuf::from(args.get(2).ok_or(
-                "usage: wrela explain <machine.wrela> [--cost-model <unit|throughput|locality|simd|compact>] [--max-code-size <bytes>]",
+                "usage: wrela explain <machine.wrela> [--cost-model <unit|throughput|locality|simd|compact>] [--max-code-size <bytes>] [--cas <dir>]",
             )?);
             let mut cost_model = CostModel::throughput_x86();
             let mut max_code_size = None;
+            let mut cas_dir = None;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -212,6 +219,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         );
                         i += 2;
                     }
+                    "--cas" => {
+                        let v = args.get(i + 1).ok_or("missing value for --cas")?;
+                        cas_dir = Some(PathBuf::from(v));
+                        i += 2;
+                    }
                     other => return Err(format!("unexpected argument `{other}` for explain")),
                 }
             }
@@ -219,6 +231,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 machine_path,
                 cost_model,
                 max_code_size,
+                cas_dir,
             })
         }
         "deploy" => {
@@ -317,6 +330,16 @@ fn primary_machine(prog: &ProgramIr) -> Result<(&MachineIr, Option<&DeploySpec>)
     Ok((m, None))
 }
 
+fn abi_from_deploy(deploy: Option<&DeploySpec>, default_abi: WasmAbi) -> Result<WasmAbi, String> {
+    match deploy.map(|d| &d.target) {
+        None => Ok(default_abi),
+        Some(DeployTarget::WasmNarrow) => Ok(WasmAbi::Narrow),
+        Some(DeployTarget::WasmMem) => Ok(WasmAbi::Mem),
+        Some(DeployTarget::WasmSimd) => Ok(WasmAbi::Simd),
+        Some(DeployTarget::Custom(other)) => WasmAbi::parse(other),
+    }
+}
+
 fn utility_from_deploy(
     machine: &MachineIr,
     deploy: Option<&DeploySpec>,
@@ -347,7 +370,11 @@ fn utility_from_deploy(
         None => DeploymentUtility::throughput(horizon_budget, jobs_per_workload),
     };
     u.name = format!("{}_deploy", machine.name.to_lowercase());
-    u
+    match machine.name.as_str() {
+        "Seats" => u.with_required_scope(ProofScope::FiniteDomain),
+        "Store" | "Universe" => u.with_trace_only_scope(),
+        _ => u,
+    }
 }
 
 fn resolve_repo_machine(name: &str) -> Result<PathBuf, String> {
@@ -392,7 +419,8 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             machine_path,
             cost_model,
             max_code_size,
-        } => cmd_explain(machine_path, cost_model, *max_code_size),
+            cas_dir,
+        } => cmd_explain(machine_path, cost_model, *max_code_size, cas_dir.as_deref()),
         CliCommand::Deploy {
             machine_path,
             cas_dir,
@@ -813,72 +841,132 @@ fn cmd_search(
     Ok(out)
 }
 
-fn cmd_explain(
-    machine_path: &Path,
-    cost_model: &CostModel,
-    max_code_size: Option<usize>,
-) -> Result<String, String> {
-    let prog = compile_wrela_file(machine_path).map_err(|e| e.to_string())?;
-    let (ir, deploy) = primary_machine(&prog)?;
-    let util = utility_from_deploy(ir, deploy, max_code_size);
-    let report = search_machine_plans(ir, cost_model, &util, false)?;
-
-    let mut out = String::new();
-    out.push_str(&explain_program(&prog));
-    out.push('\n');
-    if !report.egraph_rewrites.is_empty() {
-        let _ = writeln!(out, "=== E-Graph Expression Saturation ===");
-        for rw in &report.egraph_rewrites {
-            let _ = writeln!(
-                out,
-                "  {}: {}  ==>  {}  (nodes {}->{}, eclasses={}, enodes={}, saturated={})",
-                rw.location,
-                rw.original,
-                rw.extracted,
-                rw.original_nodes,
-                rw.extracted_nodes,
-                rw.eclasses,
-                rw.enodes,
-                rw.saturated
-            );
-        }
-        out.push('\n');
-    }
-    out.push_str(&report.selection.explain_text);
-    Ok(out)
+struct PreparedMachineDeployment {
+    selection: DeploymentSelection,
+    baseline_hash: Hash,
+    baseline_cost: u64,
+    opt_id: String,
+    opt_hash: Hash,
+    opt_cost: u64,
+    refines_holb: Vec<u8>,
+    migration_status: MigrationProofStatus,
+    baseline_obligation: Obligation,
+    opt_obligation: Obligation,
+    upgrade_obligation: Obligation,
 }
 
-fn cmd_deploy(
-    machine_path: &Path,
-    cas_dir: &Path,
-    cost_model: &CostModel,
-    max_code_size: Option<usize>,
-) -> Result<String, String> {
-    let prog = compile_wrela_file(machine_path).map_err(|e| e.to_string())?;
-    let (ir, deploy) = primary_machine(&prog)?;
-    let util = utility_from_deploy(ir, deploy, max_code_size);
+impl PreparedMachineDeployment {
+    fn is_upgrade_selected(&self) -> bool {
+        self.selection.champion_hash == self.opt_hash && self.opt_cost < self.baseline_cost
+    }
 
-    let mut core = Core::open(cas_dir).map_err(|e| format!("open cas: {e}"))?;
+    fn deployment_obligation(&self) -> &Obligation {
+        if self.is_upgrade_selected() {
+            &self.upgrade_obligation
+        } else if self.selection.champion_hash == self.opt_hash {
+            &self.opt_obligation
+        } else {
+            &self.baseline_obligation
+        }
+    }
+}
+
+fn prepare_verified_machine_deployment(
+    core: &mut Core,
+    ir: &MachineIr,
+    deploy: Option<&DeploySpec>,
+    cost_model: &CostModel,
+    util: &DeploymentUtility,
+) -> Result<PreparedMachineDeployment, String> {
     let mut archive = ParetoArchive::new();
-    let mut inputs_by_id: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
     let mut scores_by_id: BTreeMap<String, (archive_policy::CostScoreBreakdown, u64)> =
         BTreeMap::new();
+    let mut obligations_by_id: BTreeMap<String, Obligation> = BTreeMap::new();
 
     let (
-        baseline_id,
         baseline_hash,
         baseline_cost,
         opt_id,
         opt_hash,
         opt_cost,
-        spec_hash,
         refines_holb,
         migration_status,
-        fuel_cap,
+        baseline_obligation,
+        opt_obligation,
+        upgrade_obligation,
     ) = match ir.name.as_str() {
         "Seats" => {
-            let adm = admit_seats_refinement_and_migration(&mut core, ir, deploy)
+            let abi = abi_from_deploy(deploy, WasmAbi::Narrow)?;
+            if abi != WasmAbi::Narrow {
+                return Err(format!("Seats requires wasm.narrow ABI, got {abi}"));
+            }
+            let adm = admit_seats_refinement_and_migration(core, ir, deploy)
                 .map_err(|e| format!("admit seats: {e}"))?;
+            let ref_cases: Vec<(u32, u32)> = all_128_cases(ir, SeatsPlanKind::Reference)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|c| (c.input_word, c.expected_output_word))
+                .collect();
+            let bitset_cases: Vec<(u32, u32)> = all_128_cases(ir, SeatsPlanKind::Bitset)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|c| (c.input_word, c.expected_output_word))
+                .collect();
+            let mig_cases: Vec<(u32, u32)> = all_16_migration_cases(true)
+                .into_iter()
+                .map(|c| (c.input_rep, c.expected_output_rep))
+                .collect();
+            let mig_back_cases: Vec<(u32, u32)> = all_16_migration_cases(false)
+                .into_iter()
+                .map(|c| (c.input_rep, c.expected_output_rep))
+                .collect();
+            let mig_obligation = MigrationObligation::for_seats_bidirectional(
+                adm.migrate_hash,
+                adm.migrate_verify.max_fuel,
+                &mig_cases,
+                adm.migrate_back_hash,
+                adm.migrate_back_verify.max_fuel,
+                &mig_back_cases,
+            )
+            .map_err(|e| format!("build seats migration obligation: {e}"))?;
+
+            let ref_ob = Obligation::for_seats(SeatsObligationSpec {
+                ref_cases: &ref_cases,
+                bitset_cases: &bitset_cases,
+                old_module_hash: None,
+                old_fuel: None,
+                candidate_module_hash: adm.ref_hash,
+                candidate_fuel: adm.ref_verify.max_fuel,
+                fuel_cap: DEFAULT_STEP_FUEL,
+                migration_required: false,
+                migration: None,
+            })
+            .map_err(|e| format!("build seats ref obligation: {e}"))?;
+            let bitset_ob = Obligation::for_seats(SeatsObligationSpec {
+                ref_cases: &ref_cases,
+                bitset_cases: &bitset_cases,
+                old_module_hash: None,
+                old_fuel: None,
+                candidate_module_hash: adm.bitset_hash,
+                candidate_fuel: adm.bitset_verify.max_fuel,
+                fuel_cap: DEFAULT_STEP_FUEL,
+                migration_required: true,
+                migration: Some(mig_obligation.clone()),
+            })
+            .map_err(|e| format!("build seats bitset obligation: {e}"))?;
+            let upgrade_ob = Obligation::for_seats(SeatsObligationSpec {
+                ref_cases: &ref_cases,
+                bitset_cases: &bitset_cases,
+                old_module_hash: Some(adm.ref_hash),
+                old_fuel: Some(adm.ref_verify.max_fuel),
+                candidate_module_hash: adm.bitset_hash,
+                candidate_fuel: adm.bitset_verify.max_fuel,
+                fuel_cap: DEFAULT_STEP_FUEL,
+                migration_required: true,
+                migration: Some(mig_obligation),
+            })
+            .map_err(|e| format!("build seats upgrade obligation: {e}"))?;
+
             let ref_inputs = build_seats_trace_inputs(ir, SeatsPlanKind::Reference)?;
             let bit_inputs = build_seats_trace_inputs(ir, SeatsPlanKind::Bitset)?;
             let (ref_bd, ref_peak, _) =
@@ -922,10 +1010,10 @@ fn cmd_deploy(
                 sound_thm_hash: Some(adm.bitset_implements_thm),
                 resource_bound_thm_hash: Some(adm.bitset_resource_bound_thm),
             });
-            inputs_by_id.insert("seats_reference".to_owned(), ref_inputs);
-            inputs_by_id.insert("seats_bitset".to_owned(), bit_inputs);
             scores_by_id.insert("seats_reference".to_owned(), (ref_bd, ref_peak));
             scores_by_id.insert("seats_bitset".to_owned(), (bit_bd, bit_peak));
+            obligations_by_id.insert("seats_reference".to_owned(), ref_ob.clone());
+            obligations_by_id.insert("seats_bitset".to_owned(), bitset_ob.clone());
 
             let refines_holb = prove_seats_refines(
                 &adm.specs.prelude.refs,
@@ -939,22 +1027,23 @@ fn cmd_deploy(
             .map_err(|e| format!("prove seats refines: {e:?}"))?;
 
             (
-                "seats_reference".to_owned(),
                 adm.ref_hash,
                 ref_bd.total_cost.max(1),
                 "seats_bitset".to_owned(),
                 adm.bitset_hash,
                 bit_bd.total_cost.max(1),
-                adm.specs.shared_spec,
                 refines_holb,
                 MigrationProofStatus::Verified {
                     migration_hash: adm.migrate_hash,
                     thm_hash: adm.migrate_implements_thm,
                 },
-                DEFAULT_STEP_FUEL,
+                ref_ob,
+                bitset_ob,
+                upgrade_ob,
             )
         }
         "Store" => {
+            let abi = abi_from_deploy(deploy, WasmAbi::Mem)?;
             let scan_plan = lower_store_full_scan(ir).map_err(|e| e.to_string())?;
             let ivm_plan = lower_store_ivm_indexed(ir).map_err(|e| e.to_string())?;
             let trace = read_heavy_store_trace();
@@ -974,7 +1063,7 @@ fn cmd_deploy(
             }
             let enc = encode_store_trace(&trace);
             let adm = admit_trace_pair_proofs(
-                &mut core,
+                core,
                 C_STORE_TRACE_SPEC,
                 &scan_plan.wasm,
                 scan_run.fuel_used,
@@ -983,6 +1072,17 @@ fn cmd_deploy(
                 &enc,
                 digest,
             )?;
+            let (ref_ob, opt_ob, upgrade_ob) = build_trace_pair_obligations(
+                "store",
+                abi,
+                &adm,
+                &enc,
+                digest,
+                fuel_cap,
+                util.allow_trace_only,
+            )
+            .map_err(|e| format!("build store obligations: {e}"))?;
+
             let inputs = vec![enc];
             let (scan_bd, scan_peak, _) =
                 score_module_trace(&scan_plan.wasm, &inputs, fuel_cap, cost_model)
@@ -1021,25 +1121,26 @@ fn cmd_deploy(
                 sound_thm_hash: Some(adm.opt_implements_thm),
                 resource_bound_thm_hash: Some(adm.opt_resource_bound_thm),
             });
-            inputs_by_id.insert(scan_plan.name.clone(), inputs.clone());
-            inputs_by_id.insert(ivm_plan.name.clone(), inputs);
             scores_by_id.insert(scan_plan.name.clone(), (scan_bd, scan_peak));
             scores_by_id.insert(ivm_plan.name.clone(), (ivm_bd, ivm_peak));
+            obligations_by_id.insert(scan_plan.name, ref_ob.clone());
+            obligations_by_id.insert(ivm_plan.name.clone(), opt_ob.clone());
 
             (
-                scan_plan.name,
                 adm.ref_hash,
                 scan_bd.total_cost.max(1),
                 ivm_plan.name,
                 adm.opt_hash,
                 ivm_bd.total_cost.max(1),
-                adm.spec_hash,
                 adm.refines_holb,
                 MigrationProofStatus::NotRequired,
-                fuel_cap,
+                ref_ob,
+                opt_ob,
+                upgrade_ob,
             )
         }
         "Universe" => {
+            let abi = abi_from_deploy(deploy, WasmAbi::Mem)?;
             let aos_plan = lower_universe_aos(ir).map_err(|e| e.to_string())?;
             let soa_plan = lower_universe_fused_soa(ir).map_err(|e| e.to_string())?;
             let trace = particle_batch_trace();
@@ -1053,7 +1154,7 @@ fn cmd_deploy(
                 run_universe_plan_wasm(&soa_plan, &trace, fuel_cap).map_err(|e| e.to_string())?;
             let enc = encode_universe_trace(&trace);
             let adm = admit_trace_pair_proofs(
-                &mut core,
+                core,
                 C_UNIVERSE_TRACE_SPEC,
                 &aos_plan.wasm,
                 aos_run.fuel_used,
@@ -1062,6 +1163,17 @@ fn cmd_deploy(
                 &enc,
                 digest,
             )?;
+            let (ref_ob, opt_ob, upgrade_ob) = build_trace_pair_obligations(
+                "universe",
+                abi,
+                &adm,
+                &enc,
+                digest,
+                fuel_cap,
+                util.allow_trace_only,
+            )
+            .map_err(|e| format!("build universe obligations: {e}"))?;
+
             let inputs = vec![enc];
             let (aos_bd, aos_peak, _) =
                 score_module_trace(&aos_plan.wasm, &inputs, fuel_cap, cost_model)
@@ -1100,22 +1212,22 @@ fn cmd_deploy(
                 sound_thm_hash: Some(adm.opt_implements_thm),
                 resource_bound_thm_hash: Some(adm.opt_resource_bound_thm),
             });
-            inputs_by_id.insert(aos_plan.name.clone(), inputs.clone());
-            inputs_by_id.insert(soa_plan.name.clone(), inputs);
             scores_by_id.insert(aos_plan.name.clone(), (aos_bd, aos_peak));
             scores_by_id.insert(soa_plan.name.clone(), (soa_bd, soa_peak));
+            obligations_by_id.insert(aos_plan.name, ref_ob.clone());
+            obligations_by_id.insert(soa_plan.name.clone(), opt_ob.clone());
 
             (
-                aos_plan.name,
                 adm.ref_hash,
                 aos_bd.total_cost.max(1),
                 soa_plan.name,
                 adm.opt_hash,
                 soa_bd.total_cost.max(1),
-                adm.spec_hash,
                 adm.refines_holb,
                 MigrationProofStatus::NotRequired,
-                fuel_cap,
+                ref_ob,
+                opt_ob,
+                upgrade_ob,
             )
         }
         other => {
@@ -1125,101 +1237,346 @@ fn cmd_deploy(
         }
     };
 
-    let _ = (inputs_by_id, fuel_cap);
-    let selection: DeploymentSelection = select_for_deployment(&archive, cost_model, &util, |e, _| {
-        scores_by_id
-            .get(&e.id)
-            .copied()
-            .ok_or_else(|| format!("missing score for {}", e.id))
-    })?;
+    let selection = select_for_deployment_checked(
+        &archive,
+        core,
+        cost_model,
+        util,
+        |entry| {
+            obligations_by_id
+                .get(&entry.id)
+                .cloned()
+                .ok_or_else(|| {
+                    archive_policy::ObligationError::SpecMismatch(format!(
+                        "missing obligation for candidate `{}`",
+                        entry.id
+                    ))
+                })
+        },
+        |e, _| {
+            scores_by_id
+                .get(&e.id)
+                .copied()
+                .ok_or_else(|| format!("missing score for {}", e.id))
+        },
+    )?;
+
+    Ok(PreparedMachineDeployment {
+        selection,
+        baseline_hash,
+        baseline_cost,
+        opt_id,
+        opt_hash,
+        opt_cost,
+        refines_holb,
+        migration_status,
+        baseline_obligation,
+        opt_obligation,
+        upgrade_obligation,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn activate_cli_bootstrap(
+    core: &mut Core,
+    activator: &mut Activator,
+    label: String,
+    candidate_hash: Hash,
+    candidate_cost: u64,
+    jobs_per_workload: u64,
+    migration_status: MigrationProofStatus,
+    obligation: &Obligation,
+) -> Result<ActivationRecord, ActivationError> {
+    let champ_cost = candidate_cost.max(1);
+    let rollout = ContinuationRollout {
+        current_worker: RolloutWorker::per_sweep(
+            champ_cost.saturating_mul(2),
+            jobs_per_workload,
+            true,
+        ),
+        current_policy: RolloutSearchPolicy::halted(0),
+        candidate_patch: RolloutPatchSpec::WorkerUpgrade {
+            new_worker: RolloutWorker::per_sweep(champ_cost, jobs_per_workload, true),
+            install_cost: 100,
+            migration_cost: 0,
+            proof_check_cost: 100,
+            next_policy: Some(RolloutSearchPolicy::halted(1)),
+        },
+        catalog: BTreeMap::new(),
+    };
+    let rollout_deploy = RolloutDeployment {
+        check_overhead_fuel: 16,
+        search_step_fuel: 100,
+        cert_check_fuel: 100,
+        migration_fuel: 0,
+        install_fuel: 100,
+        workload_cost_per_job: champ_cost.saturating_mul(2),
+        job_reward: 1,
+    };
+    let patch = ActivationPatch {
+        candidate_module_hash: candidate_hash,
+        label,
+        kind: PatchKind::WorkerUpgrade,
+        migration_status,
+    };
+    let outcome = rollout.evaluate(&rollout_deploy, activator.snapshot());
+    let cert =
+        SwitchCertificate::issue_with_obligation(activator.snapshot(), &patch, &outcome, obligation)
+            .map_err(|e| ActivationError::CoreAdmitFailed(format!("issue bootstrap cert: {e}")))?;
+    activator.activate_with_obligation(
+        core,
+        &rollout_deploy,
+        &rollout,
+        &patch,
+        &cert,
+        None,
+        obligation,
+    )
+}
+
+fn format_verified_obligation_section(out: &mut String, verified: &VerifiedObligation, trace_only_declared: bool) {
+    let _ = writeln!(out, "=== Verified Deployment Obligation ===");
+    let scope_desc = if verified.scope.is_trace_only() {
+        format!("{} (trace-only, explicitly declared={trace_only_declared})", verified.scope)
+    } else {
+        verified.scope.to_string()
+    };
+    let _ = writeln!(
+        out,
+        "contract: {} | scope: {} | abi: {}",
+        verified.contract_id, scope_desc, verified.abi
+    );
+    let _ = writeln!(
+        out,
+        "primary_thm_hash: {}",
+        to_hex(&verified.primary_thm_hash)
+    );
+    let _ = writeln!(
+        out,
+        "implements_thm_hash: {}",
+        to_hex(&verified.implements_thm_hash)
+    );
+    let _ = writeln!(
+        out,
+        "spec_hash: {} (spec_const=0x{:08x})",
+        to_hex(&verified.spec_hash),
+        verified.spec_const_id
+    );
+    let _ = writeln!(out, "observation: {}", verified.observation_summary);
+    let _ = writeln!(
+        out,
+        "migration: forward_thm={} | backward_thm={}",
+        verified
+            .migration_thm_hash
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), to_hex),
+        verified
+            .migration_back_thm_hash
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), to_hex)
+    );
+    let _ = writeln!(
+        out,
+        "fuel_policy: fuel={} <= fuel_cap={}",
+        verified.candidate_fuel, verified.fuel_cap
+    );
+}
+
+fn cmd_explain(
+    machine_path: &Path,
+    cost_model: &CostModel,
+    max_code_size: Option<usize>,
+    cas_dir: Option<&Path>,
+) -> Result<String, String> {
+    let prog = compile_wrela_file(machine_path).map_err(|e| e.to_string())?;
+    let (ir, deploy) = primary_machine(&prog)?;
+    let util = utility_from_deploy(ir, deploy, max_code_size);
+    let report = search_machine_plans(ir, cost_model, &util, false)?;
+
+    let mut out = String::new();
+    out.push_str(&explain_program(&prog));
+    out.push('\n');
+    if !report.egraph_rewrites.is_empty() {
+        let _ = writeln!(out, "=== E-Graph Expression Saturation ===");
+        for rw in &report.egraph_rewrites {
+            let _ = writeln!(
+                out,
+                "  {}: {}  ==>  {}  (nodes {}->{}, eclasses={}, enodes={}, saturated={})",
+                rw.location,
+                rw.original,
+                rw.extracted,
+                rw.original_nodes,
+                rw.extracted_nodes,
+                rw.eclasses,
+                rw.enodes,
+                rw.saturated
+            );
+        }
+        out.push('\n');
+    }
+
+    if let Some(dir) = cas_dir {
+        let replayed = Core::replay(dir).map_err(|e| format!("Core::replay failed: {e}"))?;
+        let activations = verify_activation_audit_log(&replayed)?;
+        let last = activations.last().ok_or_else(|| {
+            format!(
+                "no verified activation records found in CAS {}",
+                dir.display()
+            )
+        })?;
+        if let Some(ref persisted) = last.obligation {
+            let prev_hash = if last.kind_tag == PatchKind::WorkerUpgrade.tag() {
+                last.prev_module_hash
+            } else {
+                last.prev_policy_hash
+            };
+            let old_opt = last.refines_thm_hash.map(|_| prev_hash);
+            let ob = persisted
+                .to_obligation(old_opt, last.activated_hash())
+                .map_err(|e| format!("reconstruct CAS obligation: {e}"))?;
+            let verified = ob
+                .verify(&replayed)
+                .map_err(|e| format!("verify CAS obligation: {e}"))?;
+            format_verified_obligation_section(&mut out, &verified, persisted.trace_only_declared);
+            out.push('\n');
+        }
+    }
+
+    if matches!(ir.name.as_str(), "Seats" | "Store" | "Universe") {
+        let mut mem_core = Core::in_memory();
+        let prep =
+            prepare_verified_machine_deployment(&mut mem_core, ir, deploy, cost_model, &util)?;
+        let active_ob = prep.deployment_obligation();
+        if prep.is_upgrade_selected() {
+            mem_core
+                .admit(&prep.refines_holb, active_ob.expected_relationship())
+                .map_err(|e| format!("admit explain refines: {e}"))?;
+        }
+        let verified = active_ob
+            .verify(&mem_core)
+            .map_err(|e| format!("verify explain obligation: {e}"))?;
+        if cas_dir.is_none() {
+            format_verified_obligation_section(&mut out, &verified, active_ob.trace_only_declared);
+            out.push('\n');
+        }
+        out.push_str(&prep.selection.explain_text);
+    } else {
+        out.push_str(&report.selection.explain_text);
+    }
+    Ok(out)
+}
+
+fn cmd_deploy(
+    machine_path: &Path,
+    cas_dir: &Path,
+    cost_model: &CostModel,
+    max_code_size: Option<usize>,
+) -> Result<String, String> {
+    let prog = compile_wrela_file(machine_path).map_err(|e| e.to_string())?;
+    let (ir, deploy) = primary_machine(&prog)?;
+    let util = utility_from_deploy(ir, deploy, max_code_size);
+
+    let mut core = Core::open(cas_dir).map_err(|e| format!("open cas: {e}"))?;
+    let prep = prepare_verified_machine_deployment(&mut core, ir, deploy, cost_model, &util)?;
 
     let policy_hash = sha256(format!("wrela.deploy.policy.{}", cost_model.name).as_bytes());
     let horizon = util
         .horizon_budget
-        .max(baseline_cost.saturating_mul(20))
+        .max(prep.baseline_cost.saturating_mul(20))
         .max(1_000_000);
-    let init_snap = ActivationSnapshot::from_core(&core, baseline_hash, policy_hash, 0, horizon);
+    let init_snap =
+        ActivationSnapshot::from_core(&core, prep.baseline_hash, policy_hash, 0, horizon);
     let mut activator = Activator::new(init_snap, vec![1, 2]);
 
-    let (rollout, patch, obligation) = if selection.champion_hash == opt_hash && opt_cost < baseline_cost {
+    let act_rec = if prep.is_upgrade_selected() {
         let rollout = ContinuationRollout::for_worker_upgrade(
-            baseline_cost,
-            opt_cost,
+            prep.baseline_cost,
+            prep.opt_cost,
             util.jobs_per_workload,
             100,
             50,
             100,
         );
         let patch = ActivationPatch {
-            candidate_module_hash: opt_hash,
-            label: format!("deploy:{}:{opt_id}", ir.name),
+            candidate_module_hash: prep.opt_hash,
+            label: format!("deploy:{}:{}", ir.name, prep.opt_id),
             kind: PatchKind::WorkerUpgrade,
-            migration_status,
+            migration_status: prep.migration_status,
         };
-        let obligation = Some(CoreAdmitObligation {
-            holb: &refines_holb,
-            relationship: Relationship::Refines {
-                old_module_hash: baseline_hash,
-                new_module_hash: opt_hash,
-                spec_hash,
-            },
-        });
-        (rollout, patch, obligation)
+        let rollout_deploy = RolloutDeployment {
+            check_overhead_fuel: 16,
+            search_step_fuel: 100,
+            cert_check_fuel: 100,
+            migration_fuel: 50,
+            install_fuel: 100,
+            workload_cost_per_job: prep.baseline_cost,
+            job_reward: 1,
+        };
+        let outcome = rollout.evaluate(&rollout_deploy, activator.snapshot());
+        let cert = SwitchCertificate::issue_with_obligation(
+            activator.snapshot(),
+            &patch,
+            &outcome,
+            &prep.upgrade_obligation,
+        )
+        .map_err(|e| format!("issue v2 switch certificate: {e}"))?;
+        let admit_ob = CoreAdmitObligation {
+            holb: &prep.refines_holb,
+            relationship: prep.upgrade_obligation.expected_relationship(),
+        };
+        activator
+            .activate_with_obligation(
+                &mut core,
+                &rollout_deploy,
+                &rollout,
+                &patch,
+                &cert,
+                Some(admit_ob),
+                &prep.upgrade_obligation,
+            )
+            .map_err(|e| format!("activator rejected deployment: {e}"))?
     } else {
-        // Selected champion is baseline (e.g., tight size cap) or equal/higher weighted cost;
-        // bootstrap activation from unoptimized cold baseline (2x cost) to certified champion.
-        let champ_cost = selection.champion_breakdown.total_cost.max(1);
-        let rollout = ContinuationRollout {
-            current_worker: RolloutWorker::per_sweep(
-                champ_cost.saturating_mul(2),
-                util.jobs_per_workload,
-                true,
-            ),
-            current_policy: RolloutSearchPolicy::halted(0),
-            candidate_patch: RolloutPatchSpec::WorkerUpgrade {
-                new_worker: RolloutWorker::per_sweep(champ_cost, util.jobs_per_workload, true),
-                install_cost: 100,
-                migration_cost: 0,
-                proof_check_cost: 100,
-                next_policy: Some(RolloutSearchPolicy::halted(1)),
-            },
-            catalog: BTreeMap::new(),
+        let (bootstrap_ob, mig_status) = if prep.selection.champion_hash == prep.opt_hash {
+            (&prep.opt_obligation, prep.migration_status)
+        } else {
+            (&prep.baseline_obligation, MigrationProofStatus::NotRequired)
         };
-        let patch = ActivationPatch {
-            candidate_module_hash: selection.champion_hash,
-            label: format!("deploy:{}:{}", ir.name, selection.champion_id),
-            kind: PatchKind::WorkerUpgrade,
-            migration_status: MigrationProofStatus::NotRequired,
-        };
-        let _ = baseline_id;
-        (rollout, patch, None)
+        activate_cli_bootstrap(
+            &mut core,
+            &mut activator,
+            format!("deploy:{}:{}", ir.name, prep.selection.champion_id),
+            prep.selection.champion_hash,
+            prep.selection.champion_breakdown.total_cost,
+            util.jobs_per_workload,
+            mig_status,
+            bootstrap_ob,
+        )
+        .map_err(|e| format!("activator rejected bootstrap deployment: {e}"))?
     };
-
-    let rollout_deploy = RolloutDeployment {
-        check_overhead_fuel: 16,
-        search_step_fuel: 100,
-        cert_check_fuel: 100,
-        migration_fuel: 50,
-        install_fuel: 100,
-        workload_cost_per_job: baseline_cost,
-        job_reward: 1,
-    };
-    let outcome = rollout.evaluate(&rollout_deploy, activator.snapshot());
-    let cert = SwitchCertificate::issue(activator.snapshot(), &patch, &outcome);
-    let act_rec = activator
-        .activate(&mut core, &rollout_deploy, &rollout, &patch, &cert, obligation)
-        .map_err(|e| format!("activator rejected deployment: {e}"))?;
 
     let mut out = String::new();
     let _ = writeln!(
         out,
         "DEPLOYED machine={} champion={} module_hash={} cost_model={} U_D={}",
         ir.name,
-        selection.champion_id,
-        to_hex(&selection.champion_hash),
+        prep.selection.champion_id,
+        to_hex(&prep.selection.champion_hash),
         cost_model.name,
-        selection.utility_score
+        prep.selection.utility_score
     );
+    if let Some(ref persisted) = act_rec.obligation {
+        let _ = writeln!(
+            out,
+            "obligation: policy_ver={} scope={} trace_only={} thm_hash={} implements_thm={} spec_hash={} abi={}",
+            act_rec.policy_ver,
+            persisted.scope,
+            persisted.trace_only_declared,
+            to_hex(&persisted.expected_thm_hash),
+            to_hex(&persisted.expected_implements_thm_hash),
+            to_hex(&persisted.spec_hash),
+            persisted.abi,
+        );
+    }
     let _ = writeln!(
         out,
         "activation: label={} install_now={} > continue_current={} cert={}",
@@ -1236,7 +1593,7 @@ fn cmd_deploy(
         core.entries().len()
     );
     out.push('\n');
-    out.push_str(&selection.explain_text);
+    out.push_str(&prep.selection.explain_text);
     Ok(out)
 }
 
@@ -1263,15 +1620,28 @@ fn cmd_replay(cas_dir: &Path) -> Result<String, String> {
         activations.len()
     );
     for rec in &activations {
+        let scope_str = rec
+            .verified_scope()
+            .map_or_else(|| "legacy_v1".to_owned(), |s| s.to_string());
+        let thm_str = rec
+            .expected_thm_hash()
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), to_hex);
         let _ = writeln!(
             out,
-            "  activation: label={} kind={} active={} install_now={} > continue={} refines={}",
+            "  activation: label={} kind={} policy_ver={} scope={} thm_hash={} active={} install_now={} > continue={} refines={} migration={}",
             rec.label,
             rec.kind_tag,
+            rec.policy_ver,
+            scope_str,
+            thm_str,
             &to_hex(&rec.activated_hash())[..16],
             rec.install_now_value,
             rec.continue_current_value,
             rec.refines_thm_hash
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned()),
+            rec.migration_thm_hash
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned())
         );
@@ -1428,7 +1798,8 @@ mod tests {
             assert!(searched.contains(&format!("champion={expected_champ}")));
 
             let explained =
-                run_args(&["wrela", "explain", &file, "--cost-model", "locality"]);
+                run_args(&["wrela", "explain", &file, "--cost-model", "throughput"]);
+            assert!(explained.contains("=== Verified Deployment Obligation ==="));
             assert!(explained.contains("=== Deployment Selection Explanation ==="));
             assert!(explained.contains("measured_vs_proved:"));
 
@@ -1443,16 +1814,443 @@ mod tests {
             ]);
             assert!(deployed.contains(&format!("DEPLOYED machine={machine_name}")));
             assert!(deployed.contains(&format!("champion={expected_champ}")));
+            assert!(deployed.contains("policy_ver=2"));
             assert!(deployed.contains("non_foundational_axioms=0"));
 
             let replayed = run_args(&["wrela", "replay", "--cas", &cas_s]);
             assert!(replayed.contains("REPLAY_OK"));
             assert!(replayed.contains("activations_verified=1"));
+            assert!(replayed.contains("policy_ver=2"));
             assert!(replayed.contains("non_foundational_axioms=0"));
+
+            let explained_cas = run_args(&[
+                "wrela",
+                "explain",
+                &file,
+                "--cost-model",
+                "throughput",
+                "--cas",
+                &cas_s,
+            ]);
+
+            let expected_scope = if short == "seats" {
+                "FiniteDomain"
+            } else {
+                "ConcreteWitness"
+            };
+            assert!(explained.contains(&format!("scope: {expected_scope}")));
+            assert!(explained_cas.contains(&format!("scope: {expected_scope}")));
+            assert!(replayed.contains(&format!("scope={expected_scope}")));
+            if short == "seats" {
+                assert!(explained.contains("128 step cases"));
+                assert!(explained.contains("16x2 bidirectional migration"));
+            } else {
+                assert!(explained.contains("trace-only, explicitly declared=true"));
+                assert!(explained.contains("encoded trace"));
+                assert!(explained.contains("digest=0x"));
+            }
+
+            let explain_thm = explained
+                .lines()
+                .find_map(|l| l.strip_prefix("primary_thm_hash: "))
+                .expect("primary_thm_hash line in explain");
+            let explain_cas_thm = explained_cas
+                .lines()
+                .find_map(|l| l.strip_prefix("primary_thm_hash: "))
+                .expect("primary_thm_hash line in explain --cas");
+            assert_eq!(explain_thm.len(), 64);
+            assert_eq!(explain_thm, explain_cas_thm);
+            assert!(
+                replayed.contains(&format!("thm_hash={explain_thm}")),
+                "replayed thm_hash must match explain primary_thm_hash ({explain_thm}):\n{replayed}"
+            );
 
             let _ = fs::remove_dir_all(&out_dir);
             let _ = fs::remove_dir_all(&cas_dir);
         }
+    }
+
+    #[test]
+    fn cli_bootstrap_rejects_insufficient_evidence_and_preserves_incumbent() {
+        use archive_policy::{
+            ActivationError, ActivationPatch, ActivationSnapshot, Activator, ContinuationRollout,
+            EncodedTraceObligationSpec, MigrationObligation, MigrationProofStatus, Obligation,
+            PatchKind, ProofScope, RolloutDeployment, SeatsObligationSpec, SwitchCertificate,
+            WasmAbi,
+        };
+        use archive_prelude::admit_prelude;
+        use holw_core::core::Core;
+        use holw_core::relation::Relationship;
+        use holw_core::sha256::sha256;
+        use wrela_ir::compile_wrela_file;
+        use wrela_lower::{
+            admit_seats_refinement_and_migration, all_128_cases, all_16_migration_cases,
+            encode_store_trace, lower_seats_reference, lower_store_full_scan,
+            prove_io_table_implements, read_heavy_store_trace, run_store_plan_wasm, SeatsPlanKind,
+            StoreRefModel, C_SEATS_REF_SPEC, DEFAULT_STEP_FUEL,
+        };
+
+        use super::activate_cli_bootstrap;
+        use crate::cas_admit::{admit_trace_pair_proofs, C_STORE_TRACE_SPEC};
+
+        let seats_prog =
+            compile_wrela_file(&PathBuf::from(machine_file("seats"))).expect("compile seats");
+        let seats_ir = &seats_prog.machines["Seats"];
+        let ref_cases: Vec<(u32, u32)> = all_128_cases(seats_ir, SeatsPlanKind::Reference)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.input_word, c.expected_output_word))
+            .collect();
+        let bitset_cases: Vec<(u32, u32)> = all_128_cases(seats_ir, SeatsPlanKind::Bitset)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.input_word, c.expected_output_word))
+            .collect();
+
+        let cas_unproved = temp_dir("bootstrap_unproved");
+        let mut core_unproved = Core::open(&cas_unproved).expect("open cas");
+        let prelude = admit_prelude(&mut core_unproved).expect("prelude");
+        let ref_plan = lower_seats_reference(seats_ir).expect("lower ref");
+        let incumbent_hash = core_unproved
+            .put_wasm(&ref_plan.wasm)
+            .expect("put incumbent");
+        let cand_plan = wrela_lower::lower_seats_bitset(seats_ir).expect("lower bitset");
+        let cand_hash = core_unproved.put_wasm(&cand_plan.wasm).expect("put cand");
+        let pol_hash = sha256(b"test.bootstrap.policy");
+        let snap0 =
+            ActivationSnapshot::from_core(&core_unproved, incumbent_hash, pol_hash, 0, 1_000_000);
+        let mut activator = Activator::new(snap0.clone(), vec![1]);
+
+        let seats_ob = Obligation::for_seats(SeatsObligationSpec {
+            ref_cases: &ref_cases,
+            bitset_cases: &bitset_cases,
+            old_module_hash: None,
+            old_fuel: None,
+            candidate_module_hash: cand_hash,
+            candidate_fuel: 20,
+            fuel_cap: DEFAULT_STEP_FUEL,
+            migration_required: false,
+            migration: None,
+        })
+        .expect("build seats ob");
+
+        assert!(activate_cli_bootstrap(
+            &mut core_unproved,
+            &mut activator,
+            "bootstrap:unproved_seats".to_owned(),
+            cand_hash,
+            100,
+            64,
+            MigrationProofStatus::NotRequired,
+            &seats_ob,
+        )
+        .is_err());
+        assert_eq!(activator.active_module_hash(), incumbent_hash);
+        assert_eq!(activator.snapshot(), &snap0);
+        assert!(activator.history().is_empty());
+        assert!(core_unproved.scores().unwrap().is_empty());
+
+        let singleton_spec_holb = {
+            let mut arena = holw_core::hol::HolArena::new();
+            let ty_h = arena.ty_hash();
+            let ty_u64 = arena.ty_u64();
+            let m = arena.mk_bvar(1, ty_h);
+            let f = arena.mk_bvar(0, ty_u64);
+            let inp = holw_sdk::mk_le32_input(&mut arena, ref_cases[0].0);
+            let body = holw_sdk::mk_eval_eq_term(
+                &mut arena,
+                m,
+                inp,
+                f,
+                holw_core::wasm::VmOutcome::Ok(Some(holw_core::wasm::Val::I32(ref_cases[0].1))),
+            );
+            let af = arena.mk_abs(ty_u64, body);
+            let rhs = arena.mk_abs(ty_h, af);
+            let mut pb = holw_sdk::ProofBuilder::new(&mut arena);
+            pb.def_const(C_SEATS_REF_SPEC, 0, rhs);
+            pb.encode_holb().unwrap()
+        };
+        let singleton_spec_hash = core_unproved
+            .admit(&singleton_spec_holb, Relationship::Theorem)
+            .expect("admit singleton spec")
+            .thm_hash;
+        let singleton_impl_holb = prove_io_table_implements(
+            &prelude.refs,
+            C_SEATS_REF_SPEC,
+            singleton_spec_hash,
+            incumbent_hash,
+            &ref_cases[..1],
+            DEFAULT_STEP_FUEL,
+        )
+        .expect("prove singleton seats impl");
+        let _ = core_unproved
+            .admit(
+                &singleton_impl_holb,
+                Relationship::Implements {
+                    spec_hash: singleton_spec_hash,
+                    module_hash: incumbent_hash,
+                },
+            )
+            .expect("admit singleton impl");
+        let seats_ref_ob = Obligation::for_seats(SeatsObligationSpec {
+            ref_cases: &ref_cases,
+            bitset_cases: &bitset_cases,
+            old_module_hash: None,
+            old_fuel: None,
+            candidate_module_hash: incumbent_hash,
+            candidate_fuel: DEFAULT_STEP_FUEL,
+            fuel_cap: DEFAULT_STEP_FUEL,
+            migration_required: false,
+            migration: None,
+        })
+        .expect("build full 128-case seats ob");
+        assert!(activate_cli_bootstrap(
+            &mut core_unproved,
+            &mut activator,
+            "bootstrap:singleton_seats".to_owned(),
+            incumbent_hash,
+            100,
+            64,
+            MigrationProofStatus::NotRequired,
+            &seats_ref_ob,
+        )
+        .is_err());
+        assert_eq!(activator.active_module_hash(), incumbent_hash);
+        assert!(activator.history().is_empty());
+
+        let cas_seats = temp_dir("seats_mig_and_bootstrap");
+        let mut core_seats = Core::open(&cas_seats).expect("open seats cas");
+        let adm = admit_seats_refinement_and_migration(&mut core_seats, seats_ir, None)
+            .expect("admit seats");
+        let mig_cases: Vec<(u32, u32)> = all_16_migration_cases(true)
+            .into_iter()
+            .map(|c| (c.input_rep, c.expected_output_rep))
+            .collect();
+        let mig_back_cases: Vec<(u32, u32)> = all_16_migration_cases(false)
+            .into_iter()
+            .map(|c| (c.input_rep, c.expected_output_rep))
+            .collect();
+
+        let snap_s0 =
+            ActivationSnapshot::from_core(&core_seats, adm.ref_hash, pol_hash, 0, 1_000_000);
+        let mut seats_act = Activator::new(snap_s0.clone(), vec![1]);
+
+        let missing_mig_ob = Obligation::for_seats(SeatsObligationSpec {
+            ref_cases: &ref_cases,
+            bitset_cases: &bitset_cases,
+            old_module_hash: Some(adm.ref_hash),
+            old_fuel: Some(adm.ref_verify.max_fuel),
+            candidate_module_hash: adm.bitset_hash,
+            candidate_fuel: adm.bitset_verify.max_fuel,
+            fuel_cap: DEFAULT_STEP_FUEL,
+            migration_required: true,
+            migration: None,
+        })
+        .expect("build seats missing mig ob");
+        let rollout = ContinuationRollout::for_worker_upgrade(200, 50, 64, 100, 50, 100);
+        let rdeploy = RolloutDeployment {
+            check_overhead_fuel: 16,
+            search_step_fuel: 100,
+            cert_check_fuel: 100,
+            migration_fuel: 50,
+            install_fuel: 100,
+            workload_cost_per_job: 200,
+            job_reward: 1,
+        };
+        let patch_no_mig = ActivationPatch {
+            candidate_module_hash: adm.bitset_hash,
+            label: "seats_missing_mig".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let out_s = rollout.evaluate(&rdeploy, &snap_s0);
+        let cert_no_mig = SwitchCertificate::issue_with_obligation(
+            &snap_s0,
+            &patch_no_mig,
+            &out_s,
+            &missing_mig_ob,
+        )
+        .unwrap();
+        assert_eq!(
+            seats_act.activate_with_obligation(
+                &mut core_seats,
+                &rdeploy,
+                &rollout,
+                &patch_no_mig,
+                &cert_no_mig,
+                None,
+                &missing_mig_ob,
+            ),
+            Err(ActivationError::UnverifiedMigration)
+        );
+        assert_eq!(seats_act.active_module_hash(), adm.ref_hash);
+
+        let wrong_back_mig = MigrationObligation::for_seats_bidirectional(
+            adm.migrate_hash,
+            adm.migrate_verify.max_fuel,
+            &mig_cases,
+            adm.migrate_hash,
+            adm.migrate_back_verify.max_fuel,
+            &mig_back_cases,
+        )
+        .expect("build wrong backward mig");
+        let wrong_mig_ob = Obligation::for_seats(SeatsObligationSpec {
+            ref_cases: &ref_cases,
+            bitset_cases: &bitset_cases,
+            old_module_hash: Some(adm.ref_hash),
+            old_fuel: Some(adm.ref_verify.max_fuel),
+            candidate_module_hash: adm.bitset_hash,
+            candidate_fuel: adm.bitset_verify.max_fuel,
+            fuel_cap: DEFAULT_STEP_FUEL,
+            migration_required: true,
+            migration: Some(wrong_back_mig),
+        })
+        .expect("build seats wrong back mig ob");
+        let patch_wrong_mig = ActivationPatch {
+            candidate_module_hash: adm.bitset_hash,
+            label: "seats_wrong_back_mig".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::Verified {
+                migration_hash: adm.migrate_hash,
+                thm_hash: adm.migrate_implements_thm,
+            },
+        };
+        let cert_wrong_mig = SwitchCertificate::issue_with_obligation(
+            &snap_s0,
+            &patch_wrong_mig,
+            &out_s,
+            &wrong_mig_ob,
+        )
+        .unwrap();
+        assert_eq!(
+            seats_act.activate_with_obligation(
+                &mut core_seats,
+                &rdeploy,
+                &rollout,
+                &patch_wrong_mig,
+                &cert_wrong_mig,
+                None,
+                &wrong_mig_ob,
+            ),
+            Err(ActivationError::UnverifiedMigration)
+        );
+        assert_eq!(seats_act.active_module_hash(), adm.ref_hash);
+
+        let valid_bootstrap_ob = Obligation::for_seats(SeatsObligationSpec {
+            ref_cases: &ref_cases,
+            bitset_cases: &bitset_cases,
+            old_module_hash: None,
+            old_fuel: None,
+            candidate_module_hash: adm.ref_hash,
+            candidate_fuel: adm.ref_verify.max_fuel,
+            fuel_cap: DEFAULT_STEP_FUEL,
+            migration_required: false,
+            migration: None,
+        })
+        .expect("build valid seats bootstrap ob");
+        let rec = activate_cli_bootstrap(
+            &mut core_seats,
+            &mut seats_act,
+            "deploy:Seats:seats_reference".to_owned(),
+            adm.ref_hash,
+            100,
+            64,
+            MigrationProofStatus::NotRequired,
+            &valid_bootstrap_ob,
+        )
+        .expect("valid full-evidence Seats bootstrap succeeds");
+        assert_eq!(rec.verified_scope(), Some(ProofScope::FiniteDomain));
+        let cas_seats_s = cas_seats.to_string_lossy().into_owned();
+        let replayed_boot = run_args(&["wrela", "replay", "--cas", &cas_seats_s]);
+        assert!(replayed_boot.contains("REPLAY_OK"));
+        assert!(replayed_boot.contains("policy_ver=2"));
+        assert!(replayed_boot.contains("scope=FiniteDomain"));
+
+        let cas_store = temp_dir("bootstrap_store_mutated");
+        let mut core_store = Core::open(&cas_store).expect("open store cas");
+        let store_prog =
+            compile_wrela_file(&PathBuf::from(machine_file("store"))).expect("compile store");
+        let store_ir = &store_prog.machines["Store"];
+        let scan_plan = lower_store_full_scan(store_ir).expect("lower scan");
+        let trace = read_heavy_store_trace();
+        let mut ref_model = StoreRefModel::new();
+        let (_, digest) = ref_model.run_trace(&trace);
+        let run = run_store_plan_wasm(&scan_plan, &trace, 10_000_000).expect("run scan");
+        let enc = encode_store_trace(&trace);
+        let store_adm = admit_trace_pair_proofs(
+            &mut core_store,
+            C_STORE_TRACE_SPEC,
+            &scan_plan.wasm,
+            run.fuel_used,
+            &scan_plan.wasm,
+            run.fuel_used,
+            &enc,
+            digest,
+        )
+        .expect("admit store");
+        let snap_st =
+            ActivationSnapshot::from_core(&core_store, store_adm.ref_hash, pol_hash, 0, 10_000_000);
+        let mut store_act = Activator::new(snap_st, vec![1]);
+
+        let mut mutated_enc = enc.clone();
+        mutated_enc[0] ^= 0x01;
+        let mutated_trace_ob = Obligation::for_encoded_trace(EncodedTraceObligationSpec {
+            contract_id: "store".to_owned(),
+            abi: WasmAbi::Mem,
+            spec_const_id: C_STORE_TRACE_SPEC,
+            input_bytes: &mutated_enc,
+            expected_digest: digest,
+            trace_only_declared: true,
+            old_module_hash: None,
+            old_fuel: None,
+            candidate_module_hash: store_adm.ref_hash,
+            candidate_fuel: store_adm.ref_fuel,
+            fuel_cap: 10_000_000,
+        })
+        .expect("build mutated trace ob");
+        assert!(activate_cli_bootstrap(
+            &mut core_store,
+            &mut store_act,
+            "bootstrap:mutated_store".to_owned(),
+            store_adm.ref_hash,
+            500,
+            320,
+            MigrationProofStatus::NotRequired,
+            &mutated_trace_ob,
+        )
+        .is_err());
+        assert!(store_act.history().is_empty());
+
+        let undeclared_trace_ob = Obligation::for_encoded_trace(EncodedTraceObligationSpec {
+            contract_id: "store".to_owned(),
+            abi: WasmAbi::Mem,
+            spec_const_id: C_STORE_TRACE_SPEC,
+            input_bytes: &enc,
+            expected_digest: digest,
+            trace_only_declared: false,
+            old_module_hash: None,
+            old_fuel: None,
+            candidate_module_hash: store_adm.ref_hash,
+            candidate_fuel: store_adm.ref_fuel,
+            fuel_cap: 10_000_000,
+        })
+        .expect("build undeclared trace ob");
+        assert!(activate_cli_bootstrap(
+            &mut core_store,
+            &mut store_act,
+            "bootstrap:undeclared_store".to_owned(),
+            store_adm.ref_hash,
+            500,
+            320,
+            MigrationProofStatus::NotRequired,
+            &undeclared_trace_ob,
+        )
+        .is_err());
+        assert!(store_act.history().is_empty());
+
+        let _ = fs::remove_dir_all(&cas_unproved);
+        let _ = fs::remove_dir_all(&cas_seats);
+        let _ = fs::remove_dir_all(&cas_store);
     }
 
     #[test]

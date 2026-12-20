@@ -1,14 +1,20 @@
+use archive_policy::{
+    expected_encoded_trace_spec_def_hash, expected_named_spec_implements_thm_hash,
+    EncodedTraceObligationSpec, Obligation, ObligationError, WasmAbi,
+    C_STORE_TRACE_SPEC as POLICY_STORE_TRACE_SPEC,
+    C_UNIVERSE_TRACE_SPEC as POLICY_UNIVERSE_TRACE_SPEC,
+};
 use archive_prelude::{admit_prelude, PreludeHashes};
 use holw_core::core::Core;
 use holw_core::hol::{HolArena, HolError, TermId, TermKind};
 use holw_core::holb::hash_thm_concl;
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
+use holw_core::sha256::{to_hex, Hash};
 use holw_core::wasm::{Val, VmOutcome};
 use holw_sdk::{mk_eval_eq_term, PreludeRefs, ProofBuilder};
 
-pub const C_STORE_TRACE_SPEC: u32 = 0x2000_0020;
-pub const C_UNIVERSE_TRACE_SPEC: u32 = 0x2000_0030;
+pub const C_STORE_TRACE_SPEC: u32 = POLICY_STORE_TRACE_SPEC;
+pub const C_UNIVERSE_TRACE_SPEC: u32 = POLICY_UNIVERSE_TRACE_SPEC;
 
 #[derive(Debug, Clone)]
 pub struct TracePairAdmission {
@@ -273,6 +279,39 @@ pub fn admit_trace_pair_proofs(
         }
     }
 
+    let expected_spec =
+        expected_encoded_trace_spec_def_hash(spec_const_id, input_bytes, expected_digest)
+            .map_err(|e| format!("reconstruct trace spec hash: {e}"))?;
+    if spec_hash != expected_spec {
+        return Err(format!(
+            "admitted trace spec {} does not match expected {}",
+            to_hex(&spec_hash),
+            to_hex(&expected_spec)
+        ));
+    }
+
+    let expected_ref_impl =
+        expected_named_spec_implements_thm_hash(spec_const_id, ref_hash, ref_fuel)
+            .map_err(|e| format!("reconstruct ref implements hash: {e}"))?;
+    if ref_implements_thm != expected_ref_impl {
+        return Err(format!(
+            "admitted ref implements {} != expected {}",
+            to_hex(&ref_implements_thm),
+            to_hex(&expected_ref_impl)
+        ));
+    }
+
+    let expected_opt_impl =
+        expected_named_spec_implements_thm_hash(spec_const_id, opt_hash, opt_fuel)
+            .map_err(|e| format!("reconstruct opt implements hash: {e}"))?;
+    if opt_implements_thm != expected_opt_impl {
+        return Err(format!(
+            "admitted opt implements {} != expected {}",
+            to_hex(&opt_implements_thm),
+            to_hex(&expected_opt_impl)
+        ));
+    }
+
     Ok(TracePairAdmission {
         prelude,
         spec_const_id,
@@ -287,4 +326,55 @@ pub fn admit_trace_pair_proofs(
         ref_fuel,
         opt_fuel,
     })
+}
+
+pub fn build_trace_pair_obligations(
+    contract_id: &str,
+    abi: WasmAbi,
+    adm: &TracePairAdmission,
+    input_bytes: &[u8],
+    expected_digest: u32,
+    fuel_cap: u64,
+    trace_only_declared: bool,
+) -> Result<(Obligation, Obligation, Obligation), ObligationError> {
+    let ref_ob = Obligation::for_encoded_trace(EncodedTraceObligationSpec {
+        contract_id: contract_id.to_owned(),
+        abi,
+        spec_const_id: adm.spec_const_id,
+        input_bytes,
+        expected_digest,
+        trace_only_declared,
+        old_module_hash: None,
+        old_fuel: None,
+        candidate_module_hash: adm.ref_hash,
+        candidate_fuel: adm.ref_fuel,
+        fuel_cap,
+    })?;
+    let opt_ob = Obligation::for_encoded_trace(EncodedTraceObligationSpec {
+        contract_id: contract_id.to_owned(),
+        abi,
+        spec_const_id: adm.spec_const_id,
+        input_bytes,
+        expected_digest,
+        trace_only_declared,
+        old_module_hash: None,
+        old_fuel: None,
+        candidate_module_hash: adm.opt_hash,
+        candidate_fuel: adm.opt_fuel,
+        fuel_cap,
+    })?;
+    let upgrade_ob = Obligation::for_encoded_trace(EncodedTraceObligationSpec {
+        contract_id: contract_id.to_owned(),
+        abi,
+        spec_const_id: adm.spec_const_id,
+        input_bytes,
+        expected_digest,
+        trace_only_declared,
+        old_module_hash: Some(adm.ref_hash),
+        old_fuel: Some(adm.ref_fuel),
+        candidate_module_hash: adm.opt_hash,
+        candidate_fuel: adm.opt_fuel,
+        fuel_cap,
+    })?;
+    Ok((ref_ob, opt_ob, upgrade_ob))
 }
