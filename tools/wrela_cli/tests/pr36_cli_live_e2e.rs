@@ -264,7 +264,7 @@ fn pr36_cli_live_e2e_promotion_fallback_escalation_and_replay() {
     let cas_dir = fresh_temp_dir("full");
     let cas_arg = cas_dir.to_string_lossy().into_owned();
     let seats_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../archive/machines/seats.wrela");
+        .join("../../specs/contracts/seats.wrela");
     let seats_arg = seats_path.to_string_lossy().into_owned();
 
     let mut core = Core::open(&cas_dir).expect("open fresh temp CAS");

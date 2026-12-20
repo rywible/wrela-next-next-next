@@ -1646,7 +1646,7 @@ mod tests {
     fn set_algebra_identities_and_seats_ir_guard_simplify_soundly() {
         // 1. Seats `.wrela` guard: `s in free` (where `view free = Seat.all - taken`) -> `!(s in taken)`
         let seats_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../machines/seats.wrela");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/contracts/seats.wrela");
         let prog = compile_wrela_file(&seats_path).expect("compile seats");
         let seats = &prog.machines["Seats"];
         let mut views = BTreeMap::new();

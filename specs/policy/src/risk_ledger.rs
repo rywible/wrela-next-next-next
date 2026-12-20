@@ -12,9 +12,12 @@ use std::fs::File;
 use std::io::Read;
 use std::sync::OnceLock;
 
-#[allow(dead_code)]
-#[path = "../../checkers/probabilistic_checkers.rs"]
-mod pr35_checkers;
+/// Pinned SHA-256 of the verified PR-35 Schwartz-Zippel DetWasm checker.
+pub const CANONICAL_SZ_CHECKER_WASM_SHA256: &str =
+    "83ff85e77e8bb252333244d23bcf163847eda502dd1207f396deb22a48b2381a";
+/// Pinned SHA-256 of the verified PR-35 Freivalds DetWasm checker.
+pub const CANONICAL_FREIVALDS_CHECKER_WASM_SHA256: &str =
+    "4838971d7f4436cf441cd3659b248cef8190cb634437e4a751cfa660c20b8865";
 
 use archive_theories::godel_switch::{
     C_NAT_ADD, C_NAT_BIT0, C_NAT_BIT1, C_NAT_LE, C_NAT_MOD, C_NAT_MUL,
@@ -1146,22 +1149,14 @@ impl ProbabilisticCheckerKind {
 
 /// Returns the pinned SHA-256 hash of the verified PR-35 Schwartz-Zippel DetWasm checker.
 pub fn canonical_sz_checker_wasm_hash() -> Hash {
-    static HASH: OnceLock<Hash> = OnceLock::new();
-    *HASH.get_or_init(|| {
-        let bytes = pr35_checkers::emit_schwartz_zippel_checker_wasm()
-            .expect("emit canonical PR-35 Schwartz-Zippel checker wasm");
-        sha256(&bytes)
-    })
+    from_hex(CANONICAL_SZ_CHECKER_WASM_SHA256)
+        .expect("pinned canonical PR-35 Schwartz-Zippel checker hash is valid hex")
 }
 
 /// Returns the pinned SHA-256 hash of the verified PR-35 Freivalds DetWasm checker.
 pub fn canonical_freivalds_checker_wasm_hash() -> Hash {
-    static HASH: OnceLock<Hash> = OnceLock::new();
-    *HASH.get_or_init(|| {
-        let bytes = pr35_checkers::emit_freivalds_u16_checker_wasm()
-            .expect("emit canonical PR-35 Freivalds checker wasm");
-        sha256(&bytes)
-    })
+    from_hex(CANONICAL_FREIVALDS_CHECKER_WASM_SHA256)
+        .expect("pinned canonical PR-35 Freivalds checker hash is valid hex")
 }
 
 impl fmt::Display for ProbabilisticCheckerKind {

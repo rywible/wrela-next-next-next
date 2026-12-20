@@ -9,8 +9,8 @@ use holw_core::core::Core;
 use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
 
-use crate::cost_model::{cost_interval_bounds, CalibratedErrorBand, GoodhartSanityCheck};
-use crate::miner::{
+use crate::cost_band::{cost_interval_bounds, CalibratedErrorBand, GoodhartSanityCheck};
+use crate::discovery_gate::{
     verify_discovery_policy_wasm_strict, DiscoveryPolicyFallbackReason, DISCOVERY_POLICY_FUEL,
 };
 use crate::obligation::{
@@ -7952,7 +7952,7 @@ mod tests {
 
     #[test]
     fn pr32_calibrated_alpha_switch_gate_rejects_15pct_accepts_above_band_and_replays() {
-        use crate::cost_model::{
+        use crate::cost_band::{
             CacheMode, CalibratedErrorBand, GoodhartCellObservation, GoodhartSanityCheck,
             DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
         };
@@ -8152,7 +8152,7 @@ mod tests {
 
         use archive_theories::godel_switch::admit_switch_gate_base;
 
-        use crate::cost_model::CalibratedErrorBand;
+        use crate::cost_band::CalibratedErrorBand;
 
         let w0 = dummy_wasm(10);
         let w1 = dummy_wasm(20);

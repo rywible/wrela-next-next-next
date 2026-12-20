@@ -49,6 +49,8 @@ dependencies = [
  "holw-core",
  "holw_sdk",
  "mini_rust_to_wasm",
+ "specs-bridges",
+ "specs-policy",
 ]
 
 [[package]]
@@ -87,6 +89,7 @@ dependencies = [
  "archive-prelude",
  "holw-core",
  "holw_sdk",
+ "specs-bridges",
 ]
 
 [[package]]
@@ -135,6 +138,25 @@ version = "0.1.0"
 dependencies = [
  "holw-core",
  "syn",
+]
+
+[[package]]
+name = "specs-bridges"
+version = "0.1.0"
+dependencies = [
+ "holw-core",
+]
+
+[[package]]
+name = "specs-policy"
+version = "0.1.0"
+dependencies = [
+ "archive-prelude",
+ "archive-theories",
+ "holw-core",
+ "holw_sdk",
+ "mini_rust_to_wasm",
+ "specs-bridges",
 ]
 
 [[package]]

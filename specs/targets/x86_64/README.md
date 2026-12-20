@@ -1,4 +1,4 @@
-# Layer-4 Target: x86_64 (`tcb-targets/x86_64/`)
+# Layer-4 Target: x86_64 (`specs/targets/x86_64/`)
 
 **Status:** Placeholder only. No x86_64 ISA specification, code generator, or native launcher is implemented yet.
 

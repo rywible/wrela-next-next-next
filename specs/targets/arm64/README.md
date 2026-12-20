@@ -1,4 +1,4 @@
-# Layer-4 Target: ARM64 (`tcb-targets/arm64/`)
+# Layer-4 Target: ARM64 (`specs/targets/arm64/`)
 
 **Status:** Placeholder only. No ARM64 ISA specification, code generator, or native launcher is implemented yet.
 

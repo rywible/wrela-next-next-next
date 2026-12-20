@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-pub mod activate;
+pub use specs_policy::{activate, obligation, risk_ledger};
 pub mod constraint_advisory;
 pub mod cost_model;
 pub mod domain;
@@ -9,9 +9,7 @@ pub mod frontier;
 pub mod horizon;
 pub mod las_vegas_cost;
 pub mod miner;
-pub mod obligation;
 pub mod proof_cost;
-pub mod risk_ledger;
 pub mod search;
 pub mod utility;
 
@@ -170,7 +168,7 @@ mod tests {
     };
 
     fn repo_spec_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/specs/eq_checker.rs")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/contracts/eq_checker.rs")
     }
 
     fn repo_v0_path() -> PathBuf {

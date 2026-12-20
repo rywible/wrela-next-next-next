@@ -948,7 +948,7 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        let spec = load_eq_checker_spec(&root.join("archive/specs/eq_checker.rs")).expect("spec");
+        let spec = load_eq_checker_spec(&root.join("specs/contracts/eq_checker.rs")).expect("spec");
         let v0_wasm =
             compile_file_to_wasm(&root.join("archive/checkers/eq_checker_v0.rs")).expect("compile v0");
         let train = training_pairs();

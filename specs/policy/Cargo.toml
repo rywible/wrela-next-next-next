@@ -1,0 +1,14 @@
+[package]
+name = "specs-policy"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+holw-core = { path = "../../core" }
+specs-bridges = { path = "../bridges" }
+holw_sdk = { path = "../../archive/sdk/holw_sdk" }
+archive-theories = { path = "../../archive/theories" }
+mini_rust_to_wasm = { path = "../../archive/compilers/mini_rust_to_wasm" }
+
+[dev-dependencies]
+archive-prelude = { path = "../../archive/prelude" }

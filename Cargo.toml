@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "core",
+    "specs/bridges",
+    "specs/policy",
     "tools/spec_compiler",
     "tools/wrela_ir",
     "tools/wrela_lower",

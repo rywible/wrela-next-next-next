@@ -32,7 +32,7 @@ mod tests {
 
     fn repo_spec_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../archive/specs/eq_checker.rs")
+            .join("../../../specs/contracts/eq_checker.rs")
     }
 
     fn repo_v0_checker_path() -> PathBuf {

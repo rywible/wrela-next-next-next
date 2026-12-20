@@ -1,11 +1,11 @@
-# Layer-4 Target: WebAssembly (`tcb-targets/wasm/`)
+# Layer-4 Target: WebAssembly (`specs/targets/wasm/`)
 
 This directory documents the **Layer-4 external WebAssembly production execution boundary**.
 
 ## Separation from Layer 1 (`core/`)
 
 - **Layer 1 (`core/src/wasm.rs`, `core/src/isa.rs`, `core/src/wasm_axioms.rs`):** Internal proof-kernel `DetVm` used exclusively to verify `WasmEval`, `WasmBridge`, `WasmBytes`, `WasmStepRefl`, and `WCHK` derivations during `Core::admit` and `Core::replay`. Zero external dependencies, `#![forbid(unsafe_code)]`, locked in `docs/tcb.lock`.
-- **Layer 4 (`tcb-targets/wasm/`):** Optional external execution of already-certified `.wasm` modules on ahead-of-time or just-in-time production runtimes (Wasmtime/Cranelift, Node/V8, or browser engines) plus thin host effect runners (`tools/wrela_cli/src/effects_host.rs` for `DurableStore` and `Renderer`).
+- **Layer 4 (`specs/targets/wasm/`):** Optional external execution of already-certified `.wasm` modules on ahead-of-time or just-in-time production runtimes (Wasmtime/Cranelift, Node/V8, or browser engines) plus thin host effect runners (`tools/wrela_cli/src/effects_host.rs` for `DurableStore` and `Renderer`).
 
 ## Trust obligations when opting into external Wasm execution
 

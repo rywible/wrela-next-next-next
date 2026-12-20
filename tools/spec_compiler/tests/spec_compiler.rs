@@ -16,7 +16,7 @@ fn repo_root() -> &'static Path {
 
 #[test]
 fn compiles_eq_checker_deterministically_and_replays_zero_axioms() {
-    let spec_path = repo_root().join("archive/specs/eq_checker.rs");
+    let spec_path = repo_root().join("specs/contracts/eq_checker.rs");
     let first = compile_file(&spec_path).expect("compile eq_checker.rs");
     let second = compile_file(&spec_path).expect("second compile eq_checker.rs");
 
@@ -48,7 +48,7 @@ fn compiles_eq_checker_deterministically_and_replays_zero_axioms() {
     }
     assert!(
         !names.contains(&"eq_checker_sound_all"),
-        "unsound unbound universal eq_checker_sound_all must not appear in archive/specs/eq_checker.rs"
+        "unsound unbound universal eq_checker_sound_all must not appear in specs/contracts/eq_checker.rs"
     );
 
     let mut kernel = Kernel::new();
@@ -235,7 +235,7 @@ fn nested_spec(c: CheckCase, inp: Bytes) -> bool {
     let (_, thm) = Kernel::new().verify_holb(&compiled.holb).expect("verify nested");
     assert_eq!(thm.used_axioms, AxiomSet::EMPTY);
 
-    let eq_spec = compile_file(&repo_root().join("archive/specs/eq_checker.rs")).expect("compile eq_checker");
+    let eq_spec = compile_file(&repo_root().join("specs/contracts/eq_checker.rs")).expect("compile eq_checker");
     let mut core = Core::in_memory();
     let spec_entry = core.admit(&eq_spec.holb, Relationship::Theorem).expect("admit eq_checker_spec");
     assert_eq!(spec_entry.thm_hash, eq_spec.thm_hash);
@@ -260,7 +260,7 @@ fn cli_exits_nonzero_on_invalid_spec_and_zero_on_eq_checker() {
     let bad_holb = std::env::temp_dir().join(format!("pr7_cli_bad_{pid}.holb"));
 
     let ok = Command::new(bin)
-        .args(["compile", repo_root().join("archive/specs/eq_checker.rs").to_str().unwrap(), "--out", out_holb.to_str().unwrap(), "--print-canonical"])
+        .args(["compile", repo_root().join("specs/contracts/eq_checker.rs").to_str().unwrap(), "--out", out_holb.to_str().unwrap(), "--print-canonical"])
         .output()
         .expect("run spec-compiler");
     assert!(ok.status.success(), "stderr: {}", String::from_utf8_lossy(&ok.stderr));

@@ -986,12 +986,12 @@ pub(crate) fn utility_from_deploy(
 
 fn resolve_repo_machine(name: &str) -> Result<PathBuf, String> {
     let fname = format!("{name}.wrela");
-    let cwd_rel = PathBuf::from("archive/machines").join(&fname);
+    let cwd_rel = PathBuf::from("specs/contracts").join(&fname);
     if cwd_rel.is_file() {
         return Ok(cwd_rel);
     }
     let manifest_rel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../archive/machines")
+        .join("../../specs/contracts")
         .join(&fname);
     if manifest_rel.is_file() {
         return Ok(manifest_rel);
@@ -1000,11 +1000,11 @@ fn resolve_repo_machine(name: &str) -> Result<PathBuf, String> {
 }
 
 fn repo_eq_checker_spec_path() -> PathBuf {
-    let cwd_rel = PathBuf::from("archive/specs/eq_checker.rs");
+    let cwd_rel = PathBuf::from("specs/contracts/eq_checker.rs");
     if cwd_rel.is_file() {
         cwd_rel
     } else {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/specs/eq_checker.rs")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/contracts/eq_checker.rs")
     }
 }
 
@@ -3655,7 +3655,7 @@ fn cmd_deploy(
             relationship: upgrade_ob.expected_relationship(),
         };
         if let Some(ref m) = explicit_manifest {
-            let gh_check = GoodhartSanityCheck::from_manifest(m, Some(opt_id.as_str()));
+            let gh_check = GoodhartSanityCheck::from_violations(&m.goodhart_violations, Some(opt_id.as_str()));
             activator
                 .activate_with_goodhart_check(
                     &mut core,
@@ -4516,7 +4516,7 @@ mod tests {
 
     fn machine_file(name: &str) -> String {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../archive/machines")
+            .join("../../specs/contracts")
             .join(format!("{name}.wrela"))
             .to_string_lossy()
             .into_owned()
@@ -5624,7 +5624,7 @@ mod tests {
         let cas_dm = temp_dir("pr30_cli_dm");
         let w32_path = super::resolve_repo_machine("wrapping_i32").expect("wrapping_i32.wrela");
 
-        // 1. Live CLI `wrela compile archive/machines/wrapping_i32.wrela --joint --budget 1450 --cas <tmp>`
+        // 1. Live CLI `wrela compile specs/contracts/wrapping_i32.wrela --joint --budget 1450 --cas <tmp>`
         //    Joint (~1333) succeeds while decoupled (~1501) stalls under budget=1450!
         let cmd_w32 = parse_cli_args(&[
             "wrela".to_owned(),
@@ -6230,7 +6230,7 @@ mod tests {
             "renderer.wrela",
         ] {
             let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../archive/machines")
+                .join("../../specs/contracts")
                 .join(fname);
             let cmd = parse_cli_args(&[
                 "wrela".to_owned(),
@@ -6463,7 +6463,7 @@ deploy DurableStore on wasm.mem {
 
         // Deploy Seats first to establish a real eps=0 deductive ColdInstall in fresh CAS!
         let seats_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../archive/machines/seats.wrela");
+            .join("../../specs/contracts/seats.wrela");
         let deploy_cmd = parse_cli_args(&[
             "wrela".to_owned(),
             "deploy".to_owned(),

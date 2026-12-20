@@ -2422,7 +2422,7 @@ fn pr36_live_e2e_promotion_fallback_escalation_repromote_and_cli_replay() {
     }
     if let Some(wrela_bin) = wrela_bin {
         let seats_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../archive/machines/seats.wrela");
+            .join("../../specs/contracts/seats.wrela");
         let rep_out = Command::new(&wrela_bin)
             .args(["replay", "--cas", &cas_dir.to_string_lossy()])
             .output()

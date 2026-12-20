@@ -1065,7 +1065,7 @@ mod tests {
 
     fn machine_path(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../archive/machines")
+            .join("../../specs/contracts")
             .join(name)
     }
 

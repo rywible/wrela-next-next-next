@@ -1,4 +1,4 @@
-# Layer-4 Target: WebGPU (`tcb-targets/webgpu/`)
+# Layer-4 Target: WebGPU (`specs/targets/webgpu/`)
 
 **Status:** Placeholder only. No WebGPU/WGSL specification, shader compiler, or GPU launcher is implemented yet.
 

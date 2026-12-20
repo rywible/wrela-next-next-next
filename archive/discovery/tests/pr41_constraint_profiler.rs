@@ -36,7 +36,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn repo_machine(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../archive/machines")
+        .join("../../specs/contracts")
         .join(name)
 }
 

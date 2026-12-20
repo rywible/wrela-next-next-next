@@ -300,7 +300,7 @@ if not os.path.isfile(codeowners):
     print(f"FAIL: missing {codeowners}", file=sys.stderr)
     sys.exit(1)
 co_lines = [l.strip() for l in open(codeowners, "r", encoding="utf-8") if l.strip() and not l.strip().startswith("#")]
-required_paths = ["/core/", "/scripts/check-core-gate.sh", "/docs/tcb.lock", "/archive/policy/src/activate.rs"]
+required_paths = ["/core/", "/scripts/check-core-gate.sh", "/docs/tcb.lock", "/specs/"]
 for req in required_paths:
     if not any(l.split()[0] in (req, req.lstrip("/")) and len(l.split()) >= 2 for l in co_lines):
         print(f"FAIL: .github/CODEOWNERS missing required TCB ownership entry for {req}", file=sys.stderr)
