@@ -518,7 +518,7 @@ for fam in families:
     if service_account:
         alloc_policy["serviceAccount"] = {
             "email": service_account,
-            "scopes": ["https://www.googleapis.com/auth/devstorage.read_write"],
+            "scopes": ["https://www.googleapis.com/auth/cloud-platform"],
         }
 
     job_spec = {
@@ -551,8 +551,8 @@ for fam in families:
                         }
                     },
                     "computeResource": {
-                        "cpuMilli": 4000,
-                        "memoryMib": 8192,
+                        "cpuMilli": 2000,
+                        "memoryMib": 4096,
                     },
                     "maxRetryCount": 1,
                     "maxRunDuration": f"{max_run_seconds}s",
