@@ -2,3 +2,7 @@
 name = "spec-compiler"
 version = "0.1.0"
 edition = "2021"
+
+[dependencies]
+holw-core = { path = "../../core" }
+syn = { version = "2", features = ["full", "parsing"] }
