@@ -53,6 +53,7 @@
 //! seats_migrate_back_narrow_mod_exact_16, seats_ref_narrow_mod_exact_128}`.
 
 pub mod bytecode_reflection;
+pub mod deciders;
 pub mod godel_switch;
 pub mod inventions;
 pub mod logic;
