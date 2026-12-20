@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::ast::{CmpOp, OptDirection};
+use crate::lexer::Span;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IrType {
@@ -190,6 +191,7 @@ pub struct ViewDecl {
 pub struct Guard {
     pub cond: IrExpr,
     pub fail_reply: IrExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,6 +219,7 @@ pub enum TransitionUpdate {
 pub struct Transition {
     pub field: String,
     pub update: TransitionUpdate,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +230,81 @@ pub struct PartEventCall {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectDecl {
+    pub name: String,
+    pub params: Vec<(String, IrType)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmitStmt {
+    pub effect: String,
+    pub args: Vec<IrExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BufferElemType {
+    Bytes,
+    U32,
+    U64,
+}
+
+impl BufferElemType {
+    pub const fn byte_width(self) -> u64 {
+        match self {
+            Self::Bytes => 1,
+            Self::U32 => 4,
+            Self::U64 => 8,
+        }
+    }
+}
+
+impl fmt::Display for BufferElemType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bytes => write!(f, "Bytes"),
+            Self::U32 => write!(f, "U32"),
+            Self::U64 => write!(f, "U64"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferDecl {
+    pub name: String,
+    pub elem_ty: BufferElemType,
+    pub elem_count: u64,
+    pub size_bytes: u64,
+    pub min_wasm_pages: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EffectEquivContract {
+    #[default]
+    Exact,
+    DurableBeforeReply {
+        max_batch_ticks: u32,
+    },
+    DirtyRect {
+        pixel_tolerance: u32,
+    },
+}
+
+impl fmt::Display for EffectEquivContract {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exact => write!(f, "exact"),
+            Self::DurableBeforeReply { max_batch_ticks } => {
+                write!(f, "durable_before_reply(max_batch_ticks={max_batch_ticks})")
+            }
+            Self::DirtyRect { pixel_tolerance } => {
+                write!(f, "dirty_rect(pixel_tolerance={pixel_tolerance})")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventDecl {
     pub name: String,
     pub params: Vec<(String, IrType)>,
@@ -234,19 +312,25 @@ pub struct EventDecl {
     pub guards: Vec<Guard>,
     pub part_calls: Vec<PartEventCall>,
     pub transitions: Vec<Transition>,
+    pub emits: Vec<EmitStmt>,
     pub reply: IrExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invariant {
     pub name: String,
     pub expr: IrExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccuracyContract {
     pub name: String,
     pub clauses: Vec<IrExpr>,
+    pub effect_equiv: Option<EffectEquivContract>,
+    pub effect_equiv_span: Option<Span>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +382,9 @@ pub struct DeploySpec {
     pub target: DeployTarget,
     pub limits: Vec<ResourceLimit>,
     pub objective: Option<DeployObjective>,
+    pub effect_equiv: Option<EffectEquivContract>,
+    pub effect_equiv_span: Option<Span>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,6 +407,14 @@ pub enum ProofObligation {
     AccuracyContract {
         contract_name: String,
     },
+    EffectTraceRefinement {
+        contract: EffectEquivContract,
+    },
+    BufferBounds {
+        buffer_name: String,
+        size_bytes: u64,
+        min_wasm_pages: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,12 +423,16 @@ pub struct MachineIr {
     pub types: BTreeMap<String, IrType>,
     pub reply_variants: Vec<String>,
     pub state_fields: Vec<StateField>,
+    pub effects: Vec<EffectDecl>,
+    pub buffers: Vec<BufferDecl>,
+    pub effect_equiv: EffectEquivContract,
     pub views: Vec<ViewDecl>,
     pub invariants: Vec<Invariant>,
     pub parts: Vec<PartDecl>,
     pub contracts: Vec<AccuracyContract>,
     pub events: Vec<EventDecl>,
     pub proof_obligations: Vec<ProofObligation>,
+    pub span: Span,
 }
 
 impl MachineIr {
@@ -385,4 +484,26 @@ impl MachineIr {
 pub struct ProgramIr {
     pub machines: BTreeMap<String, MachineIr>,
     pub deploys: Vec<DeploySpec>,
+}
+
+impl ProgramIr {
+    /// Returns the active effect-equivalence policy for `machine`, honoring an
+    /// explicit opt-in in either the machine's `contract` or its `deploy` block,
+    /// and strictly defaulting to `EffectEquivContract::Exact`.
+    pub fn effective_effect_equiv(&self, machine: &str) -> EffectEquivContract {
+        if let Some(m) = self.machines.get(machine) {
+            if let Some(c_eq) = m.contracts.iter().find_map(|c| c.effect_equiv) {
+                return c_eq;
+            }
+        }
+        if let Some(d_eq) = self
+            .deploys
+            .iter()
+            .find(|d| d.machine == machine)
+            .and_then(|d| d.effect_equiv)
+        {
+            return d_eq;
+        }
+        EffectEquivContract::Exact
+    }
 }

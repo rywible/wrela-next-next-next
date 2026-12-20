@@ -1,0 +1,258 @@
+name: Multi-Silicon Cost Calibration
+
+on:
+  schedule:
+    # Weekly sweep every Monday at 06:00 UTC.
+    # For daily cadence (after operator review), change to: "0 6 * * *"
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      drift_threshold_bps:
+        description: "Minimum alpha drift in bps (100 bps = 0.01) required to open a calibration PR"
+        required: false
+        default: "250"
+        type: string
+      iqr_cutoff_bps:
+        description: "Maximum allowed IQR/median ratio in bps (500 = 5.00%)"
+        required: false
+        default: "500"
+        type: string
+      goodhart_gain_bps:
+        description: "Minimum predicted speedup in bps (5000 = 50%) that triggers a Goodhart regression check"
+        required: false
+        default: "5000"
+        type: string
+      open_pr:
+        description: "Open a review-gated PR updating archive/policy/calibration/ if drift exceeds threshold"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+
+concurrency:
+  group: wrela-cost-calibration
+  cancel-in-progress: false
+
+jobs:
+  calibrate-multi-silicon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+      GCP_CALIBRATION_BUCKET: ${{ vars.GCP_CALIBRATION_BUCKET }}
+      GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+      GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      DRIFT_THRESHOLD_BPS: ${{ inputs.drift_threshold_bps || '250' }}
+      IQR_CUTOFF_BPS: ${{ inputs.iqr_cutoff_bps || '500' }}
+      GOODHART_GAIN_BPS: ${{ inputs.goodhart_gain_bps || '5000' }}
+      OPEN_PR: ${{ github.event_name == 'schedule' && 'true' || inputs.open_pr }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate keyless GCP OIDC configuration
+        run: |
+          missing=0
+          for var in GCP_PROJECT_ID GCP_CALIBRATION_BUCKET GCP_WIF_PROVIDER GCP_SERVICE_ACCOUNT; do
+            if [[ -z "${!var:-}" ]]; then
+              echo "::error::Missing required repository variable: ${var}"
+              missing=1
+            fi
+          done
+          if [[ "$missing" -ne 0 ]]; then
+            exit 1
+          fi
+
+      - name: Authenticate to GCP via keyless Workload Identity Federation (OIDC)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Configure Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Run 4-architecture GCP Cloud Batch Spot calibration sweep
+        id: sweep
+        run: |
+          RUN_ID="gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "run_id=${RUN_ID}" >> "$GITHUB_OUTPUT"
+          ./scripts/calibrate-gcp-batch.sh \
+            --project "${GCP_PROJECT_ID}" \
+            --region "${GCP_REGION}" \
+            --bucket "${GCP_CALIBRATION_BUCKET}" \
+            --service-account "${GCP_SERVICE_ACCOUNT}" \
+            --run-id "${RUN_ID}" \
+            --iqr-cutoff-bps "${IQR_CUTOFF_BPS}" \
+            --out-dir calib-artifacts
+
+      - name: Upload 8-(CPU x JIT) warm/cold calibration report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: multi-silicon-calibration-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: calib-artifacts/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build wrela-cli in release mode
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+        run: |
+          cargo fetch --locked
+          cargo build --offline --locked --release -p wrela-cli
+
+      - name: Aggregate 16 calibration cells and check Goodhart & drift bounds
+        id: aggregate
+        run: |
+          set +e
+          OUT="$(./target/release/wrela calibrate-band \
+            --in calib-artifacts/reports \
+            --out calib-artifacts/candidate_band.json \
+            --expected-cells 16 \
+            --strict-cells \
+            --iqr-cutoff-bps "${IQR_CUTOFF_BPS}" \
+            --goodhart-gain-bps "${GOODHART_GAIN_BPS}" \
+            --drift-baseline archive/policy/calibration/default_band.json \
+            --drift-threshold-bps "${DRIFT_THRESHOLD_BPS}" 2>&1)"
+          RC=$?
+          set -e
+
+          echo "$OUT"
+
+          if [[ "$RC" -eq 2 ]]; then
+            {
+              echo "## GOODHART VIOLATION DETECTED"
+              echo ""
+              echo "A candidate predicted to beat baseline by more than ${GOODHART_GAIN_BPS} bps regressed on at least one real silicon cell."
+              echo '```text'
+              echo "$OUT"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::GOODHART_VIOLATION_DETECTED during multi-silicon calibration sweep"
+            exit 2
+          fi
+
+          if [[ "$RC" -eq 3 ]]; then
+            {
+              echo "## PARTIAL CELL FAILURE"
+              echo ""
+              echo "Fewer than 16 clean (CPU x JIT x cache_mode) calibration cells succeeded."
+              echo '```text'
+              echo "$OUT"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::PARTIAL_CELL_FAILURE: fewer than 16 valid calibration cells"
+            exit 3
+          fi
+
+          if [[ "$RC" -ne 0 ]]; then
+            {
+              echo "## Calibration aggregation failed (exit ${RC})"
+              echo '```text'
+              echo "$OUT"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$RC"
+          fi
+
+          DRIFT_LINE="$(printf '%s\n' "$OUT" | grep '^DRIFT_STATUS ' | tail -n1)"
+          DRIFTED="$(printf '%s' "$DRIFT_LINE" | sed -n 's/.*drifted=\([^ ]*\).*/\1/p')"
+          BASE_BPS="$(printf '%s' "$DRIFT_LINE" | sed -n 's/.*baseline_alpha_bps=\([^ ]*\).*/\1/p')"
+          CUR_BPS="$(printf '%s' "$DRIFT_LINE" | sed -n 's/.*current_alpha_bps=\([^ ]*\).*/\1/p')"
+          DELTA_BPS="$(printf '%s' "$DRIFT_LINE" | sed -n 's/.*alpha_delta_bps=\([^ ]*\).*/\1/p')"
+          SNAP_HASH="$(printf '%s\n' "$OUT" | grep '^CALIBRATE_BAND_OK ' | sed -n 's/.*snapshot_hash=\([^ ]*\).*/\1/p')"
+
+          echo "drifted=${DRIFTED:-false}" >> "$GITHUB_OUTPUT"
+          echo "baseline_alpha_bps=${BASE_BPS:-0}" >> "$GITHUB_OUTPUT"
+          echo "current_alpha_bps=${CUR_BPS:-0}" >> "$GITHUB_OUTPUT"
+          echo "alpha_delta_bps=${DELTA_BPS:-0}" >> "$GITHUB_OUTPUT"
+          echo "snapshot_hash=${SNAP_HASH:-unknown}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Multi-Silicon Calibration Summary"
+            echo ""
+            echo "- Run ID: \`${{ steps.sweep.outputs.run_id }}\`"
+            echo "- Baseline alpha: \`${BASE_BPS} bps\`"
+            echo "- Calibrated alpha: \`${CUR_BPS} bps\` (delta \`${DELTA_BPS} bps\`, threshold \`${DRIFT_THRESHOLD_BPS} bps\`)"
+            echo "- Drift beyond tolerance: \`${DRIFTED}\`"
+            echo "- Snapshot hash: \`${SNAP_HASH}\`"
+            echo ""
+            echo '```text'
+            echo "$OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open review-gated PR when calibrated alpha drifts beyond tolerance
+        if: steps.aggregate.outputs.drifted == 'true' && env.OPEN_PR == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SWEEP_RUN_ID: ${{ steps.sweep.outputs.run_id }}
+          BASELINE_ALPHA_BPS: ${{ steps.aggregate.outputs.baseline_alpha_bps }}
+          CURRENT_ALPHA_BPS: ${{ steps.aggregate.outputs.current_alpha_bps }}
+          ALPHA_DELTA_BPS: ${{ steps.aggregate.outputs.alpha_delta_bps }}
+          SNAPSHOT_HASH: ${{ steps.aggregate.outputs.snapshot_hash }}
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+        run: |
+          BRANCH="chore/cost-calibration-${SWEEP_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -b "$BRANCH"
+          cp calib-artifacts/candidate_band.json archive/policy/calibration/default_band.json
+          rm -rf archive/policy/calibration/cells
+          mkdir -p archive/policy/calibration/cells
+          cp calib-artifacts/reports/*.json archive/policy/calibration/cells/
+
+          ./scripts/check-core-gate.sh
+          cargo test --offline --locked --release -p archive-policy --lib calibrated_band_aggregation_iqr_filter_goodhart_and_manifest_integrity
+
+          git add archive/policy/calibration/
+          if git diff --cached --quiet; then
+            echo "No calibration manifest changes to commit."
+            exit 0
+          fi
+
+          git commit -m "chore(calibration): update pinned alpha band (${BASELINE_ALPHA_BPS}bps -> ${CURRENT_ALPHA_BPS}bps)"
+          git push origin "$BRANCH"
+
+          PR_BODY_FILE="$(mktemp)"
+          cat > "$PR_BODY_FILE" <<EOF
+          ## Why
+
+          Scheduled multi-silicon GCP Cloud Batch calibration detected calibrated distortion alpha drift beyond the configured ${DRIFT_THRESHOLD_BPS} bps tolerance.
+
+          ## What changed
+
+          - Updated archive/policy/calibration/default_band.json (${BASELINE_ALPHA_BPS} bps to ${CURRENT_ALPHA_BPS} bps, delta ${ALPHA_DELTA_BPS} bps).
+          - Snapshot hash: ${SNAPSHOT_HASH}.
+          - Refreshed all 16 (CPU x JIT x cache_mode) cell reports under archive/policy/calibration/cells/.
+
+          ## Scope
+
+          Only archive/policy/calibration/ changed. Layer 1 (core/) and docs/tcb.lock are untouched.
+
+          ## Verification
+
+          - All 4 Spot Cloud Batch architectures (c3-standard-4, c3d-standard-4, c4a-standard-4, n1-standard-4) completed with zero Goodhart violations and zero orphaned VMs.
+          - Verified ./scripts/check-core-gate.sh and offline manifest integrity checks.
+          - Review-gated PR; requires operator approval before merge.
+          EOF
+
+          gh pr create \
+            --base "${GITHUB_REF_NAME}" \
+            --head "$BRANCH" \
+            --title "chore(calibration): update pinned alpha band to ${CURRENT_ALPHA_BPS} bps" \
+            --body-file "$PR_BODY_FILE"
+          rm -f "$PR_BODY_FILE"

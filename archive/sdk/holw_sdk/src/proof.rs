@@ -1,6 +1,7 @@
 use holw_core::hol::{
-    FoundationalAxiomKind, HolArena, HolError, ProofOp, TermId, TermKind, TypeId, CONST_EQ,
-    CONST_EVAL_WASM,
+    FoundationalAxiomKind, HolArena, HolError, ProofOp, TermId, TermKind, TypeId,
+    CONST_ENCODE_I32_LE, CONST_EQ, CONST_EVAL_WASM, CONST_OUTCOME_OK_I32, CONST_PACK_WCHK_INPUT,
+    CONST_WASM_BYTES, CONST_WASM_IS_OK,
 };
 use holw_core::holb::encode_holb;
 use holw_core::sha256::Hash;
@@ -120,6 +121,32 @@ pub fn mk_imp_rhs(arena: &mut HolArena) -> TermId {
 
 pub fn mk_le32_input(arena: &mut HolArena, x: u32) -> TermId {
     arena.intern_bytes(&x.to_le_bytes())
+}
+
+pub fn mk_encode_i32_le_term(arena: &mut HolArena, x: TermId) -> TermId {
+    let c = arena.mk_const0(CONST_ENCODE_I32_LE);
+    arena.mk_app(c, x)
+}
+
+pub fn mk_outcome_ok_i32_term(arena: &mut HolArena, y: TermId) -> TermId {
+    let c = arena.mk_const0(CONST_OUTCOME_OK_I32);
+    arena.mk_app(c, y)
+}
+
+pub fn mk_wasm_is_ok_term(arena: &mut HolArena, out: TermId) -> TermId {
+    let c = arena.mk_const0(CONST_WASM_IS_OK);
+    arena.mk_app(c, out)
+}
+
+pub fn mk_pack_wchk_input_term(arena: &mut HolArena, pi: TermId, phi: TermId) -> TermId {
+    let c = arena.mk_const0(CONST_PACK_WCHK_INPUT);
+    let a1 = arena.mk_app(c, pi);
+    arena.mk_app(a1, phi)
+}
+
+pub fn mk_wasm_bytes_term(arena: &mut HolArena, module_term: TermId) -> TermId {
+    let c = arena.mk_const0(CONST_WASM_BYTES);
+    arena.mk_app(c, module_term)
 }
 
 pub fn mk_eval_wasm_term(
@@ -263,6 +290,29 @@ impl<'a> ProofBuilder<'a> {
             wasm_hash,
             input_bytes,
             fuel,
+        })
+    }
+
+    pub fn wasm_bridge(&mut self, module_hash: Hash, fuel: u64) -> u32 {
+        self.emit(ProofOp::WasmBridge { module_hash, fuel })
+    }
+
+    pub fn wasm_bytes(&mut self, module_hash: Hash) -> u32 {
+        self.emit(ProofOp::WasmBytes { module_hash })
+    }
+
+    pub fn wasm_step_refl(
+        &mut self,
+        module_hash: Hash,
+        func_idx: u32,
+        start_pc: u32,
+        end_pc: u32,
+    ) -> u32 {
+        self.emit(ProofOp::WasmStepRefl {
+            module_hash,
+            func_idx,
+            start_pc,
+            end_pc,
         })
     }
 

@@ -1,10 +1,31 @@
-use crate::isa::{decode_alu, eval_alu, AluOp};
+use std::collections::HashSet;
+use crate::isa::{decode_alu, eval_alu_floor, AluOp};
+use crate::wasm_axioms::{BlockAluOp, SymbolicAluOp};
 
-pub const MAX_MEM_PAGES: u32 = 64;
+pub const MAX_MEM_PAGES: u32 = 4096;
+pub const DEFAULT_MAX_MEM_PAGES: u32 = 64;
+pub const PAGE_ALLOC_FUEL: u64 = 1024;
 const PAGE_SIZE: usize = 65_536;
+const DIRTY_WORDS: usize = (MAX_MEM_PAGES as usize) / 64;
 const MAX_CALL_DEPTH: usize = 256;
 const MAX_TABLE_ELEMS: u32 = 16_384;
 const MAX_LOCALS: usize = 4096;
+const MAX_WASM_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CTRL_DEPTH: usize = 1024;
+const MAX_STACK_HEIGHT: usize = 65_536;
+const MAX_LABELS: usize = 16_384;
+const MAX_TYPES: usize = 16_384;
+const MAX_FUNCS: usize = 16_384;
+const MAX_GLOBALS: usize = 16_384;
+const MAX_EXPORTS: usize = 16_384;
+const MAX_TOTAL_LOCALS: usize = 1_048_576;
+const MAX_TOTAL_OPS: usize = 4_194_304;
+const MAX_BR_TABLE: usize = 65_536;
+const MAX_DATA_SEGS: usize = 16_384;
+const MAX_BRIDGE_OPS: usize = 4096;
+const MAX_BRIDGE_NODES: usize = 16_384;
+const MAX_BRIDGE_TREE_SIZE: u32 = 16_384;
+const MAX_BRIDGE_DEPTH: u16 = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValType { I32, I64, V128 }
@@ -68,6 +89,174 @@ pub struct RunResult {
     pub outcome: VmOutcome,
     pub fuel_used: u64,
     pub memory: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmMemoryConfig {
+    pub max_mem_pages: u32,
+    pub page_alloc_fuel: u64,
+}
+
+impl Default for VmMemoryConfig {
+    #[inline]
+    fn default() -> Self {
+        Self::default_4mib()
+    }
+}
+
+impl VmMemoryConfig {
+    pub const LEGACY_V1: Self = Self {
+        max_mem_pages: DEFAULT_MAX_MEM_PAGES,
+        page_alloc_fuel: 0,
+    };
+
+    #[inline]
+    pub const fn default_4mib() -> Self {
+        Self {
+            max_mem_pages: DEFAULT_MAX_MEM_PAGES,
+            page_alloc_fuel: PAGE_ALLOC_FUEL,
+        }
+    }
+
+    #[inline]
+    pub const fn with_max_pages(max_pages: u32) -> Self {
+        let clamped = if max_pages > MAX_MEM_PAGES { MAX_MEM_PAGES } else { max_pages };
+        Self {
+            max_mem_pages: clamped,
+            page_alloc_fuel: PAGE_ALLOC_FUEL,
+        }
+    }
+
+    #[inline]
+    pub const fn legacy_v1() -> Self {
+        Self::LEGACY_V1
+    }
+}
+
+pub struct VmScratch {
+    mem: Vec<u8>,
+    dirty: [u64; DIRTY_WORDS],
+    active_pages: u32,
+    globals: Vec<Val>,
+    stack: Vec<Val>,
+    locals: Vec<Val>,
+    frames: Vec<Frame>,
+    labels: Vec<Label>,
+}
+
+impl Default for VmScratch {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VmScratch {
+    pub fn new() -> Self {
+        Self {
+            mem: Vec::new(),
+            dirty: [0u64; DIRTY_WORDS],
+            active_pages: 0,
+            globals: Vec::new(),
+            stack: Vec::new(),
+            locals: Vec::new(),
+            frames: Vec::new(),
+            labels: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn capacity_bytes(&self) -> usize {
+        self.mem.capacity()
+    }
+
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        self.mem.len()
+    }
+
+    #[inline]
+    pub fn active_pages(&self) -> u32 {
+        self.active_pages
+    }
+
+    #[inline]
+    pub fn active_memory(&self) -> &[u8] {
+        let len = (self.active_pages as usize).saturating_mul(PAGE_SIZE).min(self.mem.len());
+        &self.mem[..len]
+    }
+
+    #[inline]
+    pub fn dirty_page_count(&self) -> u32 {
+        let mut count = 0u32;
+        for &w in &self.dirty {
+            count += w.count_ones();
+        }
+        count
+    }
+
+    #[inline]
+    pub fn is_page_dirty(&self, page: u32) -> bool {
+        let p = page as usize;
+        self.dirty.get(p >> 6).is_some_and(|&w| (w & (1u64 << (p & 63))) != 0)
+    }
+
+    pub fn reset_dirty_pages(&mut self) {
+        reset_dirty_pages_raw(&mut self.mem, &mut self.dirty);
+    }
+
+    fn prepare_memory(&mut self, min_pages: u32) {
+        reset_dirty_pages_raw(&mut self.mem, &mut self.dirty);
+        let needed = (min_pages as usize) * PAGE_SIZE;
+        if needed > self.mem.len() {
+            self.mem.resize(needed, 0);
+        }
+        self.active_pages = min_pages;
+    }
+}
+
+#[inline(always)]
+fn mark_page_dirty(dirty: &mut [u64; DIRTY_WORDS], page: usize) {
+    if let Some(slot) = dirty.get_mut(page >> 6) {
+        *slot |= 1u64 << (page & 63);
+    }
+}
+
+#[inline(always)]
+fn mark_range_dirty(dirty: &mut [u64; DIRTY_WORDS], start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let first = start / PAGE_SIZE;
+    let last = start.saturating_add(len - 1) / PAGE_SIZE;
+    if first == last {
+        mark_page_dirty(dirty, first);
+    } else {
+        let mut p = first;
+        while p <= last {
+            mark_page_dirty(dirty, p);
+            p += 1;
+        }
+    }
+}
+
+fn reset_dirty_pages_raw(mem: &mut [u8], dirty: &mut [u64; DIRTY_WORDS]) {
+    let mut word_idx = 0;
+    while word_idx < DIRTY_WORDS {
+        let mut bits = dirty[word_idx];
+        dirty[word_idx] = 0;
+        while bits != 0 {
+            let bit = 63 - bits.leading_zeros();
+            let page = (word_idx << 6) + bit as usize;
+            let start = page * PAGE_SIZE;
+            let end = start + PAGE_SIZE;
+            if let Some(slice) = mem.get_mut(start..end) {
+                crate::decisions::clear_page(slice);
+            }
+            bits ^= 1u64 << bit;
+        }
+        word_idx += 1;
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -178,6 +367,16 @@ pub struct DetModule {
 }
 
 impl DetModule {
+    #[inline]
+    pub fn func_count(&self) -> usize {
+        self.funcs.len()
+    }
+
+    #[inline]
+    pub fn func_op_count(&self, func_idx: usize) -> Option<usize> {
+        self.funcs.get(func_idx).map(|f| f.ops_len as usize)
+    }
+
     #[inline(always)]
     fn params_of(&self, ft: FuncType) -> &[ValType] {
         let s = ft.params_start as usize;
@@ -418,17 +617,19 @@ fn parse_func_body(
 ) -> Result<CompiledFunc, ParseError> {
     let mut r = Reader::new(body);
     let func_type = ctx.types[type_idx as usize];
-    let locals_start = pools.func_locals.len() as u32;
+    let locals_start = u32::try_from(pools.func_locals.len()).map_err(|_| ParseError::BadModule("locals pool overflow"))?;
     let mut local_cnt = 0usize;
     for _ in 0..r.read_u32()? {
         let repeat = r.read_u32()? as usize;
         let ty = r.read_val_type()?;
         ensure((func_type.params_len as usize).saturating_add(local_cnt).saturating_add(repeat) <= MAX_LOCALS, "too many locals")?;
+        ensure(pools.func_locals.len().saturating_add(repeat) <= MAX_TOTAL_LOCALS, "too many total locals")?;
         pools.func_locals.resize(pools.func_locals.len() + repeat, ty);
         local_cnt += repeat;
     }
     let total_locals = func_type.params_len as u32 + local_cnt as u32;
     let ops_start = pools.ops.len();
+    let ops_start_u32 = u32::try_from(ops_start).map_err(|_| ParseError::BadModule("ops pool overflow"))?;
     pools.ctrl.clear();
     pools.ctrl.push(CtrlFrame { kind: CtrlKind::Func, op_idx: 0, else_idx: None, result: func_type.result });
 
@@ -439,6 +640,7 @@ fn parse_func_body(
             0x00 => pools.ops.push(Op::Unreachable),
             0x01 => pools.ops.push(Op::Nop),
             0x02..=0x04 => {
+                ensure(pools.ctrl.len() < MAX_CTRL_DEPTH, "control nesting too deep")?;
                 let result = read_block_type(&mut r, ctx.types)?;
                 let op_idx = pools.ops.len() - ops_start;
                 let (kind, op) = match byte {
@@ -457,7 +659,7 @@ fn parse_func_body(
             }
             0x0b => {
                 let frame = pools.ctrl.pop().ok_or(ParseError::BadModule("unexpected end"))?;
-                let end_pc = (pools.ops.len() - ops_start) as u32;
+                let end_pc = u32::try_from(pools.ops.len() - ops_start).map_err(|_| ParseError::BadModule("func too large"))?;
                 match frame.kind {
                     CtrlKind::Block => pools.ops[ops_start + frame.op_idx] = Op::Block { end_pc, result: frame.result },
                     CtrlKind::If => {
@@ -477,7 +679,8 @@ fn parse_func_body(
             0x0e => {
                 let count = r.read_u32()? as usize;
                 if count > r.remaining() { return Err(ParseError::UnexpectedEof); }
-                let start = pools.br_tables.len() as u32;
+                ensure(pools.br_tables.len().saturating_add(count) <= MAX_BR_TABLE, "br_table too large")?;
+                let start = u32::try_from(pools.br_tables.len()).map_err(|_| ParseError::BadModule("br_table overflow"))?;
                 for _ in 0..count {
                     let d = r.read_u32()?;
                     ensure((d as usize) < pools.ctrl.len(), "invalid br_table depth")?;
@@ -494,7 +697,7 @@ fn parse_func_body(
                 pools.ops.push(Op::Call(idx));
             }
             0x11 => {
-                let (tidx, table_idx) = (r.read_u32()?, r.read_u8()?);
+                let (tidx, table_idx) = (r.read_u32()?, r.read_u32()?);
                 ensure(ctx.has_table && table_idx == 0 && (tidx as usize) < ctx.types.len(), "invalid call_indirect")?;
                 pools.ops.push(Op::CallIndirect(tidx));
             }
@@ -568,7 +771,7 @@ fn parse_func_body(
                     12 => {
                         let mut bytes = [0u8; 16];
                         bytes.copy_from_slice(r.read_slice(16)?);
-                        let idx = pools.v128_consts.len() as u32;
+                        let idx = u32::try_from(pools.v128_consts.len()).map_err(|_| ParseError::BadModule("v128 pool overflow"))?;
                         pools.v128_consts.push(bytes);
                         pools.ops.push(Op::V128Const(idx));
                     }
@@ -607,16 +810,19 @@ fn parse_func_body(
     }
 
     ensure(r.is_eof(), "trailing bytes in function body")?;
+    ensure(pools.ops.len() <= MAX_TOTAL_OPS, "too many ops")?;
+    let ops_len = u32::try_from(pools.ops.len() - ops_start).map_err(|_| ParseError::BadModule("func too large"))?;
     Ok(CompiledFunc {
         type_idx,
-        ops_start: ops_start as u32,
-        ops_len: (pools.ops.len() - ops_start) as u32,
+        ops_start: ops_start_u32,
+        ops_len,
         locals_start,
         locals_len: local_cnt as u16,
     })
 }
 
 pub fn parse_det_wasm(bytes: &[u8]) -> Result<DetModule, ParseError> {
+    ensure(bytes.len() <= MAX_WASM_BYTES, "wasm module too large")?;
     if bytes.len() < 8 || &bytes[..8] != b"\0asm\x01\0\0\0" {
         return Err(ParseError::BadHeader);
     }
@@ -639,12 +845,14 @@ pub fn parse_det_wasm(bytes: &[u8]) -> Result<DetModule, ParseError> {
         match sec_id {
             1 => {
                 let count = sr.read_u32()? as usize;
-                types.reserve(count.min(sr.remaining()));
+                ensure(count <= MAX_TYPES, "too many types")?;
+                types.reserve(count.min(sr.remaining()).min(4096));
                 for _ in 0..count {
                     ensure(sr.read_u8()? == 0x60, "expected func type 0x60")?;
                     let p_cnt = sr.read_u32()? as usize;
                     ensure(p_cnt <= MAX_LOCALS, "too many params")?;
-                    let params_start = type_params.len() as u32;
+                    ensure(type_params.len().saturating_add(p_cnt) <= MAX_TOTAL_LOCALS, "too many total params")?;
+                    let params_start = u32::try_from(type_params.len()).map_err(|_| ParseError::BadModule("params pool overflow"))?;
                     for _ in 0..p_cnt { type_params.push(sr.read_val_type()?); }
                     let r_cnt = sr.read_u32()? as usize;
                     ensure(r_cnt <= 1, "multi-value return unsupported")?;
@@ -654,7 +862,8 @@ pub fn parse_det_wasm(bytes: &[u8]) -> Result<DetModule, ParseError> {
             }
             3 => {
                 let count = sr.read_u32()? as usize;
-                func_types.reserve(count.min(sr.remaining()));
+                ensure(count <= MAX_FUNCS, "too many functions")?;
+                func_types.reserve(count.min(sr.remaining()).min(4096));
                 for _ in 0..count {
                     let tidx = sr.read_u32()?;
                     ensure((tidx as usize) < types.len(), "function type index out of range")?;
@@ -685,7 +894,8 @@ pub fn parse_det_wasm(bytes: &[u8]) -> Result<DetModule, ParseError> {
             }
             6 => {
                 let count = sr.read_u32()? as usize;
-                globals.reserve(count.min(sr.remaining()));
+                ensure(count <= MAX_GLOBALS, "too many globals")?;
+                globals.reserve(count.min(sr.remaining()).min(4096));
                 for _ in 0..count {
                     let ty = sr.read_val_type()?;
                     let mutable = match sr.read_u8()? {
@@ -698,9 +908,20 @@ pub fn parse_det_wasm(bytes: &[u8]) -> Result<DetModule, ParseError> {
             }
             7 => {
                 let count = sr.read_u32()? as usize;
-                exports.reserve(count.min(sr.remaining()));
+                ensure(count <= MAX_EXPORTS, "too many exports")?;
+                exports.reserve(count.min(sr.remaining()).min(4096));
+                let mut seen: Option<HashSet<String>> = None;
                 for _ in 0..count {
                     let name = sr.read_name()?;
+                    if let Some(set) = seen.as_mut() {
+                        ensure(set.insert(name.clone()), "duplicate export name")?;
+                    } else if exports.iter().any(|e: &Export| e.name == name) {
+                        return Err(ParseError::BadModule("duplicate export name"));
+                    } else if exports.len() == 32 {
+                        let mut set: HashSet<String> = exports.iter().map(|e| e.name.clone()).collect();
+                        set.insert(name.clone());
+                        seen = Some(set);
+                    }
                     let kind = match sr.read_u8()? {
                         0x00 => ExportKind::Func, 0x01 => ExportKind::Table,
                         0x02 => ExportKind::Memory, 0x03 => ExportKind::Global,
@@ -728,8 +949,8 @@ pub fn parse_det_wasm(bytes: &[u8]) -> Result<DetModule, ParseError> {
             10 => {
                 let count = sr.read_u32()? as usize;
                 ensure(count == func_types.len(), "code count mismatch")?;
-                funcs.reserve(count);
-                pools.ops.reserve(sr.remaining());
+                funcs.reserve(count.min(4096));
+                pools.ops.reserve(sr.remaining().min(4096));
                 pools.ctrl.reserve(8);
                 let ctx = ParseCtx { types: &types, func_count: func_types.len(), globals: &globals, has_table, has_memory };
                 for &tidx in &func_types {
@@ -740,7 +961,8 @@ pub fn parse_det_wasm(bytes: &[u8]) -> Result<DetModule, ParseError> {
             }
             11 => {
                 let count = sr.read_u32()? as usize;
-                data_segments.reserve(count.min(sr.remaining()));
+                ensure(count <= MAX_DATA_SEGS, "too many data segments")?;
+                data_segments.reserve(count.min(sr.remaining()).min(4096));
                 let mem_bytes = (mem_min as usize) * PAGE_SIZE;
                 for _ in 0..count {
                     ensure(has_memory && sr.read_u32()? == 0, "invalid data segment")?;
@@ -812,30 +1034,34 @@ impl Label {
 struct Frame { func_idx: u32, pc: u32, locals_base: u32, label_base: u32, stack_base: u32 }
 
 #[inline(always)]
-pub(crate) fn pop_i32(stack: &mut Vec<Val>) -> Result<u32, Trap> {
-    match stack.pop() {
-        Some(Val::I32(v)) => Ok(v),
-        Some(_) => Err(Trap::TypeMismatch),
-        None => Err(Trap::StackUnderflow),
-    }
+fn push_val(stack: &mut Vec<Val>, v: Val) -> Result<(), Trap> {
+    if stack.len() >= MAX_STACK_HEIGHT { return Err(Trap::CallDepthExceeded); }
+    stack.push(v);
+    Ok(())
 }
 
 #[inline(always)]
-pub(crate) fn pop_i64(stack: &mut Vec<Val>) -> Result<u64, Trap> {
-    match stack.pop() {
-        Some(Val::I64(v)) => Ok(v),
-        Some(_) => Err(Trap::TypeMismatch),
-        None => Err(Trap::StackUnderflow),
-    }
+fn pop_val(stack: &mut Vec<Val>, floor: usize) -> Result<Val, Trap> {
+    let n = stack.len();
+    if n <= floor { return Err(Trap::StackUnderflow); }
+    let v = stack[n - 1];
+    stack.resize(n - 1, v);
+    Ok(v)
 }
 
 #[inline(always)]
-fn pop_v128(stack: &mut Vec<Val>) -> Result<[u8; 16], Trap> {
-    match stack.pop() {
-        Some(Val::V128(v)) => Ok(v),
-        Some(_) => Err(Trap::TypeMismatch),
-        None => Err(Trap::StackUnderflow),
-    }
+pub(crate) fn pop_i32(stack: &mut Vec<Val>, floor: usize) -> Result<u32, Trap> {
+    if let Val::I32(v) = pop_val(stack, floor)? { Ok(v) } else { Err(Trap::TypeMismatch) }
+}
+
+#[inline(always)]
+pub(crate) fn pop_i64(stack: &mut Vec<Val>, floor: usize) -> Result<u64, Trap> {
+    if let Val::I64(v) = pop_val(stack, floor)? { Ok(v) } else { Err(Trap::TypeMismatch) }
+}
+
+#[inline(always)]
+fn pop_v128(stack: &mut Vec<Val>, floor: usize) -> Result<[u8; 16], Trap> {
+    if let Val::V128(v) = pop_val(stack, floor)? { Ok(v) } else { Err(Trap::TypeMismatch) }
 }
 
 #[inline(always)]
@@ -859,25 +1085,25 @@ fn i32x4_to_v128(lanes: [u32; 4]) -> [u8; 16] {
 }
 
 #[inline]
-fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
+fn eval_simd(op: SimdOp, stack: &mut Vec<Val>, floor: usize) -> Result<(), Trap> {
     match op {
         SimdOp::I32x4Splat => {
-            let x = pop_i32(stack)?;
+            let x = pop_i32(stack, floor)?;
             stack.push(Val::V128(i32x4_to_v128([x, x, x, x])));
         }
         SimdOp::I32x4ExtractLane(lane) => {
-            let v = v128_to_i32x4(pop_v128(stack)?);
+            let v = v128_to_i32x4(pop_v128(stack, floor)?);
             stack.push(Val::I32(v[lane as usize]));
         }
         SimdOp::I32x4ReplaceLane(lane) => {
-            let x = pop_i32(stack)?;
-            let mut v = v128_to_i32x4(pop_v128(stack)?);
+            let x = pop_i32(stack, floor)?;
+            let mut v = v128_to_i32x4(pop_v128(stack, floor)?);
             v[lane as usize] = x;
             stack.push(Val::V128(i32x4_to_v128(v)));
         }
         SimdOp::I32x4Eq => {
-            let b = v128_to_i32x4(pop_v128(stack)?);
-            let a = v128_to_i32x4(pop_v128(stack)?);
+            let b = v128_to_i32x4(pop_v128(stack, floor)?);
+            let a = v128_to_i32x4(pop_v128(stack, floor)?);
             stack.push(Val::V128(i32x4_to_v128([
                 if a[0] == b[0] { u32::MAX } else { 0 },
                 if a[1] == b[1] { u32::MAX } else { 0 },
@@ -886,8 +1112,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             ])));
         }
         SimdOp::I32x4Ne => {
-            let b = v128_to_i32x4(pop_v128(stack)?);
-            let a = v128_to_i32x4(pop_v128(stack)?);
+            let b = v128_to_i32x4(pop_v128(stack, floor)?);
+            let a = v128_to_i32x4(pop_v128(stack, floor)?);
             stack.push(Val::V128(i32x4_to_v128([
                 if a[0] != b[0] { u32::MAX } else { 0 },
                 if a[1] != b[1] { u32::MAX } else { 0 },
@@ -896,8 +1122,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             ])));
         }
         SimdOp::I32x4LtS => {
-            let b = v128_to_i32x4(pop_v128(stack)?);
-            let a = v128_to_i32x4(pop_v128(stack)?);
+            let b = v128_to_i32x4(pop_v128(stack, floor)?);
+            let a = v128_to_i32x4(pop_v128(stack, floor)?);
             stack.push(Val::V128(i32x4_to_v128([
                 if (a[0] as i32) < (b[0] as i32) { u32::MAX } else { 0 },
                 if (a[1] as i32) < (b[1] as i32) { u32::MAX } else { 0 },
@@ -906,8 +1132,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             ])));
         }
         SimdOp::I32x4LtU => {
-            let b = v128_to_i32x4(pop_v128(stack)?);
-            let a = v128_to_i32x4(pop_v128(stack)?);
+            let b = v128_to_i32x4(pop_v128(stack, floor)?);
+            let a = v128_to_i32x4(pop_v128(stack, floor)?);
             stack.push(Val::V128(i32x4_to_v128([
                 if a[0] < b[0] { u32::MAX } else { 0 },
                 if a[1] < b[1] { u32::MAX } else { 0 },
@@ -916,7 +1142,7 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             ])));
         }
         SimdOp::V128Not => {
-            let a = pop_v128(stack)?;
+            let a = pop_v128(stack, floor)?;
             let mut out = [0u8; 16];
             for i in 0..16 {
                 out[i] = !a[i];
@@ -924,8 +1150,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             stack.push(Val::V128(out));
         }
         SimdOp::V128And => {
-            let b = pop_v128(stack)?;
-            let a = pop_v128(stack)?;
+            let b = pop_v128(stack, floor)?;
+            let a = pop_v128(stack, floor)?;
             let mut out = [0u8; 16];
             for i in 0..16 {
                 out[i] = a[i] & b[i];
@@ -933,8 +1159,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             stack.push(Val::V128(out));
         }
         SimdOp::V128Or => {
-            let b = pop_v128(stack)?;
-            let a = pop_v128(stack)?;
+            let b = pop_v128(stack, floor)?;
+            let a = pop_v128(stack, floor)?;
             let mut out = [0u8; 16];
             for i in 0..16 {
                 out[i] = a[i] | b[i];
@@ -942,8 +1168,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             stack.push(Val::V128(out));
         }
         SimdOp::V128Xor => {
-            let b = pop_v128(stack)?;
-            let a = pop_v128(stack)?;
+            let b = pop_v128(stack, floor)?;
+            let a = pop_v128(stack, floor)?;
             let mut out = [0u8; 16];
             for i in 0..16 {
                 out[i] = a[i] ^ b[i];
@@ -951,9 +1177,9 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             stack.push(Val::V128(out));
         }
         SimdOp::V128Bitselect => {
-            let c = pop_v128(stack)?;
-            let v2 = pop_v128(stack)?;
-            let v1 = pop_v128(stack)?;
+            let c = pop_v128(stack, floor)?;
+            let v2 = pop_v128(stack, floor)?;
+            let v1 = pop_v128(stack, floor)?;
             let mut out = [0u8; 16];
             for i in 0..16 {
                 out[i] = (v1[i] & c[i]) | (v2[i] & !c[i]);
@@ -961,8 +1187,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             stack.push(Val::V128(out));
         }
         SimdOp::I32x4Shl => {
-            let s = pop_i32(stack)? & 31;
-            let a = v128_to_i32x4(pop_v128(stack)?);
+            let s = pop_i32(stack, floor)? & 31;
+            let a = v128_to_i32x4(pop_v128(stack, floor)?);
             stack.push(Val::V128(i32x4_to_v128([
                 a[0].wrapping_shl(s),
                 a[1].wrapping_shl(s),
@@ -971,8 +1197,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             ])));
         }
         SimdOp::I32x4ShrS => {
-            let s = pop_i32(stack)? & 31;
-            let a = v128_to_i32x4(pop_v128(stack)?);
+            let s = pop_i32(stack, floor)? & 31;
+            let a = v128_to_i32x4(pop_v128(stack, floor)?);
             stack.push(Val::V128(i32x4_to_v128([
                 ((a[0] as i32).wrapping_shr(s)) as u32,
                 ((a[1] as i32).wrapping_shr(s)) as u32,
@@ -981,8 +1207,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             ])));
         }
         SimdOp::I32x4ShrU => {
-            let s = pop_i32(stack)? & 31;
-            let a = v128_to_i32x4(pop_v128(stack)?);
+            let s = pop_i32(stack, floor)? & 31;
+            let a = v128_to_i32x4(pop_v128(stack, floor)?);
             stack.push(Val::V128(i32x4_to_v128([
                 a[0].wrapping_shr(s),
                 a[1].wrapping_shr(s),
@@ -991,8 +1217,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             ])));
         }
         SimdOp::I32x4Add => {
-            let b = v128_to_i32x4(pop_v128(stack)?);
-            let a = v128_to_i32x4(pop_v128(stack)?);
+            let b = v128_to_i32x4(pop_v128(stack, floor)?);
+            let a = v128_to_i32x4(pop_v128(stack, floor)?);
             stack.push(Val::V128(i32x4_to_v128([
                 a[0].wrapping_add(b[0]),
                 a[1].wrapping_add(b[1]),
@@ -1001,8 +1227,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             ])));
         }
         SimdOp::I32x4Sub => {
-            let b = v128_to_i32x4(pop_v128(stack)?);
-            let a = v128_to_i32x4(pop_v128(stack)?);
+            let b = v128_to_i32x4(pop_v128(stack, floor)?);
+            let a = v128_to_i32x4(pop_v128(stack, floor)?);
             stack.push(Val::V128(i32x4_to_v128([
                 a[0].wrapping_sub(b[0]),
                 a[1].wrapping_sub(b[1]),
@@ -1011,8 +1237,8 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
             ])));
         }
         SimdOp::I32x4Mul => {
-            let b = v128_to_i32x4(pop_v128(stack)?);
-            let a = v128_to_i32x4(pop_v128(stack)?);
+            let b = v128_to_i32x4(pop_v128(stack, floor)?);
+            let a = v128_to_i32x4(pop_v128(stack, floor)?);
             stack.push(Val::V128(i32x4_to_v128([
                 a[0].wrapping_mul(b[0]),
                 a[1].wrapping_mul(b[1]),
@@ -1027,23 +1253,33 @@ fn eval_simd(op: SimdOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
 #[inline(always)]
 fn read_bytes<const N: usize>(mem: &[u8], base: u32, offset: u32) -> Result<[u8; N], Trap> {
     let ea = u64::from(base) + u64::from(offset);
-    ensure_trap(ea + (N as u64) <= mem.len() as u64, Trap::OutOfBounds)?;
+    if N > u32::MAX as usize { return Err(Trap::OutOfBounds); }
+    ensure_trap(crate::decisions::access_ok(base, offset, N as u32, mem.len() as u64), Trap::OutOfBounds)?;
     let mut out = [0u8; N];
     out.copy_from_slice(&mem[ea as usize..ea as usize + N]);
     Ok(out)
 }
 
 #[inline(always)]
-fn write_bytes<const N: usize>(mem: &mut [u8], base: u32, offset: u32, bytes: [u8; N]) -> Result<(), Trap> {
+fn write_bytes<const N: usize>(
+    mem: &mut [u8],
+    dirty: &mut [u64; DIRTY_WORDS],
+    base: u32,
+    offset: u32,
+    bytes: [u8; N],
+) -> Result<(), Trap> {
     let ea = u64::from(base) + u64::from(offset);
-    ensure_trap(ea + (N as u64) <= mem.len() as u64, Trap::OutOfBounds)?;
-    mem[ea as usize..ea as usize + N].copy_from_slice(&bytes);
+    if N > u32::MAX as usize { return Err(Trap::OutOfBounds); }
+    ensure_trap(crate::decisions::access_ok(base, offset, N as u32, mem.len() as u64), Trap::OutOfBounds)?;
+    let start = ea as usize;
+    mem[start..start + N].copy_from_slice(&bytes);
+    mark_range_dirty(dirty, start, N);
     Ok(())
 }
 
 #[inline]
-fn exec_load(kind: LoadKind, offset: u32, stack: &mut Vec<Val>, mem: &[u8]) -> Result<(), Trap> {
-    let b = pop_i32(stack)?;
+fn exec_load(kind: LoadKind, offset: u32, stack: &mut Vec<Val>, floor: usize, mem: &[u8]) -> Result<(), Trap> {
+    let b = pop_i32(stack, floor)?;
     let val = match kind {
         LoadKind::I32 => Val::I32(u32::from_le_bytes(read_bytes(mem, b, offset)?)),
         LoadKind::I64 => Val::I64(u64::from_le_bytes(read_bytes(mem, b, offset)?)),
@@ -1064,16 +1300,23 @@ fn exec_load(kind: LoadKind, offset: u32, stack: &mut Vec<Val>, mem: &[u8]) -> R
 }
 
 #[inline]
-fn exec_store(kind: StoreKind, offset: u32, stack: &mut Vec<Val>, mem: &mut [u8]) -> Result<(), Trap> {
+fn exec_store(
+    kind: StoreKind,
+    offset: u32,
+    stack: &mut Vec<Val>,
+    floor: usize,
+    mem: &mut [u8],
+    dirty: &mut [u64; DIRTY_WORDS],
+) -> Result<(), Trap> {
     match kind {
-        StoreKind::I32 => { let v = pop_i32(stack)?; write_bytes(mem, pop_i32(stack)?, offset, v.to_le_bytes()) }
-        StoreKind::I64 => { let v = pop_i64(stack)?; write_bytes(mem, pop_i32(stack)?, offset, v.to_le_bytes()) }
-        StoreKind::I32_8 => { let v = pop_i32(stack)?; write_bytes(mem, pop_i32(stack)?, offset, [v as u8]) }
-        StoreKind::I32_16 => { let v = pop_i32(stack)?; write_bytes(mem, pop_i32(stack)?, offset, (v as u16).to_le_bytes()) }
-        StoreKind::I64_8 => { let v = pop_i64(stack)?; write_bytes(mem, pop_i32(stack)?, offset, [v as u8]) }
-        StoreKind::I64_16 => { let v = pop_i64(stack)?; write_bytes(mem, pop_i32(stack)?, offset, (v as u16).to_le_bytes()) }
-        StoreKind::I64_32 => { let v = pop_i64(stack)?; write_bytes(mem, pop_i32(stack)?, offset, (v as u32).to_le_bytes()) }
-        StoreKind::V128 => { let v = pop_v128(stack)?; write_bytes(mem, pop_i32(stack)?, offset, v) }
+        StoreKind::I32 => { let v = pop_i32(stack, floor)?; write_bytes(mem, dirty, pop_i32(stack, floor)?, offset, v.to_le_bytes()) }
+        StoreKind::I64 => { let v = pop_i64(stack, floor)?; write_bytes(mem, dirty, pop_i32(stack, floor)?, offset, v.to_le_bytes()) }
+        StoreKind::I32_8 => { let v = pop_i32(stack, floor)?; write_bytes(mem, dirty, pop_i32(stack, floor)?, offset, [v as u8]) }
+        StoreKind::I32_16 => { let v = pop_i32(stack, floor)?; write_bytes(mem, dirty, pop_i32(stack, floor)?, offset, (v as u16).to_le_bytes()) }
+        StoreKind::I64_8 => { let v = pop_i64(stack, floor)?; write_bytes(mem, dirty, pop_i32(stack, floor)?, offset, [v as u8]) }
+        StoreKind::I64_16 => { let v = pop_i64(stack, floor)?; write_bytes(mem, dirty, pop_i32(stack, floor)?, offset, (v as u16).to_le_bytes()) }
+        StoreKind::I64_32 => { let v = pop_i64(stack, floor)?; write_bytes(mem, dirty, pop_i32(stack, floor)?, offset, (v as u32).to_le_bytes()) }
+        StoreKind::V128 => { let v = pop_v128(stack, floor)?; write_bytes(mem, dirty, pop_i32(stack, floor)?, offset, v) }
     }
 }
 
@@ -1090,7 +1333,7 @@ fn check_block_end(stack: &[Val], label: Label) -> Result<(), Trap> {
 
 #[inline(always)]
 fn write_slot(slots: &mut [Val], idx: usize, v: Val, missing: Trap) -> Result<(), Trap> {
-    let slot = slots.get_mut(idx).ok_or(missing)?;
+    let Some(slot) = slots.get_mut(idx) else { return Err(missing) };
     ensure_trap(v.val_type() == slot.val_type(), Trap::TypeMismatch)?;
     *slot = v;
     Ok(())
@@ -1099,256 +1342,413 @@ fn write_slot(slots: &mut [Val], idx: usize, v: Val, missing: Trap) -> Result<()
 #[inline]
 fn charge_bulk_fuel(used: &mut u64, fuel: u64, n: u32) -> Result<u64, Trap> {
     let n64 = u64::from(n);
-    if used.saturating_add(n64) > fuel {
+    let Some(next) = crate::decisions::charge(*used, n64, fuel) else {
         *used = fuel;
         return Err(Trap::OutOfFuel);
-    }
-    *used += n64;
+    };
+    *used = next;
     Ok(n64)
 }
 
+#[inline(always)]
+fn charge_step(used: u64, fuel: u64) -> Result<u64, Trap> {
+    if used < fuel { Ok(used + 1) } else { Err(Trap::OutOfFuel) }
+}
+
+#[inline]
+fn charge_pages(used: u64, fuel: u64, pages: u32, rate: u64) -> Result<u64, Trap> {
+    let Some(cost) = (pages as u64).checked_mul(rate) else { return Err(Trap::OutOfFuel) };
+    crate::decisions::charge(used, cost, fuel).ok_or(Trap::OutOfFuel)
+}
+
+#[inline]
+fn initial_memory(min: u32, cfg: VmMemoryConfig, fuel: u64) -> Result<u64, Trap> {
+    if min > cfg.max_mem_pages || min > MAX_MEM_PAGES { return Err(Trap::OutOfBounds); }
+    charge_pages(0, fuel, min, cfg.page_alloc_fuel)
+}
+
 fn run_vm(
+    scratch: &mut VmScratch,
     module: &DetModule,
     entry_func: usize,
     args: &[Val],
     init_mem: Option<&[u8]>,
-    memory: &mut Vec<u8>,
-    fuel_used: &mut u64,
     fuel: u64,
-) -> Result<Option<Val>, Trap> {
-    for seg in &module.data_segments {
-        let end = seg.offset.checked_add(seg.bytes.len()).ok_or(Trap::OutOfBounds)?;
-        ensure_trap(end <= memory.len(), Trap::OutOfBounds)?;
-        memory[seg.offset..end].copy_from_slice(&seg.bytes);
-    }
-    if let Some(input) = init_mem {
-        if !input.is_empty() {
-            ensure_trap(module.has_memory && input.len() <= memory.len(), Trap::OutOfBounds)?;
-            memory[..input.len()].copy_from_slice(input);
-        }
-    }
-
-    let func = *module.funcs.get(entry_func).ok_or(Trap::BadFunc)?;
-    let entry_type = module.types[func.type_idx as usize];
-    let entry_params = module.params_of(entry_type);
-    ensure_trap(
-        args.len() == entry_params.len()
-            && args.iter().zip(entry_params).all(|(v, &ty)| v.val_type() == ty),
-        Trap::TypeMismatch,
-    )?;
-
-    let mut globals: Vec<Val> = if module.globals.is_empty() {
-        Vec::new()
-    } else {
-        module.globals.iter().map(|g| g.init).collect()
-    };
-    let mut stack = Vec::with_capacity(32);
-    let mut locals = Vec::with_capacity(args.len() + func.locals_len as usize + 8);
-    locals.extend_from_slice(args);
-    for &ty in module.locals_of(func) {
-        locals.push(Val::zero(ty));
-    }
-
-    let mut frames: Vec<Frame> = Vec::with_capacity(8);
-    let mut labels: Vec<Label> = Vec::with_capacity(16);
-    let (mut cur_func, mut pc, mut locals_base, mut label_base, mut stack_base) = (entry_func, 0, 0, 0, 0);
-    let mut ops = module.ops_of(func);
-    labels.push(Label::block(ops.len() as u32, 0, entry_type.result));
+    cfg: VmMemoryConfig,
+) -> (Result<Option<Val>, Trap>, u64) {
+    let eff_max_pages = cfg.max_mem_pages.min(MAX_MEM_PAGES);
+    let eff_max = module.mem_max.min(eff_max_pages);
     let mut used = 0u64;
-
-    macro_rules! finish_frame {
-        () => {
-            locals.truncate(locals_base);
-            labels.truncate(label_base);
-            if let Some(c) = frames.pop() {
-                cur_func = c.func_idx as usize;
-                ops = module.ops_of(module.funcs[cur_func]);
-                pc = c.pc as usize;
-                locals_base = c.locals_base as usize;
-                label_base = c.label_base as usize;
-                stack_base = c.stack_base as usize;
-            } else {
-                *fuel_used = used;
-                return Ok(if entry_type.result.is_some() { stack.pop() } else { None });
+    let res: Result<Option<Val>, Trap> = (|| {
+        if module.has_memory {
+            match initial_memory(module.mem_min, cfg, fuel) {
+                Ok(cost) => used = cost,
+                Err(trap) => {
+                    scratch.active_pages = 0;
+                    if trap == Trap::OutOfFuel { used = fuel; }
+                    return Err(trap);
+                }
             }
-        };
-    }
+            scratch.prepare_memory(module.mem_min);
+        } else {
+            scratch.active_pages = 0;
+        }
 
-    macro_rules! do_branch {
-        ($depth:expr) => {{
-            let label_idx = labels.len().checked_sub(1 + $depth as usize).ok_or(Trap::Unreachable)?;
-            ensure_trap(label_idx >= label_base, Trap::Unreachable)?;
-            let target = labels[label_idx];
-            let sh = target.stack_height as usize;
-            if let Some(ty) = target.br_type {
-                ensure_trap(stack.len() > sh, Trap::StackUnderflow)?;
-                let val = stack.pop().ok_or(Trap::StackUnderflow)?;
-                ensure_trap(val.val_type() == ty, Trap::TypeMismatch)?;
-                stack.truncate(sh);
-                stack.push(val);
-            } else {
-                stack.truncate(sh);
+        let VmScratch { mem, dirty, active_pages, globals, stack, locals, frames, labels } = scratch;
+        let mut active_len = (*active_pages as usize) * PAGE_SIZE;
+
+        for seg in &module.data_segments {
+            let end = seg.offset.checked_add(seg.bytes.len()).ok_or(Trap::OutOfBounds)?;
+            ensure_trap(end <= active_len, Trap::OutOfBounds)?;
+            if !seg.bytes.is_empty() {
+                mem[seg.offset..end].copy_from_slice(&seg.bytes);
+                mark_range_dirty(dirty, seg.offset, seg.bytes.len());
             }
-            if target.is_loop {
-                labels.truncate(label_idx + 1);
-                pc = target.target_pc as usize;
-            } else {
-                labels.truncate(label_idx);
-                if label_idx == label_base { finish_frame!(); } else { pc = target.target_pc as usize; }
+        }
+        if let Some(input) = init_mem {
+            if !input.is_empty() {
+                ensure_trap(module.has_memory && input.len() <= active_len, Trap::OutOfBounds)?;
+                mem[..input.len()].copy_from_slice(input);
+                mark_range_dirty(dirty, 0, input.len());
             }
-        }};
-    }
+        }
 
-    macro_rules! do_call {
-        ($callee_idx:expr) => {{
-            ensure_trap(frames.len() + 1 < MAX_CALL_DEPTH, Trap::CallDepthExceeded)?;
-            let callee = *module.funcs.get($callee_idx).ok_or(Trap::BadFunc)?;
-            let ct = module.types[callee.type_idx as usize];
-            let cparams = module.params_of(ct);
-            let p_cnt = cparams.len();
-            ensure_trap(stack.len() >= stack_base + p_cnt, Trap::StackUnderflow)?;
-            let arg_start = stack.len() - p_cnt;
-            ensure_trap(stack[arg_start..].iter().zip(cparams).all(|(v, &ty)| v.val_type() == ty), Trap::TypeMismatch)?;
-            let new_locals_base = locals.len();
-            locals.extend_from_slice(&stack[arg_start..]);
-            stack.truncate(arg_start);
-            for &ty in module.locals_of(callee) {
-                locals.push(Val::zero(ty));
-            }
-            frames.push(Frame {
-                func_idx: cur_func as u32,
-                pc: pc as u32,
-                locals_base: locals_base as u32,
-                label_base: label_base as u32,
-                stack_base: stack_base as u32,
-            });
-            cur_func = $callee_idx;
-            ops = module.ops_of(callee);
-            pc = 0;
-            locals_base = new_locals_base;
-            label_base = labels.len();
-            stack_base = stack.len();
-            labels.push(Label::block(ops.len() as u32, stack_base, ct.result));
-        }};
-    }
+        let func = *module.funcs.get(entry_func).ok_or(Trap::BadFunc)?;
+        let entry_type = module.types[func.type_idx as usize];
+        let entry_params = module.params_of(entry_type);
+        ensure_trap(
+            args.len() == entry_params.len()
+                && args.iter().zip(entry_params).all(|(v, &ty)| v.val_type() == ty),
+            Trap::TypeMismatch,
+        )?;
 
-    let res: Result<Option<Val>, Trap> = (|| loop {
-        ensure_trap(used < fuel, Trap::OutOfFuel)?;
-        used += 1;
-        let op = ops[pc];
-        pc += 1;
+        globals.clear();
+        if !module.globals.is_empty() {
+            globals.extend(module.globals.iter().map(|g| g.init));
+        }
+        stack.clear();
+        locals.clear();
+        locals.extend_from_slice(args);
+        for &ty in module.locals_of(func) {
+            locals.push(Val::zero(ty));
+        }
 
-        match op {
-            Op::Unreachable => return Err(Trap::Unreachable),
-            Op::Nop => {}
-            Op::Block { end_pc, result } => labels.push(Label::block(end_pc + 1, stack.len(), result)),
-            Op::Loop { result } => labels.push(Label::loop_label(pc as u32, stack.len(), result)),
-            Op::If { else_pc, end_pc, result } => {
-                let cond = pop_i32(&mut stack)?;
-                if cond != 0 || else_pc != 0 {
-                    labels.push(Label::block(end_pc + 1, stack.len(), result));
-                    if cond == 0 { pc = (else_pc as usize) + 1; }
+        frames.clear();
+        labels.clear();
+        let (mut cur_func, mut pc, mut locals_base, mut label_base, mut stack_base, mut stack_floor) = (entry_func, 0, 0, 0, 0, 0);
+        let mut ops = module.ops_of(func);
+        labels.push(Label::block(ops.len() as u32, 0, entry_type.result));
+
+        macro_rules! finish_frame {
+            () => {
+                locals.truncate(locals_base);
+                labels.truncate(label_base);
+                if let Some(c) = frames.pop() {
+                    cur_func = c.func_idx as usize;
+                    ops = module.ops_of(module.funcs[cur_func]);
+                    pc = c.pc as usize;
+                    locals_base = c.locals_base as usize;
+                    label_base = c.label_base as usize;
+                    stack_base = c.stack_base as usize;
+                    stack_floor = labels.last().map_or(stack_base, |l| l.stack_height as usize);
                 } else {
+                    return Ok(if entry_type.result.is_some() { stack.pop() } else { None });
+                }
+            };
+        }
+
+        macro_rules! do_branch {
+            ($depth:expr) => {{
+                let label_idx = labels.len().checked_sub(1 + $depth as usize).ok_or(Trap::Unreachable)?;
+                ensure_trap(label_idx >= label_base, Trap::Unreachable)?;
+                let target = labels[label_idx];
+                let sh = target.stack_height as usize;
+                if let Some(ty) = target.br_type {
+                    ensure_trap(stack.len() > stack_floor && stack.len() > sh, Trap::StackUnderflow)?;
+                    let val = stack.pop().ok_or(Trap::StackUnderflow)?;
+                    ensure_trap(val.val_type() == ty, Trap::TypeMismatch)?;
+                    stack.truncate(sh);
+                    stack.push(val);
+                } else {
+                    ensure_trap(stack.len() >= sh, Trap::StackUnderflow)?;
+                    stack.truncate(sh);
+                }
+                if target.is_loop {
+                    labels.truncate(label_idx + 1);
+                    stack_floor = sh;
+                    pc = target.target_pc as usize;
+                } else {
+                    labels.truncate(label_idx);
+                    if label_idx == label_base {
+                        finish_frame!();
+                    } else {
+                        stack_floor = labels.last().map_or(stack_base, |l| l.stack_height as usize);
+                        pc = target.target_pc as usize;
+                    }
+                }
+            }};
+        }
+
+        macro_rules! do_call {
+            ($callee_idx:expr) => {{
+                ensure_trap(frames.len() + 1 < MAX_CALL_DEPTH && labels.len() < MAX_LABELS, Trap::CallDepthExceeded)?;
+                let callee = *module.funcs.get($callee_idx).ok_or(Trap::BadFunc)?;
+                let ct = module.types[callee.type_idx as usize];
+                let cparams = module.params_of(ct);
+                let p_cnt = cparams.len();
+                ensure_trap(stack.len() >= stack_floor + p_cnt, Trap::StackUnderflow)?;
+                let arg_start = stack.len() - p_cnt;
+                ensure_trap(stack[arg_start..].iter().zip(cparams).all(|(v, &ty)| v.val_type() == ty), Trap::TypeMismatch)?;
+                let new_locals_base = locals.len();
+                locals.extend_from_slice(&stack[arg_start..]);
+                stack.truncate(arg_start);
+                for &ty in module.locals_of(callee) {
+                    locals.push(Val::zero(ty));
+                }
+                frames.push(Frame {
+                    func_idx: cur_func as u32,
+                    pc: pc as u32,
+                    locals_base: locals_base as u32,
+                    label_base: label_base as u32,
+                    stack_base: stack_base as u32,
+                });
+                cur_func = $callee_idx;
+                ops = module.ops_of(callee);
+                pc = 0;
+                locals_base = new_locals_base;
+                label_base = labels.len();
+                stack_base = stack.len();
+                stack_floor = stack_base;
+                labels.push(Label::block(ops.len() as u32, stack_base, ct.result));
+            }};
+        }
+
+        loop {
+            used = charge_step(used, fuel)?;
+            let op = ops[pc];
+            pc += 1;
+
+            match op {
+                Op::Unreachable => return Err(Trap::Unreachable),
+                Op::Nop => {}
+                Op::Block { end_pc, result } => {
+                    ensure_trap(labels.len() < MAX_LABELS, Trap::CallDepthExceeded)?;
+                    stack_floor = stack.len();
+                    labels.push(Label::block(end_pc + 1, stack_floor, result));
+                }
+                Op::Loop { result } => {
+                    ensure_trap(labels.len() < MAX_LABELS, Trap::CallDepthExceeded)?;
+                    stack_floor = stack.len();
+                    labels.push(Label::loop_label(pc as u32, stack_floor, result));
+                }
+                Op::If { else_pc, end_pc, result } => {
+                    let cond = pop_i32(stack, stack_floor)?;
+                    if cond != 0 || else_pc != 0 {
+                        ensure_trap(labels.len() < MAX_LABELS, Trap::CallDepthExceeded)?;
+                        stack_floor = stack.len();
+                        labels.push(Label::block(end_pc + 1, stack_floor, result));
+                        if cond == 0 { pc = (else_pc as usize) + 1; }
+                    } else {
+                        pc = (end_pc as usize) + 1;
+                    }
+                }
+                Op::Else { end_pc } => {
+                    let label = labels.pop().ok_or(Trap::Unreachable)?;
+                    check_block_end(stack, label)?;
+                    stack_floor = labels.last().map_or(stack_base, |l| l.stack_height as usize);
                     pc = (end_pc as usize) + 1;
                 }
-            }
-            Op::Else { end_pc } => {
-                let label = labels.pop().ok_or(Trap::Unreachable)?;
-                check_block_end(&stack, label)?;
-                pc = (end_pc as usize) + 1;
-            }
-            Op::End => {
-                let label = labels.pop().ok_or(Trap::Unreachable)?;
-                check_block_end(&stack, label)?;
-                if labels.len() == label_base { finish_frame!(); }
-            }
-            Op::Br(depth) => do_branch!(depth),
-            Op::BrIf(depth) => if pop_i32(&mut stack)? != 0 { do_branch!(depth); },
-            Op::BrTable { start, len, default } => {
-                let idx = pop_i32(&mut stack)?;
-                let depth = if idx < len { module.br_tables[(start + idx) as usize] } else { default };
-                do_branch!(depth);
-            }
-            Op::Return => do_branch!((labels.len() - 1 - label_base) as u32),
-            Op::Call(idx) => do_call!(idx as usize),
-            Op::CallIndirect(type_idx) => {
-                let elem_idx = pop_i32(&mut stack)? as usize;
-                let fidx = module.table.get(elem_idx).copied().flatten().ok_or(Trap::BadIndirectCall)?;
-                ensure_trap(module.types_equal(module.funcs[fidx as usize].type_idx as usize, type_idx as usize), Trap::BadIndirectCall)?;
-                do_call!(fidx as usize);
-            }
-            Op::Drop => { stack.pop().ok_or(Trap::StackUnderflow)?; }
-            Op::Select => {
-                let cond = pop_i32(&mut stack)?;
-                let (v2, v1) = (stack.pop().ok_or(Trap::StackUnderflow)?, stack.pop().ok_or(Trap::StackUnderflow)?);
-                ensure_trap(v1.val_type() == v2.val_type(), Trap::TypeMismatch)?;
-                stack.push(if cond != 0 { v1 } else { v2 });
-            }
-            Op::LocalGet(idx) => stack.push(*locals.get(locals_base + idx as usize).ok_or(Trap::BadLocal)?),
-            Op::LocalSet(idx) => {
-                let v = stack.pop().ok_or(Trap::StackUnderflow)?;
-                write_slot(&mut locals, locals_base + idx as usize, v, Trap::BadLocal)?;
-            }
-            Op::LocalTee(idx) => {
-                let &v = stack.last().ok_or(Trap::StackUnderflow)?;
-                write_slot(&mut locals, locals_base + idx as usize, v, Trap::BadLocal)?;
-            }
-            Op::GlobalGet(idx) => stack.push(*globals.get(idx as usize).ok_or(Trap::BadGlobal)?),
-            Op::GlobalSet(idx) => {
-                let v = stack.pop().ok_or(Trap::StackUnderflow)?;
-                ensure_trap(module.globals.get(idx as usize).is_some_and(|g| g.mutable), Trap::BadGlobal)?;
-                write_slot(&mut globals, idx as usize, v, Trap::BadGlobal)?;
-            }
-            Op::Load(kind, offset) => exec_load(kind, offset, &mut stack, memory)?,
-            Op::Store(kind, offset) => exec_store(kind, offset, &mut stack, memory)?,
-            Op::MemSize => stack.push(Val::I32((memory.len() / PAGE_SIZE) as u32)),
-            Op::MemGrow => {
-                let delta = pop_i32(&mut stack)?;
-                let cur = (memory.len() / PAGE_SIZE) as u32;
-                match cur.checked_add(delta) {
-                    Some(new_p) if new_p <= module.mem_max => {
-                        memory.resize((new_p as usize) * PAGE_SIZE, 0);
-                        stack.push(Val::I32(cur));
+                Op::End => {
+                    let label = labels.pop().ok_or(Trap::Unreachable)?;
+                    check_block_end(stack, label)?;
+                    if labels.len() == label_base {
+                        finish_frame!();
+                    } else {
+                        stack_floor = labels.last().map_or(stack_base, |l| l.stack_height as usize);
                     }
-                    _ => stack.push(Val::I32(u32::MAX)),
                 }
+                Op::Br(depth) => do_branch!(depth),
+                Op::BrIf(depth) => if pop_i32(stack, stack_floor)? != 0 { do_branch!(depth); },
+                Op::BrTable { start, len, default } => {
+                    let idx = pop_i32(stack, stack_floor)?;
+                    let depth = if idx < len { module.br_tables[start as usize + idx as usize] } else { default };
+                    do_branch!(depth);
+                }
+                Op::Return => do_branch!((labels.len() - 1 - label_base) as u32),
+                Op::Call(idx) => do_call!(idx as usize),
+                Op::CallIndirect(type_idx) => {
+                    let elem_idx = pop_i32(stack, stack_floor)? as usize;
+                    let fidx = module.table.get(elem_idx).copied().flatten().ok_or(Trap::BadIndirectCall)?;
+                    ensure_trap(module.types_equal(module.funcs[fidx as usize].type_idx as usize, type_idx as usize), Trap::BadIndirectCall)?;
+                    do_call!(fidx as usize);
+                }
+                Op::Drop => { pop_val(stack, stack_floor)?; }
+                Op::Select => {
+                    let cond = pop_i32(stack, stack_floor)?;
+                    let (v2, v1) = (pop_val(stack, stack_floor)?, pop_val(stack, stack_floor)?);
+                    ensure_trap(v1.val_type() == v2.val_type(), Trap::TypeMismatch)?;
+                    stack.push(if cond != 0 { v1 } else { v2 });
+                }
+                Op::LocalGet(idx) => push_val(stack, *locals.get(locals_base + idx as usize).ok_or(Trap::BadLocal)?)?,
+                Op::LocalSet(idx) => {
+                    let v = pop_val(stack, stack_floor)?;
+                    write_slot(locals, locals_base + idx as usize, v, Trap::BadLocal)?;
+                }
+                Op::LocalTee(idx) => {
+                    ensure_trap(stack.len() > stack_floor, Trap::StackUnderflow)?;
+                    let &v = stack.last().ok_or(Trap::StackUnderflow)?;
+                    write_slot(locals, locals_base + idx as usize, v, Trap::BadLocal)?;
+                }
+                Op::GlobalGet(idx) => push_val(stack, *globals.get(idx as usize).ok_or(Trap::BadGlobal)?)?,
+                Op::GlobalSet(idx) => {
+                    let v = pop_val(stack, stack_floor)?;
+                    ensure_trap(module.globals.get(idx as usize).is_some_and(|g| g.mutable), Trap::BadGlobal)?;
+                    write_slot(globals, idx as usize, v, Trap::BadGlobal)?;
+                }
+                Op::Load(kind, offset) => exec_load(kind, offset, stack, stack_floor, &mem[..active_len])?,
+                Op::Store(kind, offset) => exec_store(kind, offset, stack, stack_floor, &mut mem[..active_len], dirty)?,
+                Op::MemSize => push_val(stack, Val::I32(*active_pages))?,
+                Op::MemGrow => {
+                    let delta = pop_i32(stack, stack_floor)?;
+                    let cur = *active_pages;
+                    match cur.checked_add(delta) {
+                        Some(new_p) if new_p <= eff_max => {
+                            if delta > 0 && cfg.page_alloc_fuel > 0 {
+                                let Ok(next) = charge_pages(used, fuel, delta, cfg.page_alloc_fuel) else {
+                                    used = fuel;
+                                    return Err(Trap::OutOfFuel);
+                                };
+                                used = next;
+                            }
+                            let needed = (new_p as usize) * PAGE_SIZE;
+                            if needed > mem.len() {
+                                mem.resize(needed, 0);
+                            }
+                            *active_pages = new_p;
+                            active_len = needed;
+                            stack.push(Val::I32(cur));
+                        }
+                        _ => stack.push(Val::I32(u32::MAX)),
+                    }
+                }
+                Op::MemCopy => {
+                    let (n, src, dst) = (pop_i32(stack, stack_floor)?, pop_i32(stack, stack_floor)?, pop_i32(stack, stack_floor)?);
+                    let n64 = charge_bulk_fuel(&mut used, fuel, n)?;
+                    let ml = active_len as u64;
+                    ensure_trap(u64::from(src) + n64 <= ml && u64::from(dst) + n64 <= ml, Trap::OutOfBounds)?;
+                    if n > 0 {
+                        let (s, d, len) = (src as usize, dst as usize, n as usize);
+                        mem[..active_len].copy_within(s..s + len, d);
+                        mark_range_dirty(dirty, d, len);
+                    }
+                }
+                Op::MemFill => {
+                    let (n, val, dst) = (pop_i32(stack, stack_floor)?, pop_i32(stack, stack_floor)?, pop_i32(stack, stack_floor)?);
+                    let n64 = charge_bulk_fuel(&mut used, fuel, n)?;
+                    ensure_trap(u64::from(dst) + n64 <= active_len as u64, Trap::OutOfBounds)?;
+                    if n > 0 {
+                        let (d, len) = (dst as usize, n as usize);
+                        mem[d..d + len].fill(val as u8);
+                        mark_range_dirty(dirty, d, len);
+                    }
+                }
+                Op::I32Const(v) => push_val(stack, Val::I32(v))?,
+                Op::I64Const(v) => push_val(stack, Val::I64(v))?,
+                Op::V128Const(idx) => push_val(stack, Val::V128(module.v128_consts[idx as usize]))?,
+                Op::Alu(alu) => eval_alu_floor(alu, stack, stack_floor)?,
+                Op::Simd(simd) => eval_simd(simd, stack, stack_floor)?,
             }
-            Op::MemCopy => {
-                let (n, src, dst) = (pop_i32(&mut stack)?, pop_i32(&mut stack)?, pop_i32(&mut stack)?);
-                let n64 = charge_bulk_fuel(&mut used, fuel, n)?;
-                let ml = memory.len() as u64;
-                ensure_trap(u64::from(src) + n64 <= ml && u64::from(dst) + n64 <= ml, Trap::OutOfBounds)?;
-                memory.copy_within(src as usize..(src as usize + n as usize), dst as usize);
-            }
-            Op::MemFill => {
-                let (n, val, dst) = (pop_i32(&mut stack)?, pop_i32(&mut stack)?, pop_i32(&mut stack)?);
-                let n64 = charge_bulk_fuel(&mut used, fuel, n)?;
-                ensure_trap(u64::from(dst) + n64 <= memory.len() as u64, Trap::OutOfBounds)?;
-                memory[dst as usize..(dst as usize + n as usize)].fill(val as u8);
-            }
-            Op::I32Const(v) => stack.push(Val::I32(v)),
-            Op::I64Const(v) => stack.push(Val::I64(v)),
-            Op::V128Const(idx) => stack.push(Val::V128(module.v128_consts[idx as usize])),
-            Op::Alu(alu) => eval_alu(alu, &mut stack)?,
-            Op::Simd(simd) => eval_simd(simd, &mut stack)?,
         }
     })();
-    *fuel_used = used;
-    res
+    (res, used)
 }
 
-fn eval_func(module: &DetModule, entry_func: usize, args: &[Val], init_mem: Option<&[u8]>, fuel: u64) -> RunResult {
-    let mut memory = if module.has_memory && module.mem_min > 0 {
-        vec![0u8; (module.mem_min as usize) * PAGE_SIZE]
-    } else {
-        Vec::new()
-    };
-    let mut fuel_used = 0u64;
-    let outcome = match run_vm(module, entry_func, args, init_mem, &mut memory, &mut fuel_used, fuel) {
+fn eval_func_into_scratch(
+    scratch: &mut VmScratch,
+    module: &DetModule,
+    entry_func: usize,
+    args: &[Val],
+    init_mem: Option<&[u8]>,
+    fuel: u64,
+    cfg: VmMemoryConfig,
+) -> RunResult {
+    let (res, fuel_used) = run_vm(scratch, module, entry_func, args, init_mem, fuel, cfg);
+    let outcome = match res {
         Ok(v) => VmOutcome::Ok(v),
         Err(t) => VmOutcome::Trap(t),
     };
-    RunResult { outcome, fuel_used, memory }
+    RunResult { outcome, fuel_used, memory: Vec::new() }
+}
+
+pub fn eval_export_into_scratch(
+    scratch: &mut VmScratch,
+    module: &DetModule,
+    export_name: &str,
+    args: &[Val],
+    init_mem: Option<&[u8]>,
+    fuel: u64,
+    cfg: VmMemoryConfig,
+) -> RunResult {
+    let Some(exp) = module.exports.iter().find(|e| e.kind == ExportKind::Func && e.name == export_name) else {
+        scratch.active_pages = 0;
+        return RunResult { outcome: VmOutcome::Trap(Trap::BadFunc), fuel_used: 0, memory: Vec::new() };
+    };
+    eval_func_into_scratch(scratch, module, exp.index as usize, args, init_mem, fuel, cfg)
+}
+
+pub fn eval_into_scratch(
+    scratch: &mut VmScratch,
+    module: &DetModule,
+    input_bytes: &[u8],
+    fuel: u64,
+    cfg: VmMemoryConfig,
+) -> RunResult {
+    let find = |n: &str| module.exports.iter().find(|e| e.kind == ExportKind::Func && e.name == n);
+    let target = find("check")
+        .or_else(|| find("run"))
+        .or_else(|| find("search"))
+        .or_else(|| module.exports.iter().find(|e| e.kind == ExportKind::Func));
+    let Some(exp) = target else {
+        scratch.active_pages = 0;
+        return RunResult { outcome: VmOutcome::Trap(Trap::BadFunc), fuel_used: 0, memory: Vec::new() };
+    };
+    let fidx = exp.index as usize;
+    let params = module.params_of(module.types[module.funcs[fidx].type_idx as usize]);
+
+    if module.has_memory {
+        let len = Val::I32(input_bytes.len() as u32);
+        match params {
+            [] => eval_func_into_scratch(scratch, module, fidx, &[], Some(input_bytes), fuel, cfg),
+            [ValType::I32, ValType::I32] => {
+                eval_func_into_scratch(scratch, module, fidx, &[Val::I32(0), len], Some(input_bytes), fuel, cfg)
+            }
+            _ => eval_func_into_scratch(scratch, module, fidx, &[len], Some(input_bytes), fuel, cfg),
+        }
+    } else if params == [ValType::V128] && input_bytes.len() == 16 {
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(input_bytes);
+        eval_func_into_scratch(scratch, module, fidx, &[Val::V128(arr)], None, fuel, cfg)
+    } else if input_bytes.len() == 4 {
+        let v = u32::from_le_bytes([input_bytes[0], input_bytes[1], input_bytes[2], input_bytes[3]]);
+        eval_func_into_scratch(scratch, module, fidx, &[Val::I32(v)], None, fuel, cfg)
+    } else {
+        eval_func_into_scratch(scratch, module, fidx, &[], None, fuel, cfg)
+    }
+}
+
+pub fn eval_export_with_config(
+    module: &DetModule,
+    export_name: &str,
+    args: &[Val],
+    init_mem: Option<&[u8]>,
+    fuel: u64,
+    cfg: VmMemoryConfig,
+) -> RunResult {
+    let mut scratch = VmScratch::new();
+    let mut res = eval_export_into_scratch(&mut scratch, module, export_name, args, init_mem, fuel, cfg);
+    scratch.mem.truncate((scratch.active_pages as usize) * PAGE_SIZE);
+    res.memory = scratch.mem;
+    res
 }
 
 pub fn eval_export(
@@ -1358,39 +1758,926 @@ pub fn eval_export(
     init_mem: Option<&[u8]>,
     fuel: u64,
 ) -> RunResult {
-    let Some(exp) = module.exports.iter().find(|e| e.kind == ExportKind::Func && e.name == export_name) else {
-        return RunResult { outcome: VmOutcome::Trap(Trap::BadFunc), fuel_used: 0, memory: Vec::new() };
-    };
-    eval_func(module, exp.index as usize, args, init_mem, fuel)
+    eval_export_with_config(module, export_name, args, init_mem, fuel, VmMemoryConfig::default_4mib())
+}
+
+pub fn eval_module_bytes_with_config(
+    module: &DetModule,
+    input_bytes: &[u8],
+    fuel: u64,
+    cfg: VmMemoryConfig,
+) -> RunResult {
+    let mut scratch = VmScratch::new();
+    let mut res = eval_into_scratch(&mut scratch, module, input_bytes, fuel, cfg);
+    scratch.mem.truncate((scratch.active_pages as usize) * PAGE_SIZE);
+    res.memory = scratch.mem;
+    res
 }
 
 pub fn eval_module_bytes(module: &DetModule, input_bytes: &[u8], fuel: u64) -> RunResult {
+    eval_module_bytes_with_config(module, input_bytes, fuel, VmMemoryConfig::default_4mib())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeNode {
+    Param,
+    Const(u32),
+    Alu { op: SymbolicAluOp, lhs: usize, rhs: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StraightLineLift {
+    pub nodes: Vec<BridgeNode>,
+    pub root: usize,
+    pub required_fuel: u64,
+}
+
+impl StraightLineLift {
+    pub fn eval(&self, x: u32) -> Option<u32> {
+        let mut vals = Vec::with_capacity(self.nodes.len());
+        for &node in &self.nodes {
+            let v = match node {
+                BridgeNode::Param => x,
+                BridgeNode::Const(c) => c,
+                BridgeNode::Alu { op, lhs, rhs } => op.eval(*vals.get(lhs)?, *vals.get(rhs)?),
+            };
+            vals.push(v);
+        }
+        vals.get(self.root).copied()
+    }
+}
+
+pub fn lift_straight_line_i32(
+    module: &DetModule,
+    cfg: VmMemoryConfig,
+) -> Result<StraightLineLift, &'static str> {
+    let eff_max_pages = cfg.max_mem_pages.min(MAX_MEM_PAGES);
+    if module.mem_min > eff_max_pages {
+        return Err("wasm bridge: memory exceeds config limit");
+    }
+    if module.has_memory || !module.data_segments.is_empty() {
+        return Err("wasm bridge: module uses memory");
+    }
     let find = |n: &str| module.exports.iter().find(|e| e.kind == ExportKind::Func && e.name == n);
-    let target = find("check")
+    let exp = find("check")
         .or_else(|| find("run"))
         .or_else(|| find("search"))
-        .or_else(|| module.exports.iter().find(|e| e.kind == ExportKind::Func));
-    let Some(exp) = target else {
-        return RunResult { outcome: VmOutcome::Trap(Trap::BadFunc), fuel_used: 0, memory: Vec::new() };
-    };
-    let fidx = exp.index as usize;
-    let params = module.params_of(module.types[module.funcs[fidx].type_idx as usize]);
-
-    if module.has_memory {
-        let len = Val::I32(input_bytes.len() as u32);
-        match params {
-            [] => eval_func(module, fidx, &[], Some(input_bytes), fuel),
-            [ValType::I32, ValType::I32] => eval_func(module, fidx, &[Val::I32(0), len], Some(input_bytes), fuel),
-            _ => eval_func(module, fidx, &[len], Some(input_bytes), fuel),
-        }
-    } else if params == [ValType::V128] && input_bytes.len() == 16 {
-        let mut arr = [0u8; 16];
-        arr.copy_from_slice(input_bytes);
-        eval_func(module, fidx, &[Val::V128(arr)], None, fuel)
-    } else if input_bytes.len() == 4 {
-        let v = u32::from_le_bytes([input_bytes[0], input_bytes[1], input_bytes[2], input_bytes[3]]);
-        eval_func(module, fidx, &[Val::I32(v)], None, fuel)
-    } else {
-        eval_func(module, fidx, &[], None, fuel)
+        .or_else(|| module.exports.iter().find(|e| e.kind == ExportKind::Func))
+        .ok_or("wasm bridge: no exported function")?;
+    let func = *module.funcs.get(exp.index as usize).ok_or("wasm bridge: bad entry func")?;
+    let ft = *module.types.get(func.type_idx as usize).ok_or("wasm bridge: bad func type")?;
+    if module.params_of(ft) != [ValType::I32] || ft.result != Some(ValType::I32) {
+        return Err("wasm bridge: entry must have signature (i32) -> (i32)");
     }
+    let extra_locals = module.locals_of(func);
+    if !extra_locals.iter().all(|&ty| ty == ValType::I32) {
+        return Err("wasm bridge: non-i32 local unsupported");
+    }
+    let ops = module.ops_of(func);
+    let (&last_op, body) = ops.split_last().ok_or("wasm bridge: empty function")?;
+    if !matches!(last_op, Op::End) {
+        return Err("wasm bridge: function must end with end");
+    }
+    if ops.len() > MAX_BRIDGE_OPS {
+        return Err("wasm bridge: function exceeds op limit");
+    }
+
+    let mut nodes = vec![BridgeNode::Param];
+    let mut depths = vec![1u16];
+    let mut sizes = vec![1u32];
+    let mut locals = Vec::with_capacity(1 + extra_locals.len());
+    locals.push(0usize);
+    if !extra_locals.is_empty() {
+        nodes.push(BridgeNode::Const(0));
+        depths.push(1);
+        sizes.push(1);
+        locals.resize(1 + extra_locals.len(), 1usize);
+    }
+
+    let mut stack: Vec<usize> = Vec::with_capacity(16);
+    for &op in body {
+        match op {
+            Op::Nop => {}
+            Op::Drop => {
+                stack.pop().ok_or("wasm bridge: stack underflow")?;
+            }
+            Op::I32Const(v) => {
+                if stack.len() >= MAX_STACK_HEIGHT {
+                    return Err("wasm bridge: stack overflow");
+                }
+                let id = push_bridge_node(&mut nodes, &mut depths, &mut sizes, BridgeNode::Const(v), 1, 1)?;
+                stack.push(id);
+            }
+            Op::LocalGet(idx) => {
+                if stack.len() >= MAX_STACK_HEIGHT {
+                    return Err("wasm bridge: stack overflow");
+                }
+                let &id = locals.get(idx as usize).ok_or("wasm bridge: bad local")?;
+                stack.push(id);
+            }
+            Op::LocalSet(idx) => {
+                let id = stack.pop().ok_or("wasm bridge: stack underflow")?;
+                let slot = locals.get_mut(idx as usize).ok_or("wasm bridge: bad local")?;
+                *slot = id;
+            }
+            Op::LocalTee(idx) => {
+                let &id = stack.last().ok_or("wasm bridge: stack underflow")?;
+                let slot = locals.get_mut(idx as usize).ok_or("wasm bridge: bad local")?;
+                *slot = id;
+            }
+            Op::Alu(alu_op) => {
+                let sym = SymbolicAluOp::from_alu_op(alu_op).ok_or("wasm bridge: unsupported alu op")?;
+                let (lhs, rhs) = if sym.is_unary() {
+                    let a = stack.pop().ok_or("wasm bridge: stack underflow")?;
+                    let z = push_bridge_node(&mut nodes, &mut depths, &mut sizes, BridgeNode::Const(0), 1, 1)?;
+                    (a, z)
+                } else {
+                    let b = stack.pop().ok_or("wasm bridge: stack underflow")?;
+                    let a = stack.pop().ok_or("wasm bridge: stack underflow")?;
+                    (a, b)
+                };
+                let dl = *depths.get(lhs).ok_or("wasm bridge: invalid node")?;
+                let dr = *depths.get(rhs).ok_or("wasm bridge: invalid node")?;
+                let sl = *sizes.get(lhs).ok_or("wasm bridge: invalid node")?;
+                let sr = *sizes.get(rhs).ok_or("wasm bridge: invalid node")?;
+                let d = dl.max(dr).saturating_add(1);
+                let sz = sl.saturating_add(sr).saturating_add(1);
+                let id = push_bridge_node(
+                    &mut nodes,
+                    &mut depths,
+                    &mut sizes,
+                    BridgeNode::Alu { op: sym, lhs, rhs },
+                    d,
+                    sz,
+                )?;
+                stack.push(id);
+            }
+            _ => return Err("wasm bridge: unsupported opcode"),
+        }
+    }
+
+    let &[root] = stack.as_slice() else {
+        return Err("wasm bridge: expected single i32 result on stack");
+    };
+    let required_fuel = u64::from(module.mem_min)
+        .checked_mul(cfg.page_alloc_fuel)
+        .and_then(|n| n.checked_add(ops.len() as u64))
+        .ok_or("wasm bridge: required fuel exceeds u64")?;
+    Ok(StraightLineLift { nodes, root, required_fuel })
+}
+
+#[inline]
+fn push_bridge_node(
+    nodes: &mut Vec<BridgeNode>,
+    depths: &mut Vec<u16>,
+    sizes: &mut Vec<u32>,
+    node: BridgeNode,
+    d: u16,
+    sz: u32,
+) -> Result<usize, &'static str> {
+    if nodes.len() >= MAX_BRIDGE_NODES || d > MAX_BRIDGE_DEPTH || sz > MAX_BRIDGE_TREE_SIZE {
+        return Err("wasm bridge: symbolic expression exceeds complexity bound");
+    }
+    let id = nodes.len();
+    nodes.push(node);
+    depths.push(d);
+    sizes.push(sz);
+    Ok(id)
+}
+
+// ============================================================================
+// PR-25 Option B: Stateful + Looping + Linear-Memory DetVm Basic-Block Lifter
+// ============================================================================
+
+const MAX_REFL_CTRL_DEPTH: usize = 32;
+const MAX_REFL_STACK_DEPTH: usize = 64;
+const MAX_REFL_LOCALS: usize = 64;
+const MAX_REFL_GLOBALS: usize = 64;
+const MAX_REFL_FUNCS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmExprNode {
+    Const(u32),
+    Local(u32),
+    Global(u32),
+    Mem8 { base: usize, offset: u32 },
+    Mem32 { base: usize, offset: u32 },
+    Alu { op: BlockAluOp, lhs: usize, rhs: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmBoundsGuard {
+    pub base: usize,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmMemWrite {
+    pub base: usize,
+    pub offset: u32,
+    pub val: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallPost {
+    LocalSet { dst: u32, next_pc: u32 },
+    Return,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmBlockTerm {
+    Jump { target_pc: u32 },
+    Branch { cond: usize, taken_pc: u32, fallthrough_pc: u32 },
+    Return { val: usize },
+    Call {
+        callee_idx: u32,
+        callee_extra_locals: u32,
+        args: Vec<usize>,
+        post: CallPost,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetVmInitLift {
+    pub entry_func: u32,
+    pub mem_len: u32,
+    pub alloc_fuel: u64,
+    pub total_locals: u32,
+    pub global_inits: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetVmBlockLift {
+    pub func_idx: u32,
+    pub start_pc: u32,
+    pub end_pc: u32,
+    pub mem_len: u32,
+    pub cost: u64,
+    pub num_locals: u32,
+    pub num_globals: u32,
+    pub nodes: Vec<VmExprNode>,
+    pub guards: Vec<VmBoundsGuard>,
+    pub locals: Vec<usize>,
+    pub globals: Vec<usize>,
+    pub mem_write: Option<VmMemWrite>,
+    pub term: VmBlockTerm,
+}
+
+#[derive(Clone, Copy)]
+enum ReflCtrl {
+    Func,
+    Block { target_pc: u32 },
+    Loop { target_pc: u32 },
+    If { target_pc: u32 },
+}
+
+struct ValidatedFuncCfg {
+    entry_ok: Vec<bool>,
+    br_targets: Vec<Option<u32>>,
+    num_locals: u32,
+}
+
+fn find_entry_export(module: &DetModule) -> Result<usize, &'static str> {
+    let find = |n: &str| module.exports.iter().find(|e| e.kind == ExportKind::Func && e.name == n);
+    let exp = find("check")
+        .or_else(|| find("run"))
+        .or_else(|| find("search"))
+        .or_else(|| module.exports.iter().find(|e| e.kind == ExportKind::Func))
+        .ok_or("wasm step refl: no exported function")?;
+    Ok(exp.index as usize)
+}
+
+fn validate_func_cfg(module: &DetModule, func_idx: usize) -> Result<ValidatedFuncCfg, &'static str> {
+    let func = *module.funcs.get(func_idx).ok_or("wasm step refl: bad func index")?;
+    let ft = *module.types.get(func.type_idx as usize).ok_or("wasm step refl: bad func type")?;
+    let params = module.params_of(ft);
+    let extra_locals = module.locals_of(func);
+    if !params.iter().all(|&t| t == ValType::I32)
+        || !extra_locals.iter().all(|&t| t == ValType::I32)
+        || ft.result != Some(ValType::I32)
+    {
+        return Err("wasm step refl: only pure-i32 functions returning i32 supported");
+    }
+    let total_locals = params.len().saturating_add(extra_locals.len());
+    if total_locals > MAX_REFL_LOCALS {
+        return Err("wasm step refl: too many locals");
+    }
+    let ops = module.ops_of(func);
+    if ops.is_empty() || ops.len() > MAX_BRIDGE_OPS || !matches!(ops.last(), Some(Op::End)) {
+        return Err("wasm step refl: invalid function body");
+    }
+
+    let mut entry_ok = vec![false; ops.len()];
+    let mut br_targets: Vec<Option<u32>> = vec![None; ops.len()];
+    let mut ctrl: Vec<ReflCtrl> = Vec::with_capacity(16);
+    ctrl.push(ReflCtrl::Func);
+    let mut stack_h = 0usize;
+    let mut unreachable = false;
+
+    for (pc, &op) in ops.iter().enumerate() {
+        if !unreachable && stack_h == 0 {
+            entry_ok[pc] = true;
+        }
+        match op {
+            Op::Nop => {}
+            Op::Block { end_pc, result } => {
+                if result.is_some() || ctrl.len() >= MAX_REFL_CTRL_DEPTH {
+                    return Err("wasm step refl: non-void or over-nested block");
+                }
+                if !unreachable && stack_h != 0 {
+                    return Err("wasm step refl: non-empty stack at block");
+                }
+                ctrl.push(ReflCtrl::Block { target_pc: end_pc.saturating_add(1) });
+            }
+            Op::Loop { result } => {
+                if result.is_some() || ctrl.len() >= MAX_REFL_CTRL_DEPTH {
+                    return Err("wasm step refl: non-void or over-nested loop");
+                }
+                if !unreachable && stack_h != 0 {
+                    return Err("wasm step refl: non-empty stack at loop");
+                }
+                ctrl.push(ReflCtrl::Loop { target_pc: (pc as u32).saturating_add(1) });
+            }
+            Op::If { end_pc, result, .. } => {
+                if result.is_some() || ctrl.len() >= MAX_REFL_CTRL_DEPTH {
+                    return Err("wasm step refl: non-void or over-nested if");
+                }
+                if !unreachable {
+                    if stack_h != 1 {
+                        return Err("wasm step refl: stack height must be 1 at if");
+                    }
+                    stack_h = 0;
+                }
+                ctrl.push(ReflCtrl::If { target_pc: end_pc.saturating_add(1) });
+            }
+            Op::Else { .. } => {
+                if !matches!(ctrl.last(), Some(ReflCtrl::If { .. })) {
+                    return Err("wasm step refl: misplaced else");
+                }
+                if !unreachable && stack_h != 0 {
+                    return Err("wasm step refl: non-empty stack at else");
+                }
+                stack_h = 0;
+                unreachable = false;
+            }
+            Op::End => {
+                let Some(top) = ctrl.pop() else {
+                    return Err("wasm step refl: ctrl underflow");
+                };
+                match top {
+                    ReflCtrl::Func => {
+                        if !unreachable && stack_h != 1 {
+                            return Err("wasm step refl: function end stack mismatch");
+                        }
+                        if pc + 1 != ops.len() {
+                            return Err("wasm step refl: trailing ops after func end");
+                        }
+                    }
+                    ReflCtrl::Block { .. } | ReflCtrl::Loop { .. } | ReflCtrl::If { .. } => {
+                        if !unreachable && stack_h != 0 {
+                            return Err("wasm step refl: non-empty stack at block end");
+                        }
+                        stack_h = 0;
+                        unreachable = false;
+                    }
+                }
+            }
+            Op::Br(depth) => {
+                let d = depth as usize;
+                let Some(idx) = ctrl.len().checked_sub(1 + d) else {
+                    return Err("wasm step refl: invalid br depth");
+                };
+                match ctrl[idx] {
+                    ReflCtrl::Func => {
+                        if !unreachable && stack_h != 1 {
+                            return Err("wasm step refl: br to func needs 1 i32");
+                        }
+                        br_targets[pc] = None;
+                    }
+                    ReflCtrl::Block { target_pc }
+                    | ReflCtrl::Loop { target_pc }
+                    | ReflCtrl::If { target_pc } => {
+                        if !unreachable && stack_h != 0 {
+                            return Err("wasm step refl: br to block needs empty stack");
+                        }
+                        br_targets[pc] = Some(target_pc);
+                    }
+                }
+                stack_h = 0;
+                unreachable = true;
+            }
+            Op::BrIf(depth) => {
+                let d = depth as usize;
+                let Some(idx) = ctrl.len().checked_sub(1 + d) else {
+                    return Err("wasm step refl: invalid br_if depth");
+                };
+                let target_pc = match ctrl[idx] {
+                    ReflCtrl::Func => return Err("wasm step refl: br_if to func unsupported"),
+                    ReflCtrl::Block { target_pc }
+                    | ReflCtrl::Loop { target_pc }
+                    | ReflCtrl::If { target_pc } => target_pc,
+                };
+                if !unreachable {
+                    if stack_h != 1 {
+                        return Err("wasm step refl: stack height must be 1 at br_if");
+                    }
+                    stack_h = 0;
+                }
+                br_targets[pc] = Some(target_pc);
+            }
+            Op::Return => {
+                if !unreachable && stack_h != 1 {
+                    return Err("wasm step refl: return needs 1 i32");
+                }
+                stack_h = 0;
+                unreachable = true;
+            }
+            Op::Call(callee) => {
+                let cf = *module.funcs.get(callee as usize).ok_or("wasm step refl: bad call index")?;
+                let cft = *module.types.get(cf.type_idx as usize).ok_or("wasm step refl: bad callee type")?;
+                let cp = module.params_of(cft);
+                if !cp.iter().all(|&t| t == ValType::I32) || cft.result != Some(ValType::I32) {
+                    return Err("wasm step refl: non-i32 callee unsupported");
+                }
+                if !unreachable {
+                    if stack_h < cp.len() {
+                        return Err("wasm step refl: call stack underflow");
+                    }
+                    stack_h = stack_h - cp.len() + 1;
+                    if stack_h > MAX_REFL_STACK_DEPTH {
+                        return Err("wasm step refl: stack depth exceeded");
+                    }
+                }
+            }
+            Op::Drop => {
+                if !unreachable {
+                    stack_h = stack_h.checked_sub(1).ok_or("wasm step refl: stack underflow")?;
+                }
+            }
+            Op::I32Const(_) => {
+                if !unreachable {
+                    stack_h += 1;
+                    if stack_h > MAX_REFL_STACK_DEPTH {
+                        return Err("wasm step refl: stack depth exceeded");
+                    }
+                }
+            }
+            Op::LocalGet(idx) => {
+                if (idx as usize) >= total_locals {
+                    return Err("wasm step refl: bad local");
+                }
+                if !unreachable {
+                    stack_h += 1;
+                    if stack_h > MAX_REFL_STACK_DEPTH {
+                        return Err("wasm step refl: stack depth exceeded");
+                    }
+                }
+            }
+            Op::LocalSet(idx) => {
+                if (idx as usize) >= total_locals {
+                    return Err("wasm step refl: bad local");
+                }
+                if !unreachable {
+                    stack_h = stack_h.checked_sub(1).ok_or("wasm step refl: stack underflow")?;
+                }
+            }
+            Op::LocalTee(idx) => {
+                if (idx as usize) >= total_locals {
+                    return Err("wasm step refl: bad local");
+                }
+                if !unreachable && stack_h == 0 {
+                    return Err("wasm step refl: stack underflow");
+                }
+            }
+            Op::GlobalGet(idx) => {
+                if (idx as usize) >= module.globals.len() {
+                    return Err("wasm step refl: bad global");
+                }
+                if !unreachable {
+                    stack_h += 1;
+                    if stack_h > MAX_REFL_STACK_DEPTH {
+                        return Err("wasm step refl: stack depth exceeded");
+                    }
+                }
+            }
+            Op::GlobalSet(idx) => {
+                let g = module.globals.get(idx as usize).ok_or("wasm step refl: bad global")?;
+                if !g.mutable {
+                    return Err("wasm step refl: immutable global set");
+                }
+                if !unreachable {
+                    stack_h = stack_h.checked_sub(1).ok_or("wasm step refl: stack underflow")?;
+                }
+            }
+            Op::Load(LoadKind::I32 | LoadKind::I32U8, _) => {
+                if !module.has_memory {
+                    return Err("wasm step refl: load without memory");
+                }
+                if !unreachable && stack_h == 0 {
+                    return Err("wasm step refl: stack underflow");
+                }
+            }
+            Op::Store(StoreKind::I32, _) => {
+                if !module.has_memory {
+                    return Err("wasm step refl: store without memory");
+                }
+                if !unreachable {
+                    stack_h = stack_h.checked_sub(2).ok_or("wasm step refl: stack underflow")?;
+                }
+            }
+            Op::Alu(alu) => {
+                let Some(bop) = BlockAluOp::from_alu_op(alu) else {
+                    return Err("wasm step refl: unsupported alu op");
+                };
+                if !unreachable {
+                    if bop.is_unary() {
+                        if stack_h == 0 {
+                            return Err("wasm step refl: stack underflow");
+                        }
+                    } else {
+                        if stack_h < 2 {
+                            return Err("wasm step refl: stack underflow");
+                        }
+                        stack_h -= 1;
+                    }
+                }
+            }
+            _ => return Err("wasm step refl: unsupported opcode"),
+        }
+    }
+    if !ctrl.is_empty() {
+        return Err("wasm step refl: unclosed control frame");
+    }
+    Ok(ValidatedFuncCfg { entry_ok, br_targets, num_locals: total_locals as u32 })
+}
+
+fn validate_module_for_refl(
+    module: &DetModule,
+    cfg: VmMemoryConfig,
+) -> Result<(u32, u32, u64, Vec<u32>), &'static str> {
+    let eff_max_pages = cfg.max_mem_pages.min(MAX_MEM_PAGES);
+    if !module.has_memory || module.mem_min == 0 || module.mem_min > eff_max_pages {
+        return Err("wasm step refl: module must have valid non-zero linear memory");
+    }
+    if !module.data_segments.is_empty() {
+        return Err("wasm step refl: data segments unsupported");
+    }
+    if module.funcs.is_empty() || module.funcs.len() > MAX_REFL_FUNCS {
+        return Err("wasm step refl: invalid function count");
+    }
+    if module.globals.len() > MAX_REFL_GLOBALS {
+        return Err("wasm step refl: too many globals");
+    }
+    let mut global_inits = Vec::with_capacity(module.globals.len());
+    for g in &module.globals {
+        match g.init {
+            Val::I32(v) => global_inits.push(v),
+            _ => return Err("wasm step refl: non-i32 global unsupported"),
+        }
+    }
+    for fidx in 0..module.funcs.len() {
+        let _ = validate_func_cfg(module, fidx)?;
+    }
+    let entry_func = find_entry_export(module)?;
+    let ef = *module.funcs.get(entry_func).ok_or("wasm step refl: bad entry func")?;
+    let eft = *module.types.get(ef.type_idx as usize).ok_or("wasm step refl: bad entry type")?;
+    if module.params_of(eft) != [ValType::I32] || eft.result != Some(ValType::I32) {
+        return Err("wasm step refl: entry must have signature (i32) -> (i32)");
+    }
+    let mem_len = module
+        .mem_min
+        .checked_mul(PAGE_SIZE as u32)
+        .ok_or("wasm step refl: mem_len overflow")?;
+    let alloc_fuel = u64::from(module.mem_min).checked_mul(cfg.page_alloc_fuel)
+        .ok_or("wasm step refl: allocation fuel exceeds u64")?;
+    Ok((entry_func as u32, mem_len, alloc_fuel, global_inits))
+}
+
+pub fn lift_detvm_init(
+    module: &DetModule,
+    cfg: VmMemoryConfig,
+) -> Result<DetVmInitLift, &'static str> {
+    let (entry_func, mem_len, alloc_fuel, global_inits) = validate_module_for_refl(module, cfg)?;
+    let ef = *module.funcs.get(entry_func as usize).ok_or("wasm step refl: bad entry func")?;
+    let total_locals = 1u32.saturating_add(module.locals_of(ef).len() as u32);
+    Ok(DetVmInitLift { entry_func, mem_len, alloc_fuel, total_locals, global_inits })
+}
+
+#[inline]
+fn push_vm_node(
+    nodes: &mut Vec<VmExprNode>,
+    depths: &mut Vec<u16>,
+    sizes: &mut Vec<u32>,
+    node: VmExprNode,
+    d: u16,
+    sz: u32,
+) -> Result<usize, &'static str> {
+    if nodes.len() >= MAX_BRIDGE_NODES || d > MAX_BRIDGE_DEPTH || sz > MAX_BRIDGE_TREE_SIZE {
+        return Err("wasm step refl: expression exceeds complexity bound");
+    }
+    let id = nodes.len();
+    nodes.push(node);
+    depths.push(d);
+    sizes.push(sz);
+    Ok(id)
+}
+
+pub fn lift_detvm_block(
+    module: &DetModule,
+    func_idx: u32,
+    start_pc: u32,
+    end_pc: u32,
+    cfg: VmMemoryConfig,
+) -> Result<DetVmBlockLift, &'static str> {
+    let (_, mem_len, _, _) = validate_module_for_refl(module, cfg)?;
+    let fidx = func_idx as usize;
+    let validated = validate_func_cfg(module, fidx)?;
+    let func = *module.funcs.get(fidx).ok_or("wasm step refl: bad func index")?;
+    let ops = module.ops_of(func);
+    let spc = start_pc as usize;
+    let epc = end_pc as usize;
+    if spc >= epc || epc > ops.len() {
+        return Err("wasm step refl: invalid pc range");
+    }
+    if !validated.entry_ok.get(spc).copied().unwrap_or(false) {
+        return Err("wasm step refl: start_pc is not a valid stack-empty CFG entry");
+    }
+
+    let num_locals = validated.num_locals;
+    let num_globals = module.globals.len() as u32;
+    let mut nodes: Vec<VmExprNode> = Vec::with_capacity(64);
+    let mut depths: Vec<u16> = Vec::with_capacity(64);
+    let mut sizes: Vec<u32> = Vec::with_capacity(64);
+    let mut locals: Vec<usize> = Vec::with_capacity(num_locals as usize);
+    for i in 0..num_locals {
+        locals.push(push_vm_node(&mut nodes, &mut depths, &mut sizes, VmExprNode::Local(i), 1, 1)?);
+    }
+    let mut globals: Vec<usize> = Vec::with_capacity(num_globals as usize);
+    for g in 0..num_globals {
+        globals.push(push_vm_node(&mut nodes, &mut depths, &mut sizes, VmExprNode::Global(g), 1, 1)?);
+    }
+    let mut guards: Vec<VmBoundsGuard> = Vec::new();
+    let mut mem_write: Option<VmMemWrite> = None;
+    let mut stack: Vec<usize> = Vec::with_capacity(16);
+
+    let mut pc = spc;
+    let mut term: Option<VmBlockTerm> = None;
+    let mut cost: u64 = (epc - spc) as u64;
+
+    while pc < epc {
+        let op = ops[pc];
+        let is_last = pc + 1 == epc;
+        match op {
+            Op::Nop | Op::Block { .. } | Op::Loop { .. } => {}
+            Op::End => {
+                if pc + 1 == ops.len() {
+                    if !is_last {
+                        return Err("wasm step refl: func end before end_pc");
+                    }
+                    let &[val] = stack.as_slice() else {
+                        return Err("wasm step refl: func end needs single i32 result");
+                    };
+                    term = Some(VmBlockTerm::Return { val });
+                } else if !stack.is_empty() {
+                    return Err("wasm step refl: non-empty stack at inner end");
+                }
+            }
+            Op::Else { end_pc: else_end } => {
+                if !is_last || !stack.is_empty() {
+                    return Err("wasm step refl: else must terminate block with empty stack");
+                }
+                term = Some(VmBlockTerm::Jump { target_pc: else_end.saturating_add(1) });
+            }
+            Op::If { else_pc, end_pc: if_end, .. } => {
+                if !is_last {
+                    return Err("wasm step refl: if must terminate block");
+                }
+                let &[cond] = stack.as_slice() else {
+                    return Err("wasm step refl: if needs single cond on stack");
+                };
+                let taken_pc = (pc as u32).saturating_add(1);
+                let fallthrough_pc = if else_pc != 0 {
+                    else_pc.saturating_add(1)
+                } else {
+                    if_end.saturating_add(1)
+                };
+                term = Some(VmBlockTerm::Branch { cond, taken_pc, fallthrough_pc });
+            }
+            Op::Br(_) => {
+                if !is_last {
+                    return Err("wasm step refl: br must terminate block");
+                }
+                match validated.br_targets[pc] {
+                    Some(target_pc) => {
+                        if !stack.is_empty() {
+                            return Err("wasm step refl: br target needs empty stack");
+                        }
+                        term = Some(VmBlockTerm::Jump { target_pc });
+                    }
+                    None => {
+                        let &[val] = stack.as_slice() else {
+                            return Err("wasm step refl: br to func needs single i32");
+                        };
+                        term = Some(VmBlockTerm::Return { val });
+                    }
+                }
+            }
+            Op::BrIf(_) => {
+                if !is_last {
+                    return Err("wasm step refl: br_if must terminate block");
+                }
+                let Some(taken_pc) = validated.br_targets[pc] else {
+                    return Err("wasm step refl: br_if to func unsupported");
+                };
+                let &[cond] = stack.as_slice() else {
+                    return Err("wasm step refl: br_if needs single cond");
+                };
+                term = Some(VmBlockTerm::Branch {
+                    cond,
+                    taken_pc,
+                    fallthrough_pc: (pc as u32).saturating_add(1),
+                });
+            }
+            Op::Return => {
+                if !is_last {
+                    return Err("wasm step refl: return must terminate block");
+                }
+                let &[val] = stack.as_slice() else {
+                    return Err("wasm step refl: return needs single i32");
+                };
+                term = Some(VmBlockTerm::Return { val });
+            }
+            Op::Call(callee) => {
+                if pc + 2 != epc {
+                    return Err("wasm step refl: call must be at end_pc - 2 followed by local.set/return/end");
+                }
+                if mem_write.is_some() {
+                    return Err("wasm step refl: split block between store and call");
+                }
+                let cf = *module.funcs.get(callee as usize).ok_or("wasm step refl: bad callee")?;
+                let cft = *module.types.get(cf.type_idx as usize).ok_or("wasm step refl: bad callee type")?;
+                let p_cnt = module.params_of(cft).len();
+                if stack.len() != p_cnt {
+                    return Err("wasm step refl: call must consume entire operand stack");
+                }
+                let args = std::mem::take(&mut stack);
+                let post_op = ops[pc + 1];
+                let post = match post_op {
+                    Op::LocalSet(dst) => {
+                        if (dst as usize) >= (num_locals as usize) {
+                            return Err("wasm step refl: bad post-call local.set");
+                        }
+                        if epc >= ops.len() || !validated.entry_ok.get(epc).copied().unwrap_or(false) {
+                            return Err("wasm step refl: post-call next_pc invalid");
+                        }
+                        CallPost::LocalSet { dst, next_pc: epc as u32 }
+                    }
+                    Op::Return => CallPost::Return,
+                    Op::End if pc + 2 == ops.len() => CallPost::Return,
+                    _ => return Err("wasm step refl: call must be followed by local.set, return, or func end"),
+                };
+                cost = (pc + 1 - spc) as u64;
+                term = Some(VmBlockTerm::Call {
+                    callee_idx: callee,
+                    callee_extra_locals: module.locals_of(cf).len() as u32,
+                    args,
+                    post,
+                });
+                break;
+            }
+            Op::Drop => {
+                stack.pop().ok_or("wasm step refl: stack underflow")?;
+            }
+            Op::I32Const(v) => {
+                let id = push_vm_node(&mut nodes, &mut depths, &mut sizes, VmExprNode::Const(v), 1, 1)?;
+                stack.push(id);
+            }
+            Op::LocalGet(idx) => {
+                let &id = locals.get(idx as usize).ok_or("wasm step refl: bad local")?;
+                stack.push(id);
+            }
+            Op::LocalSet(idx) => {
+                let id = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                let slot = locals.get_mut(idx as usize).ok_or("wasm step refl: bad local")?;
+                *slot = id;
+            }
+            Op::LocalTee(idx) => {
+                let &id = stack.last().ok_or("wasm step refl: stack underflow")?;
+                let slot = locals.get_mut(idx as usize).ok_or("wasm step refl: bad local")?;
+                *slot = id;
+            }
+            Op::GlobalGet(idx) => {
+                let &id = globals.get(idx as usize).ok_or("wasm step refl: bad global")?;
+                stack.push(id);
+            }
+            Op::GlobalSet(idx) => {
+                let id = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                let slot = globals.get_mut(idx as usize).ok_or("wasm step refl: bad global")?;
+                *slot = id;
+            }
+            Op::Load(kind, off) => {
+                if mem_write.is_some() {
+                    return Err("wasm step refl: load after store in same block; split block");
+                }
+                let base = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                let width: u64 = match kind {
+                    LoadKind::I32U8 => 1,
+                    LoadKind::I32 => 4,
+                    _ => return Err("wasm step refl: unsupported load kind"),
+                };
+                let needed = u64::from(off).saturating_add(width);
+                if needed > u64::from(mem_len) {
+                    return Err("wasm step refl: load offset exceeds memory length");
+                }
+                let limit = (u64::from(mem_len) - needed) as u32;
+                guards.push(VmBoundsGuard { base, limit });
+                let bd = *depths.get(base).ok_or("wasm step refl: invalid node")?;
+                let bs = *sizes.get(base).ok_or("wasm step refl: invalid node")?;
+                let node = match kind {
+                    LoadKind::I32U8 => VmExprNode::Mem8 { base, offset: off },
+                    LoadKind::I32 => VmExprNode::Mem32 { base, offset: off },
+                    _ => return Err("wasm step refl: unsupported load kind"),
+                };
+                let id = push_vm_node(
+                    &mut nodes,
+                    &mut depths,
+                    &mut sizes,
+                    node,
+                    bd.saturating_add(2),
+                    bs.saturating_add(3),
+                )?;
+                stack.push(id);
+            }
+            Op::Store(StoreKind::I32, off) => {
+                if mem_write.is_some() {
+                    return Err("wasm step refl: at most one store per lifted block; split block");
+                }
+                let val = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                let base = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                let needed = u64::from(off).saturating_add(4);
+                if needed > u64::from(mem_len) {
+                    return Err("wasm step refl: store offset exceeds memory length");
+                }
+                let limit = (u64::from(mem_len) - needed) as u32;
+                guards.push(VmBoundsGuard { base, limit });
+                mem_write = Some(VmMemWrite { base, offset: off, val });
+            }
+            Op::Alu(alu_op) => {
+                let bop = BlockAluOp::from_alu_op(alu_op).ok_or("wasm step refl: unsupported alu")?;
+                let (lhs, rhs) = if bop.is_unary() {
+                    let a = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                    let z = push_vm_node(&mut nodes, &mut depths, &mut sizes, VmExprNode::Const(0), 1, 1)?;
+                    (a, z)
+                } else {
+                    let b = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                    let a = stack.pop().ok_or("wasm step refl: stack underflow")?;
+                    (a, b)
+                };
+                let dl = *depths.get(lhs).ok_or("wasm step refl: invalid node")?;
+                let dr = *depths.get(rhs).ok_or("wasm step refl: invalid node")?;
+                let sl = *sizes.get(lhs).ok_or("wasm step refl: invalid node")?;
+                let sr = *sizes.get(rhs).ok_or("wasm step refl: invalid node")?;
+                let id = push_vm_node(
+                    &mut nodes,
+                    &mut depths,
+                    &mut sizes,
+                    VmExprNode::Alu { op: bop, lhs, rhs },
+                    dl.max(dr).saturating_add(1),
+                    sl.saturating_add(sr).saturating_add(1),
+                )?;
+                stack.push(id);
+            }
+            _ => return Err("wasm step refl: unsupported opcode"),
+        }
+        pc += 1;
+    }
+
+    let term = match term {
+        Some(t) => t,
+        None => {
+            if !stack.is_empty() {
+                return Err("wasm step refl: fallthrough block must end with empty stack");
+            }
+            if epc >= ops.len() || !validated.entry_ok.get(epc).copied().unwrap_or(false) {
+                return Err("wasm step refl: fallthrough end_pc is not a valid CFG entry");
+            }
+            VmBlockTerm::Jump { target_pc: end_pc }
+        }
+    };
+
+    Ok(DetVmBlockLift {
+        func_idx,
+        start_pc,
+        end_pc,
+        mem_len,
+        cost,
+        num_locals,
+        num_globals,
+        nodes,
+        guards,
+        locals,
+        globals,
+        mem_write,
+        term,
+    })
 }

@@ -3,6 +3,21 @@
 version = 4
 
 [[package]]
+name = "archive-discovery"
+version = "0.1.0"
+dependencies = [
+ "archive-optimizers",
+ "archive-policy",
+ "archive-prelude",
+ "archive-provers",
+ "archive-theories",
+ "holw-core",
+ "holw_sdk",
+ "wrela-ir",
+ "wrela-lower",
+]
+
+[[package]]
 name = "archive-experiment"
 version = "0.1.0"
 dependencies = [
@@ -13,10 +28,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "archive-optimizers"
+version = "0.1.0"
+dependencies = [
+ "archive-policy",
+ "archive-provers",
+ "archive-theories",
+ "holw-core",
+ "holw_sdk",
+ "wrela-ir",
+ "wrela-lower",
+]
+
+[[package]]
 name = "archive-policy"
 version = "0.1.0"
 dependencies = [
  "archive-prelude",
+ "archive-theories",
  "holw-core",
  "holw_sdk",
  "mini_rust_to_wasm",
@@ -31,6 +60,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "archive-provers"
+version = "0.1.0"
+dependencies = [
+ "archive-policy",
+ "archive-prelude",
+ "archive-theories",
+ "holw-core",
+ "holw_sdk",
+]
+
+[[package]]
 name = "archive-submit"
 version = "0.1.0"
 dependencies = [
@@ -38,6 +78,15 @@ dependencies = [
  "archive-prelude",
  "holw-core",
  "mini_rust_to_wasm",
+]
+
+[[package]]
+name = "archive-theories"
+version = "0.1.0"
+dependencies = [
+ "archive-prelude",
+ "holw-core",
+ "holw_sdk",
 ]
 
 [[package]]
@@ -109,14 +158,16 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 name = "wrela-cli"
 version = "0.1.0"
 dependencies = [
+ "archive-discovery",
+ "archive-optimizers",
  "archive-policy",
  "archive-prelude",
+ "archive-provers",
  "holw-core",
  "holw_sdk",
  "mini_rust_to_wasm",
  "wrela-ir",
  "wrela-lower",
- "wrela-opt",
 ]
 
 [[package]]
@@ -128,17 +179,8 @@ name = "wrela-lower"
 version = "0.1.0"
 dependencies = [
  "archive-prelude",
+ "archive-provers",
  "holw-core",
  "holw_sdk",
  "wrela-ir",
-]
-
-[[package]]
-name = "wrela-opt"
-version = "0.1.0"
-dependencies = [
- "archive-policy",
- "holw-core",
- "wrela-ir",
- "wrela-lower",
 ]

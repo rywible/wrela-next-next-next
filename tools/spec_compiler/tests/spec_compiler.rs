@@ -242,7 +242,10 @@ fn nested_spec(c: CheckCase, inp: Bytes) -> bool {
 
     let ref_ops = [holw_core::hol::ProofOp::RefThm(spec_entry.thm_hash)];
     let ref_holb = holw_core::holb::encode_holb(core.kernel().arena(), &ref_ops).expect("encode RefThm");
-    let (h2, thm2) = core.kernel_mut().verify_holb(&ref_holb).expect("verify RefThm(spec_hash)");
+    let mut ref_k = Kernel::new();
+    let (h1, _) = ref_k.verify_holb(&eq_spec.holb).expect("seed standalone kernel");
+    assert_eq!(h1, spec_entry.thm_hash);
+    let (h2, thm2) = ref_k.verify_holb(&ref_holb).expect("verify RefThm(spec_hash)");
     assert_eq!(h2, spec_entry.thm_hash);
     assert_eq!(thm2.used_axioms, AxiomSet::EMPTY);
     assert_eq!(thm2.used_thms, vec![spec_entry.thm_hash]);

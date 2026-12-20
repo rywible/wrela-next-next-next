@@ -7,4 +7,5 @@ edition = "2021"
 holw-core = { path = "../../core" }
 holw_sdk = { path = "../sdk/holw_sdk" }
 archive-prelude = { path = "../prelude" }
+archive-theories = { path = "../theories" }
 mini_rust_to_wasm = { path = "../compilers/mini_rust_to_wasm" }

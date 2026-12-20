@@ -1,0 +1,57 @@
+machine DurableStore {
+  type Key = 0..63
+  type Val = U32
+  type ReqId = U32
+
+  state lsn: U32 = 0
+  state durable_lsn: U32 = 0
+  state pending_count: U32 = 0
+  state kv: Map<Key, Val> = {}
+  state durable_kv: Map<Key, Val> = {}
+
+  effect WalAppend(lsn: U32, key: Key, val: Val)
+  effect Fsync(upto_lsn: U32)
+  effect Respond(req_id: ReqId, status: U32)
+
+  view committed_lsn: U32 = durable_lsn
+  view inflight_writes: U32 = pending_count
+  view current_lsn: U32 = lsn
+
+  invariant durable_never_exceeds_lsn: durable_lsn <= lsn
+
+  contract wal_group_commit {
+    effect_equiv durable_before_reply(max_batch_ticks = 8)
+    require durable_lsn <= lsn
+  }
+
+  on write(req_id: ReqId, key: Key, val: Val) {
+    next lsn = lsn + 1
+    next pending_count = pending_count + 1
+    next kv[key] = val
+    emit WalAppend(lsn + 1, key, val)
+    emit Fsync(lsn + 1)
+    reply Pending
+  }
+
+  on fsync_done(upto_lsn: U32) {
+    require upto_lsn <= lsn else InvalidLsn
+    next durable_lsn = if upto_lsn > durable_lsn then upto_lsn else durable_lsn
+    next pending_count = if upto_lsn >= lsn then 0 else lsn - upto_lsn
+    next durable_kv = kv
+    emit Respond(upto_lsn, 1)
+    reply Acked
+  }
+
+  on crash() {
+    next lsn = durable_lsn
+    next pending_count = 0
+    next kv = durable_kv
+    reply Recovered
+  }
+}
+
+deploy DurableStore on wasm.mem {
+  require code_size <= 8 KiB
+  effect_equiv durable_before_reply(max_batch_ticks = 8)
+  minimize fsync_count over burst_wal_trace within 10_000_000 fuel
+}

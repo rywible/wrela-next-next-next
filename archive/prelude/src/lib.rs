@@ -156,7 +156,7 @@ fn admit_or_reuse_def_const(
     build_holb: impl FnOnce() -> Result<Vec<u8>, HolError>,
     build_concl: impl FnOnce(&mut HolArena) -> TermId,
 ) -> Result<Hash, CoreError> {
-    if core.kernel().arena().consts.contains_key(&const_id) {
+    if core.kernel().arena().has_const(const_id) {
         let expected = expected_def_const_hash(build_concl)?;
         if core.kernel().get_thm(&expected).is_some() {
             return Ok(expected);

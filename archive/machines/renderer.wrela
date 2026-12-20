@@ -1,0 +1,59 @@
+machine Renderer {
+  type Coord = 0..1279
+  type Row = 0..1023
+  type Color = U32
+
+  buffer framebuffer: U32[1310720]
+
+  state frame_id: U32 = 0
+  state width: U32 = 1280
+  state height: U32 = 1024
+  state bg_color: Color = 0
+  state sprite_x: U32 = 0
+  state sprite_y: U32 = 0
+  state sprite_w: U32 = 64
+  state sprite_h: U32 = 64
+  state sprite_color: Color = 0
+
+  effect PresentFrame(frame_id: U32, width: U32, height: U32, dirty_x: U32, dirty_y: U32, dirty_w: U32, dirty_h: U32)
+
+  view current_frame: U32 = frame_id
+  view fb_width: U32 = width
+  view fb_height: U32 = height
+
+  invariant sprite_in_bounds_x: sprite_x + sprite_w <= width
+  invariant sprite_in_bounds_y: sprite_y + sprite_h <= height
+
+  contract dirty_rect_equiv {
+    effect_equiv dirty_rect(pixel_tolerance = 0)
+    require sprite_x + sprite_w <= width
+    require sprite_y + sprite_h <= height
+  }
+
+  on draw_rect(x: U32, y: U32, w: U32, h: U32, color: Color) {
+    require x + w <= width else OutOfBounds
+    require y + h <= height else OutOfBounds
+    next frame_id = frame_id + 1
+    next sprite_x = x
+    next sprite_y = y
+    next sprite_w = w
+    next sprite_h = h
+    next sprite_color = color
+    emit PresentFrame(frame_id + 1, width, height, 0, 0, width, height)
+    reply Presented
+  }
+
+  on clear(color: Color) {
+    next frame_id = frame_id + 1
+    next bg_color = color
+    emit PresentFrame(frame_id + 1, width, height, 0, 0, width, height)
+    reply Cleared
+  }
+}
+
+deploy Renderer on wasm.mem {
+  require code_size <= 8 KiB
+  require memory <= 6 MiB
+  effect_equiv dirty_rect(pixel_tolerance = 0)
+  minimize frame_fuel over sparse_frame_trace within 100_000_000 fuel
+}

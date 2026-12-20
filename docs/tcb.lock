@@ -1,0 +1,16 @@
+# Layer 1 TCB SHA-256 lockfile verified by scripts/check-core-gate.sh
+# Regenerate only with explicit TCB sign-off.
+be2d8cd2c7591514a5c1adcb479b3b6878b28b45c907e5a6edf7740212e423d5  core/Cargo.toml
+e0875f360a79a3676a9ce834f3cce4f987ca128066c94c32a09e87f73bac7eca  core/src/cas.rs
+b0c72eb6168af2d2d6f01d1196fb2560fe29f3b26900bad1a215a76f36e52c5a  core/src/core.rs
+acfcc24438ad9a823497a19143006d48c101e4a1eac2d5db4c3a291b2f5da63f  core/src/decisions.rs
+92ad96b431d9a1fbda0ebdfb713e5d911b70a513aa84f7430931f39deed7ce95  core/src/hol.rs
+eb02fcec1fe164f2605709c78bdcf35d44528d9536427830c9b5f8e7d7cb67bb  core/src/holb.rs
+181f0323083e0fb9c488601e275b23892223376abc88d41d5e7d2c9b27af5a57  core/src/isa.rs
+06c7b7000dfab26723806164069687a8803905b72e304289da90b4f1f2ffdac7  core/src/lib.rs
+44356a30fb95d2278c3f933a3da330fd21801b5c9bb1792f3788258a8613f945  core/src/main.rs
+f650a3d0655a08320b5bdb42c0b3be55e0c52e8c0f6b7787299a3ed58d8d2c8f  core/src/pins.rs
+1400804403c51429da8b6cafd0f00105164ff9033b107b1260c2b885469bb4eb  core/src/relation.rs
+6f09075e84958b4df1bc215f6afc18c6135df0572338411d05b6718cfe859a1d  core/src/sha256.rs
+f862a2c899e82a232d626ce11a4cdae70365ca04443a400a151f1ea6b8cc6675  core/src/wasm.rs
+3e811ebb050158d67da4973169ef165138a0d034e840b0976ffccb4c66e7b192  core/src/wasm_axioms.rs

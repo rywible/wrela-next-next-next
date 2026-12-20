@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use holw_core::core::{Core, CoreError};
 use holw_core::hol::{
-    AxiomSet, HolArena, ProofOp, TermId, TermKind, TypeId, CONST_EQ, CONST_EVAL_WASM,
+    AxiomSet, HolArena, Kernel, ProofOp, TermId, TermKind, TypeId, CONST_EQ, CONST_EVAL_WASM,
 };
 use holw_core::holb::encode_holb;
 use holw_core::relation::{
@@ -549,7 +549,7 @@ fn bin_path() -> &'static str {
 
 #[test]
 fn relation_cli_and_jsonl_roundtrip_and_strict_rejections() {
-    assert_eq!(ALLOWED_FOUNDATIONAL_AXIOMS, 0x1f);
+    assert_eq!(ALLOWED_FOUNDATIONAL_AXIOMS, 0x3f);
     let h1 = sha256(b"one");
     let h2 = sha256(b"two");
     let h3 = sha256(b"three");
@@ -574,6 +574,7 @@ fn relation_cli_and_jsonl_roundtrip_and_strict_rejections() {
             used_axioms: ALLOWED_FOUNDATIONAL_AXIOMS,
             used_modules: vec![h2],
             used_thms: vec![h1, h3],
+            checker_id: 0,
         };
         let line = entry.to_json_line();
         assert!(!line.contains('\n'));
@@ -606,6 +607,7 @@ fn relation_cli_and_jsonl_roundtrip_and_strict_rejections() {
         used_axioms: 0,
         used_modules: vec![],
         used_thms: vec![],
+        checker_id: 0,
     }
     .to_json_line();
 
@@ -1247,7 +1249,7 @@ fn live_cli_e2e_and_four_tampering_negative_controls() {
     assert_eq!(score_lines.len(), 1);
     assert_eq!(ScoreRecord::from_json_line(&score_lines[0]).unwrap().solved, 48);
 
-    // 6. Clean replay exits 0
+    // 6. Clean replay exits 0 (and invalid --allow-checker-bridge hash fails cleanly)
     let out = Command::new(bin_path())
         .args(["replay", "--cas", cas.to_str().unwrap()])
         .output()
@@ -1255,6 +1257,13 @@ fn live_cli_e2e_and_four_tampering_negative_controls() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let replay_msg = String::from_utf8(out.stdout).unwrap();
     assert!(replay_msg.contains("OK: replayed 9 entries (1 wasm modules)"), "got: {replay_msg}");
+    assert!(!replay_msg.contains("conditional_bridges="), "unconditional CAS must not report conditional_bridges: {replay_msg}");
+
+    let out_bad_bridge = Command::new(bin_path())
+        .args(["replay", "--cas", cas.to_str().unwrap(), "--allow-checker-bridge", "not_a_valid_hash"])
+        .output()
+        .expect("replay bad bridge flag");
+    assert!(!out_bad_bridge.status.success(), "malformed --allow-checker-bridge hash MUST fail");
 
     // Negative control (a): Flip 1 byte in .wasm blob -> replay exits nonzero
     let cas_a = work.join("tamper_wasm");
@@ -1355,11 +1364,24 @@ fn perf_warm_admit_cold_cli_and_50_entry_replay() {
     let rel = Relationship::SoundChecker { checker_hash, spec_hash: spec.thm_hash };
 
     // Warmup
+    let seed_standalone_kernel = || {
+        let mut k = Kernel::new();
+        k.register_wasm_module(checker_wasm.clone());
+        let (true_def, _) = k.verify_holb(&build_true_def_holb()).unwrap();
+        let (truth, _) = k.verify_holb(&build_truth_holb(true_def)).unwrap();
+        let (and_def, _) = k.verify_holb(&build_and_def_holb()).unwrap();
+        let (imp_def, _) = k.verify_holb(&build_imp_def_holb()).unwrap();
+        let (imp_true, _) = k.verify_holb(&build_imp_true_holb(truth, and_def, imp_def)).unwrap();
+        let _ = k.verify_holb(&build_spec_holb(imp_true)).unwrap();
+        k
+    };
     let mut warm_core = Core::in_memory();
     warm_core.put_wasm(&checker_wasm).unwrap();
     admit_prelude(&mut warm_core);
     warm_core.admit(&spec_holb, Relationship::Theorem).unwrap();
     let expected_entry = warm_core.admit(&proofs[0], rel.clone()).unwrap();
+    let mut warm_kernel = seed_standalone_kernel();
+    let _ = warm_kernel.verify_holb(&proofs[0]).unwrap();
     for _ in 0..200 {
         let e = warm_core.admit(black_box(&proofs[0]), rel.clone()).unwrap();
         assert_eq!(e.thm_hash, expected_entry.thm_hash);
@@ -1382,7 +1404,7 @@ fn perf_warm_admit_cold_cli_and_50_entry_replay() {
 
         let tv0 = Instant::now();
         for _ in 0..WARM_ITERS {
-            let (h, _) = warm_core.kernel_mut().verify_holb(black_box(&proofs[0])).unwrap();
+            let (h, _) = warm_kernel.verify_holb(black_box(&proofs[0])).unwrap();
             black_box(h);
         }
         warm_verify_ns[r] = tv0.elapsed().as_nanos() as u64 / WARM_ITERS as u64;
@@ -1414,13 +1436,10 @@ fn perf_warm_admit_cold_cli_and_50_entry_replay() {
         assert_eq!(core.entries().len(), 6 + WARM_ITERS);
         assert_eq!(id_sum, ((6 + (6 + WARM_ITERS - 1)) * WARM_ITERS / 2) as u64);
 
-        let mut kcore = Core::in_memory();
-        kcore.put_wasm(&checker_wasm).unwrap();
-        admit_prelude(&mut kcore);
-        kcore.admit(&spec_holb, Relationship::Theorem).unwrap();
+        let mut cold_kernel = seed_standalone_kernel();
         let tv0 = Instant::now();
         for p in &proofs {
-            let (h, _) = kcore.kernel_mut().verify_holb(black_box(p)).unwrap();
+            let (h, _) = cold_kernel.verify_holb(black_box(p)).unwrap();
             black_box(h);
         }
         cold_verify_ns[r] = tv0.elapsed().as_nanos() as u64 / WARM_ITERS as u64;

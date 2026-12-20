@@ -12,24 +12,26 @@ pub mod typecheck;
 use std::fmt;
 use std::path::Path;
 
-pub use ast::{CmpOp, OptDirection, ProgramAst};
+pub use ast::{BufferElemAst, CmpOp, EffectEquivAst, OptDirection, ProgramAst};
 pub use compose::{
     check_acyclic_views, compose_machine, compose_program, eval_composite_init,
     eval_composite_step, eval_composite_trace, eval_composite_view, validate_state_ownership,
     ComposeError, CompositeMachine, CompositeStepOutcome, CompositeTraceOutcome,
 };
 pub use eval::{
-    eval_invariants, eval_machine_step, eval_machine_step_allowed, eval_machine_trace, eval_view,
-    initial_state, EvalError, EventCall, MachineState, StepOutcome, TraceOutcome, Value,
+    eval_bool_expr, eval_invariants, eval_machine_step, eval_machine_step_allowed,
+    eval_machine_trace, eval_view, initial_state, EmittedEffect, EvalError, EventCall,
+    MachineState, StepOutcome, TraceOutcome, Value,
 };
 pub use explain::{explain, explain_deploy, explain_program, format_expr};
 pub use ir::{
-    AccuracyContract, ChoiceDomain, DeployObjective, DeploySpec, DeployTarget, EventDecl, Guard,
-    Invariant, IrBinaryOp, IrExpr, IrExprKind, IrType, IrUnaryOp, MachineIr, PartDecl,
-    PartEventCall, ProgramIr, ProofObligation, ResourceLimit, StateField, Transition,
-    TransitionUpdate, UnderspecChoice, ViewDecl,
+    AccuracyContract, BufferDecl, BufferElemType, ChoiceDomain, DeployObjective, DeploySpec,
+    DeployTarget, EffectDecl, EffectEquivContract, EmitStmt, EventDecl, Guard, Invariant,
+    IrBinaryOp, IrExpr, IrExprKind, IrType, IrUnaryOp, MachineIr, PartDecl, PartEventCall,
+    ProgramIr, ProofObligation, ResourceLimit, StateField, Transition, TransitionUpdate,
+    UnderspecChoice, ViewDecl,
 };
-pub use lexer::{lex, LexError, Span, Token, TokenKind};
+pub use lexer::{lex, line_col_at_offset, source_line_at, LexError, SourceLocation, Span, Token, TokenKind};
 pub use parser::{parse_program, ParseError};
 pub use typecheck::{elaborate_program, TypeError};
 
@@ -387,5 +389,251 @@ mod tests {
             eval_composite_view(&obs, &rolled.next_state, "current_position", &[]).expect("pos"),
             pos_before_full
         );
+    }
+
+    #[test]
+    fn compiles_explains_and_interprets_durable_store_and_renderer_with_effects_and_buffers() {
+        use crate::{BufferElemType, EffectEquivContract, EmittedEffect, ProofObligation};
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/machines");
+
+        // All existing .wrela machines remain 100% parsing and typechecking.
+        for fname in [
+            "seats.wrela",
+            "store.wrela",
+            "universe.wrela",
+            "history.wrela",
+            "observatory.wrela",
+            "wrapping_i32.wrela",
+        ] {
+            let p = compile_wrela_file(&dir.join(fname))
+                .unwrap_or_else(|e| panic!("existing machine {fname} failed: {e}"));
+            assert!(!p.machines.is_empty());
+        }
+
+        // DurableStore: typed effects, emit, crash recovery, and opt-in durable_before_reply.
+        let ds_prog = compile_wrela_file(&dir.join("durable_store.wrela"))
+            .expect("compile durable_store.wrela");
+        let ds = &ds_prog.machines["DurableStore"];
+        assert_eq!(ds.effects.len(), 3);
+        assert_eq!(
+            ds.effect_equiv,
+            EffectEquivContract::DurableBeforeReply { max_batch_ticks: 8 }
+        );
+        assert_eq!(
+            ds_prog.effective_effect_equiv("DurableStore"),
+            EffectEquivContract::DurableBeforeReply { max_batch_ticks: 8 }
+        );
+        assert!(ds.proof_obligations.contains(&ProofObligation::EffectTraceRefinement {
+            contract: EffectEquivContract::DurableBeforeReply { max_batch_ticks: 8 },
+        }));
+
+        let ds_exp = explain_program(&ds_prog);
+        assert!(ds_exp.contains("effect WalAppend(lsn: U32, key: 0..63, val: U32)"));
+        assert!(ds_exp.contains("effect Fsync(upto_lsn: U32)"));
+        assert!(ds_exp.contains("effect Respond(req_id: U32, status: U32)"));
+        assert!(ds_exp.contains("emit WalAppend((lsn + 1), key, val)"));
+        assert!(ds_exp.contains("emit Fsync((lsn + 1))"));
+        assert!(ds_exp.contains("effect_equiv durable_before_reply(max_batch_ticks=8)"));
+
+        // Evaluate pure (S, E) -> (S', O, EffectOut) trace with write, fsync_done, uncommitted write, crash.
+        let ds_trace = vec![
+            EventCall {
+                name: "write".to_owned(),
+                args: vec![Value::U32(100), Value::U32(3), Value::U32(42)],
+            },
+            EventCall {
+                name: "fsync_done".to_owned(),
+                args: vec![Value::U32(1)],
+            },
+            EventCall {
+                name: "write".to_owned(),
+                args: vec![Value::U32(101), Value::U32(3), Value::U32(999)],
+            },
+            EventCall {
+                name: "crash".to_owned(),
+                args: vec![],
+            },
+            // Guard-failing fsync_done emits ZERO effects!
+            EventCall {
+                name: "fsync_done".to_owned(),
+                args: vec![Value::U32(99)],
+            },
+        ];
+        let ds_out = eval_machine_trace(ds, &ds_trace).expect("eval DurableStore trace");
+        assert_eq!(
+            ds_out.replies,
+            vec![
+                Value::Reply("Pending".to_owned()),
+                Value::Reply("Acked".to_owned()),
+                Value::Reply("Pending".to_owned()),
+                Value::Reply("Recovered".to_owned()),
+                Value::Reply("InvalidLsn".to_owned()),
+            ]
+        );
+        assert_eq!(ds_out.final_state["lsn"], Value::U32(1));
+        assert_eq!(ds_out.final_state["durable_lsn"], Value::U32(1));
+        assert_eq!(ds_out.steps[4].effects.len(), 0, "guard failure must emit zero effects");
+        assert_eq!(
+            ds_out.effects,
+            vec![
+                EmittedEffect {
+                    name: "WalAppend".to_owned(),
+                    args: vec![Value::U32(1), Value::U32(3), Value::U32(42)],
+                },
+                EmittedEffect {
+                    name: "Fsync".to_owned(),
+                    args: vec![Value::U32(1)],
+                },
+                EmittedEffect {
+                    name: "Respond".to_owned(),
+                    args: vec![Value::U32(1), Value::U32(1)],
+                },
+                EmittedEffect {
+                    name: "WalAppend".to_owned(),
+                    args: vec![Value::U32(2), Value::U32(3), Value::U32(999)],
+                },
+                EmittedEffect {
+                    name: "Fsync".to_owned(),
+                    args: vec![Value::U32(2)],
+                },
+            ]
+        );
+
+        // Renderer: 5 MiB (> 4 MiB) zero-copy linear-memory framebuffer + PresentFrame + dirty_rect.
+        let r_prog =
+            compile_wrela_file(&dir.join("renderer.wrela")).expect("compile renderer.wrela");
+        let r = &r_prog.machines["Renderer"];
+        assert_eq!(r.buffers.len(), 1);
+        assert_eq!(r.buffers[0].name, "framebuffer");
+        assert_eq!(r.buffers[0].elem_ty, BufferElemType::U32);
+        assert_eq!(r.buffers[0].elem_count, 1_310_720);
+        assert_eq!(r.buffers[0].size_bytes, 5_242_880);
+        assert_eq!(r.buffers[0].min_wasm_pages, 80);
+        assert_eq!(
+            r.effect_equiv,
+            EffectEquivContract::DirtyRect { pixel_tolerance: 0 }
+        );
+        assert!(r.proof_obligations.contains(&ProofObligation::BufferBounds {
+            buffer_name: "framebuffer".to_owned(),
+            size_bytes: 5_242_880,
+            min_wasm_pages: 80,
+        }));
+
+        let r_exp = explain_program(&r_prog);
+        assert!(r_exp.contains("buffer framebuffer: U32[1310720] (size_bytes=5242880, min_pages=80)"));
+        assert!(r_exp.contains("effect_equiv dirty_rect(pixel_tolerance=0)"));
+
+        let r_trace = vec![
+            EventCall {
+                name: "draw_rect".to_owned(),
+                args: vec![
+                    Value::U32(64),
+                    Value::U32(48),
+                    Value::U32(64),
+                    Value::U32(64),
+                    Value::U32(0xFF00_FF00),
+                ],
+            },
+            // Out-of-bounds rect must be rejected with zero emitted effects!
+            EventCall {
+                name: "draw_rect".to_owned(),
+                args: vec![
+                    Value::U32(1250),
+                    Value::U32(0),
+                    Value::U32(64),
+                    Value::U32(64),
+                    Value::U32(0xFFFF_0000),
+                ],
+            },
+        ];
+        let r_out = eval_machine_trace(r, &r_trace).expect("eval Renderer trace");
+        assert_eq!(
+            r_out.replies,
+            vec![
+                Value::Reply("Presented".to_owned()),
+                Value::Reply("OutOfBounds".to_owned()),
+            ]
+        );
+        assert_eq!(r_out.effects.len(), 1);
+        assert_eq!(r_out.effects[0].name, "PresentFrame");
+    }
+
+    #[test]
+    fn enforces_strict_exact_effect_default_and_rejects_invalid_effects_buffers_and_conflicts() {
+        use crate::EffectEquivContract;
+
+        // Strict default: omitting effect_equiv yields EffectEquivContract::Exact.
+        let exact_src = r#"
+            machine StrictWal {
+              state lsn: U32 = 0
+              effect Fsync(upto: U32)
+              on step() {
+                next lsn = lsn + 1
+                emit Fsync(lsn + 1)
+                reply Ok
+              }
+            }
+        "#;
+        let prog = compile_wrela_source(exact_src).expect("strict exact machine");
+        assert_eq!(
+            prog.machines["StrictWal"].effect_equiv,
+            EffectEquivContract::Exact
+        );
+        assert_eq!(
+            prog.effective_effect_equiv("StrictWal"),
+            EffectEquivContract::Exact
+        );
+
+        // Reject undeclared effect in emit.
+        let bad_emit = r#"
+            machine BadEmit {
+              state x: U32 = 0
+              on go() {
+                emit MissingEffect(x)
+                reply Ok
+              }
+            }
+        "#;
+        assert!(compile_wrela_source(bad_emit).is_err());
+
+        // Reject buffer > 256 MiB DetVm cap.
+        let huge_buf = r#"
+            machine HugeBuf {
+              buffer fb: Bytes[300000000]
+              on noop() { reply Ok }
+            }
+        "#;
+        assert!(compile_wrela_source(huge_buf).is_err());
+
+        // Reject buffer exceeding deploy memory limit.
+        let tight_mem = r#"
+            machine TightMem {
+              buffer fb: Bytes[5242880]
+              on noop() { reply Ok }
+            }
+            deploy TightMem on wasm.mem {
+              require memory <= 4 MiB
+            }
+        "#;
+        assert!(compile_wrela_source(tight_mem).is_err());
+
+        // Reject conflicting effect_equiv between machine contract and deploy.
+        let conflict_eq = r#"
+            machine ConflictEq {
+              effect Fsync(upto: U32)
+              contract c {
+                effect_equiv durable_before_reply(max_batch_ticks = 4)
+              }
+              on go() {
+                emit Fsync(1)
+                reply Ok
+              }
+            }
+            deploy ConflictEq on wasm.mem {
+              effect_equiv durable_before_reply(max_batch_ticks = 8)
+            }
+        "#;
+        assert!(compile_wrela_source(conflict_eq).is_err());
     }
 }

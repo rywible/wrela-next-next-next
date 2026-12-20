@@ -650,7 +650,7 @@ pub fn format_report(r: &SubmitReport) -> String {
     );
     let _ = writeln!(
         out,
-        "Proof scope (v1)     : Archive SoundChecker proves bounded finite-domain agreement on 24 training pairs (204 concrete packed words; archive-policy checks exact domain conclusion hash against eq_checker_spec, while Core checks structural witness binding). Universal correctness over all 2^16 Prog2 pairs / 2^20 (p,q,x) words (Metatheory.EqCheckerSpec.EqCheckerCorrectAll) remains unproved in v1."
+        "Proof scope (v1)     : Archive SoundChecker proves bounded finite-domain agreement on 24 training pairs (204 concrete packed words; archive-policy checks exact domain conclusion hash against eq_checker_spec, while Core checks structural witness binding). Universal correctness over all 2^16 Prog2 pairs / 2^20 (p,q,x) words remains unproved in HOL-W (see docs/tcb.md and docs/bytecode-reflection-research.md)."
     );
     let _ = writeln!(
         out,
@@ -1274,7 +1274,7 @@ mod tests {
             .contains("Bounded finite-horizon switch-policy experiment (not a Gödel machine)"));
         assert!(report_txt.contains("zero fixture axioms"));
         assert!(report_txt.contains("204 concrete packed words"));
-        assert!(report_txt.contains("EqCheckerCorrectAll"));
+        assert!(report_txt.contains("docs/tcb.md"));
         assert!(report_txt.contains("counterfactual_only"));
         println!("{report_txt}");
 
@@ -1345,5 +1345,159 @@ mod tests {
         assert!(txt.contains("Friction notes feeding PR-11"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn has_whole_word(line: &str, word: &str) -> bool {
+        let bytes = line.as_bytes();
+        let wlen = word.len();
+        let mut offset = 0usize;
+        while let Some(pos) = line[offset..].find(word) {
+            let start = offset + pos;
+            let end = start + wlen;
+            let left_ok =
+                start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            let right_ok =
+                end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if left_ok && right_ok {
+                return true;
+            }
+            offset = start + 1;
+        }
+        false
+    }
+
+    fn collect_files_recursive(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let entries = fs::read_dir(dir).expect("read_dir");
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_files_recursive(&path, out);
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn lean_retirement_structural_invariants_hold() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("canonicalize repo root");
+
+        let retired_dir = concat!("meta", "theory");
+        let retired_dir_slash = concat!("meta", "theory/");
+        let retired_doc = concat!("trust-gap", ".md");
+        let retired_checker = concat!("lean", "checker");
+        let retired_tool = concat!("la", "ke");
+
+        assert!(
+            !repo_root.join(retired_dir).exists(),
+            "retired Lean directory must not exist"
+        );
+        assert!(
+            !repo_root.join("docs").join(retired_doc).exists(),
+            "retired trust-gap document must not exist"
+        );
+        assert!(
+            repo_root.join("docs/tcb.md").is_file(),
+            "docs/tcb.md must be present as sole TCB specification"
+        );
+        assert!(
+            repo_root.join("docs/tcb.lock").is_file(),
+            "docs/tcb.lock must be present"
+        );
+        assert_eq!(
+            ALLOWED_FOUNDATIONAL_AXIOMS, 0x3f,
+            "ALLOWED_FOUNDATIONAL_AXIOMS must match the 6 approved foundational axiom bits"
+        );
+
+        // Scan active source, scripts, tests, and CI workflows for dangling references.
+        let mut active_files = Vec::new();
+        for dir in ["core", "tools", "archive", "scripts", ".github"] {
+            let p = repo_root.join(dir);
+            if p.is_dir() {
+                collect_files_recursive(&p, &mut active_files);
+            }
+        }
+        active_files.push(repo_root.join("tests/fixtures/reader.rs"));
+
+        let mut violations = Vec::new();
+        for path in active_files {
+            let rel = path
+                .strip_prefix(&repo_root)
+                .expect("strip repo root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let is_theories_provenance = rel.starts_with("archive/theories/src/");
+            for (idx, line) in text.lines().enumerate() {
+                let lineno = idx + 1;
+                let trimmed = line.trim_start();
+                let is_doc_comment = trimmed.starts_with("//!") || trimmed.starts_with("///");
+                if line.contains(retired_doc) {
+                    violations.push(format!("{rel}:{lineno}: dangling retired doc reference"));
+                }
+                if line.contains(retired_checker) {
+                    violations.push(format!("{rel}:{lineno}: dangling retired checker reference"));
+                }
+                if has_whole_word(line, retired_tool) {
+                    violations.push(format!("{rel}:{lineno}: dangling retired build-tool reference"));
+                }
+                if line.contains(retired_dir_slash) && !(is_theories_provenance && is_doc_comment) {
+                    violations.push(format!("{rel}:{lineno}: dangling retired directory path"));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "dangling retired references in active files:\n{}",
+            violations.join("\n")
+        );
+
+        // Verify zero broken relative markdown links in docs/*.md.
+        let docs_dir = repo_root.join("docs");
+        let mut broken_links = Vec::new();
+        for entry in fs::read_dir(&docs_dir).expect("read docs dir") {
+            let path = entry.expect("docs entry").path();
+            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&repo_root)
+                .expect("strip root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = fs::read_to_string(&path).expect("read doc markdown");
+            let mut rest = text.as_str();
+            while let Some(open) = rest.find("](") {
+                rest = &rest[open + 2..];
+                if let Some(close) = rest.find(')') {
+                    let target = rest[..close].trim();
+                    rest = &rest[close + 1..];
+                    if target.is_empty()
+                        || target.starts_with("http://")
+                        || target.starts_with("https://")
+                        || target.starts_with('#')
+                        || target.contains(' ')
+                    {
+                        continue;
+                    }
+                    let file_part = target.split('#').next().unwrap_or("");
+                    if !file_part.is_empty() && !docs_dir.join(file_part).exists() {
+                        broken_links.push(format!("{rel}: broken link `{target}`"));
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        assert!(
+            broken_links.is_empty(),
+            "broken relative markdown links in docs/:\n{}",
+            broken_links.join("\n")
+        );
     }
 }

@@ -27,9 +27,16 @@ pub struct EventCall {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedEffect {
+    pub name: String,
+    pub args: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepOutcome {
     pub next_state: MachineState,
     pub reply: Value,
+    pub effects: Vec<EmittedEffect>,
     pub views: BTreeMap<String, Value>,
     pub guard_failed: bool,
 }
@@ -39,6 +46,7 @@ pub struct TraceOutcome {
     pub steps: Vec<StepOutcome>,
     pub final_state: MachineState,
     pub replies: Vec<Value>,
+    pub effects: Vec<EmittedEffect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,20 +107,26 @@ pub fn eval_view(
 }
 
 pub fn eval_invariants(ir: &MachineIr, state: &MachineState) -> Result<bool, EvalError> {
-    let empty = BTreeMap::new();
     for inv in &ir.invariants {
-        match eval_expr(ir, state, &empty, &empty, &inv.expr)? {
-            Value::Bool(true) => {}
-            Value::Bool(false) => return Ok(false),
-            other => {
-                return Err(EvalError::new(format!(
-                    "invariant `{}` evaluated to non-bool `{other:?}`",
-                    inv.name
-                )));
-            }
+        if !eval_bool_expr(ir, state, &inv.expr)? {
+            return Ok(false);
         }
     }
     Ok(true)
+}
+
+pub fn eval_bool_expr(
+    ir: &MachineIr,
+    state: &MachineState,
+    expr: &IrExpr,
+) -> Result<bool, EvalError> {
+    let empty = BTreeMap::new();
+    match eval_expr(ir, state, &empty, &empty, expr)? {
+        Value::Bool(b) => Ok(b),
+        other => Err(EvalError::new(format!(
+            "boolean clause evaluated to non-bool `{other:?}`"
+        ))),
+    }
 }
 
 fn eval_nullary_views(
@@ -268,6 +282,7 @@ pub fn eval_machine_step_allowed(
                     return Ok(vec![StepOutcome {
                         next_state: state.clone(),
                         reply: fail_reply,
+                        effects: Vec::new(),
                         views,
                         guard_failed: true,
                     }]);
@@ -314,6 +329,7 @@ pub fn eval_machine_step_allowed(
             outcomes.push(StepOutcome {
                 next_state: state.clone(),
                 reply: fail_reply,
+                effects: Vec::new(),
                 views,
                 guard_failed: true,
             });
@@ -353,11 +369,23 @@ pub fn eval_machine_step_allowed(
                 }
             }
         }
+        let mut effects = Vec::with_capacity(ev.emits.len());
+        for em in &ev.emits {
+            let mut eval_args = Vec::with_capacity(em.args.len());
+            for a in &em.args {
+                eval_args.push(eval_expr(ir, state, &params, &locals, a)?);
+            }
+            effects.push(EmittedEffect {
+                name: em.effect.clone(),
+                args: eval_args,
+            });
+        }
         let reply = eval_expr(ir, state, &params, &locals, &ev.reply)?;
         let views = eval_nullary_views(ir, &next_state)?;
         outcomes.push(StepOutcome {
             next_state,
             reply,
+            effects,
             views,
             guard_failed: false,
         });
@@ -384,6 +412,7 @@ pub fn eval_machine_trace(
     }
     let mut steps = Vec::with_capacity(events.len());
     let mut replies = Vec::with_capacity(events.len());
+    let mut effects = Vec::new();
     for ev in events {
         let step = eval_machine_step(ir, &state, ev)?;
         if !eval_invariants(ir, &step.next_state)? {
@@ -394,12 +423,14 @@ pub fn eval_machine_trace(
         }
         state = step.next_state.clone();
         replies.push(step.reply.clone());
+        effects.extend(step.effects.iter().cloned());
         steps.push(step);
     }
     Ok(TraceOutcome {
         steps,
         final_state: state,
         replies,
+        effects,
     })
 }
 

@@ -8,6 +8,15 @@ pub struct Span {
     pub col: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLocation {
+    pub line: usize,
+    pub column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+    pub source_line: String,
+}
+
 impl Span {
     pub const ZERO: Self = Self {
         start: 0,
@@ -15,6 +24,59 @@ impl Span {
         line: 1,
         col: 1,
     };
+
+    /// Resolves this byte/line span against `source` into 1-indexed start/end
+    /// lines and columns plus the exact starting source line text.
+    pub fn resolve_in_source(&self, source: &str) -> SourceLocation {
+        let len = source.len();
+        let start = self.start.min(len);
+        let end = self.end.max(start).min(len);
+        let (line, column) = if self.line >= 1 && self.col >= 1 && (start > 0 || self.end > 0) {
+            (self.line, self.col)
+        } else {
+            line_col_at_offset(source, start)
+        };
+        let (end_line, end_column) = if end > start {
+            line_col_at_offset(source, end)
+        } else {
+            (line, column)
+        };
+        let source_line = source_line_at(source, line);
+        SourceLocation {
+            line,
+            column,
+            end_line,
+            end_column,
+            source_line,
+        }
+    }
+}
+
+pub fn line_col_at_offset(source: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(source.len());
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for &b in &source.as_bytes()[..clamped] {
+        if b == b'\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+pub fn source_line_at(source: &str, line_1_based: usize) -> String {
+    if line_1_based == 0 {
+        return String::new();
+    }
+    source
+        .lines()
+        .nth(line_1_based - 1)
+        .unwrap_or("")
+        .trim_end_matches('\r')
+        .to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +95,9 @@ pub enum TokenKind {
     Part,
     Contract,
     Deploy,
+    Effect,
+    Emit,
+    Buffer,
     In,
     And,
     Or,
@@ -178,6 +243,9 @@ pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
                 "part" => TokenKind::Part,
                 "contract" => TokenKind::Contract,
                 "deploy" => TokenKind::Deploy,
+                "effect" => TokenKind::Effect,
+                "emit" => TokenKind::Emit,
+                "buffer" => TokenKind::Buffer,
                 "in" => TokenKind::In,
                 "and" => TokenKind::And,
                 "or" => TokenKind::Or,

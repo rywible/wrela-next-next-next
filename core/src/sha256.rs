@@ -16,18 +16,23 @@ const K: [u32; 64] = [
     0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
 ];
 
-fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+fn compress(state: [u32; 8], block: &[u8]) -> [u32; 8] {
     let mut w = [0u32; 64];
-    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-        w[i] = u32::from_be_bytes(*chunk);
+    let mut i = 0;
+    while i < 16 {
+        let j = 4 * i;
+        w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        i += 1;
     }
-    for i in 16..64 {
+    while i < 64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
         let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
         w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        i += 1;
     }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for i in 0..64 {
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+    i = 0;
+    while i < 64 {
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
         let ch = (e & f) ^ ((!e) & g);
         let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
@@ -42,36 +47,81 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
         c = b;
         b = a;
         a = t1.wrapping_add(t2);
+        i += 1;
     }
-    let delta = [a, b, c, d, e, f, g, h];
-    for i in 0..8 {
-        state[i] = state[i].wrapping_add(delta[i]);
+    [
+        state[0].wrapping_add(a), state[1].wrapping_add(b),
+        state[2].wrapping_add(c), state[3].wrapping_add(d),
+        state[4].wrapping_add(e), state[5].wrapping_add(f),
+        state[6].wrapping_add(g), state[7].wrapping_add(h),
+    ]
+}
+
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self { Self::new() }
+}
+
+impl Sha256 {
+    pub const fn new() -> Self {
+        Self { state: H0, buf: [0u8; 64], buf_len: 0, total_len: 0 }
+    }
+
+    #[inline]
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                self.state = compress(self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            self.state = compress(self.state, &data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> Hash {
+        let mut tail = [0u8; 128];
+        tail[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        tail[self.buf_len] = 0x80;
+        let total_pad = if self.buf_len < 56 { 64 } else { 128 };
+        // FIPS 180-4 defines SHA-256 for message lengths < 2^64 bits (< 2 EiB).
+        let bit_len = self.total_len.wrapping_mul(8);
+        tail[total_pad - 8..total_pad].copy_from_slice(&bit_len.to_be_bytes());
+        self.state = compress(self.state, &tail[..64]);
+        if total_pad == 128 {
+            self.state = compress(self.state, &tail[64..]);
+        }
+        let mut out = [0u8; 32];
+        let mut i = 0;
+        while i < 8 {
+            out[i * 4..i * 4 + 4].copy_from_slice(&self.state[i].to_be_bytes());
+            i += 1;
+        }
+        out
     }
 }
 
 pub fn sha256(data: &[u8]) -> Hash {
-    let mut state = H0;
-    let (blocks, rem) = data.as_chunks::<64>();
-    for block in blocks {
-        compress(&mut state, block);
-    }
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let total_len = if rem.len() < 56 { 64 } else { 128 };
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    tail[total_len - 8..total_len].copy_from_slice(&bit_len.to_be_bytes());
-    let first: &[u8; 64] = tail[..64].try_into().expect("first tail block");
-    compress(&mut state, first);
-    if total_len == 128 {
-        let second: &[u8; 64] = tail[64..128].try_into().expect("second tail block");
-        compress(&mut state, second);
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
 }
 
 pub fn to_hex(h: &Hash) -> String {
@@ -94,15 +144,22 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 pub fn from_hex(s: &str) -> Option<Hash> {
-    let bytes = s.as_bytes();
+    from_hex_bytes(s.as_bytes())
+}
+
+fn from_hex_bytes(bytes: &[u8]) -> Option<Hash> {
     if bytes.len() != 64 {
         return None;
     }
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = hex_nibble(bytes[i * 2])?;
-        let lo = hex_nibble(bytes[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
+    let mut i = 0;
+    let mut valid = true;
+    while valid && i < 32 {
+        match (hex_nibble(bytes[i * 2]), hex_nibble(bytes[i * 2 + 1])) {
+            (Some(hi), Some(lo)) => out[i] = (hi << 4) | lo,
+            _ => valid = false,
+        }
+        i += 1;
     }
-    Some(out)
+    if valid { Some(out) } else { None }
 }

@@ -44,9 +44,22 @@ pub enum MachineItemAst {
         type_args: Vec<TypeExprAst>,
         span: Span,
     },
+    EffectDecl {
+        name: String,
+        params: Vec<ParamAst>,
+        span: Span,
+    },
+    BufferDecl {
+        name: String,
+        elem_ty: BufferElemAst,
+        count: u64,
+        span: Span,
+    },
     ContractDecl {
         name: Option<String>,
         clauses: Vec<ExprAst>,
+        effect_equiv: Option<EffectEquivAst>,
+        effect_equiv_span: Option<Span>,
         span: Span,
     },
     EventDecl {
@@ -55,6 +68,20 @@ pub enum MachineItemAst {
         stmts: Vec<EventStmtAst>,
         span: Span,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferElemAst {
+    Bytes,
+    U32,
+    U64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectEquivAst {
+    Exact,
+    DurableBeforeReply { max_batch_ticks: u32 },
+    DirtyRect { pixel_tolerance: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +127,11 @@ pub enum EventStmtAst {
     Next {
         target: NextTargetAst,
         value: ExprAst,
+        span: Span,
+    },
+    Emit {
+        effect: String,
+        args: Vec<ExprAst>,
         span: Span,
     },
     Reply {
@@ -224,11 +256,17 @@ pub enum DeployClauseAst {
         op: CmpOp,
         limit: u64,
         unit: Option<String>,
+        span: Span,
     },
     Objective {
         direction: OptDirection,
         metric: String,
         workload: String,
         budget: Option<(u64, String)>,
+        span: Span,
+    },
+    EffectEquiv {
+        policy: EffectEquivAst,
+        span: Span,
     },
 }

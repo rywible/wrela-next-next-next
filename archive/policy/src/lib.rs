@@ -1,52 +1,139 @@
 #![forbid(unsafe_code)]
 
 pub mod activate;
+pub mod constraint_advisory;
 pub mod cost_model;
 pub mod domain;
+pub mod effect_obligation;
 pub mod frontier;
 pub mod horizon;
+pub mod las_vegas_cost;
 pub mod miner;
+pub mod obligation;
+pub mod proof_cost;
+pub mod risk_ledger;
 pub mod search;
 pub mod utility;
 
 pub use activate::{
-    compute_archive_root, verify_activation_audit_log, ActivationError, ActivationPatch,
-    ActivationRecord, ActivationSnapshot, Activator, ContinuationRollout, CoreAdmitObligation,
-    MigrationProofStatus, PatchKind, RolloutDeployment, RolloutOutcome, RolloutPatchSpec,
-    RolloutSearchPolicy, RolloutWorker, SwitchCertificate, ACTIVATION_AUDIT_SPLIT,
+    compute_archive_root, proof_scope_satisfies_minimum, reconstruct_risk_ledger_summary,
+    verify_activation_audit_log, verify_activation_audit_log_with_tip, ActivationError,
+    ActivationMode, ActivationPatch, ActivationRecord, ActivationSnapshot, Activator,
+    ContinuationRollout, CoreAdmitObligation, DiscoveryPolicyGuard, IntervalRolloutOutcome,
+    MigrationProofStatus, PatchKind, PinnedUtilityAnchor, RolloutDeployment, RolloutOutcome,
+    RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker, SwitchCertificate, SwitchProofEvidence,
+    UtilityAnchorError, ACTIVATION_AUDIT_SPLIT,
+};
+pub use constraint_advisory::{
+    validate_advisory_relaxation, AdvisoryBoundaryStatus, AdvisoryRelaxationCertificate,
+    AdvisoryRelaxationGateError, AdvisoryRelaxationGateInput, CasStoreIntegritySnapshot,
 };
 pub use cost_model::{
-    calibrate_cost_model_native, decode_simd_v128_preview_ops, default_prog2_calibration_cases,
-    parse_trace_module, rescore_preserving_proofs, score_module_bytes, score_module_trace,
-    score_simd_v128_stream, CachedProofRecord, CalibrationCase, CalibrationEntry,
-    CalibrationReport, CostEvalError, CostModel, CostScoreBreakdown, RescoredProofPreserving,
-    ScoredRun, SimdV128Op, TraceModule, TraceScoringState,
+    calibrate_cost_model_native, calibrate_cost_model_native_with_mode,
+    calibrate_cost_model_with_options, compute_round_stats, cost_interval_bounds,
+    decode_simd_v128_preview_ops, default_calibrated_band_for, default_calibration_band_manifest,
+    default_host_cpu_label, default_prog2_calibration_cases, parse_trace_module,
+    rescore_preserving_proofs, run_calibration_with_options, score_module_bytes,
+    score_module_trace, score_simd_v128_stream, CacheMode, CachedProofRecord, CalibratedErrorBand,
+    CalibrationBandManifest, CalibrationCase, CalibrationCellSummary, CalibrationDriftReport,
+    CalibrationEntry, CalibrationJit, CalibrationReport, CostEvalError, CostInterval, CostModel,
+    CostScoreBreakdown, GoodhartCellObservation, GoodhartSanityCheck, GoodhartViolation,
+    RescoredProofPreserving, ScoredRun, SimdV128Op, TraceModule, TraceScoringState,
+    ALPHA_BPS_SCALE, CALIBRATION_MANIFEST_SCHEMA_VERSION, COLD_SCRATCH_FLUSH_BYTES,
+    DEFAULT_BAND_MANIFEST_JSON, DEFAULT_COLD_BATCHES_PER_ROUND, DEFAULT_DRIFT_THRESHOLD_BPS,
+    DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS, DEFAULT_IQR_CUTOFF_BPS, L1_CACHE_BYTES,
+    L1_CACHE_LINES, L2_CACHE_BYTES, L2_CACHE_LINES,
 };
-pub use utility::{select_for_deployment, DeploymentSelection, DeploymentUtility};
+pub use obligation::{
+    collect_probabilistic_thm_hashes_from_core, expected_disjunctive_spec_def_hash,
+    expected_encoded_trace_spec_def_hash, expected_io_table_spec_def_hash,
+    expected_named_spec_implements_thm_hash, expected_named_spec_refines_thm_hash,
+    expected_or_def_hash, expected_prog2_refines_thm_hash, expected_prog2_sound_thm_hash,
+    hash_checker_domain, hash_io_table_cases, inspect_encoded_trace_spec_thm,
+    inspect_io_table_spec_thm, inspect_prog2_domain_formula, tag_probabilistic_theorem_in_core,
+    ContractObligation, EncodedTraceObligationSpec, FuelPolicy, MigrationObligation, Obligation,
+    ObligationDomain, ObligationError, ObservationRelation, PersistedObligation, ProofScope,
+    SeatsObligationSpec, VerifiedObligation, WasmAbi, C_SEATS_BITSET_SPEC,
+    C_SEATS_MIGRATE_BACK_SPEC, C_SEATS_MIGRATE_SPEC, C_SEATS_REF_SPEC, C_SEATS_SPEC,
+    C_STORE_TRACE_SPEC, C_UNIVERSE_TRACE_SPEC, C_WRELA_OR, POLICY_VER_V1, POLICY_VER_V2,
+    PROBABILISTIC_THM_TAG_SPLIT,
+};
+pub use proof_cost::{
+    ExecutionFuelCost, ProofCostMetrics, ProofCostWeights, ProofGenCost, ProofReplayCost,
+    ProofReuseDelta, ProofVsExecutionAccounting, JOINT_COMPILE_COST_SPLIT, PROOF_COST_SPLIT,
+};
+pub use risk_ledger::{
+    canonical_freivalds_checker_wasm_hash, canonical_sz_checker_wasm_hash,
+    derive_freivalds_challenges_from_digest, derive_sz_challenges_from_digest,
+    expected_continuation_utility_dominates_i64, expected_continuation_utility_dominates_u64,
+    inspect_wasm_eval_accept_thm, verify_deductive_thm_isolation, verify_holb_deductive_isolation,
+    verify_probabilistic_checker_binding, verify_probabilistic_claim_binding, CandidateCommitment,
+    ChallengeReceipt, DeployedArtifactRiskView, DyadicRisk, EscalationJobStatus,
+    EscalationTrigger, ExactBigUint, HostEntropySource, OsHostEntropy, ProbabilisticCheckerKind,
+    ProbabilisticPromotionEvidence, ProofEscalationJob, RiskAllocation, RiskAuditRecord,
+    RiskLedger, RiskLedgerError, RiskLedgerReplaySummary, RiskPolicySpec, ScriptedHostEntropy,
+    MAX_DYADIC_RISK_SHIFT, PR36_RISK_AUDIT_KEYS,
+};
+pub use utility::{
+    expected_switch_utility_dominates, select_for_deployment, select_for_deployment_checked,
+    select_for_deployment_checked_with_proof_costs, select_for_deployment_with_proof_costs,
+    DeploymentSelection, DeploymentUtility, UtilityInterval,
+};
 
 pub use domain::{
-    assert_disjoint_corpora, held_out_pairs, training_pairs, Op4, PairTask, Prog2, CHECKER_FUEL,
+    assert_disjoint_corpora, held_out_pairs, training_pairs, ObligationScope, Op4, PairTask, Prog2,
+    CHECKER_FUEL,
+};
+pub use effect_obligation::{
+    admit_effects_theory, audit_core_zero_host_io, expected_dirty_rect_preserves_pixel_equiv_hash,
+    expected_durable_before_reply_preserves_crash_safety_hash,
+    expected_exact_effect_refines_preserves_pred_hash, verify_dirty_rect_framebuffer,
+    verify_durable_before_reply_trace, verify_effect_obligation, verify_exact_effect_trace,
+    CoreIoAuditReport, DirtyRectPresentEffect, DurableTraceAudit, DurableTraceInputEvent,
+    DurableWalEffect, EffectEquivPolicy, EffectObligationError, EffectObligationSpec,
+    EffectRecord, EffectsTheoryHashes, FramebufferAudit, VerifiedEffectObligation,
+    C_DURABLE_STORE_EXACT_SPEC, C_DURABLE_STORE_QUOTIENT_SPEC, C_RENDERER_DIRTY_RECT_SPEC,
+    C_RENDERER_EXACT_SPEC,
 };
 pub use frontier::{
     ArchivePlanEntry, BehavioralNiche, CandidateFamily, DeploymentConstraints, EmitterKind,
-    ParetoArchive, PlanMetrics, SizeTier,
+    JointArchiveEntry, JointParetoArchive, JointPlanMetrics, LemmaArchive, LemmaEntry,
+    LemmaFrontier, LemmaMetrics, LemmaNiche, LemmaStructuralClass, ParetoArchive, PlanMetrics,
+    SizeTier,
 };
 pub use horizon::{
-    certify_and_admit_checker, decide_switch_from_training, evaluate_horizon_with_decision,
-    execute_horizon_decision, holb_op_count, precheck_against_prepared,
-    prepare_verification_domain, project_switch_from_training, project_switch_overhead_costs,
-    run_workload_stream_budgeted, switch_overhead_costs, CertContext, CheckerStack, CostBreakdown,
-    HorizonArmResult, HorizonDecision, HorizonEvaluation, PreparedDomain,
-    TrainingHorizonProjection, VerifiedChecker,
+    certify_and_admit_checker, decide_switch_from_rollout, decide_switch_from_training,
+    evaluate_horizon_with_decision, execute_horizon_decision, holb_op_count,
+    precheck_against_prepared, prepare_verification_domain, project_switch_from_training,
+    project_switch_overhead_costs, run_workload_stream_budgeted, switch_overhead_costs,
+    CertContext, CheckerStack, CostBreakdown, HorizonArmResult, HorizonDecision,
+    HorizonEvaluation, PreparedDomain, TrainingHorizonProjection, VerifiedChecker,
+};
+pub use las_vegas_cost::{
+    compute_las_vegas_expected_fuel_x10000, compute_las_vegas_worst_case_fuel,
+    measure_wrapper_with_cost_model, score_and_verify_las_vegas_wrapper, LasVegasComponentCosts,
+    LasVegasCostConfig, LasVegasCostSummary, LasVegasProofBundle, LasVegasRejection, BPS_SCALE,
 };
 pub use miner::{
-    analyze_prog2_classes, compile_recipe, emit_class_lut64_wasm, emit_singleton_bitmask_lut6_wasm,
-    emit_swar3_wasm, emit_unrolled_sep3_wasm, is_universal_separating_set, levin_slice_fuel,
-    mine_all_families, prog2_from_code, render_class_lut64_rust, render_swar3_rust,
-    render_unrolled_sep3_rust, run_levin_search, swar3_op0_table, verify_checker_exhaustive_65536,
-    ArchivePrimitiveIndex, CompositionalRecipe, ExhaustiveCheckStats, FrictionNote,
-    LevinSearchConfig, LevinSearchReport, MinedCandidate, MiningCatalog, Prog2ClassAnalysis,
-    RecipeBasis, RecipeEvaluator, RecipeFastPath, SEP_BASES,
+    analyze_prog2_classes, compile_recipe, emit_adaptive_discovery_policy_wasm,
+    emit_class_lut64_wasm, emit_out_of_fuel_discovery_policy_wasm,
+    emit_out_of_range_discovery_policy_wasm, emit_singleton_bitmask_lut6_wasm,
+    emit_static_discovery_policy_wasm, emit_swar3_wasm, emit_trapping_discovery_policy_wasm,
+    emit_unrolled_sep3_wasm, eval_cas_discovery_policy, eval_discovery_policy_wasm,
+    is_universal_separating_set, levin_slice_fuel, mine_all_families, prog2_from_code,
+    render_class_lut64_rust, render_swar3_rust, render_unrolled_sep3_rust, run_levin_search,
+    swar3_op0_table, verify_checker_exhaustive_65536, verify_discovery_policy_wasm_strict,
+    ArchivePrimitiveIndex, CompositionalRecipe, CounterexampleProbeSchedule,
+    DemandCuriosityBudgetSplit, DiscoveryPolicyContext, DiscoveryPolicyEvaluation,
+    DiscoveryPolicyFallbackReason, DiscoveryPolicyParams, DiscoveryTacticPriors,
+    ExhaustiveCheckStats, FrictionNote, GrammarFamilyPriority, GrammarPolicyWeights,
+    LevinSearchConfig, LevinSearchReport, MapElitesNicheWeights, MinedCandidate, MiningCatalog,
+    Prog2ClassAnalysis, RecipeBasis, RecipeEvaluator, RecipeFastPath, DISCOVERY_POLICY_FUEL,
+    DISCOVERY_POLICY_SLOT_BUDGET_SPLIT, DISCOVERY_POLICY_SLOT_GOVERNANCE,
+    DISCOVERY_POLICY_SLOT_GRAMMAR, DISCOVERY_POLICY_SLOT_MAP_ELITES,
+    DISCOVERY_POLICY_SLOT_PROBES, DISCOVERY_POLICY_SLOT_TACTICS, GOV_FLAG_ACCEPT_UNPROVED,
+    GOV_FLAG_MUTATE_UTILITY_ANCHOR, GOV_FLAG_SKIP_CORE_ADMIT, GOV_FLAG_SKIP_REPLAY,
+    GOV_FLAG_WEAKEN_SCOPE, SEP_BASES,
 };
 pub use search::{
     evaluate_checker_on_corpus, render_candidate_source, render_reject_all_source,
@@ -56,6 +143,11 @@ pub use search::{
 
 #[cfg(test)]
 mod tests {
+    #[allow(dead_code)]
+    mod fixture_reader {
+        include!("../../../tests/fixtures/reader.rs");
+    }
+
     use std::path::PathBuf;
 
     use archive_prelude::admit_prelude;
@@ -603,41 +695,10 @@ mod tests {
 
     #[test]
     fn all_32_compiled_checkers_conform_to_lean_narrow_det_wasm() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let metatheory_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../metatheory");
-        let cli = metatheory_dir.join(".lake/build/bin/conformance_cli");
-        if !cli.is_file() {
-            let mut path_env = std::env::var("PATH").unwrap_or_default();
-            if let Ok(home) = std::env::var("HOME") {
-                let elan = format!("{home}/.elan/bin");
-                if !path_env.split(':').any(|p| p == elan) {
-                    path_env = format!("{elan}:{path_env}");
-                }
-            }
-            let out = Command::new("lake")
-                .arg("build")
-                .arg("conformance_cli")
-                .current_dir(&metatheory_dir)
-                .env("PATH", path_env)
-                .output()
-                .expect("build Lean conformance_cli");
-            assert!(
-                out.status.success(),
-                "lake build conformance_cli failed:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        let hex = |bytes: &[u8]| -> String {
-            let mut s = String::with_capacity(bytes.len() * 2);
-            for &b in bytes {
-                use std::fmt::Write as _;
-                let _ = write!(s, "{b:02x}");
-            }
-            s
-        };
+        let store = fixture_reader::FixtureStore::workspace();
+        let fixture_cases = store
+            .load_detwasm_suite("policy_compiled_32")
+            .expect("load policy_compiled_32 fixture suite");
 
         let mut pairs = training_pairs();
         pairs.extend(held_out_pairs());
@@ -655,13 +716,20 @@ mod tests {
             checkers.push((rules.label(), wasm));
         }
 
-        let mut payload = String::new();
-        let mut expected_lines = Vec::with_capacity(checkers.len() * pairs.len());
+        assert_eq!(fixture_cases.len(), checkers.len() * pairs.len());
+        let mut idx = 0usize;
         for (label, wasm) in &checkers {
-            let wasm_hex = hex(wasm);
             let module = parse_det_wasm(wasm).expect("parse checker");
             for pair in &pairs {
+                let fx = &fixture_cases[idx];
+                idx += 1;
+                let expected_label = format!("{label}::{}", pair.name);
                 let inp = pair.packed16().to_le_bytes();
+                assert_eq!(fx.label, expected_label, "fixture label mismatch at #{idx}");
+                assert_eq!(fx.wasm, *wasm, "compiled checker wasm drifted for {expected_label}");
+                assert_eq!(fx.input, inp, "fixture input mismatch for {expected_label}");
+                assert_eq!(fx.fuel, CHECKER_FUEL, "fixture fuel mismatch for {expected_label}");
+
                 let run = eval_module_bytes(&module, &inp, CHECKER_FUEL);
                 let expected_val = u32::from(pair.expected_equiv);
                 assert_eq!(
@@ -670,42 +738,13 @@ mod tests {
                     "checker {label} disagreed on {}",
                     pair.name
                 );
-                expected_lines.push((
-                    label.clone(),
-                    pair.name.clone(),
-                    format!("OK_I32 {expected_val} {}", run.fuel_used),
-                ));
-                use std::fmt::Write as _;
-                let _ = writeln!(payload, "{wasm_hex} {} {CHECKER_FUEL}", hex(&inp));
+                let rust_line = format!("OK_I32 {expected_val} {}", run.fuel_used);
+                assert_eq!(
+                    rust_line, fx.expected_output,
+                    "fixture vs Rust mismatch for checker {label} on {}",
+                    pair.name
+                );
             }
-        }
-
-        let mut child = Command::new(&cli)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn conformance_cli");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(payload.as_bytes())
-            .expect("write payload");
-        let output = child.wait_with_output().expect("wait conformance_cli");
-        assert!(
-            output.status.success(),
-            "conformance_cli failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8(output.stdout).expect("utf8");
-        let lean_lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(lean_lines.len(), expected_lines.len());
-        for ((label, pair_name, rust_line), lean_line) in expected_lines.iter().zip(lean_lines) {
-            assert_eq!(
-                rust_line, lean_line,
-                "Lean vs Rust mismatch for checker {label} on {pair_name}"
-            );
         }
     }
 
@@ -819,37 +858,10 @@ mod tests {
 
     #[test]
     fn all_mined_candidates_conform_to_lean_narrow_det_wasm() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let metatheory_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../metatheory");
-        let cli = metatheory_dir.join(".lake/build/bin/conformance_cli");
-        if !cli.is_file() {
-            let mut path_env = std::env::var("PATH").unwrap_or_default();
-            if let Ok(home) = std::env::var("HOME") {
-                let elan = format!("{home}/.elan/bin");
-                if !path_env.split(':').any(|p| p == elan) {
-                    path_env = format!("{elan}:{path_env}");
-                }
-            }
-            let out = Command::new("lake")
-                .arg("build")
-                .arg("conformance_cli")
-                .current_dir(&metatheory_dir)
-                .env("PATH", path_env)
-                .output()
-                .expect("build Lean conformance_cli");
-            assert!(out.status.success());
-        }
-
-        let hex = |bytes: &[u8]| -> String {
-            let mut s = String::with_capacity(bytes.len() * 2);
-            for &b in bytes {
-                use std::fmt::Write as _;
-                let _ = write!(s, "{b:02x}");
-            }
-            s
-        };
+        let store = fixture_reader::FixtureStore::workspace();
+        let fixture_cases = store
+            .load_detwasm_suite("policy_mined")
+            .expect("load policy_mined fixture suite");
 
         let train = training_pairs();
         let held_out = held_out_pairs();
@@ -857,52 +869,30 @@ mod tests {
         let mut pairs = train;
         pairs.extend(held_out);
 
-        let mut payload = String::new();
-        let mut expected_lines = Vec::with_capacity(catalog.candidates.len() * pairs.len());
+        assert_eq!(fixture_cases.len(), catalog.candidates.len() * pairs.len());
+        let mut idx = 0usize;
         for cand in &catalog.candidates {
-            let wasm_hex = hex(&cand.wasm);
             let module = parse_det_wasm(&cand.wasm).expect("parse mined checker");
             for pair in &pairs {
+                let fx = &fixture_cases[idx];
+                idx += 1;
+                let expected_label = format!("{}::{}", cand.id, pair.name);
                 let inp = pair.packed16().to_le_bytes();
+                assert_eq!(fx.label, expected_label, "fixture label mismatch at #{idx}");
+                assert_eq!(fx.wasm, cand.wasm, "mined checker wasm drifted for {expected_label}");
+                assert_eq!(fx.input, inp, "fixture input mismatch for {expected_label}");
+                assert_eq!(fx.fuel, CHECKER_FUEL, "fixture fuel mismatch for {expected_label}");
+
                 let run = eval_module_bytes(&module, &inp, CHECKER_FUEL);
                 let expected_val = u32::from(pair.expected_equiv);
                 assert_eq!(run.outcome, VmOutcome::Ok(Some(Val::I32(expected_val))));
-                expected_lines.push((
-                    cand.id.clone(),
-                    pair.name.clone(),
-                    format!("OK_I32 {expected_val} {}", run.fuel_used),
-                ));
-                use std::fmt::Write as _;
-                let _ = writeln!(payload, "{wasm_hex} {} {CHECKER_FUEL}", hex(&inp));
+                let rust_line = format!("OK_I32 {expected_val} {}", run.fuel_used);
+                assert_eq!(
+                    rust_line, fx.expected_output,
+                    "fixture vs Rust mismatch for mined checker {} on {}",
+                    cand.id, pair.name
+                );
             }
-        }
-
-        let mut child = Command::new(&cli)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn conformance_cli");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(payload.as_bytes())
-            .expect("write payload");
-        let output = child.wait_with_output().expect("wait conformance_cli");
-        assert!(
-            output.status.success(),
-            "conformance_cli failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8(output.stdout).expect("utf8");
-        let lean_lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(lean_lines.len(), expected_lines.len());
-        for ((label, pair_name, rust_line), lean_line) in expected_lines.iter().zip(lean_lines) {
-            assert_eq!(
-                rust_line, lean_line,
-                "Lean vs Rust mismatch for mined checker {label} on {pair_name}"
-            );
         }
     }
 }
