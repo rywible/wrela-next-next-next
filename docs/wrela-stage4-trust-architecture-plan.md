@@ -45,17 +45,17 @@ core/                 # Category 1: Immutable logic & replay kernel (docs/tcb.lo
                       # Layer 1: Aeneas-verified holw-core (K_fast) for daily speed
 
 specs/                # Category 2: Human-audited specifications (CODEOWNERS-locked, never axioms)
-  ├── targets/        # Pay-per-target ISA & runtime specs + thin launchers (absorbs tcb-targets/)
-  │   ├── wasm/       # Audited DetWasm spec (conservative DefConst in PR-51) + V8/Wasmtime host boundary
-  │   ├── arm64/      # Opt-in ARM64 ISA spec + native launcher
-  │   ├── x86_64/     # Opt-in x86_64 ISA spec + native launcher
-  │   └── webgpu/     # Opt-in WebGPU/WGSL spec + launcher
+  ├── targets/        # Pay-per-target ISA & runtime binding tables + thin launchers (absorbs tcb-targets/)
+  │   ├── wasm/       # Flat W3C binding tables (decode, validate, exec_wasm_op over 0x07 math) + W3C .wast suite + V8/Wasmtime host boundary
+  │   ├── arm64/      # Opt-in ARM64 ISA binding tables + native launcher
+  │   ├── x86_64/     # Opt-in x86_64 ISA binding tables + native launcher
+  │   └── webgpu/     # Opt-in WebGPU/WGSL binding tables + launcher
   ├── bridges/        # Pinned reflection specs checked by core/ (Prov_HOLW, WCHK layout, evalRollout)
   ├── policy/         # Audited Layer-2 activation, obligation, and risk-budget gate rules
-  └── contracts/      # Human-audited .wrela machine contracts (Seats, Store, Universe, DurableStore)
+  └── contracts/      # Human-audited declarative .wrela intent seeds (Seats, Store, Universe, DurableStore)
 
 archive/              # Category 3: 100% untrusted producers & derived facts (zero TCB forever)
-  ├── theories/       # Derived .holb theorem builders (pure math, refinements, DetVm proofs)
+  ├── theories/       # Derived 0x07 math (Bv32/Bv64/Bv128, LinMem, abstract VM), derived operational specs, refinements, DetVm proofs
   ├── provers/        # Untrusted proof search and composite checker drivers
   ├── optimizers/     # Untrusted e-graphs and schedule search
   ├── discovery/      # Untrusted conjecture mining and policy search
@@ -66,6 +66,14 @@ verification/         # Offline formal audit proofs (never in Cargo workspace, r
   ├── core_aeneas/    # Charon + Aeneas + Lean 4 proofs over core/src/
   └── seed_proofs/    # Dual-prover (Lean 4 + Coq or HOL4) proofs over K_seed (PR-52)
 ```
+
+### Specification derivation and target-binding split
+
+Keep human-audited files under `specs/` tiny by separating pure mathematical derivation (inside `archive/theories/` under `0x07` axioms) from external reality bindings (inside `specs/`):
+
+- **Declarative intent seeds vs. derived operational specs.** Contracts in `specs/contracts/` stay small declarative laws built strictly from conservative `DefConst` and witnessed `DefType`, paired with machine-checked **satisfiability** (`∃ x. Spec(x)`, ruling out vacuous contradictions) and **non-triviality** (`∃ y. ¬Spec(y)`, ruling out tautologies) theorems. Large operational specifications (WAL batching protocols, maintained indexes, bitset state machines) live in `archive/theories/` with HOL-W refinement proofs showing `OperationalSpec ==> IntentSeed`.
+- **Target-agnostic derived machine vs. flat target-binding tables.** Construct fixed-width bitvectors (`Bv32`, `Bv64`, `Bv128`), linear memory (`load_u32_le`, `store_u32_le`, bounded page growth), and generic stack stepping once in `archive/theories/` using only `0x07` (`HOL_ETA`, `HOL_CHOICE`, `HOL_INFINITY`). Prove `Bv32` unique up to isomorphism via exact cardinality (`2^32`), modular ring laws, two's-complement bijection onto `[-2^31, 2^31 - 1]`, bitwise projection, and little-endian byte serialization. Every target in `specs/targets/<isa>/` then supplies only three flat, human-audited `DefConst` tables over that shared `0x07` library: wire decoding (`decode_wasm`), static validation (`validate_wasm`), and edge-case opcode dispatch (`exec_wasm_op`, binding each opcode such as `0x6A -> bv32_add` and `0x6D -> bv32_sdiv_trap` with W3C's exact shift-mask and trap rules).
+- **External fidelity boundary.** Pure `0x07` math proves internal consistency, isomorphism of `Bv32`, and all former `WASM_*` algebraic and fuel laws as ordinary theorems. External fidelity to W3C WebAssembly, Wasmtime, and V8 is grounded by auditing the flat binding tables in `specs/targets/wasm/`, passing the official W3C `.wast` conformance suite (`i32.wast`, `i64.wast`, `memory.wast`, `br.wast`, `simd_*.wast`), and running 4-engine differential fuzzing.
 
 ### Disjoint write zones
 
@@ -146,7 +154,7 @@ Separate machine-extracted facts from curator-authored prose so builders and cur
 | L. Zero-glue Aeneas core hardening | PR-48 | Extract remaining unextracted `core/src/` glue and FIPS 180-4 SHA-256 via Aeneas | `kernel` | Yes |
 | L. Zero-glue Aeneas core hardening | PR-49 | Shrink `core/` by moving `DetVm` block lifting and derived laws into `archive/theories/` | Two-step (`archive-proofs` then `kernel`) | Yes |
 | L. Zero-glue Aeneas core hardening | PR-50 | Add crypto-agile dual-family digests (`SHA-512 \|\| SHA3-512`) and exact-equality collision guards | Two-step (`kernel` then `archive-proofs`) | Yes |
-| M. Two-tier `K_seed` bootstrap | PR-51 | Express `DetWasm` as a conservative `DefConst` spec and build pure HOL-W `K_seed` | Sequenced (`specs`, `kernel`, `archive-proofs`) | Yes |
+| M. Two-tier `K_seed` bootstrap | PR-51 | Separate the `0x07` derived machine from flat W3C Wasm binding tables and build pure HOL-W `K_seed` | Sequenced (`archive-proofs`, `specs`, `kernel`, `archive-proofs`) | Yes |
 | M. Two-tier `K_seed` bootstrap | PR-52 | Compile `K_seed` with CompCert C or CakeML, verify in two provers, and cross-check on x86_64 and ARM64 | `kernel` | Yes |
 
 One real `catalog-curation` PR lands between PR-45 and PR-46 to seed curated cards over existing `mechanical.jsonl` entries and prove the two-scope handoff in CI.
@@ -182,7 +190,7 @@ Stage 3 + Aeneas baseline
 | PR-48 | `core/src/{holb.rs,relation.rs,sha256.rs,core.rs}`, `verification/core_aeneas/`, `docs/tcb.md`, `docs/tcb.lock` |
 | PR-49 | Step 1 (`archive-proofs`): `archive/theories/src/{detvm_sem.rs,detvm_k1.rs,detvm_k2.rs}`. Step 2 (`kernel`): `core/src/{wasm.rs,hol.rs,wasm_axioms.rs}`, `verification/core_aeneas/`, `docs/tcb.md`, `docs/tcb.lock` |
 | PR-50 | Step 1 (`kernel`): `core/src/{digest.rs,sha256.rs,sha512.rs,sha3.rs,cas.rs,hol.rs,holb.rs,core.rs}`, `verification/core_aeneas/`, `scripts/check-core-gate.sh`, `docs/tcb.md`, `docs/tcb.lock`. Step 2 (`archive-proofs`): `archive/discovery/src/catalog.rs`, `tools/wrela_cli/src/` |
-| PR-51 | Step 1 (`specs`): `specs/targets/wasm/detwasm_spec.hol`. Step 2 (`kernel`): `core/seed/`, `docs/tcb.md`, `docs/tcb.lock`. Step 3 (`archive-proofs`): `tools/wrela_cli/src/` pure HOL-W proof export |
+| PR-51 | Step 1 (`archive-proofs`): `archive/theories/src/{bv.rs,linmem.rs,abstract_vm.rs}` (`0x07` derived machine). Step 2 (`specs`): `specs/targets/wasm/{decode.hol,validate.hol,exec_wasm_op.hol,conformance/}`. Step 3 (`kernel`): `core/seed/`, `docs/tcb.md`, `docs/tcb.lock`. Step 4 (`archive-proofs`): `archive/theories/src/detwasm_laws.rs`, `tools/wrela_cli/src/` pure HOL-W proof export |
 | PR-52 | `core/seed/`, `verification/seed_proofs/`, `scripts/verify-kseed-release.sh`, `.github/workflows/`, `docs/tcb.md`, `docs/tcb.lock` |
 
 ### Trust-boundary placement
@@ -194,7 +202,7 @@ Stage 3 + Aeneas baseline
 | Archive catalog (`PR-44` to `PR-46`) | Read-only `Core` replay only | Zero changes | `mechanical.jsonl`, blind dossiers, curated cards, `RefThm` query | Enforces `thm_hash` pre-existence and `statement_digest` match |
 | Zero-glue Aeneas (`PR-47` to `PR-49`) | Pure extractable Rust for `holb`, `relation`, `sha256`, and replay, plus removal of block lifting | `C_PROV_HOLW` proved sound in Lean 4 | Absorbs block-lifting tactics and derived algebraic lemmas | Proves extraction coverage and zero drift on every `kernel` PR |
 | Crypto-agile dual hashing (`PR-50`) | Versioned `v1:sha256` and `v2:sha512+sha3_512` combiner plus exact byte and AST collision checks | Zero changes | Emits `v2` digests in catalog and CLI tools | Proves `SHA-512` (FIPS 180-4) and `SHA3-512` (FIPS 202) in Lean 4 and locks dual hashes in `docs/tcb.lock` |
-| `K_seed` bootstrap (`PR-51` to `PR-52`) | ~300 LOC pure HOL-W `K_seed` (`0x07` axioms, `v2` dual digest) compiled via CompCert C or CakeML | Conservative `DefConst` `DetWasm` spec in `specs/targets/wasm/` | Exports pure HOL-W release certificates from `K_fast` | Dual-prover proofs (Lean 4 plus Coq or HOL4) and x86_64 plus ARM64 release replay |
+| `K_seed` bootstrap (`PR-51` to `PR-52`) | ~300 LOC pure HOL-W `K_seed` (`0x07` axioms, `v2` dual digest) compiled via CompCert C or CakeML | Flat W3C binding tables (`decode`, `validate`, `exec_wasm_op`) plus W3C `.wast` suite in `specs/targets/wasm/` | Derives `Bv32`, `Bv64`, and `Bv128` machine plus former `WASM_*` laws in `0x07` and exports release proofs from `K_fast` | Dual-prover proofs (Lean 4 plus Coq or HOL4) and x86_64 plus ARM64 release replay |
 
 ---
 
@@ -203,7 +211,7 @@ Stage 3 + Aeneas baseline
 - [ ] **Depends on.** Stage 3 hardening and initial `tcb-targets/` layout.
 - [ ] **Write zone.** Pre-gate structural migration (lands immediately before PR-43 enables write-zone CI).
 - [ ] **Files.** `specs/{README.md,targets/,bridges/,policy/,contracts/}`, `Cargo.toml`, `.github/CODEOWNERS`, `scripts/check-core-gate.sh`, `docs/tcb.md`, plus mechanical import updates in `archive/` and `tools/`.
-- [ ] **Change.** Create top-level `specs/` with `specs/README.md` explaining the audited-specification boundary. Move `tcb-targets/` into `specs/targets/{wasm,arm64,x86_64,webgpu}/`. Extract the kernel-pinned reflection definitions (`prov_holw.rs` and canonical `Nat` plus `evalRollout` definitions from `godel_switch.rs`) into a focused `specs/bridges/` crate, leaving derived proofs in `archive/theories/`. Extract Layer-2 audited activation, obligation, and risk-budget gate rules (`activate.rs`, `obligation.rs`, and the policy boundary of `risk_ledger.rs`) into `specs/policy/`, leaving untrusted search and scoring in `archive/policy/`. Move human-authored `.wrela` machine contracts from `archive/machines/` into `specs/contracts/`. Update `.github/CODEOWNERS` and `scripts/check-core-gate.sh` to guard `/specs/` instead of individual paths inside `archive/`. Make zero edits to `core/src/*.rs` and `docs/tcb.lock`.
+- [ ] **Change.** Create top-level `specs/` with `specs/README.md` explaining the audited-specification boundary, the conservative `DefConst` requirement (plus non-vacuity and non-triviality sanity theorems for declarative contracts), and the split between target-agnostic derived math in `archive/theories/` and flat target-binding tables in `specs/targets/`. Move `tcb-targets/` into `specs/targets/{wasm,arm64,x86_64,webgpu}/`. Extract the kernel-pinned reflection definitions (`prov_holw.rs` and canonical `Nat` plus `evalRollout` definitions from `godel_switch.rs`) into a focused `specs/bridges/` crate, leaving derived proofs in `archive/theories/`. Extract Layer-2 audited activation, obligation, and risk-budget gate rules (`activate.rs`, `obligation.rs`, and the policy boundary of `risk_ledger.rs`) into `specs/policy/`, leaving untrusted search and scoring in `archive/policy/`. Move human-authored `.wrela` machine contracts from `archive/machines/` into `specs/contracts/` and require each contract to keep a non-vacuity witness and counterexample test. Update `.github/CODEOWNERS` and `scripts/check-core-gate.sh` to guard `/specs/` instead of individual paths inside `archive/`. Make zero edits to `core/src/*.rs` and `docs/tcb.lock`.
 - [ ] **Result you see.** Every human-audited specification sits under `specs/`, every file under `archive/` is 100% untrusted with zero exceptions, and `core/src/` stays untouched.
 - [ ] **Unit.** Verify the entire Cargo workspace compiles with zero clippy warnings, all existing unit and negative-control tests pass with identical theorem hashes, and `./scripts/check-core-gate.sh` passes with `/specs/` enforced in `.github/CODEOWNERS`.
 - [ ] **Live.** Run `holw-core replay --cas <dir>` from genesis on existing Stage 3 fixtures and verify `wrela check` and `wrela deploy` resolve contracts from `specs/contracts/`.
@@ -304,17 +312,17 @@ Stage 3 + Aeneas baseline
 - [ ] **Perf.** Measure release replay wall time on the `K_0` benchmark corpus for `v1:sha256` and `v2:sha512+sha3_512`. Fail if legacy `v1:sha256` replay regresses by more than 1% or if `v2:sha512+sha3_512` dual-family hashing adds more than 5% total replay overhead.
 - [ ] **Review gate.** Operator audits `sha512.rs`, `sha3.rs`, versioned `Digest` encoding, exact-equality collision guards, and the Lean 4 FIPS 180-4 and FIPS 202 proofs before merge.
 
-## PR-51. Express `DetWasm` as a conservative `DefConst` spec and build pure HOL-W `K_seed`
+## PR-51. Separate the `0x07` derived machine from flat W3C Wasm binding tables and build pure HOL-W `K_seed`
 
 - [ ] **Depends on.** PR-50.
-- [ ] **Write zone.** Three sequential single-zone PRs (`specs`, then `kernel`, then `archive-proofs`).
-- [ ] **Files.** Step 1 (`specs`): `specs/targets/wasm/detwasm_spec.hol` and conformance tests. Step 2 (`kernel`): `core/seed/` (`K_seed` source and binary format spec), `docs/tcb.md`, `docs/tcb.lock`. Step 3 (`archive-proofs`): `tools/wrela_cli/src/` (`wrela export-seed-proof`).
-- [ ] **Change.** In Step 1 (`specs`), define `DetWasm` semantics as a conservative `DefConst` and `DefType` mathematical specification under `specs/targets/wasm/` using only pure HOL-W (`0x07` axioms: `HOL_ETA`, `HOL_CHOICE`, `HOL_INFINITY`) and validate it against the existing versioned `DetWasm` conformance fixtures (`tests/fixtures/detwasm_*.tsv`). In Step 2 (`kernel`), implement a minimal ~300-line pure HOL-W seed checker `K_seed` under `core/seed/` in strict C (ready for CompCert) or CakeML with zero Wasm interpreter, zero SIMD, zero JSON, zero `HashMap`, and zero `WASM_*` axioms. `K_seed` reads a compact binary proof stream on stdin, checks the 10 HOL-W rules plus `DefConst`, `DefType`, `RefThm`, and `0x07` axioms, and prints the versioned `v2:sha512+sha3_512` digest of the proved theorem on stdout. In Step 3 (`archive-proofs`), add `wrela export-seed-proof` to emit pure `0x07` HOL-W release proof certificates from `K_fast` (`holw-core`) for high-stakes theorems so release assurance depends zero percent on `K_fast` or LLVM.
-- [ ] **Result you see.** `DetWasm` is a human-audited conservative specification that can never introduce logical inconsistency, and a ~300-line `K_seed` binary independently checks exported pure HOL-W release proofs with dual-family `v2:sha512+sha3_512` digests without trusting `K_fast` or any Wasm runtime.
-- [ ] **Unit.** Verify `K_seed` accepts valid `0x07` proofs, rejects every single-rule violation (bad type, free-variable capture in `Abs`, dropped hypothesis, duplicate `DefConst`, non-Boolean `DefType` predicate, forbidden axiom bit), and matches `holw-core`'s canonical `v2:sha512+sha3_512` theorem digest byte for byte on exported theorems.
-- [ ] **Live.** Export pure HOL-W release certificates for core prelude and rewrite theorems via `wrela export-seed-proof`, check them with `K_seed`, and confirm identical dual-family theorem digests against `holw-core replay`.
+- [ ] **Write zone.** Four sequential single-zone PRs (`archive-proofs`, then `specs`, then `kernel`, then `archive-proofs`) obeying PR-43 write-zone isolation.
+- [ ] **Files.** Step 1 (`archive-proofs`): `archive/theories/src/{bv.rs,linmem.rs,abstract_vm.rs}`. Step 2 (`specs`): `specs/targets/wasm/{decode.hol,validate.hol,exec_wasm_op.hol,conformance/}`. Step 3 (`kernel`): `core/seed/` (`K_seed` source and binary format spec), `docs/tcb.md`, `docs/tcb.lock`. Step 4 (`archive-proofs`): `archive/theories/src/detwasm_laws.rs`, `tools/wrela_cli/src/` (`wrela export-seed-proof`).
+- [ ] **Change.** In Step 1 (`archive-proofs`), construct the target-agnostic mathematical machine library purely from `0x07` axioms (`HOL_ETA`, `HOL_CHOICE`, `HOL_INFINITY`) using conservative `DefConst` and witnessed `DefType`: `Bv32`, `Bv64`, `Bv128`, total linear memory (`load_u32_le`, `store_u32_le`, bounded page growth), and generic stack and control-frame stepping. Prove `Bv32` unique up to isomorphism via exact cardinality (`2^32`), modular ring laws, two's-complement bijection onto `[-2^31, 2^31 - 1]`, bitwise projection, and little-endian byte serialization (reused later by ARM64, x86_64, and WebGPU). In Step 2 (`specs`), define `DetWasm` under `specs/targets/wasm/` as three small, flat `DefConst` tables binding W3C WebAssembly onto that `0x07` library: `decode_wasm` (wire format, LEB128, opcode byte map), `validate_wasm` (static typing), and `exec_wasm_op` (1-line opcode dispatch encoding W3C edge cases such as shift masking `mod 32`, `I32DivS` traps on `0` and `INT32_MIN / -1`, and `MemoryGrow` returning `-1`). Validate external fidelity with the official W3C `.wast` conformance suite (`i32.wast`, `i64.wast`, `memory.wast`, `br.wast`, `simd_*.wast` for the `DetWasm` subset) plus 4-engine differential fuzzing across `specs/targets/wasm/`, the W3C OCaml reference interpreter, Wasmtime, and Node V8. In Step 3 (`kernel`), implement a minimal ~300-line pure HOL-W seed checker `K_seed` under `core/seed/` in strict C (ready for CompCert) or CakeML with zero Wasm interpreter, zero SIMD, zero JSON, zero `HashMap`, and zero `WASM_*` axioms, outputting `v2:sha512+sha3_512` theorem digests. In Step 4 (`archive-proofs`), prove all former `WASM_SMALL_STEP` and `WASM_BYTECODE_BRIDGE` laws (`AluIdentity`, `FuelMonotonicity`, `OkIsOk`, `U32RingArith`, `VmFuelInd`, determinism, memory isolation, and type soundness) as ordinary `0x07` theorems over `specs/targets/wasm/`, and add `wrela export-seed-proof` so `K_fast` (`holw-core`) exports pure `0x07` release certificates checked directly by `K_seed`.
+- [ ] **Result you see.** Zero Wasm axioms remain in Layer 0, `Bv32` is proved mathematically isomorphic to 32-bit two's-complement integers under `0x07`, W3C opcode alignment is audited via three flat tables plus official `.wast` and 4-engine fuzzing, and a ~300-line `K_seed` binary independently checks exported release proofs without trusting `K_fast` or any Wasm runtime.
+- [ ] **Unit.** Verify all `Bv32`, `Bv64`, `Bv128` isomorphism theorems and derived `detwasm_laws.rs` theorems replay under `used_axioms <= 0x07`. Verify the W3C `.wast` `DetWasm` suite passes 100% with zero trap or boundary mismatches. Verify `K_seed` accepts valid `0x07` proofs, rejects every single-rule violation (bad type, free-variable capture in `Abs`, dropped hypothesis, duplicate `DefConst`, non-Boolean `DefType` predicate, forbidden axiom bit), and matches `holw-core`'s canonical `v2:sha512+sha3_512` theorem digest byte for byte.
+- [ ] **Live.** Run 4-engine differential fuzzing (at least 10,000 random valid `DetWasm` modules across `specs/targets/wasm/`, W3C reference interpreter, Wasmtime, and Node V8 with zero divergences), export pure `0x07` release certificates via `wrela export-seed-proof`, check them with `K_seed`, and confirm identical dual-family digests against `holw-core replay`.
 - [ ] **Perf.** Measure `K_seed` core logic line count (excluding standard FIPS 180-4 and FIPS 202 hash routines) and release-certificate verification wall time. Fail if `K_seed` proof-checking logic exceeds 450 non-blank, non-comment lines or if checking a 10,000-step exported proof exceeds 2 seconds.
-- [ ] **Review gate.** Operator performs a complete line-by-line human audit of `K_seed` and `specs/targets/wasm/` before proceeding to PR-52.
+- [ ] **Review gate.** Operator audits `K_seed` line by line and audits the three flat binding tables in `specs/targets/wasm/` against the W3C WebAssembly specification before proceeding to PR-52.
 
 ## PR-52. Compile `K_seed` with CompCert C or CakeML, verify in two provers, and cross-check on x86_64 and ARM64
 
