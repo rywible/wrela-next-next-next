@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "0464edcae59272b39b9e1a1cc303601093a3a0fc90b3aaefc5f5dedc1cd5b3e4",
+  "statement_digest": "2bec482e43707f4b88aae1f05df3f8a66c70ceee803ea993e939b741867bb82a",
+  "canonical_name": "logic.quant.exists_def",
+  "aliases": ["exists_def"],
+  "meaning": "Defines the polymorphic existential quantifier exists['a] impredicatively as (\\x0:'a -> bool. forall x1:bool. (forall x2:'a. x0 x2 ==> x1) ==> x1).",
+  "tags": ["definition", "exists", "logic", "polymorphic", "quantifier"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "adf0f69cf0afc1c1cbea353eae1dff835bafb86d3f1c74bc566761007e60d63e",
+  "statement_digest": "331fb98e35361349dd8d9d8e72def2b28727150e1d45ad275638721da9e2413a",
+  "canonical_name": "wasm.step.self_op_zero_expr_eq_zero",
+  "aliases": ["raw_self_cancel_eq_zero_fn", "wasm_step_zero_expr_eq_const_zero"],
+  "meaning": "Proves (using axiom mask 16) that the specific raw wasm_step lambda expression combining opcodes 114, 115, 107, 71, 113, and 73 on (x0, x0) equals the constant zero function (\\x0:u32. 0u32).",
+  "tags": ["axiomatic", "concrete_expr", "const_zero", "u32", "wasm_step"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

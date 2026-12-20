@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "7a7c9af699d6ae05d851f3a8627d3b5eedf829bc3cdf10f5a0bea614afbf0e82",
+  "statement_digest": "a438acdbd87be059be36b85192ace344cc2781f97c7928278bf2efb0ce1c6b90",
+  "canonical_name": "wasm.w32.or_def",
+  "aliases": ["w32_or_def"],
+  "meaning": "Defines w32_or as the binary u32 operation delegating to wasm_step with opcode 114u32 (0x72).",
+  "tags": ["bitwise_or", "definition", "u32", "w32", "wasm_step"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}
