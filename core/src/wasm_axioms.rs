@@ -2,8 +2,8 @@ use crate::hol::{
     AxiomSet, HolArena, TermId, TermKind, Thm, CONST_EVAL_WASM, CONST_WASM_DECODE_OK,
     CONST_WASM_IS_OK, CONST_WASM_STEP,
 };
-use crate::isa::{eval_alu, AluOp, ALU_TABLE};
-use crate::wasm::{Trap, Val, VmOutcome};
+use crate::isa::AluOp;
+use crate::wasm::{Trap, VmOutcome};
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,20 +30,34 @@ impl SymbolicAluOp {
     #[inline] pub const fn to_tag(self) -> u8 { self as u8 }
     #[inline] pub fn from_tag(tag: u8) -> Option<Self> { Self::ALL.get(tag as usize).copied() }
 
-    pub fn opcode_byte(self) -> u8 {
-        let target = self.to_alu_op();
-        ALU_TABLE.iter().find(|s| s.op == target).expect("op in ALU_TABLE").byte
+    #[inline]
+    pub const fn opcode_byte(self) -> u8 {
+        match self {
+            Self::I32Eqz => 0x45, Self::I32Eq => 0x46, Self::I32Ne => 0x47,
+            Self::I32LtU => 0x49, Self::I32LeS => 0x4c, Self::I32GeU => 0x4f,
+            Self::I32Add => 0x6a, Self::I32Sub => 0x6b, Self::I32Mul => 0x6c,
+            Self::I32And => 0x71, Self::I32Or => 0x72, Self::I32Xor => 0x73,
+            Self::I32Shl => 0x74, Self::I32ShrU => 0x76,
+        }
     }
 
-    pub fn eval(self, a: u32, b: u32) -> u32 {
-        let mut stack = match self {
-            Self::I32Eqz => vec![Val::I32(a)],
-            _ => vec![Val::I32(a), Val::I32(b)],
-        };
-        eval_alu(self.to_alu_op(), &mut stack).expect("total i32 ALU op cannot trap");
-        match stack.pop() {
-            Some(Val::I32(out)) => out,
-            _ => unreachable!("i32 ALU op pushes Val::I32"),
+    #[inline]
+    pub const fn eval(self, a: u32, b: u32) -> u32 {
+        match self {
+            Self::I32Add => a.wrapping_add(b),
+            Self::I32Sub => a.wrapping_sub(b),
+            Self::I32Mul => a.wrapping_mul(b),
+            Self::I32Xor => a ^ b,
+            Self::I32And => a & b,
+            Self::I32Or => a | b,
+            Self::I32Shl => a.wrapping_shl(b),
+            Self::I32ShrU => a.wrapping_shr(b),
+            Self::I32Eq => (a == b) as u32,
+            Self::I32Ne => (a != b) as u32,
+            Self::I32LtU => (a < b) as u32,
+            Self::I32LeS => ((a as i32) <= (b as i32)) as u32,
+            Self::I32GeU => (a >= b) as u32,
+            Self::I32Eqz => (a == 0) as u32,
         }
     }
 }

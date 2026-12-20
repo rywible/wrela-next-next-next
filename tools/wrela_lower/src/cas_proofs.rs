@@ -315,7 +315,7 @@ fn admit_or_reuse_const(
     const_id: u32,
     build_rhs: impl Fn(&mut HolArena) -> Result<TermId, HolError>,
 ) -> Result<Hash, AdmitError> {
-    if core.kernel().arena().consts.contains_key(&const_id) {
+    if core.kernel().arena().has_const(const_id) {
         let mut arena = HolArena::new();
         let rhs = build_rhs(&mut arena)?;
         let ty = {

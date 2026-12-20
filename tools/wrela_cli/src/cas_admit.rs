@@ -61,7 +61,7 @@ fn admit_or_reuse_trace_spec(
     input_bytes: &[u8],
     expected_digest: u32,
 ) -> Result<Hash, String> {
-    if core.kernel().arena().consts.contains_key(&const_id) {
+    if core.kernel().arena().has_const(const_id) {
         let mut arena = HolArena::new();
         let rhs = mk_trace_spec_rhs(&mut arena, input_bytes, expected_digest);
         let b = arena.ty_bool();

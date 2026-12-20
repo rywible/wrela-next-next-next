@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fixture_reader::{sha256, to_hex, FixtureStore, HolFixtureCase, FIXTURE_FORMAT_VERSION};
 use holw_core::hol::{AxiomSet, HolError, Kernel};
-use holw_core::holb::{decode_holb, encode_term_canonical};
+use holw_core::holb::encode_term_canonical;
 
 fn to_hex_lower(bytes: &[u8]) -> String {
     if bytes.is_empty() {
@@ -64,16 +64,13 @@ fn run_rust_case(case: &HolFixtureCase) -> String {
     }
     let mut parts = Vec::with_capacity(case.proofs.len());
     for holb in &case.proofs {
-        let res = match decode_holb(k.arena_mut(), holb) {
+        let res = match k.verify_holb(holb) {
+            Ok((_, thm)) => {
+                let canon = encode_term_canonical(k.arena(), thm.concl)
+                    .expect("canonical encode derived conclusion");
+                format!("OK {} {}", to_hex_lower(&canon), thm.used_axioms.0)
+            }
             Err(err) => format!("ERR {}", hol_error_tag(&err)),
-            Ok(ops) => match k.verify_ops(&ops) {
-                Ok((_, thm)) => {
-                    let canon = encode_term_canonical(k.arena(), thm.concl)
-                        .expect("canonical encode derived conclusion");
-                    format!("OK {} {}", to_hex_lower(&canon), thm.used_axioms.0)
-                }
-                Err(err) => format!("ERR {}", hol_error_tag(&err)),
-            },
         };
         parts.push(res);
     }

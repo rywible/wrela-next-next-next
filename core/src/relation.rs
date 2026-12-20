@@ -116,17 +116,17 @@ fn parse_rel(c: &mut JsonCursor<'_>) -> Result<Relationship, String> {
     }
 }
 
-struct JsonCursor<'a> { s: &'a [u8], pos: usize }
+struct JsonCursor<'a> { raw: &'a str, s: &'a [u8], pos: usize }
 impl<'a> JsonCursor<'a> {
-    fn new(s: &'a str) -> Self { Self { s: s.as_bytes(), pos: 0 } }
+    fn new(s: &'a str) -> Self { Self { raw: s, s: s.as_bytes(), pos: 0 } }
     fn ws(&mut self) { while self.pos < self.s.len() && matches!(self.s[self.pos], b' ' | b'\t' | b'\r' | b'\n') { self.pos += 1; } }
     fn eat(&mut self, b: u8) -> bool { self.ws(); if self.s.get(self.pos) == Some(&b) { self.pos += 1; true } else { false } }
-    fn expect(&mut self, b: u8) -> Result<(), String> { if self.eat(b) { Ok(()) } else { Err(format!("expected '{}'", b as char)) } }
+    fn expect_byte(&mut self, b: u8) -> Result<(), String> { if self.eat(b) { Ok(()) } else { Err(format!("expected '{}'", b as char)) } }
     fn finish(&mut self) -> Result<(), String> { self.ws(); if self.pos == self.s.len() { Ok(()) } else { Err("trailing garbage".into()) } }
     fn hash(&mut self) -> Result<Hash, String> { from_hex(&self.str()?).ok_or_else(|| "invalid hex hash".into()) }
     fn obj(&mut self, mut f: impl FnMut(&str, &mut Self) -> Result<u8, String>) -> Result<u16, String> {
-        self.expect(b'{')?; let mut mask = 0u16; if self.eat(b'}') { return Ok(mask); }
-        loop { let k = self.str()?; self.expect(b':')?; let bit = f(&k, self)?; if mask & (1 << bit) != 0 { return Err(format!("duplicate field: {k}")); } mask |= 1 << bit; if !self.eat(b',') { self.expect(b'}')?; return Ok(mask); } }
+        self.expect_byte(b'{')?; let mut mask = 0u16; if self.eat(b'}') { return Ok(mask); }
+        loop { let k = self.str()?; self.expect_byte(b':')?; let bit = f(&k, self)?; if mask & (1 << bit) != 0 { return Err(format!("duplicate field: {k}")); } mask |= 1 << bit; if !self.eat(b',') { self.expect_byte(b'}')?; return Ok(mask); } }
     }
     fn u64(&mut self) -> Result<u64, String> {
         self.ws(); let s = self.pos; while self.pos < self.s.len() && self.s[self.pos].is_ascii_digit() { self.pos += 1; }
@@ -134,20 +134,34 @@ impl<'a> JsonCursor<'a> {
         std::str::from_utf8(sl).map_err(|_| "utf8")?.parse().map_err(|_| "u64 overflow".into())
     }
     fn str(&mut self) -> Result<String, String> {
-        self.expect(b'"')?; let mut out = String::new();
+        self.expect_byte(b'"')?; let mut out = String::new();
         while let Some(&b) = self.s.get(self.pos) {
             self.pos += 1;
             match b {
                 b'"' => return Ok(out),
                 b'\\' => {
                     let esc = *self.s.get(self.pos).ok_or("unterminated escape")?; self.pos += 1;
-                    out.push(match esc { b'"' => '"', b'\\' => '\\', b'/' => '/', b'b' => '\u{08}', b'f' => '\u{0c}', b'n' => '\n', b'r' => '\r', b't' => '\t', b'u' => { let hex = self.s.get(self.pos..self.pos + 4).ok_or("bad \\u escape")?; self.pos += 4; char::from_u32(u32::from_str_radix(std::str::from_utf8(hex).map_err(|_| "bad \\u")?, 16).map_err(|_| "bad \\u hex")?).ok_or("invalid unicode")? } _ => return Err("invalid escape".into()) });
+                    out.push(match esc {
+                        b'"' => '"', b'\\' => '\\', b'/' => '/', b'b' => '\u{08}', b'f' => '\u{0c}', b'n' => '\n', b'r' => '\r', b't' => '\t',
+                        b'u' => {
+                            let hex = self.s.get(self.pos..self.pos + 4).ok_or("bad \\u escape")?;
+                            if !hex.iter().all(u8::is_ascii_hexdigit) { return Err("bad \\u hex".into()); }
+                            self.pos += 4;
+                            char::from_u32(u32::from_str_radix(std::str::from_utf8(hex).map_err(|_| "bad \\u")?, 16).map_err(|_| "bad \\u hex")?).ok_or("invalid unicode")?
+                        }
+                        _ => return Err("invalid escape".into()),
+                    });
                 }
                 c if c < 0x20 => return Err("unescaped control char".into()),
-                _ => { let ch = std::str::from_utf8(&self.s[self.pos - 1..]).map_err(|_| "utf8")?.chars().next().ok_or("eof")?; self.pos += ch.len_utf8() - 1; out.push(ch); }
+                c if c < 0x80 => out.push(c as char),
+                _ => {
+                    let ch = self.raw.get(self.pos - 1..).and_then(|t| t.chars().next()).ok_or("utf8")?;
+                    self.pos += ch.len_utf8() - 1;
+                    out.push(ch);
+                }
             }
         }
         Err("unterminated string".into())
     }
-    fn hash_array(&mut self) -> Result<Vec<Hash>, String> { self.expect(b'[')?; let mut out = Vec::new(); if self.eat(b']') { return Ok(out); } loop { out.push(self.hash()?); if !self.eat(b',') { self.expect(b']')?; return Ok(out); } } }
+    fn hash_array(&mut self) -> Result<Vec<Hash>, String> { self.expect_byte(b'[')?; let mut out = Vec::new(); if self.eat(b']') { return Ok(out); } loop { out.push(self.hash()?); if !self.eat(b',') { self.expect_byte(b']')?; return Ok(out); } } }
 }

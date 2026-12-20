@@ -438,76 +438,92 @@ fn build_reflected_11op_holb(
     encode_holb(arena, &ops).expect("encode 11-op reflected .holb")
 }
 
+fn verify_in(k: &mut Kernel, arena: &HolArena, ops: &[ProofOp]) -> Result<(holw_core::sha256::Hash, holw_core::hol::Thm), HolError> {
+    let holb = encode_holb(arena, ops)?;
+    k.verify_holb(&holb)
+}
+
 #[test]
 fn ten_hol_rules_and_capture_avoidance() {
     let mut k = Kernel::new();
-    let a = k.arena_mut().ty_var(0);
-    let b = k.arena_mut().ty_bool();
-    let u32_ty = k.arena_mut().ty_u32();
-    let x = k.arena_mut().mk_fvar(0, a);
-    let y = k.arena_mut().mk_fvar(1, a);
-    let fab = k.arena_mut().ty_fun(a, b);
-    let f = k.arena_mut().mk_fvar(2, fab);
+    let mut arena = HolArena::new();
+    let a = arena.ty_var(0);
+    let b = arena.ty_bool();
+    let u32_ty = arena.ty_u32();
+    let x = arena.mk_fvar(0, a);
+    let y = arena.mk_fvar(1, a);
+    let fab = arena.ty_fun(a, b);
+    let f = arena.mk_fvar(2, fab);
 
-    // Refl, Trans, MkComb, Abs, InstType, InstTerm
-    let eq_xy = k.arena_mut().mk_eq(x, y).unwrap();
+    // Refl, Trans, MkComb, Abs, InstType, InstTerm, DeductAntisym, EqMp
+    let eq_xy = arena.mk_eq(x, y).unwrap();
+    let lit7 = arena.intern_term(TermKind::U32Lit(7));
     let ops = vec![
-        ProofOp::Assume(eq_xy),                                    // 0: x = y |- x = y
-        ProofOp::Refl(f),                                          // 1: |- f = f
-        ProofOp::MkComb(1, 0),                                     // 2: x = y |- f x = f y
-        ProofOp::Refl(x),                                          // 3: |- x = x
-        ProofOp::Trans(3, 0),                                      // 4: x = y |- x = y
-        ProofOp::Abs { fvar_id: 2, ty: k.arena_mut().ty_fun(a, b), thm: 2 }, // 5: x=y |- (\f. f x) = (\f. f y)
-        ProofOp::InstType { subst: vec![(0, u32_ty)], thm: 5 },    // 6: x:u32=y:u32 |- (\f. f x) = (\f. f y)
+        ProofOp::Assume(eq_xy),                                 // 0: x = y |- x = y
+        ProofOp::Refl(f),                                       // 1: |- f = f
+        ProofOp::MkComb(1, 0),                                  // 2: x = y |- f x = f y
+        ProofOp::Refl(x),                                       // 3: |- x = x
+        ProofOp::Trans(3, 0),                                   // 4: x = y |- x = y
+        ProofOp::Abs { fvar_id: 2, ty: fab, thm: 2 },           // 5: x=y |- (\f. f x) = (\f. f y)
+        ProofOp::InstType { subst: vec![(0, u32_ty)], thm: 5 }, // 6: x:u32=y:u32 |- (\f. f x) = (\f. f y)
         ProofOp::InstTerm {
-            subst: vec![
-                (0, u32_ty, k.arena_mut().intern_term(TermKind::U32Lit(7))),
-                (1, u32_ty, k.arena_mut().intern_term(TermKind::U32Lit(7))),
-            ],
+            subst: vec![(0, u32_ty, lit7), (1, u32_ty, lit7)],
             thm: 6,
-        }, // 7: 7=7 |- (\f. f 7) = (\f. f 7)
+        },                                                      // 7: 7=7 |- (\f. f 7) = (\f. f 7)
+        ProofOp::Refl(lit7),                                    // 8: |- 7 = 7
+        ProofOp::DeductAntisym(8, 7),                           // 9: |- (7 = 7) = ((\f. f 7) = (\f. f 7))
+        ProofOp::EqMp { eq_thm: 9, p_thm: 8 },                  // 10: |- (\f. f 7) = (\f. f 7)
     ];
-    let thms = k.execute_ops(&ops).expect("execute rules");
-    let lit7 = k.arena_mut().intern_term(TermKind::U32Lit(7));
-    let eq77 = k.arena_mut().mk_eq(lit7, lit7).unwrap();
-    assert_eq!(thms[7].hyps, vec![eq77]);
+    let (_, closed) = verify_in(&mut k, &arena, &ops).expect("verify all rules");
+    assert!(closed.hyps.is_empty());
 
     // Capture-avoiding Beta: (\x:u32. \y:u32. x) (FVar(0, u32)) = (\y:u32. FVar(0, u32))
-    let bv1 = k.arena_mut().mk_bvar(1, u32_ty);
-    let inner_abs = k.arena_mut().mk_abs(u32_ty, bv1);
-    let outer_abs = k.arena_mut().mk_abs(u32_ty, inner_abs);
-    let free_y = k.arena_mut().mk_fvar(0, u32_ty);
-    let (_, beta_thm) = k.verify_ops(&[ProofOp::Beta { abs: outer_abs, arg: free_y }]).unwrap();
+    let bv1 = arena.mk_bvar(1, u32_ty);
+    let inner_abs = arena.mk_abs(u32_ty, bv1);
+    let outer_abs = arena.mk_abs(u32_ty, inner_abs);
+    let free_y = arena.mk_fvar(0, u32_ty);
+    let (_, beta_thm) = verify_in(&mut k, &arena, &[ProofOp::Beta { abs: outer_abs, arg: free_y }]).unwrap();
     let (_, _, rhs) = k.arena().dest_eq(beta_thm.concl).unwrap();
-    let expected_rhs = k.arena_mut().mk_abs(u32_ty, free_y);
-    assert_eq!(rhs, expected_rhs, "FVar must not be captured by inner Abs");
+    let expected_rhs = arena.mk_abs(u32_ty, free_y);
+    assert_eq!(
+        encode_term_canonical(k.arena(), rhs).unwrap(),
+        encode_term_canonical(&arena, expected_rhs).unwrap(),
+        "FVar must not be captured by inner Abs"
+    );
 
-    // Capture-avoiding InstTerm under Abs: replacing FVar(0, u32) inside (\y:u32. y = FVar(0)) with (\z. z) applied or another FVar
-    let bv0 = k.arena_mut().mk_bvar(0, u32_ty);
-    let body_eq = k.arena_mut().mk_eq_typed(u32_ty, bv0, free_y);
-    let lam = k.arena_mut().mk_abs(u32_ty, body_eq);
-    let free_z = k.arena_mut().mk_fvar(99, u32_ty);
-    let (_, inst_thm) = k
-        .verify_ops(&[
+    // Capture-avoiding InstTerm under Abs
+    let bv0 = arena.mk_bvar(0, u32_ty);
+    let body_eq = arena.mk_eq_typed(u32_ty, bv0, free_y);
+    let lam = arena.mk_abs(u32_ty, body_eq);
+    let free_z = arena.mk_fvar(99, u32_ty);
+    let (_, inst_thm) = verify_in(
+        &mut k,
+        &arena,
+        &[
             ProofOp::Refl(lam),
             ProofOp::InstTerm { subst: vec![(0, u32_ty, free_z)], thm: 0 },
-        ])
-        .unwrap();
-    let expected_body = k.arena_mut().mk_eq_typed(u32_ty, bv0, free_z);
-    let expected_lam = k.arena_mut().mk_abs(u32_ty, expected_body);
+        ],
+    )
+    .unwrap();
+    let expected_body = arena.mk_eq_typed(u32_ty, bv0, free_z);
+    let expected_lam = arena.mk_abs(u32_ty, expected_body);
     let (_, lhs, rhs) = k.arena().dest_eq(inst_thm.concl).unwrap();
-    assert_eq!(lhs, expected_lam);
-    assert_eq!(rhs, expected_lam);
+    let exp_bytes = encode_term_canonical(&arena, expected_lam).unwrap();
+    assert_eq!(encode_term_canonical(k.arena(), lhs).unwrap(), exp_bytes);
+    assert_eq!(encode_term_canonical(k.arena(), rhs).unwrap(), exp_bytes);
 
     // DeductAntisym + EqMp
-    let p = k.arena_mut().mk_fvar(5, b);
-    let (_, eq_pp) = k
-        .verify_ops(&[
+    let p = arena.mk_fvar(5, b);
+    let (_, eq_pp) = verify_in(
+        &mut k,
+        &arena,
+        &[
             ProofOp::Assume(p),
             ProofOp::Assume(p),
             ProofOp::DeductAntisym(0, 1),
-        ])
-        .unwrap();
+        ],
+    )
+    .unwrap();
     assert!(eq_pp.hyps.is_empty());
     assert_eq!(eq_pp.used_axioms, AxiomSet::EMPTY);
 }
@@ -515,27 +531,26 @@ fn ten_hol_rules_and_capture_avoidance() {
 #[test]
 fn def_const_and_def_type_soundness_and_propagation() {
     let mut k = Kernel::new();
-    let b = k.arena_mut().ty_bool();
-    let a = k.arena_mut().ty_var(0);
+    let mut arena = HolArena::new();
+    let b = arena.ty_bool();
+    let a = arena.ty_var(0);
 
     // Polymorphic DefConst: ID : a -> a = \x:a. x
-    let bv0 = k.arena_mut().mk_bvar(0, a);
-    let poly_id = k.arena_mut().mk_abs(a, bv0);
-    let (id_hash, id_thm) = k
-        .verify_ops(&[ProofOp::DefConst { id: 200, ty_arity: 1, rhs: poly_id }])
+    let bv0 = arena.mk_bvar(0, a);
+    let poly_id = arena.mk_abs(a, bv0);
+    let (id_hash, id_thm) = verify_in(&mut k, &arena, &[ProofOp::DefConst { id: 200, ty_arity: 1, rhs: poly_id }])
         .expect("poly DefConst");
     assert_eq!(id_thm.used_axioms, AxiomSet::EMPTY);
     assert!(k.get_thm(&id_hash).is_some());
 
     // DefType with predicate P = \x:Bool. x = x, witness = (\x. x = x) TRUE (using Beta + Refl)
-    let bv_b = k.arena_mut().mk_bvar(0, b);
-    let pred_body = k.arena_mut().mk_eq_typed(b, bv_b, bv_b);
-    let pred = k.arena_mut().mk_abs(b, pred_body);
-    let tr = k.arena_mut().mk_true();
-    let p_tr = k.arena_mut().mk_app(pred, tr);
-    let eq_b = k.arena_mut().mk_const(CONST_EQ, vec![b]);
+    let bv_b = arena.mk_bvar(0, b);
+    let pred_body = arena.mk_eq_typed(b, bv_b, bv_b);
+    let pred = arena.mk_abs(b, pred_body);
+    let tr = arena.mk_true();
+    let p_tr = arena.mk_app(pred, tr);
+    let eq_b = arena.mk_const(CONST_EQ, vec![b]);
 
-    // Prove |- pred tr using Beta(pred, tr) + Sym + EqMp(Refl(tr))
     let ops = vec![
         ProofOp::Beta { abs: pred, arg: tr },       // 0: pred tr = (tr = tr)
         ProofOp::Refl(eq_b),                        // 1: (=) = (=)
@@ -547,12 +562,12 @@ fn def_const_and_def_type_soundness_and_propagation() {
         ProofOp::EqMp { eq_thm: 5, p_thm: 6 },      // 7: pred tr
         ProofOp::DefType { ty_id: 50, ty_arity: 0, abs_id: 201, rep_id: 202, witness_thm: 7 },
     ];
-    let (_, abs_rep) = k.verify_ops(&ops).expect("DefType");
+    let (_, abs_rep) = verify_in(&mut k, &arena, &ops).expect("DefType");
     assert_eq!(abs_rep.used_axioms, AxiomSet::EMPTY);
-    assert_eq!(k.arena().type_of(abs_rep.concl), Ok(b));
+    assert_eq!(k.arena().type_of(abs_rep.concl), Ok(k.arena().ty_bool()));
 
     let rep_abs = k.rep_abs_thm(50).expect("rep_abs registered").clone();
-    assert_eq!(k.arena().type_of(rep_abs.concl), Ok(b));
+    assert_eq!(k.arena().type_of(rep_abs.concl), Ok(k.arena().ty_bool()));
     let ra_hash = hash_thm_concl(k.arena(), rep_abs.concl).unwrap();
     let (_, reffed) = k.verify_ops(&[ProofOp::RefThm(ra_hash)]).expect("RefThm(rep_abs)");
     assert_eq!(reffed.concl, rep_abs.concl);
@@ -639,17 +654,21 @@ fn foundational_axioms_and_wasm_axioms_manifest() {
     assert_eq!(merged.used_thms, expected_thms);
 
     // Pure cached theorem must not be overwritten by a later axiom-tainted proof of the same conclusion
-    let tr = k.arena_mut().mk_true();
-    let (pure_h, pure_thm) = k.verify_ops(&[ProofOp::Refl(tr)]).unwrap();
+    let mut arena = HolArena::new();
+    let tr = arena.mk_true();
+    let (pure_h, pure_thm) = verify_in(&mut k, &arena, &[ProofOp::Refl(tr)]).unwrap();
     assert_eq!(pure_thm.used_axioms, AxiomSet::EMPTY);
-    let (_, tainted_thm) = k
-        .verify_ops(&[
+    let (_, tainted_thm) = verify_in(
+        &mut k,
+        &arena,
+        &[
             ProofOp::FoundationalAxiom(FoundationalAxiomKind::HolEta),
             ProofOp::Refl(tr),
             ProofOp::DeductAntisym(0, 1),
             ProofOp::EqMp { eq_thm: 2, p_thm: 0 },
-        ])
-        .unwrap();
+        ],
+    )
+    .unwrap();
     assert_eq!(tainted_thm.concl, pure_thm.concl);
     assert_eq!(tainted_thm.used_axioms, AxiomSet::HOL_ETA);
     assert_eq!(k.get_thm(&pure_h).unwrap().used_axioms, AxiomSet::EMPTY);
@@ -658,93 +677,88 @@ fn foundational_axioms_and_wasm_axioms_manifest() {
 #[test]
 fn negative_soundness_rejections() {
     let mut k = Kernel::new();
-    let b = k.arena().ty_bool();
-    let u32_ty = k.arena().ty_u32();
-    let p = k.arena_mut().mk_fvar(0, b);
-    let x = k.arena_mut().mk_fvar(1, u32_ty);
+    let mut arena = HolArena::new();
+    let b = arena.ty_bool();
+    let u32_ty = arena.ty_u32();
+    let p = arena.mk_fvar(0, b);
+    let x = arena.mk_fvar(1, u32_ty);
 
     // 1. Unclosed hypothesis rejected + DefConst rollback verified
-    let tr = k.arena_mut().mk_true();
-    let err = k
-        .verify_ops(&[
+    let tr = arena.mk_true();
+    let err = verify_in(
+        &mut k,
+        &arena,
+        &[
             ProofOp::DefConst { id: 300, ty_arity: 0, rhs: tr },
             ProofOp::Assume(p),
-        ])
-        .unwrap_err();
+        ],
+    )
+    .unwrap_err();
     assert_eq!(err, HolError::UnclosedHypotheses);
-    assert!(!k.arena().consts.contains_key(&300), "DefConst must roll back on failed proof");
+    assert!(!k.arena().has_const(300), "DefConst must roll back on failed proof");
 
     // 2. Abs over free variable in hypotheses rejected
-    let p_eq_p = k.arena_mut().mk_eq(p, p).unwrap();
-    let err = k
-        .execute_ops(&[
+    let err = verify_in(
+        &mut k,
+        &arena,
+        &[
             ProofOp::Assume(p),
             ProofOp::Refl(p),
-            ProofOp::DeductAntisym(0, 1), // |- p = (p = p) with hyps [p] wait: DeductAntisym drops p from 1? No: 0 has [p]|-p, 1 has []|-p=p => [p]|-p=(p=p)
+            ProofOp::DeductAntisym(0, 1),
             ProofOp::Abs { fvar_id: 0, ty: b, thm: 2 },
-        ])
-        .unwrap_err();
+        ],
+    )
+    .unwrap_err();
     assert_eq!(err, HolError::VarFreeInHyps);
-    let _ = p_eq_p;
 
     // 3. Assume non-Bool rejected
-    assert_eq!(k.execute_ops(&[ProofOp::Assume(x)]).unwrap_err(), HolError::NotBool);
+    assert_eq!(verify_in(&mut k, &arena, &[ProofOp::Assume(x)]).unwrap_err(), HolError::NotBool);
 
     // 4. Assume dangling BVar rejected
-    let dangling = k.arena_mut().mk_bvar(0, b);
-    assert_eq!(k.execute_ops(&[ProofOp::Assume(dangling)]).unwrap_err(), HolError::DanglingBVar(0));
+    let dangling = arena.mk_bvar(0, b);
+    assert_eq!(verify_in(&mut k, &arena, &[ProofOp::Assume(dangling)]).unwrap_err(), HolError::DanglingBVar(0));
 
     // 5. Type mismatch in MkComb
-    let fbb = k.arena_mut().ty_fun(b, b);
-    let f = k.arena_mut().mk_fvar(2, fbb);
-    let err = k
-        .execute_ops(&[ProofOp::Refl(f), ProofOp::Refl(x), ProofOp::MkComb(0, 1)])
-        .unwrap_err();
+    let fbb = arena.ty_fun(b, b);
+    let f = arena.mk_fvar(2, fbb);
+    let err = verify_in(&mut k, &arena, &[ProofOp::Refl(f), ProofOp::Refl(x), ProofOp::MkComb(0, 1)]).unwrap_err();
     assert_eq!(err, HolError::TypeMismatch);
 
     // 6. Type mismatch in Beta
     let id_b = {
-        let bv0 = k.arena_mut().mk_bvar(0, b);
-        k.arena_mut().mk_abs(b, bv0)
+        let bv0 = arena.mk_bvar(0, b);
+        arena.mk_abs(b, bv0)
     };
     assert_eq!(
-        k.execute_ops(&[ProofOp::Beta { abs: id_b, arg: x }]).unwrap_err(),
+        verify_in(&mut k, &arena, &[ProofOp::Beta { abs: id_b, arg: x }]).unwrap_err(),
         HolError::TypeMismatch
     );
-    // Mismatched BVar type inside Abs
-    let bad_bvar = k.arena_mut().mk_bvar(0, u32_ty);
-    let bad_abs = k.arena_mut().mk_abs(b, bad_bvar);
+    let bad_bvar = arena.mk_bvar(0, u32_ty);
+    let bad_abs = arena.mk_abs(b, bad_bvar);
     assert_eq!(
-        k.execute_ops(&[ProofOp::Beta { abs: bad_abs, arg: tr }]).unwrap_err(),
+        verify_in(&mut k, &arena, &[ProofOp::Beta { abs: bad_abs, arg: tr }]).unwrap_err(),
         HolError::TypeMismatch
     );
 
     // 7. Type mismatch in EqMp (non-Bool equality)
-    let u0 = k.arena_mut().intern_term(TermKind::U32Lit(0));
-    let err = k
-        .execute_ops(&[ProofOp::Refl(u0), ProofOp::Assume(p), ProofOp::EqMp { eq_thm: 0, p_thm: 1 }])
-        .unwrap_err();
+    let u0 = arena.intern_term(TermKind::U32Lit(0));
+    let err = verify_in(&mut k, &arena, &[ProofOp::Refl(u0), ProofOp::Assume(p), ProofOp::EqMp { eq_thm: 0, p_thm: 1 }]).unwrap_err();
     assert_eq!(err, HolError::NotBool);
 
     // 8. Type mismatch in InstTerm
-    let err = k
-        .execute_ops(&[
-            ProofOp::Refl(p),
-            ProofOp::InstTerm { subst: vec![(0, b, x)], thm: 0 },
-        ])
-        .unwrap_err();
+    let err = verify_in(&mut k, &arena, &[ProofOp::Refl(p), ProofOp::InstTerm { subst: vec![(0, b, x)], thm: 0 }]).unwrap_err();
     assert_eq!(err, HolError::TypeMismatch);
 
     // 9. DefConst with free var or free tyvar rejected
     assert_eq!(
-        k.verify_ops(&[ProofOp::DefConst { id: 301, ty_arity: 0, rhs: p }]).unwrap_err(),
+        verify_in(&mut k, &arena, &[ProofOp::DefConst { id: 301, ty_arity: 0, rhs: p }]).unwrap_err(),
         HolError::NonClosedDef
     );
-    let tv0 = k.arena_mut().ty_var(0);
-    let bv_t0 = k.arena_mut().mk_bvar(0, tv0);
-    let poly_lam = k.arena_mut().mk_abs(tv0, bv_t0);
+    let tv0 = arena.ty_var(0);
+    let bv_t0 = arena.mk_bvar(0, tv0);
+    let poly_lam = arena.mk_abs(tv0, bv_t0);
     assert_eq!(
-        k.verify_ops(&[ProofOp::DefConst { id: 302, ty_arity: 0, rhs: poly_lam }]).unwrap_err(),
+        verify_in(&mut k, &arena, &[ProofOp::DefConst { id: 302, ty_arity: 0, rhs: poly_lam }]).unwrap_err(),
         HolError::FreeTypeVarInDef
     );
 
@@ -785,23 +799,26 @@ fn negative_soundness_rejections() {
     assert_eq!(loop_thm.used_modules, vec![loop_hash]);
 
     // Attempting EqMp expecting Ok(Some(I32(1))) must fail cleanly with TermMismatch
-    let eval_c = k.arena_mut().mk_const(CONST_EVAL_WASM, vec![]);
-    let h_lit = k.arena_mut().intern_term(TermKind::HashLit(loop_hash));
-    let b_lit = k.arena_mut().intern_term(TermKind::BytesLit(vec![]));
-    let f_lit = k.arena_mut().intern_term(TermKind::U64Lit(50));
-    let a1 = k.arena_mut().mk_app(eval_c, h_lit);
-    let a2 = k.arena_mut().mk_app(a1, b_lit);
-    let eval_t = k.arena_mut().mk_app(a2, f_lit);
-    let ok1 = k.arena_mut().intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
-    let ty_out = k.arena().ty_outcome();
-    let expected_eq = k.arena_mut().mk_eq_typed(ty_out, eval_t, ok1);
-    let err = k
-        .verify_ops(&[
+    let eval_c = arena.mk_const(CONST_EVAL_WASM, vec![]);
+    let h_lit = arena.intern_term(TermKind::HashLit(loop_hash));
+    let b_lit = arena.intern_term(TermKind::BytesLit(vec![]));
+    let f_lit = arena.intern_term(TermKind::U64Lit(50));
+    let a1 = arena.mk_app(eval_c, h_lit);
+    let a2 = arena.mk_app(a1, b_lit);
+    let eval_t = arena.mk_app(a2, f_lit);
+    let ok1 = arena.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
+    let ty_out = arena.ty_outcome();
+    let expected_eq = arena.mk_eq_typed(ty_out, eval_t, ok1);
+    let err = verify_in(
+        &mut k,
+        &arena,
+        &[
             ProofOp::WasmEval { wasm_hash: loop_hash, input_bytes: vec![], fuel: 50 },
             ProofOp::Refl(expected_eq),
             ProofOp::EqMp { eq_thm: 1, p_thm: 0 },
-        ])
-        .unwrap_err();
+        ],
+    )
+    .unwrap_err();
     assert_eq!(err, HolError::TermMismatch);
 }
 
@@ -875,14 +892,18 @@ fn live_pure_hol_bootstrap_derives_true_and_imp_sym_mp_imp_true_thm() {
     assert!(thm.used_thms.is_empty());
 
     // Verify conclusion is literally (IMP TRUE p) = p
-    let b = kernel.arena().ty_bool();
-    let c_true = kernel.arena_mut().mk_const(C_TRUE, Vec::new());
-    let c_imp = kernel.arena_mut().mk_const(C_IMP, Vec::new());
-    let p = kernel.arena_mut().mk_fvar(0, b);
-    let imp_t = kernel.arena_mut().mk_app(c_imp, c_true);
-    let imp_t_p = kernel.arena_mut().mk_app(imp_t, p);
-    let expected = kernel.arena_mut().mk_eq_typed(b, imp_t_p, p);
-    assert_eq!(thm.concl, expected);
+    let mut ref_arena = HolArena::new();
+    let b = ref_arena.ty_bool();
+    let c_true = ref_arena.mk_const(C_TRUE, Vec::new());
+    let c_imp = ref_arena.mk_const(C_IMP, Vec::new());
+    let p = ref_arena.mk_fvar(0, b);
+    let imp_t = ref_arena.mk_app(c_imp, c_true);
+    let imp_t_p = ref_arena.mk_app(imp_t, p);
+    let expected = ref_arena.mk_eq_typed(b, imp_t_p, p);
+    assert_eq!(
+        encode_term_canonical(kernel.arena(), thm.concl).unwrap(),
+        encode_term_canonical(&ref_arena, expected).unwrap()
+    );
     assert_eq!(kernel.get_thm(&imp_true_hash), Some(&thm));
 }
 
@@ -900,8 +921,9 @@ fn live_reflective_11op_holb_perf_under_6us() {
     let fuel = 10_000u64;
     let ok1 = VmOutcome::Ok(Some(Val::I32(1)));
 
+    let mut scratch_arena = HolArena::new();
     let reflected_holb = build_reflected_11op_holb(
-        kernel.arena_mut(),
+        &mut scratch_arena,
         imp_true_hash,
         checker_hash,
         &input,
@@ -933,6 +955,8 @@ fn live_reflective_11op_holb_perf_under_6us() {
     let mut hash_round_ns = [0u64; ROUNDS];
 
     let pre_parsed = parse_det_wasm(&checker_wasm).unwrap();
+    let mut decode_arena = HolArena::new();
+    let _ = decode_holb(&mut decode_arena, &reflected_holb).unwrap();
 
     for r in 0..ROUNDS {
         let t0 = Instant::now();
@@ -947,7 +971,7 @@ fn live_reflective_11op_holb_perf_under_6us() {
 
         let td0 = Instant::now();
         for _ in 0..ITERS_PER_ROUND {
-            let ops = decode_holb(kernel.arena_mut(), black_box(&reflected_holb)).unwrap();
+            let ops = decode_holb(&mut decode_arena, black_box(&reflected_holb)).unwrap();
             black_box(ops.len());
         }
         decode_round_ns[r] = td0.elapsed().as_nanos() as u64 / ITERS_PER_ROUND as u64;

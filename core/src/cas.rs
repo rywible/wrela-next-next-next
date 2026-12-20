@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,8 +28,23 @@ impl CasStore {
     }
 
     fn write_atomic(root: &Path, target: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-        let tmp = root.join("blobs").join(format!(".tmp-{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
-        let res = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, target));
+        let blobs_dir = root.join("blobs");
+        let (mut file, tmp) = loop {
+            let p = blobs_dir.join(format!(".tmp-{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+            match OpenOptions::new().write(true).create_new(true).open(&p) {
+                Ok(f) => break (f, p),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(CoreError::Io(e)),
+            }
+        };
+        let res = (|| -> std::io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, target)?;
+            File::open(&blobs_dir)?.sync_all()?;
+            Ok(())
+        })();
         if res.is_err() { let _ = fs::remove_file(&tmp); }
         Ok(res?)
     }
@@ -54,12 +69,12 @@ impl CasStore {
 
     pub fn put_wasm(&mut self, bytes: &[u8]) -> Result<Hash, CoreError> { parse_det_wasm(bytes)?; let h = sha256(bytes); self.put_blob_hashed(true, h, bytes)?; Ok(h) }
     pub fn get_wasm(&self, hash: &Hash) -> Result<Vec<u8>, CoreError> { self.get_blob(true, hash, CoreError::UnknownModule(*hash)) }
-    pub fn put_holb(&mut self, bytes: &[u8]) -> Result<Hash, CoreError> { let h = sha256(bytes); self.put_blob_hashed(false, h, bytes)?; Ok(h) }
+    #[allow(dead_code)] pub(crate) fn put_holb(&mut self, bytes: &[u8]) -> Result<Hash, CoreError> { let h = sha256(bytes); self.put_blob_hashed(false, h, bytes)?; Ok(h) }
     pub(crate) fn put_holb_hashed(&mut self, hash: Hash, bytes: &[u8]) -> Result<bool, CoreError> { self.put_blob_hashed(false, hash, bytes) }
     pub fn get_holb(&self, hash: &Hash) -> Result<Vec<u8>, CoreError> { self.get_blob(false, hash, CoreError::UnknownProof(*hash)) }
-    pub fn has_holb(&self, hash: &Hash) -> bool { match &self.backend { Backend::Memory { blobs, .. } => blobs.contains_key(&(false, *hash)), Backend::Disk { root } => Self::blob_path(root, hash, false).exists() } }
+    #[allow(dead_code)] pub(crate) fn has_holb(&self, hash: &Hash) -> bool { self.get_holb(hash).is_ok() }
 
-    pub fn remove_holb_if_new(&mut self, hash: &Hash, was_new: bool) -> Result<(), CoreError> {
+    pub(crate) fn remove_holb_if_new(&mut self, hash: &Hash, was_new: bool) -> Result<(), CoreError> {
         if !was_new { return Ok(()); }
         match &mut self.backend {
             Backend::Memory { blobs, .. } => { blobs.remove(&(false, *hash)); Ok(()) }
@@ -68,14 +83,23 @@ impl CasStore {
     }
 
     fn append_line(path: &Path, line: &str) -> Result<(), CoreError> {
-        let mut f = OpenOptions::new().create(true).append(true).open(path)?; f.write_all(line.as_bytes())?; Ok(f.write_all(b"\n")?)
+        if line.contains(['\n', '\r']) { return Err(CoreError::Json("line contains newline".into())); }
+        let mut buf = Vec::with_capacity(line.len() + 1);
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+        f.write_all(&buf)?;
+        f.sync_all()?;
+        Ok(())
     }
     fn read_lines<T>(path: &Path, parse: fn(&str) -> Result<T, String>) -> Result<Vec<T>, CoreError> {
         let s = match fs::read_to_string(path) { Ok(s) => s, Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()), Err(e) => return Err(CoreError::Io(e)) };
-        s.lines().map(|l| parse(l).map_err(CoreError::Json)).collect()
+        if s.is_empty() { return Ok(Vec::new()); }
+        let Some(body) = s.strip_suffix('\n') else { return Err(CoreError::Json("truncated trailing line (missing newline)".into())); };
+        body.split('\n').map(|l| parse(l).map_err(CoreError::Json)).collect()
     }
 
-    pub fn append_ledger_entry(&mut self, e: &AdmitEntry) -> Result<(), CoreError> { match &mut self.backend { Backend::Memory { ledger, .. } => { ledger.push(e.clone()); Ok(()) } Backend::Disk { root } => Self::append_line(&root.join("ledger.jsonl"), &e.to_json_line()) } }
+    pub(crate) fn append_ledger_entry(&mut self, e: &AdmitEntry) -> Result<(), CoreError> { match &mut self.backend { Backend::Memory { ledger, .. } => { ledger.push(e.clone()); Ok(()) } Backend::Disk { root } => Self::append_line(&root.join("ledger.jsonl"), &e.to_json_line()) } }
     pub fn read_ledger(&self) -> Result<Vec<AdmitEntry>, CoreError> { match &self.backend { Backend::Memory { ledger, .. } => Ok(ledger.clone()), Backend::Disk { root } => Self::read_lines(&root.join("ledger.jsonl"), AdmitEntry::from_json_line) } }
     pub fn append_score(&mut self, s: &ScoreRecord) -> Result<(), CoreError> { match &mut self.backend { Backend::Memory { scores, .. } => { scores.push(s.clone()); Ok(()) } Backend::Disk { root } => Self::append_line(&root.join("scores.jsonl"), &s.to_json_line()) } }
     pub fn read_scores(&self) -> Result<Vec<ScoreRecord>, CoreError> { match &self.backend { Backend::Memory { scores, .. } => Ok(scores.clone()), Backend::Disk { root } => Self::read_lines(&root.join("scores.jsonl"), ScoreRecord::from_json_line) } }
@@ -87,12 +111,17 @@ impl CasStore {
                 let mut out = Vec::new();
                 for ent in fs::read_dir(root.join("blobs"))? {
                     if let Some(stem) = ent?.file_name().to_str().filter(|s| !s.starts_with(".tmp-")).and_then(|s| s.strip_suffix(".wasm")) {
+                        if stem.len() != 64 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                            return Err(CoreError::Json(format!("non-canonical wasm filename: {stem}")));
+                        }
                         out.push(from_hex(stem).ok_or_else(|| CoreError::Json(format!("bad wasm filename: {stem}")))?);
                     }
                 }
                 out
             }
         };
-        hashes.sort_unstable(); Ok(hashes)
+        hashes.sort_unstable();
+        if hashes.windows(2).any(|w| w[0] == w[1]) { return Err(CoreError::Json("duplicate wasm hash".into())); }
+        Ok(hashes)
     }
 }

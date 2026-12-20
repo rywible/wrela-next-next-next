@@ -61,15 +61,15 @@ macro_rules! define_det_wasm_isa {
     (@arity u64_2_try) => { 2 };
     (@arity u32_to_u64) => { 1 };
 
-    (@eval u32_1, $s:ident, $f:expr) => {{ let a = pop_i32($s)?; $s.push(Val::I32(u1::<u32, u32>($f, a))); Ok(()) }};
-    (@eval u32_2, $s:ident, $f:expr) => {{ let b = pop_i32($s)?; let a = pop_i32($s)?; $s.push(Val::I32(u2::<u32, u32>($f, a, b))); Ok(()) }};
-    (@eval u32_2_try, $s:ident, $f:expr) => {{ let b = pop_i32($s)?; let a = pop_i32($s)?; $s.push(Val::I32(u2::<u32, Result<u32, Trap>>($f, a, b)?)); Ok(()) }};
-    (@eval u64_to_u32, $s:ident, $f:expr) => {{ let a = pop_i64($s)?; $s.push(Val::I32(u1::<u64, u32>($f, a))); Ok(()) }};
-    (@eval u64_2_to_u32, $s:ident, $f:expr) => {{ let b = pop_i64($s)?; let a = pop_i64($s)?; $s.push(Val::I32(u2::<u64, u32>($f, a, b))); Ok(()) }};
-    (@eval u64_1, $s:ident, $f:expr) => {{ let a = pop_i64($s)?; $s.push(Val::I64(u1::<u64, u64>($f, a))); Ok(()) }};
-    (@eval u64_2, $s:ident, $f:expr) => {{ let b = pop_i64($s)?; let a = pop_i64($s)?; $s.push(Val::I64(u2::<u64, u64>($f, a, b))); Ok(()) }};
-    (@eval u64_2_try, $s:ident, $f:expr) => {{ let b = pop_i64($s)?; let a = pop_i64($s)?; $s.push(Val::I64(u2::<u64, Result<u64, Trap>>($f, a, b)?)); Ok(()) }};
-    (@eval u32_to_u64, $s:ident, $f:expr) => {{ let a = pop_i32($s)?; $s.push(Val::I64(u1::<u32, u64>($f, a))); Ok(()) }};
+    (@eval u32_1, $s:ident, $fl:ident, $f:expr) => {{ let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I32(a) => { $s[n - 1] = Val::I32(u1::<u32, u32>($f, a)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
+    (@eval u32_2, $s:ident, $fl:ident, $f:expr) => {{ let b = pop_i32($s, $fl)?; let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I32(a) => { $s[n - 1] = Val::I32(u2::<u32, u32>($f, a, b)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
+    (@eval u32_2_try, $s:ident, $fl:ident, $f:expr) => {{ let b = pop_i32($s, $fl)?; let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I32(a) => { $s[n - 1] = Val::I32(u2::<u32, Result<u32, Trap>>($f, a, b)?); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
+    (@eval u64_to_u32, $s:ident, $fl:ident, $f:expr) => {{ let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I64(a) => { $s[n - 1] = Val::I32(u1::<u64, u32>($f, a)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
+    (@eval u64_2_to_u32, $s:ident, $fl:ident, $f:expr) => {{ let b = pop_i64($s, $fl)?; let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I64(a) => { $s[n - 1] = Val::I32(u2::<u64, u32>($f, a, b)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
+    (@eval u64_1, $s:ident, $fl:ident, $f:expr) => {{ let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I64(a) => { $s[n - 1] = Val::I64(u1::<u64, u64>($f, a)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
+    (@eval u64_2, $s:ident, $fl:ident, $f:expr) => {{ let b = pop_i64($s, $fl)?; let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I64(a) => { $s[n - 1] = Val::I64(u2::<u64, u64>($f, a, b)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
+    (@eval u64_2_try, $s:ident, $fl:ident, $f:expr) => {{ let b = pop_i64($s, $fl)?; let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I64(a) => { $s[n - 1] = Val::I64(u2::<u64, Result<u64, Trap>>($f, a, b)?); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
+    (@eval u32_to_u64, $s:ident, $fl:ident, $f:expr) => {{ let n = $s.len(); if n <= $fl { return Err(Trap::StackUnderflow); } match $s[n - 1] { Val::I32(a) => { $s[n - 1] = Val::I64(u1::<u32, u64>($f, a)); Ok(()) } _ => Err(Trap::TypeMismatch) } }};
 
     ($( $byte:literal => $name:ident ($sym:literal) : $sig:ident => $body:expr ),* $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,8 +85,13 @@ macro_rules! define_det_wasm_isa {
         }
 
         #[inline(always)]
+        pub(crate) fn eval_alu_floor(op: AluOp, stack: &mut Vec<Val>, floor: usize) -> Result<(), Trap> {
+            match op { $( AluOp::$name => define_det_wasm_isa!(@eval $sig, stack, floor, $body), )* }
+        }
+
+        #[inline(always)]
         pub fn eval_alu(op: AluOp, stack: &mut Vec<Val>) -> Result<(), Trap> {
-            match op { $( AluOp::$name => define_det_wasm_isa!(@eval $sig, stack, $body), )* }
+            eval_alu_floor(op, stack, 0)
         }
     };
 }

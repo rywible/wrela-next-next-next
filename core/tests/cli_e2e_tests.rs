@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use holw_core::core::{Core, CoreError};
 use holw_core::hol::{
-    AxiomSet, HolArena, ProofOp, TermId, TermKind, TypeId, CONST_EQ, CONST_EVAL_WASM,
+    AxiomSet, HolArena, Kernel, ProofOp, TermId, TermKind, TypeId, CONST_EQ, CONST_EVAL_WASM,
 };
 use holw_core::holb::encode_holb;
 use holw_core::relation::{
@@ -1355,11 +1355,24 @@ fn perf_warm_admit_cold_cli_and_50_entry_replay() {
     let rel = Relationship::SoundChecker { checker_hash, spec_hash: spec.thm_hash };
 
     // Warmup
+    let seed_standalone_kernel = || {
+        let mut k = Kernel::new();
+        k.register_wasm_module(checker_wasm.clone());
+        let (true_def, _) = k.verify_holb(&build_true_def_holb()).unwrap();
+        let (truth, _) = k.verify_holb(&build_truth_holb(true_def)).unwrap();
+        let (and_def, _) = k.verify_holb(&build_and_def_holb()).unwrap();
+        let (imp_def, _) = k.verify_holb(&build_imp_def_holb()).unwrap();
+        let (imp_true, _) = k.verify_holb(&build_imp_true_holb(truth, and_def, imp_def)).unwrap();
+        let _ = k.verify_holb(&build_spec_holb(imp_true)).unwrap();
+        k
+    };
     let mut warm_core = Core::in_memory();
     warm_core.put_wasm(&checker_wasm).unwrap();
     admit_prelude(&mut warm_core);
     warm_core.admit(&spec_holb, Relationship::Theorem).unwrap();
     let expected_entry = warm_core.admit(&proofs[0], rel.clone()).unwrap();
+    let mut warm_kernel = seed_standalone_kernel();
+    let _ = warm_kernel.verify_holb(&proofs[0]).unwrap();
     for _ in 0..200 {
         let e = warm_core.admit(black_box(&proofs[0]), rel.clone()).unwrap();
         assert_eq!(e.thm_hash, expected_entry.thm_hash);
@@ -1382,7 +1395,7 @@ fn perf_warm_admit_cold_cli_and_50_entry_replay() {
 
         let tv0 = Instant::now();
         for _ in 0..WARM_ITERS {
-            let (h, _) = warm_core.kernel_mut().verify_holb(black_box(&proofs[0])).unwrap();
+            let (h, _) = warm_kernel.verify_holb(black_box(&proofs[0])).unwrap();
             black_box(h);
         }
         warm_verify_ns[r] = tv0.elapsed().as_nanos() as u64 / WARM_ITERS as u64;
@@ -1414,13 +1427,10 @@ fn perf_warm_admit_cold_cli_and_50_entry_replay() {
         assert_eq!(core.entries().len(), 6 + WARM_ITERS);
         assert_eq!(id_sum, ((6 + (6 + WARM_ITERS - 1)) * WARM_ITERS / 2) as u64);
 
-        let mut kcore = Core::in_memory();
-        kcore.put_wasm(&checker_wasm).unwrap();
-        admit_prelude(&mut kcore);
-        kcore.admit(&spec_holb, Relationship::Theorem).unwrap();
+        let mut cold_kernel = seed_standalone_kernel();
         let tv0 = Instant::now();
         for p in &proofs {
-            let (h, _) = kcore.kernel_mut().verify_holb(black_box(p)).unwrap();
+            let (h, _) = cold_kernel.verify_holb(black_box(p)).unwrap();
             black_box(h);
         }
         cold_verify_ns[r] = tv0.elapsed().as_nanos() as u64 / WARM_ITERS as u64;

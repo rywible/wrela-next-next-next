@@ -46,8 +46,10 @@ fn run(args: &[String]) -> Result<(), String> {
         "replay" => { let f = Flags::parse(rest, &["--cas"], &[], 0)?; let core = es(Core::replay(Path::new(f.req("--cas")?)))?; println!("OK: replayed {} entries ({} wasm modules)", core.entries().len(), core.wasm_count()); }
         "record-score" => {
             let f = Flags::parse(rest, &["--cas", "--module", "--split", "--solved", "--total", "--search-fuel", "--cert-prod-fuel", "--check-fuel", "--archive-fuel", "--install-fuel", "--wall-ns", "--note"], &[], 0)?;
+            let split = f.req("--split")?;
+            if split == "godel_activation" { return Err("split godel_activation is reserved".into()); }
             let rec = ScoreRecord {
-                module_hash: f.hash("--module")?, split: f.req("--split")?.into(), solved: f.u64("--solved")?, total: f.u64("--total")?,
+                module_hash: f.hash("--module")?, split: split.into(), solved: f.u64("--solved")?, total: f.u64("--total")?,
                 search_fuel: f.u64("--search-fuel")?, cert_prod_fuel: f.u64("--cert-prod-fuel")?, check_fuel: f.u64("--check-fuel")?,
                 archive_fuel: f.u64("--archive-fuel")?, install_fuel: f.u64("--install-fuel")?, wall_ns: f.u64("--wall-ns")?,
                 note: f.vals.get("--note").copied().unwrap_or("").into(),
