@@ -68,7 +68,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let bridges = f.hashes("--allow-checker-bridge")?;
             let core = es(Core::replay_with_options(Path::new(f.req("--cas")?), f.opt_max_mem_pages()?, &bridges))?;
             let active = core.conditional_checker_bridges();
-            if active.is_empty() {
+            if core.checker_registry().len() == 1 {
                 println!("OK: replayed {} entries ({} wasm modules)", core.entries().len(), core.wasm_count());
             } else {
                 println!("OK: replayed {} entries ({} wasm modules, conditional_bridges={})", core.entries().len(), core.wasm_count(), active.len());

@@ -55,12 +55,19 @@
 pub mod bytecode_bridge;
 pub mod bytecode_reflection;
 pub mod deciders;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../checkers/poly34_checker.rs"]
+mod test_poly34_checker;
+// Proof constructors take the typed arguments of the HOL-W judgments they prove.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub mod detvm_k1;
-// WIP: forward completeness atoms/leaves for K_1 (`detvm_k1_fwd.rs` committed intact;
-// needs nested `&mut tp` borrow cleanup + `mem_pres_of_store_info` call fix before enabling).
-// pub mod detvm_k1_fwd;
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub mod detvm_k1_fwd;
 pub mod detvm_k2;
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub mod detvm_sem;
+#[allow(clippy::too_many_arguments)]
 pub mod detvm_step;
 pub mod effects;
 pub mod godel_switch;

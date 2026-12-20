@@ -5159,12 +5159,12 @@ pub fn admit_checker_eval_rollout_switch_dominance(
         migration_verified: true,
         is_policy_self_upgrade: false,
     };
-    let iv = spec.eval_install_now().ok_or_else(|| {
-        SwitchProofError::InvalidPremise("install cost exceeds remaining_horizon".to_owned())
-    })? as u64;
-    let cv = spec.eval_continue_current().ok_or_else(|| {
-        SwitchProofError::InvalidPremise("continue cost exceeds remaining_horizon".to_owned())
-    })? as u64;
+    let iv = spec.eval_install_now().and_then(|n| u64::try_from(n).ok()).ok_or_else(|| {
+        SwitchProofError::InvalidPremise("invalid install cost or value overflow".to_owned())
+    })?;
+    let cv = spec.eval_continue_current().and_then(|n| u64::try_from(n).ok()).ok_or_else(|| {
+        SwitchProofError::InvalidPremise("invalid continue cost or value overflow".to_owned())
+    })?;
     spec.proven_install_lower_bound = iv;
     spec.proven_continue_upper_bound = cv;
     let thm_hash = admit_eval_rollout_switch_gate(core, &spec)?;

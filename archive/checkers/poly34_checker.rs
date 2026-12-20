@@ -37,7 +37,7 @@ pub const POLY34_CERT_BYTES_LEN: usize = 4 + 34 * 4;
 /// Default fuel ceiling for `K_1.wasm` checked admissions.
 pub const K1_POLY34_DEFAULT_FUEL: u64 = 500_000;
 /// Default fuel ceiling for `K_2.wasm` checked admissions.
-pub const K2_POLY34_DEFAULT_FUEL: u64 = 250_000;
+pub const K2_POLY34_DEFAULT_FUEL: u64 = K1_POLY34_DEFAULT_FUEL;
 
 /// Encodes the compact 140-byte 34-probe polynomial certificate from expected
 /// evaluations `[y_0, ..., y_33]`.
@@ -304,6 +304,10 @@ const MAX_VM_INPUT_LEN: i32 = 24_576;
 /// `claim_bytes` into a flat RPN representation and checks all 34 probes `0..34`
 /// in one tight Wasm loop.
 pub fn emit_k1_poly34_checker_wasm() -> Result<Vec<u8>, ParseError> {
+    emit_rpn_checker(false, false)
+}
+
+fn emit_rpn_checker(tee_opcode: bool, cache_address: bool) -> Result<Vec<u8>, ParseError> {
     // --- func 0: $compile() -> i32 (1 = ok, 0 = malformed, 2 = fallback) ---
     let func0 = {
         let mut a = WasmAsm::new();
@@ -416,10 +420,14 @@ pub fn emit_k1_poly34_checker_wasm() -> Result<Vec<u8>, ParseError> {
         a.i32_const(EVAL_STACK_BASE).local_set(3);
         a.block_void().loop_void();
         a.local_get(0).local_get(1).i32_ge_u().br_if(1);
-        a.local_get(0).i32_load(0).local_set(4);
-
+        a.local_get(0).i32_load(0);
+        if tee_opcode {
+            a.local_tee(4);
+        } else {
+            a.local_set(4).local_get(4);
+        }
         // op == 0: PUSH_X
-        a.local_get(4).i32_const(0).i32_eq().if_void();
+        a.i32_const(0).i32_eq().if_void();
         a.local_get(3).local_get(2).i32_store(0);
         a.local_get(3).i32_const(4).i32_add().local_set(3);
         a.else_();
@@ -430,25 +438,42 @@ pub fn emit_k1_poly34_checker_wasm() -> Result<Vec<u8>, ParseError> {
         a.else_();
         // Binary op: pop rhs, lhs; sp -= 4; write result at sp - 4
         a.local_get(3).i32_const(4).i32_sub().local_tee(3).i32_load(0).local_set(6);
-        a.local_get(3).i32_const(4).i32_sub().i32_load(0).local_set(5);
+        a.local_get(3).i32_const(4).i32_sub();
+        if !cache_address { a.i32_load(0); }
+        a.local_set(5);
+        // Keep the write address live across dispatch instead of recomputing
+        // it after the branch. No writes intervene before the deferred load.
+        let operands = |a: &mut WasmAsm| {
+            if cache_address {
+                a.local_get(5).local_get(5).i32_load(0);
+            } else {
+                a.local_get(3).i32_const(4).i32_sub().local_get(5);
+            }
+            a.local_get(6);
+        };
         // op == 2: ADD
         a.local_get(4).i32_const(2).i32_eq().if_void();
-        a.local_get(3).i32_const(4).i32_sub().local_get(5).local_get(6).i32_add().i32_store(0);
+        operands(&mut a);
+        a.i32_add().i32_store(0);
         a.else_();
         // op == 4: MUL (hot path checked right after ADD!)
         a.local_get(4).i32_const(4).i32_eq().if_void();
-        a.local_get(3).i32_const(4).i32_sub().local_get(5).local_get(6).i32_mul().i32_store(0);
+        operands(&mut a);
+        a.i32_mul().i32_store(0);
         a.else_();
         // op == 3: SUB
         a.local_get(4).i32_const(3).i32_eq().if_void();
-        a.local_get(3).i32_const(4).i32_sub().local_get(5).local_get(6).i32_sub().i32_store(0);
+        operands(&mut a);
+        a.i32_sub().i32_store(0);
         a.else_();
         // op == 5: XOR
         a.local_get(4).i32_const(5).i32_eq().if_void();
-        a.local_get(3).i32_const(4).i32_sub().local_get(5).local_get(6).i32_xor().i32_store(0);
+        operands(&mut a);
+        a.i32_xor().i32_store(0);
         a.else_();
         // op == 6: AND
-        a.local_get(3).i32_const(4).i32_sub().local_get(5).local_get(6).i32_and().i32_store(0);
+        operands(&mut a);
+        a.i32_and().i32_store(0);
         a.end().end().end().end();
         a.end().end();
 
@@ -594,10 +619,8 @@ const MAX_HORNER_COEFFS: i32 = 64;
 
 /// Parametric candidate schedules explored by the Archive `K_2.wasm` synthesizer.
 ///
-/// Every schedule shares the same verified Horner AST frontend (`$parse_horner`
-/// and `$parse_poly`) and emits a self-contained 1-page `DetWasm` module whose
-/// every CFG basic block lifts cleanly via `ProofOp::WasmStepRefl` for
-/// unconditional HOL-W `CheckerSimulates(K_2, K_1)` certification.
+/// All variants can be lifted block-by-block. Only the general RPN schedules
+/// currently have an inductive, end-to-end CheckerSound proof constructor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum K2Schedule {
     /// Baseline indexed Horner helper `base + (i << 2)` called for both `P(x)` and `Q(x)`.
@@ -613,19 +636,32 @@ pub enum K2Schedule {
     /// Combined canonical-coefficient short-circuit + inlined 2x-unrolled
     /// pointer-walking Horner loop (zero `call`, half loop-branch overhead, skips `Q(x)`).
     HornerCoeffShortCircuitUnroll2,
+    RpnTee,
+    RpnCacheAddress,
+    RpnTeeCacheAddress,
 }
 
 impl K2Schedule {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::HornerIndexed,
         Self::HornerPtrWalk,
         Self::HornerInlinedPtrWalk,
         Self::HornerCoeffShortCircuit,
         Self::HornerCoeffShortCircuitUnroll2,
+        Self::RpnTee,
+        Self::RpnCacheAddress,
+        Self::RpnTeeCacheAddress,
     ];
+
+    pub const fn has_rpn_proof(self) -> bool {
+        matches!(self, Self::RpnTee | Self::RpnCacheAddress | Self::RpnTeeCacheAddress)
+    }
 
     pub const fn name(self) -> &'static str {
         match self {
+            Self::RpnTee => "rpn-tee",
+            Self::RpnCacheAddress => "rpn-cache-address",
+            Self::RpnTeeCacheAddress => "rpn-tee-cache-address",
             Self::HornerIndexed => "horner-indexed",
             Self::HornerPtrWalk => "horner-ptr-walk",
             Self::HornerInlinedPtrWalk => "horner-inlined-ptr-walk",
@@ -954,12 +990,15 @@ fn emit_k2_same_coeffs_check(a: &mut WasmAsm, idx_local: u32, same_local: u32) {
     a.end();
 }
 
-/// Parametric DetWasm emitter for all 5 `K2Schedule` checker variants.
+/// Parametric DetWasm emitter for `K2Schedule` checker variants.
 pub fn emit_k2_schedule_checker_wasm(schedule: K2Schedule) -> Result<Vec<u8>, ParseError> {
     let func0 = build_k2_parse_horner_body();
     let func1 = build_k2_parse_poly_body();
 
     match schedule {
+        K2Schedule::RpnTee => emit_rpn_checker(true, false),
+        K2Schedule::RpnCacheAddress => emit_rpn_checker(false, true),
+        K2Schedule::RpnTeeCacheAddress => emit_rpn_checker(true, true),
         K2Schedule::HornerIndexed => {
             // func 2: $eval_horner(base, count, x) -> i32 (indexed base + (i << 2))
             let func2 = {

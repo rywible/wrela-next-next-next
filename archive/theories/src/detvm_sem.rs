@@ -7098,13 +7098,8 @@ pub fn discover_func_blocks(
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../checkers/poly34_checker.rs"]
-mod test_poly34_checker;
-
-#[cfg(test)]
 mod tests {
-    use super::test_poly34_checker as poly34_checker;
+    use crate::test_poly34_checker as poly34_checker;
     use super::*;
     use crate::prov_holw::admit_prov_holw;
     use holw_core::hol::{build_detvm_block_concl, build_detvm_init_concl};

@@ -4,6 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// Real pinned definitions are built in the archive. Cargo must not make
+// the core depend on those builders, even as dev-dependencies.
+use archive_theories::prov_holw::{admit_checker_eval_rollout_switch_dominance, admit_prov_holw, C_PROV_HOLW, HOLW_REFL_WITNESS_BYTES};
 use holw_core::core::{Core, CoreError};
 use holw_core::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, ProofOp, TermId, TermKind, TypeId, CONST_CHOICE,
@@ -142,7 +145,7 @@ const C_EXISTS: u32 = 0x9000_0005;
 const C_PACK: u32 = 0x9000_0006;
 const C_DETVM_ACCEPTS: u32 = 0x9000_0007;
 const C_PROV_CLOSED: u32 = 0x9000_0008;
-const C_PROV_HOLW: u32 = 0x9000_0009;
+
 const C_CHECKER_SOUND: u32 = 0x9000_000A;
 const C_CHECKER_SIMULATES: u32 = 0x9000_000B;
 const C_BYTE_REFINES: u32 = 0x9000_000C;
@@ -820,6 +823,7 @@ struct TestTheory {
     imp_def: Hash,
     forall_def: Hash,
     exists_def: Hash,
+    real_refl: Option<Hash>,
     rule0_def: Hash,
     prov_closed_def: Hash,
     prov_holw_def: Hash,
@@ -902,11 +906,21 @@ impl TestTheory {
         let fty = a.ty_fun(p_ty, b);
         a.mk_eq_typed(fty, c, rhs)
     }
+    fn prove_witness(&self, mp: &mut MiniProof, eq: Step) -> Step {
+        let prov = mp.a.mk_const0(C_PROV_HOLW);
+        let witness = mp.a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
+        let target = mp.a.mk_app(prov, witness);
+        let witness = mp.ref_thm(self.real_refl.unwrap(), target);
+        let r = mp.refl(prov);
+        let lifted = mp.mk_comb(r, eq);
+        mp.eq_mp_rev(lifted, witness)
+    }
     fn rule0_def_concl(&self, a: &mut HolArena) -> TermId {
         let (tb, b) = (a.ty_bytes(), a.ty_bool());
         let v = a.mk_fvar(0, tb);
-        let tag = a.intern_term(TermKind::BytesLit(vec![0u8]));
-        let eq = a.mk_eq_typed(tb, v, tag);
+        // This first rule fires on every byte string, so fake Prov is universal
+        // despite the ten distinct, apparently inductive closure clauses.
+        let eq = a.mk_eq_typed(tb, v, v);
         let rhs = mk_lam(a, 0, tb, eq);
         let c = a.mk_const0(C_RULE_BASE);
         let fty = a.ty_fun(tb, b);
@@ -1057,7 +1071,7 @@ impl TestTheory {
     fn spec_true_def_concl(&self, a: &mut HolArena) -> TermId {
         let (tb, b) = (a.ty_bytes(), a.ty_bool());
         let vphi = a.mk_fvar(1, tb);
-        let tag = a.intern_term(TermKind::BytesLit(vec![0u8]));
+        let tag = a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
         let eq = a.mk_eq_typed(tb, vphi, tag);
         let lphi = mk_lam(a, 1, tb, eq);
         let rhs = mk_lam(a, 0, tb, lphi);
@@ -1195,6 +1209,10 @@ fn admit_def_const(
 }
 
 fn setup_theory(core: &mut Core) -> TestTheory {
+    setup_variant(core, false, false)
+}
+
+fn setup_variant(core: &mut Core, fake_prov: bool, fake_pack: bool) -> TestTheory {
     let true_thm = {
         let mut mp = MiniProof::new();
         let _ = mp.truth();
@@ -1207,6 +1225,7 @@ fn setup_theory(core: &mut Core) -> TestTheory {
         imp_def: [0; 32],
         forall_def: [0; 32],
         exists_def: [0; 32],
+        real_refl: None,
         rule0_def: [0; 32],
         prov_closed_def: [0; 32],
         prov_holw_def: [0; 32],
@@ -1273,7 +1292,7 @@ fn setup_theory(core: &mut Core) -> TestTheory {
         let vpi = a.mk_fvar(1, tb);
         let vphi = a.mk_fvar(2, tb);
         let vf = a.mk_fvar(3, tu64);
-        let pack = a.mk_const0(C_PACK);
+        let pack = a.mk_const0(if fake_pack { C_PACK } else { holw_core::hol::CONST_PACK_WCHK_INPUT });
         let p1 = a.mk_app(pack, vpi);
         let inp = a.mk_app(p1, vphi);
         let ev = a.mk_const0(CONST_EVAL_WASM);
@@ -1292,7 +1311,7 @@ fn setup_theory(core: &mut Core) -> TestTheory {
         let h = admit_def_const(core, C_RULE_BASE + i, 0, |a| {
             let tb = a.ty_bytes();
             let v = a.mk_fvar(0, tb);
-            let tag = a.intern_term(TermKind::BytesLit(vec![i as u8]));
+            let tag = if i == 0 { v } else { a.intern_bytes(&[i as u8]) };
             let eq = a.mk_eq_typed(tb, v, tag);
             mk_lam(a, 0, tb, eq)
         });
@@ -1301,7 +1320,11 @@ fn setup_theory(core: &mut Core) -> TestTheory {
         }
     }
     let prov_closed_def = admit_from(core, C_PROV_CLOSED, 0, TestTheory::prov_closed_def_concl);
-    let prov_holw_def = admit_from(core, C_PROV_HOLW, 0, TestTheory::prov_holw_def_concl);
+    let (prov_holw_def, real_refl) = if fake_prov {
+        (admit_from(core, C_PROV_HOLW, 0, TestTheory::prov_holw_def_concl), None)
+    } else {
+        ([0; 32], Some(admit_prov_holw(core).unwrap().prov_holw_refl_witness))
+    };
     let checker_sound_def = admit_from(core, C_CHECKER_SOUND, 0, TestTheory::checker_sound_def_concl);
     let checker_sim_def = admit_from(core, C_CHECKER_SIMULATES, 0, TestTheory::checker_sim_def_concl);
     let byte_refines_def = admit_from(core, C_BYTE_REFINES, 0, TestTheory::byte_refines_def_concl);
@@ -1320,6 +1343,7 @@ fn setup_theory(core: &mut Core) -> TestTheory {
         imp_def,
         forall_def,
         exists_def,
+        real_refl,
         rule0_def,
         prov_closed_def,
         prov_holw_def,
@@ -1340,7 +1364,7 @@ fn setup_theory(core: &mut Core) -> TestTheory {
     th.spec_true_wit = {
         let mut mp = MiniProof::new();
         let empty = mp.a.intern_term(TermKind::BytesLit(vec![]));
-        let b0 = mp.a.intern_term(TermKind::BytesLit(vec![0u8]));
+        let b0 = mp.a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
         let def_c = th.spec_true_def_concl(&mut mp.a);
         let unf = mp.unfold_n(th.spec_true_def, def_c, &[empty, b0]);
         let r0 = mp.refl(b0);
@@ -1444,9 +1468,13 @@ fn admit_k1_soundness(
     let sp_c = th.spec_true_def_concl(&mut mp.a);
     let unf_sp = mp.unfold_n(th.spec_true_def, sp_c, &[vpi, vphi]);
     let s_phi_eq0 = mp.eq_mp(unf_sp, s_spec);
+    let s_prov_phi = if th.real_refl.is_some() {
+        th.prove_witness(&mut mp, s_phi_eq0)
+    } else {
     let r0_c = th.rule0_def_concl(&mut mp.a);
     let unf_r0 = mp.unfold_n(th.rule0_def, r0_c, &[vphi]);
-    let s_r0 = mp.eq_mp_rev(unf_r0, s_phi_eq0);
+    let refl = mp.refl(vphi);
+    let s_r0 = mp.eq_mp_rev(unf_r0, refl);
 
     let tb_b = mp.a.ty_fun(tb, b);
     let vp = mp.a.mk_fvar(23, tb_b);
@@ -1465,7 +1493,8 @@ fn admit_k1_soundness(
     let s_fa_p = mp.forall_intro(th, 23, tb_b, s_cl_imp);
     let ph_c = th.prov_holw_def_concl(&mut mp.a);
     let unf_ph = mp.unfold_n(th.prov_holw_def, ph_c, &[vphi]);
-    let s_prov_phi = mp.eq_mp_rev(unf_ph, s_fa_p);
+    mp.eq_mp_rev(unf_ph, s_fa_p)
+    };
 
     let s_imp_acc = mp.imp_intro(th, acc_tm, s_prov_phi);
     let s_fa3 = mp.forall_intro(th, 22, tu64, s_imp_acc);
@@ -1487,7 +1516,7 @@ fn admit_k1_soundness(
         let wit_c = {
             let sp = mp.a.mk_const0(C_SPEC_TRUE);
             let e = mp.a.intern_term(TermKind::BytesLit(vec![]));
-            let b0 = mp.a.intern_term(TermKind::BytesLit(vec![0u8]));
+            let b0 = mp.a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
             let t1 = mp.a.mk_app(sp, e);
             mp.a.mk_app(t1, b0)
         };
@@ -1607,7 +1636,7 @@ fn admit_k2_simulation(
     let wit_c = {
         let sp = mp.a.mk_const0(C_SPEC_TRUE);
         let e = mp.a.intern_term(TermKind::BytesLit(vec![]));
-        let b0 = mp.a.intern_term(TermKind::BytesLit(vec![0u8]));
+        let b0 = mp.a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
         let t1 = mp.a.mk_app(sp, e);
         mp.a.mk_app(t1, b0)
     };
@@ -1621,7 +1650,13 @@ fn admit_k2_simulation(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn admit_switch_thm(
+fn admit_switch_thm(core: &mut Core, _: &TestTheory, checker: Hash, hor: u32, chk: u32, app: u32, _: u32, _: u32, _: u32, _: u32) -> Hash {
+    let parent = core.checker_registry().last().unwrap().checker_hash;
+    admit_checker_eval_rollout_switch_dominance(core, checker, parent, hor.into(), chk.into(), app.into(), 1, 1, 1, 4, 1).unwrap().0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_disconnected_switch(
     core: &mut Core,
     th: &TestTheory,
     checker_hash: Hash,
@@ -1688,6 +1723,118 @@ fn build_test_wchk(checker_id: u32, fuel: u64, n: u32, cert_tag: u8) -> (Vec<u8>
 // ============================================================================
 // PR-39 Negative Controls & Layer 1 Invariant Tests
 // ============================================================================
+
+// All IDs, argument positions, binary numeral syntax, flags and recomputed
+// bounds match the real gate. But bit0 and bit1 are both the identity on
+// U32, and less-than holds even between equal values. The proof is valid HOL.
+fn admit_spoofed_rollout(core: &mut Core, k: Hash) -> Hash {
+    use archive_theories::godel_switch::{C_SW_BIT0, C_SW_BIT1, C_SW_FALSE, C_SW_LT, C_SW_TRUE, C_SW_ZERO, C_SWITCH_ROLLOUT_CLAIM};
+    let lt_rhs = |a: &mut HolArena| {
+        let t = a.ty_u32();
+        let x = a.mk_fvar(0, t);
+        let eq = a.mk_eq_typed(t, x, x);
+        let inner = mk_lam(a, 1, t, eq);
+        mk_lam(a, 0, t, inner)
+    };
+    let rollout_rhs = |a: &mut HolArena| {
+        let t = a.ty_u32();
+        let b = a.ty_bool();
+        let h = a.ty_hash();
+        let lt = a.mk_const0(C_SW_LT);
+        let upper = a.mk_fvar(18, t);
+        let lower = a.mk_fvar(17, t);
+        let lhs = a.mk_app(lt, upper);
+        let mut body = a.mk_app(lhs, lower);
+        for i in (0..21).rev() {
+            let ty = match i { 0..=5 => h, 6..=18 => t, _ => b };
+            body = mk_lam(a, i, ty, body);
+        }
+        body
+    };
+    for flag in [C_SW_TRUE, C_SW_FALSE] {
+        admit_def_const(core, flag, 0, |a| a.mk_true());
+    }
+    admit_def_const(core, C_SW_ZERO, 0, |a| a.intern_term(TermKind::U32Lit(0)));
+    for bit in [C_SW_BIT0, C_SW_BIT1] {
+        admit_def_const(core, bit, 0, |a| {
+            let t = a.ty_u32();
+            let x = a.mk_fvar(0, t);
+            mk_lam(a, 0, t, x)
+        });
+    }
+    let lt_def = admit_def_const(core, C_SW_LT, 0, lt_rhs);
+    let sw_def = admit_def_const(core, C_SWITCH_ROLLOUT_CLAIM, 0, rollout_rhs);
+    let mut mp = MiniProof::new();
+    let a = &mut mp.a;
+    let (t, b) = (a.ty_u32(), a.ty_bool());
+    let tt = a.ty_fun(t, t);
+    for (id, ty) in [(C_SW_ZERO, t), (C_SW_BIT0, tt), (C_SW_BIT1, tt), (C_SW_TRUE, b), (C_SW_FALSE, b)] {
+        decl(a, id, 0, ty);
+    }
+    let equation = |a: &mut HolArena, id, rhs| {
+        let ty = a.type_of(rhs).unwrap();
+        decl(a, id, 0, ty);
+        let head = a.mk_const0(id);
+        a.mk_eq_typed(ty, head, rhs)
+    };
+    let lt_body = lt_rhs(a);
+    let lt = equation(a, C_SW_LT, lt_body);
+    let sw_body = rollout_rhs(a);
+    let eq = equation(a, C_SWITCH_ROLLOUT_CLAIM, sw_body);
+    let mut args = vec![a.intern_term(TermKind::HashLit([0; 32])); 6];
+    args[3] = a.intern_term(TermKind::HashLit(k));
+    for n in [0u32, 10, 1, 2, 0, 1, 1, 0, 1, 4, 1, 7, 2] {
+        let mut term = a.mk_const0(C_SW_ZERO);
+        for i in (0..(32 - n.leading_zeros())).rev() {
+            let bit = a.mk_const0(if n & (1 << i) == 0 { C_SW_BIT0 } else { C_SW_BIT1 });
+            term = a.mk_app(bit, term);
+        }
+        args.push(term);
+    }
+    args.extend([a.mk_const0(C_SW_TRUE), a.mk_const0(C_SW_FALSE)]);
+    let refl = mp.refl(args[18]);
+    let lt_eq = mp.unfold_n(lt_def, lt, &[args[18], args[17]]);
+    let less = mp.eq_mp_rev(lt_eq, refl);
+    let rollout = mp.unfold_n(sw_def, eq, &args);
+    mp.eq_mp_rev(rollout, less);
+    mp.admit(core)
+}
+
+fn red_team_registration(fake_prov: bool, fake_pack: bool, fake_nat: bool, disconnected: bool) {
+    let mut core = Core::in_memory();
+    let th = setup_variant(&mut core, fake_prov, fake_pack);
+    let k = core.put_wasm(&wasm_tag_dispatch_checker(1)).unwrap();
+    core.allow_checker_bridge(k);
+    let sound = admit_k1_soundness(&mut core, &th, k, &valid_tag_vm_input(1), Some(&valid_tag_vm_input(0)), 10_000, true, true);
+    let switch = if fake_nat {
+        admit_spoofed_rollout(&mut core, k)
+    } else if disconnected {
+        // Genuine Nat and genuine legacy gate, but neither utility follows from a rollout.
+        archive_theories::prov_holw::admit_checker_switch_dominance(&mut core, k, [0; 32], 10, 1, 2, 1, 7, 3, 8, 2).unwrap().0
+    } else {
+        admit_switch_thm(&mut core, &th, k, 10, 1, 2, 7, 3, 8, 2)
+    };
+    let n = core.entries().len();
+    let expected = if fake_prov || fake_pack { "soundness theorem failed structural verification" } else { "switch theorem failed strict dominance verification" };
+    assert!(matches!(core.register_checker(k, sound, switch, 0), Err(CoreError::InvalidCheckerRegistration(reason)) if reason == expected));
+    assert_eq!(core.checker_registry().len(), 1);
+    assert_eq!(core.entries().len(), n);
+    if disconnected {
+        let u32_gate = admit_disconnected_switch(&mut core, &th, k, 10, 1, 2, 7, 3, 8, 2);
+        assert!(matches!(core.register_checker(k, sound, u32_gate, 0), Err(CoreError::InvalidCheckerRegistration(_))));
+        let good = admit_switch_thm(&mut core, &th, k, 10, 1, 2, 7, 3, 8, 2);
+        core.register_checker(k, sound, good, 0).expect("same soundness with pinned rollout");
+    }
+}
+
+#[test]
+fn reject_fake_prov_holw() { red_team_registration(true, false, false, false); }
+#[test]
+fn reject_fake_wchk_packing() { red_team_registration(false, true, false, false); }
+#[test]
+fn reject_spoofed_nat_arithmetic() { red_team_registration(false, false, true, false); }
+#[test]
+fn reject_disconnected_switch_values() { red_team_registration(false, false, false, true); }
 
 #[test]
 fn neg1_reject_missing_unrelated_or_uninhabited_soundness_proof() {
@@ -2335,7 +2482,7 @@ fn neg9_reject_argument_dropping_pack_in_detvm_accepts() {
     let bad_sound_thm = {
         let mut mp = MiniProof::new();
         reg_bad_extra(&mut mp.a);
-        let (tb, tu64, tout, b) = (mp.a.ty_bytes(), mp.a.ty_u64(), mp.a.ty_outcome(), mp.a.ty_bool());
+        let (tb, tu64, tout) = (mp.a.ty_bytes(), mp.a.ty_u64(), mp.a.ty_outcome());
         let kh = mp.a.intern_term(TermKind::HashLit(k1_hash));
         let vin = valid_tag_vm_input(1);
         let rin = valid_tag_vm_input(0);
@@ -2387,28 +2534,7 @@ fn neg9_reject_argument_dropping_pack_in_detvm_accepts() {
         let sp_c = th.spec_true_def_concl(&mut mp.a);
         let unf_sp = mp.unfold_n(th.spec_true_def, sp_c, &[vpi, vphi]);
         let s_phi_eq0 = mp.eq_mp(unf_sp, s_spec);
-        let r0_c = th.rule0_def_concl(&mut mp.a);
-        let unf_r0 = mp.unfold_n(th.rule0_def, r0_c, &[vphi]);
-        let s_r0 = mp.eq_mp_rev(unf_r0, s_phi_eq0);
-
-        let tb_b = mp.a.ty_fun(tb, b);
-        let vp = mp.a.mk_fvar(23, tb_b);
-        let cl_p = {
-            let cl = mp.a.mk_const0(C_PROV_CLOSED);
-            mp.a.mk_app(cl, vp)
-        };
-        let s_clp = mp.assume(cl_p);
-        let cl_c = th.prov_closed_def_concl(&mut mp.a);
-        let unf_cl = mp.unfold_n(th.prov_closed_def, cl_c, &[vp]);
-        let s_cl_body = mp.eq_mp(unf_cl, s_clp);
-        let s_rule0_fa = mp.conj_proj(&th, s_cl_body, true);
-        let s_r0_imp = mp.forall_elim(&th, s_rule0_fa, vphi);
-        let s_p_phi = mp.mp(&th, s_r0_imp, s_r0);
-        let s_cl_imp = mp.imp_intro(&th, cl_p, s_p_phi);
-        let s_fa_p = mp.forall_intro(&th, 23, tb_b, s_cl_imp);
-        let ph_c = th.prov_holw_def_concl(&mut mp.a);
-        let unf_ph = mp.unfold_n(th.prov_holw_def, ph_c, &[vphi]);
-        let s_prov_phi = mp.eq_mp_rev(unf_ph, s_fa_p);
+        let s_prov_phi = th.prove_witness(&mut mp, s_phi_eq0);
 
         let s_imp_acc = mp.imp_intro(&th, acc_tm, s_prov_phi);
         let s_fa3 = mp.forall_intro(&th, 22, tu64, s_imp_acc);
@@ -2424,7 +2550,7 @@ fn neg9_reject_argument_dropping_pack_in_detvm_accepts() {
 
         let wit_c = {
             let e = mp.a.intern_term(TermKind::BytesLit(vec![]));
-            let b0 = mp.a.intern_term(TermKind::BytesLit(vec![0u8]));
+            let b0 = mp.a.intern_bytes(HOLW_REFL_WITNESS_BYTES);
             let t1 = mp.a.mk_app(spec_c, e);
             mp.a.mk_app(t1, b0)
         };
@@ -2591,8 +2717,14 @@ fn pos_verdicts_rollback_ref_thm_k2_bootstrap_and_legacy_jsonl_compat() {
 
     // Live CLI `holw-core replay` MUST reject without `--allow-checker-bridge` and print
     // `conditional_bridges=2` when both bridge hashes are explicitly supplied!
-    let bin = env!("CARGO_BIN_EXE_holw-core");
-    let out_denied = std::process::Command::new(bin)
+    let cli = || {
+        let mut cmd = std::process::Command::new(env!("CARGO"));
+        cmd.args(["run", "--quiet", "--offline", "--locked", "-p", "holw-core", "--bin", "holw-core"]);
+        if !cfg!(debug_assertions) { cmd.arg("--release"); }
+        cmd.arg("--");
+        cmd
+    };
+    let out_denied = cli()
         .args(["replay", "--cas", dir.to_str().unwrap()])
         .output()
         .expect("run holw-core replay denied");
@@ -2603,7 +2735,7 @@ fn pos_verdicts_rollback_ref_thm_k2_bootstrap_and_legacy_jsonl_compat() {
         "unexpected stderr: {stderr_denied}"
     );
 
-    let out_ok = std::process::Command::new(bin)
+    let out_ok = cli()
         .args([
             "replay",
             "--cas",

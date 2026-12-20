@@ -82,7 +82,7 @@ pub fn build_register_checker_holb(soundness_thm_hash: Hash, switch_thm_hash: Ha
     encode_holb(&a, &ops)
 }
 
-fn check_axioms(mask: u32) -> Result<(), CoreError> { let bad = mask & !ALLOWED_FOUNDATIONAL_AXIOMS; if bad == 0 { Ok(()) } else { Err(CoreError::ForbiddenAxiomMask(bad)) } }
+fn check_axioms(mask: u32) -> Result<(), CoreError> { let bad = crate::decisions::forbidden_axioms(mask, ALLOWED_FOUNDATIONAL_AXIOMS); if bad == 0 { Ok(()) } else { Err(CoreError::ForbiddenAxiomMask(bad)) } }
 fn is_bvar(a: &HolArena, t: TermId, idx: u32, ty: TypeId) -> bool { matches!(a.terms.get(t), Ok(TermKind::BVar(i, bt)) if *i == idx && *bt == ty) }
 fn is_prim_true(a: &HolArena, t: TermId) -> bool { let b = a.ty_bool(); matches!(a.dest_eq(t), Ok((ty, l, r)) if l == r && a.dest_fun(ty) == Ok((b, b)) && matches!(a.terms.get(l), Ok(TermKind::Abs(at, bd)) if *at == b && is_bvar(a, *bd, 0, b))) }
 fn is_true_term(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> bool { is_prim_true(a, t) || matches!(a.terms.get(t), Ok(TermKind::Const(c, args)) if args.is_empty() && a.const_arity(*c) == Some(0) && defs.get(c).is_some_and(|&r| is_prim_true(a, r))) }
@@ -301,15 +301,6 @@ fn dest_exists_any(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> Option
 fn dest_exists_ty(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, expected_ty: TypeId) -> Option<TermId> {
     dest_exists_any(a, defs, t).and_then(|(ty, body)| (ty == expected_ty).then_some(body))
 }
-fn term_mentions_bvar(a: &HolArena, t: TermId, target_idx: u32, depth: u16) -> bool {
-    if depth > MAX_AST_DEPTH || a.terms.bvar_depth(t) <= target_idx { return false; }
-    match a.terms.get(t) {
-        Ok(&TermKind::BVar(i, _)) => i == target_idx,
-        Ok(&TermKind::App(f, x)) => term_mentions_bvar(a, f, target_idx, depth + 1) || term_mentions_bvar(a, x, target_idx, depth + 1),
-        Ok(&TermKind::Abs(_, b)) => term_mentions_bvar(a, b, target_idx.saturating_add(1), depth + 1),
-        _ => false,
-    }
-}
 fn dest_eval_wasm_terms(a: &HolArena, t: TermId) -> Option<(TermId, TermId, TermId)> {
     let &TermKind::App(a2, ft) = a.terms.get(t).ok()? else { return None };
     let (CONST_EVAL_WASM, ht, inp) = dest_app2_const(a, a2)? else { return None };
@@ -365,65 +356,6 @@ fn is_detvm_accepts_app(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, k_tm
     }
     false
 }
-fn count_non_trivial_conjuncts_under(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, dom_ty: TypeId, pred_ty: TypeId) -> Option<usize> {
-    let mut st = vec![t];
-    let mut count = 0usize;
-    while let Some(cur) = st.pop() {
-        if count > 256 { return Some(count); }
-        if let Some((p, q, 0)) = dest_conj_under_binder(a, defs, cur) {
-            st.push(q);
-            st.push(p);
-        } else {
-            if is_true_term(a, defs, cur) { return None; }
-            if dest_forall_ty(a, defs, cur, dom_ty).is_some_and(|body| matches!(a.terms.get(body), Ok(&TermKind::App(pf, x)) if is_bvar(a, pf, 1, pred_ty) && is_bvar(a, x, 0, dom_ty))) {
-                return None;
-            }
-            count += 1;
-        }
-    }
-    Some(count)
-}
-fn is_inductive_pred_over_ty(a: &HolArena, defs: &FxMap<u32, TermId>, c_pred: u32, dom_ty: TypeId) -> bool {
-    if a.const_arity(c_pred) != Some(0) { return false; }
-    let Some(&rhs) = defs.get(&c_pred) else { return false };
-    let b = a.ty_bool();
-    let Ok(&TermKind::Abs(at, all_p)) = a.terms.get(rhs) else { return false };
-    if at != dom_ty { return false; }
-    let Some(pred_ty) = a.types.lookup(&TypeKind::App(crate::hol::TY_FUN, vec![dom_ty, b])) else { return false };
-    let Some(imp_tm) = dest_forall_ty(a, defs, all_p, pred_ty) else { return false };
-    let Some((closed_tm, p_x)) = dest_imp_const_only(a, defs, imp_tm) else { return false };
-    if !matches!(a.terms.get(p_x), Ok(&TermKind::App(pf, x)) if is_bvar(a, pf, 0, pred_ty) && is_bvar(a, x, 1, dom_ty)) { return false; }
-    let rules_body = match a.terms.get(closed_tm) {
-        Ok(&TermKind::App(cf, arg)) if is_bvar(a, arg, 0, pred_ty) => match a.terms.get(cf) {
-            Ok(TermKind::Const(cc, args)) if args.is_empty() && a.const_arity(*cc) == Some(0) => {
-                let Some(&crhs) = defs.get(cc) else { return false };
-                match a.terms.get(crhs) {
-                    Ok(&TermKind::Abs(cty, body)) if cty == pred_ty => body,
-                    _ => return false,
-                }
-            }
-            _ => return false,
-        },
-        _ => closed_tm,
-    };
-    count_non_trivial_conjuncts_under(a, defs, rules_body, dom_ty, pred_ty).is_some_and(|n| n >= 10)
-}
-fn is_inductive_prov_const(a: &HolArena, defs: &FxMap<u32, TermId>, c_prov: u32) -> bool {
-    let tb = a.ty_bytes();
-    if is_inductive_pred_over_ty(a, defs, c_prov, tb) { return true; }
-    if a.const_arity(c_prov) != Some(0) { return false; }
-    let Some(&rhs) = defs.get(&c_prov) else { return false };
-    let Ok(&TermKind::Abs(at, ex_tm)) = a.terms.get(rhs) else { return false };
-    if at != tb { return false; }
-    let Some((deriv_ty, body)) = dest_exists_any(a, defs, ex_tm) else { return false };
-    let Some((p_d, eq_phi, 0)) = dest_conj_under_binder(a, defs, body) else { return false };
-    let Ok(&TermKind::App(pf, d_arg)) = a.terms.get(p_d) else { return false };
-    if !is_bvar(a, d_arg, 0, deriv_ty) { return false; }
-    let Ok(TermKind::Const(c_deriv, dargs)) = a.terms.get(pf) else { return false };
-    if !dargs.is_empty() || !is_inductive_pred_over_ty(a, defs, *c_deriv, deriv_ty) { return false; }
-    let Ok((eq_ty, l, r)) = a.dest_eq(eq_phi) else { return false };
-    eq_ty == tb && ((is_bvar(a, r, 1, tb) && term_mentions_bvar(a, l, 0, 0)) || (is_bvar(a, l, 1, tb) && term_mentions_bvar(a, r, 0, 0)))
-}
 fn is_checker_sound_clause(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, checker_hash: Hash) -> bool {
     let (tb, tu64) = (a.ty_bytes(), a.ty_u64());
     let (body, expect_k_bvar) = if let Ok(&TermKind::App(f, arg)) = a.terms.get(t) {
@@ -450,7 +382,7 @@ fn is_checker_sound_clause(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, c
     let Ok(&TermKind::App(pf, phi_arg)) = a.terms.get(prov_app) else { return false };
     if !is_bvar(a, phi_arg, 1, tb) { return false; }
     let Ok(TermKind::Const(c_prov, pargs)) = a.terms.get(pf) else { return false };
-    if !pargs.is_empty() || !is_inductive_prov_const(a, defs, *c_prov) { return false; }
+    if !pargs.is_empty() || *c_prov != crate::pins::PROV { return false; }
     let Some(k_tm) = (if expect_k_bvar {
         a.terms.get(acc).ok().and_then(|_| {
             unwind_apps(a, acc, 5).and_then(|(_, xs)| xs.first().copied()).filter(|&x| is_bvar(a, x, 3, a.ty_hash()))
@@ -562,10 +494,11 @@ enum SoundnessVerdict {
     Unconditional,
     ConditionalBridge { has_reject: bool },
 }
-fn verify_soundness_thm(a: &HolArena, defs: &FxMap<u32, TermId>, thm: &Thm, checker_hash: Hash, parent_hash: Option<Hash>) -> SoundnessVerdict {
+fn verify_soundness_thm(k: &Kernel, thm: &Thm, checker_hash: Hash, parent_hash: Option<Hash>) -> SoundnessVerdict {
+    let (a, defs) = (k.arena(), k.const_defs());
     if !thm.hyps.is_empty() || !thm.used_modules.contains(&checker_hash) { return SoundnessVerdict::Invalid; }
     if let Some(ph) = parent_hash { if !thm.used_modules.contains(&ph) { return SoundnessVerdict::Invalid; } }
-    let (mut saw_direct, mut saw_accept, mut saw_reject, mut saw_oof) = (false, false, false, false);
+    let (mut saw_direct, mut saw_sim, mut saw_accept, mut saw_reject, mut saw_oof) = (false, false, false, false, false);
     let mut conditional_spec: Option<TermId> = None;
     let mut witnesses: Vec<TermId> = Vec::new();
     visit_conjuncts(a, defs, thm.concl, |c| {
@@ -576,12 +509,12 @@ fn verify_soundness_thm(a: &HolArena, defs: &FxMap<u32, TermId>, thm: &Thm, chec
                 if out == VmOutcome::Trap(Trap::OutOfFuel) { saw_oof = true; }
             }
         }
-        let direct = match parent_hash {
-            None => is_checker_sound_clause(a, defs, c, checker_hash),
-            Some(ph) => is_checker_simulates_clause(a, defs, c, checker_hash, ph),
-        };
-        if direct {
+        // Direct soundness is stronger than relying on the parent; still require
+        // a genuine dependency on that parent's module (checked above).
+        if is_checker_sound_clause(a, defs, c, checker_hash) {
             saw_direct = true;
+        } else if parent_hash.is_some_and(|ph| is_checker_simulates_clause(a, defs, c, checker_hash, ph)) {
+            saw_sim = true;
         } else if let Some((prem, tgt)) = dest_imp_const_only(a, defs, c) {
             let tgt_ok = match parent_hash {
                 None => is_checker_sound_clause(a, defs, tgt, checker_hash),
@@ -596,8 +529,9 @@ fn verify_soundness_thm(a: &HolArena, defs: &FxMap<u32, TermId>, thm: &Thm, chec
         witnesses.push(c);
         true
     });
-    if !saw_accept || !saw_oof { return SoundnessVerdict::Invalid; }
-    if saw_direct { return SoundnessVerdict::Unconditional; }
+    let canonical = crate::pins::prov(k);
+    if crate::decisions::direct_evidence(canonical, saw_direct, saw_sim, saw_accept, saw_oof) { return SoundnessVerdict::Unconditional; }
+    if !canonical || !saw_accept || !saw_oof { return SoundnessVerdict::Invalid; }
     if let Some(spec_tm) = conditional_spec {
         let has_wit = witnesses.iter().any(|&w| {
             matches!(a.terms.get(w), Ok(&TermKind::App(s1, phi_w)) if matches!(a.terms.get(phi_w), Ok(TermKind::BytesLit(_)))
@@ -607,105 +541,43 @@ fn verify_soundness_thm(a: &HolArena, defs: &FxMap<u32, TermId>, thm: &Thm, chec
     }
     SoundnessVerdict::Invalid
 }
-fn is_bit0_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32, nat_ty: TypeId, add_c: u32) -> bool {
-    if a.const_arity(c) != Some(0) { return false; }
-    let Some(&rhs) = defs.get(&c) else { return false };
-    let Ok(&TermKind::Abs(ty, body)) = a.terms.get(rhs) else { return false };
-    ty == nat_ty && matches!(dest_app2_const(a, body), Some((ac, l, r)) if ac == add_c && is_bvar(a, l, 0, nat_ty) && is_bvar(a, r, 0, nat_ty))
-}
-fn is_bit1_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32, nat_ty: TypeId, add_c: u32, suc_c: u32) -> bool {
-    if a.const_arity(c) != Some(0) { return false; }
-    let Some(&rhs) = defs.get(&c) else { return false };
-    let Ok(&TermKind::Abs(ty, body)) = a.terms.get(rhs) else { return false };
-    ty == nat_ty && dest_app1_const0(a, body, suc_c)
-        .and_then(|inner| dest_app2_const(a, inner))
-        .is_some_and(|(ac, l, r)| ac == add_c && is_bvar(a, l, 0, nat_ty) && is_bvar(a, r, 0, nat_ty))
-}
-#[derive(Clone, Copy)]
-struct NatOps { nat_ty: TypeId, zero_c: u32, add_c: u32, suc_c: u32 }
-fn decode_nat_numeral(a: &HolArena, defs: &FxMap<u32, TermId>, ops: NatOps, t: TermId, depth: u8) -> Option<u64> {
-    if depth > 64 { return None; }
-    match a.terms.get(t).ok()? {
-        TermKind::U64Lit(n) => Some(*n),
-        TermKind::Const(c, args) if args.is_empty() && *c == ops.zero_c => Some(0),
-        &TermKind::App(f, x) => {
-            let TermKind::Const(fc, args) = a.terms.get(f).ok()? else { return None };
-            if !args.is_empty() { return None; }
-            if *fc == ops.suc_c {
-                decode_nat_numeral(a, defs, ops, x, depth + 1)?.checked_add(1)
-            } else if is_bit0_const(a, defs, *fc, ops.nat_ty, ops.add_c) {
-                decode_nat_numeral(a, defs, ops, x, depth + 1)?.checked_mul(2)
-            } else if is_bit1_const(a, defs, *fc, ops.nat_ty, ops.add_c, ops.suc_c) {
-                decode_nat_numeral(a, defs, ops, x, depth + 1)?.checked_mul(2)?.checked_add(1)
-            } else {
-                None
-            }
+fn decode_nat_numeral(a: &HolArena, mut t: TermId) -> Option<u64> {
+    let mut value = 0u64;
+    for bit in 0..=64 {
+        if matches!(a.terms.get(t).ok()?, TermKind::Const(crate::pins::ZERO, args) if args.is_empty()) {
+            return (bit == 0 || value >> (bit - 1) == 1).then_some(value);
         }
-        _ => None,
+        if let Some(x) = dest_app1_const0(a, t, crate::pins::BIT1) {
+            value |= 1u64.checked_shl(bit)?;
+            t = x;
+        } else {
+            t = dest_app1_const0(a, t, crate::pins::BIT0)?;
+        }
     }
+    None
 }
-fn verify_switch_thm(a: &HolArena, defs: &FxMap<u32, TermId>, thm: &Thm, checker_hash: Hash) -> bool {
+fn verify_switch_thm(k: &Kernel, thm: &Thm, checker_hash: Hash, parent: Hash) -> bool {
+    let a = k.arena();
     if !thm.hyps.is_empty() { return false; }
-    let Some((head, args)) = unwind_apps(a, thm.concl, 18) else { return false };
-    if args.len() != 17 { return false; }
-    let Ok(TermKind::Const(c_sw, ty_args)) = a.terms.get(head) else { return false };
-    if !ty_args.is_empty() || a.const_arity(*c_sw) != Some(0) { return false; }
-    if !matches!(args.get(3).and_then(|&t| a.terms.get(t).ok()), Some(TermKind::HashLit(h)) if *h == checker_hash) { return false; }
-    let Some(&rhs) = defs.get(c_sw) else { return false };
-    let Some((tys, body)) = strip_abs_n(a, rhs, 17) else { return false };
-    let (th, b) = (a.ty_hash(), a.ty_bool());
-    let Some(&nat_ty) = tys.get(6) else { return false };
-    if tys.get(0..6) != Some(&[th, th, th, th, th, th]) || tys.get(15..17) != Some(&[b, b]) || !tys.get(6..15).is_some_and(|s| s.iter().all(|&t| t == nat_ty)) {
-        return false;
+    let Some((head, args)) = unwind_apps(a, thm.concl, 21) else { return false };
+    let is_const = |t, id| matches!(a.terms.get(t), Ok(TermKind::Const(c, xs)) if *c == id && xs.is_empty());
+    if args.len() != 21 || !is_const(head, crate::pins::ROLLOUT) { return false; }
+    let hash = |i: usize| match a.terms.get(args[i]) { Ok(TermKind::HashLit(h)) => Some(*h), _ => None };
+    let bound = (0..6).all(|i| hash(i).is_some()) && hash(1) == Some(parent) && hash(3) == Some(checker_hash);
+    if !is_const(args[19], 0x3003_0001) || !is_const(args[20], 0x3003_0005) { return false; }
+    let mut ns = [0u64; 13];
+    for (v, &t) in ns.iter_mut().zip(&args[6..19]) {
+        let Some(n) = decode_nat_numeral(a, t) else { return false };
+        *v = n;
     }
-    let mut conjs = Vec::new();
-    let mut st = vec![body];
-    while let Some(cur) = st.pop() {
-        if conjs.len() > 64 { return false; }
-        if let Some((p, q, 0)) = dest_conj_under_binder(a, defs, cur) { st.push(q); st.push(p); } else { conjs.push(cur); }
-    }
-    let saw_mig = conjs.iter().any(|&c| matches!(a.dest_eq(c), Ok((ty, l, r)) if ty == b && is_bvar(a, l, 1, b) && is_true_term(a, defs, r)));
-    let Some((lt_c, zero_c)) = conjs.iter().find_map(|&c| {
-        let (lc, zt, chk) = dest_app2_const(a, c)?;
-        if !is_bvar(a, chk, 8, nat_ty) { return None; }
-        match a.terms.get(zt).ok()? { TermKind::Const(zc, zs) if zs.is_empty() => Some((lc, *zc)), _ => None }
-    }) else { return false };
-    let Some((le_c, add_c)) = conjs.iter().find_map(|&c| {
-        let (lec, sum, hor) = dest_app2_const(a, c)?;
-        if !is_bvar(a, hor, 9, nat_ty) { return None; }
-        let (ac, x8, x7) = dest_app2_const(a, sum)?;
-        (is_bvar(a, x8, 8, nat_ty) && is_bvar(a, x7, 7, nat_ty)).then_some((lec, ac))
-    }) else { return false };
-    let has_bin = |op: u32, i: u32, j: u32| conjs.iter().any(|&c| matches!(dest_app2_const(a, c), Some((oc, l, r)) if oc == op && is_bvar(a, l, i, nat_ty) && is_bvar(a, r, j, nat_ty)));
-    if !saw_mig || !has_bin(le_c, 2, 4) || !has_bin(lt_c, 4, 5) || !has_bin(le_c, 5, 3) || !has_bin(lt_c, 2, 3) {
-        return false;
-    }
-    // Verify lt_c := \a b. le_c (suc_c a) b and le_c := \a b. exists d. add_c a d = b (blocks spoofed DefConst)
-    let Some(&lt_rhs) = defs.get(&lt_c) else { return false };
-    let Some((lt_tys, lt_body)) = strip_abs_n(a, lt_rhs, 2) else { return false };
-    if lt_tys.as_slice() != [nat_ty, nat_ty] { return false; }
-    let Some((lec2, sa, b0)) = dest_app2_const(a, lt_body) else { return false };
-    if lec2 != le_c || !is_bvar(a, b0, 0, nat_ty) { return false; }
-    let Ok(&TermKind::App(sc_tm, a1)) = a.terms.get(sa) else { return false };
-    let Ok(TermKind::Const(suc_c, s_args)) = a.terms.get(sc_tm) else { return false };
-    if !s_args.is_empty() || !is_bvar(a, a1, 1, nat_ty) { return false; }
-    let Some(&le_rhs) = defs.get(&le_c) else { return false };
-    let Some((le_tys, le_body)) = strip_abs_n(a, le_rhs, 2) else { return false };
-    if le_tys.as_slice() != [nat_ty, nat_ty] { return false; }
-    let Some(ex_body) = dest_exists_ty(a, defs, le_body, nat_ty) else { return false };
-    let Ok((eq_ty, eq_l, eq_r)) = a.dest_eq(ex_body) else { return false };
-    if eq_ty != nat_ty || !is_bvar(a, eq_r, 1, nat_ty)
-        || !matches!(dest_app2_const(a, eq_l), Some((ac, a2, d0)) if ac == add_c && is_bvar(a, a2, 2, nat_ty) && is_bvar(a, d0, 0, nat_ty)) {
-        return false;
-    }
-    // Decode and verify concrete strict dominance arguments
-    let Some(&mig_arg) = args.get(15) else { return false };
-    if !is_true_term(a, defs, mig_arg) { return false; }
-    let ops = NatOps { nat_ty, zero_c, add_c, suc_c: *suc_c };
-    let dec = |idx: usize| args.get(idx).and_then(|&t| decode_nat_numeral(a, defs, ops, t, 0));
-    let (Some(hor), Some(chk), Some(app), Some(ilb), Some(cub), Some(iv), Some(cv)) =
-        (dec(7), dec(8), dec(9), dec(11), dec(12), dec(13), dec(14)) else { return false };
-    hor > 0 && chk > 0 && chk.checked_add(app).is_some_and(|s| s <= hor) && cv <= cub && cub < ilb && ilb <= iv
+    let [_, hor, chk, app, extra, jobs, cost, cont, old_jobs, old_cost, reward, lower, upper] = ns;
+    if chk == 0 || reward == 0 || jobs == 0 || old_jobs == 0 { return false; }
+    let eval = |apply, extra, jobs, cost| {
+        let rem = hor.checked_sub(chk)?.checked_sub(apply)?.checked_sub(extra)?;
+        (u128::from(rem) * u128::from(jobs)).checked_div(u128::from(cost))?.checked_mul(u128::from(reward))
+    };
+    let (Some(iv), Some(cv)) = (eval(app, extra, jobs, cost), eval(0, cont, old_jobs, old_cost)) else { return false };
+    crate::decisions::dominates(crate::pins::rollout(k), bound, iv, lower, upper, cv)
 }
 
 pub struct Core {
@@ -806,7 +678,7 @@ impl Core {
             .ok_or(CoreError::UnregisteredChecker(parent_checker_id))?;
         let s_thm = self.kernel.get_thm(&soundness_thm_hash)
             .ok_or(CoreError::InvalidCheckerRegistration("soundness theorem not admitted"))?;
-        let used_axioms = s_thm.used_axioms.0 | parent.used_axioms;
+        let used_axioms = crate::decisions::merge_axioms(s_thm.used_axioms.0, parent.used_axioms);
         check_axioms(used_axioms)?;
         let mut transitive_modules = Vec::with_capacity(1 + s_thm.used_modules.len() + parent.transitive_modules.len());
         transitive_modules.push(checker_hash);
@@ -933,22 +805,21 @@ impl Core {
                     if dest_conj(a, defs, thm.concl) != Some((s_thm.concl, w_thm.concl)) {
                         return Err(CoreError::InvalidCheckerRegistration("registration conclusion must conjoin soundness and switch theorems"));
                     }
-                    match verify_soundness_thm(a, defs, s_thm, *checker_hash, parent_hash) {
+                    match verify_soundness_thm(&self.kernel, s_thm, *checker_hash, parent_hash) {
                         SoundnessVerdict::Invalid => {
                             return Err(CoreError::InvalidCheckerRegistration("soundness theorem failed structural verification"));
                         }
                         SoundnessVerdict::Unconditional => {}
                         SoundnessVerdict::ConditionalBridge { has_reject } => {
-                            if !self.approved_checker_bridges.contains(checker_hash) {
-                                return Err(CoreError::UnprovedCheckerBridge(*checker_hash));
-                            }
-                            if !has_reject {
+                            let approved = self.approved_checker_bridges.contains(checker_hash);
+                            if !crate::decisions::bridge_allowed(approved, has_reject) {
+                                if !approved { return Err(CoreError::UnprovedCheckerBridge(*checker_hash)); }
                                 return Err(CoreError::InvalidCheckerRegistration("conditional checker bridge requires concrete Reject(0) witness"));
                             }
                             conditional_bridge = true;
                         }
                     }
-                    if !verify_switch_thm(a, defs, w_thm, *checker_hash) {
+                    if !verify_switch_thm(&self.kernel, w_thm, *checker_hash, parent_hash.unwrap_or([0; 32])) {
                         return Err(CoreError::InvalidCheckerRegistration("switch theorem failed strict dominance verification"));
                     }
                     true

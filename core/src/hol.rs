@@ -154,7 +154,7 @@ impl AxiomSet {
     pub const WASM_EVAL_REFL: Self = Self(1 << 3);
     pub const WASM_SMALL_STEP: Self = Self(1 << 4);
     pub const WASM_BYTECODE_BRIDGE: Self = Self(1 << 5);
-    #[inline] pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
+    #[inline] pub const fn union(self, other: Self) -> Self { Self(crate::decisions::merge_axioms(self.0, other.0)) }
     #[inline] pub const fn contains(self, other: Self) -> bool { (self.0 & other.0) == other.0 }
     #[inline] pub const fn is_empty(self) -> bool { self.0 == 0 }
 }
@@ -960,24 +960,16 @@ pub(crate) fn pack_wchk_input_into(
     cert_bytes: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<Hash, HolError> {
-    let claim_hash = hash_canonical_term_bytes(claim_bytes);
     let total_len = 40usize
         .checked_add(claim_bytes.len())
         .and_then(|n| n.checked_add(cert_bytes.len()))
         .filter(|&n| n <= MAX_HOLB_BYTES && u32::try_from(n).is_ok())
         .ok_or(HolError::InvalidHolb("wchk vm input too large"))?;
-    let (Ok(cl_u32), Ok(ce_u32)) = (u32::try_from(claim_bytes.len()), u32::try_from(cert_bytes.len())) else {
-        return Err(HolError::InvalidHolb("wchk vm input overflow"));
-    };
+    // Both component lengths fit u32 since their sum plus 40 does.
+    let claim_hash = hash_canonical_term_bytes(claim_bytes);
     out.clear();
-    if out.capacity() < total_len {
-        out.reserve(total_len - out.len());
-    }
-    out.extend_from_slice(&claim_hash);
-    out.extend_from_slice(&cl_u32.to_le_bytes());
-    out.extend_from_slice(&ce_u32.to_le_bytes());
-    out.extend_from_slice(claim_bytes);
-    out.extend_from_slice(cert_bytes);
+    out.reserve(total_len);
+    crate::decisions::append_envelope(out, &claim_hash, claim_bytes, cert_bytes);
     Ok(claim_hash)
 }
 
@@ -1037,6 +1029,18 @@ impl Kernel {
     #[inline] pub fn vm_scratch_capacity_bytes(&self) -> usize { self.vm_scratch.capacity_bytes() }
     #[inline] pub(crate) fn const_defs(&self) -> &FxMap<u32, TermId> { &self.const_defs }
 
+    // Look up exactly the equation minted by DefConst, including all type parameters.
+    // Never accept a caller-supplied theorem as evidence of a definition.
+    pub(crate) fn defining_equation(&self, id: u32) -> Option<TermId> {
+        let a = &self.arena;
+        let sig = a.const_sig(id)?;
+        let args = (0..sig.ty_arity).map(|v| a.types.lookup(&TypeKind::Var(v))).collect::<Option<Vec<_>>>()?;
+        let lhs = a.terms.map.get(&TermKind::Const(id, args))?;
+        let eq = a.terms.eq_cache.get(&sig.ty)?;
+        let partial = a.terms.app_cache.get(&(*eq, *lhs))?;
+        a.terms.app_cache.get(&(*partial, self.const_def(id)?)).copied()
+    }
+
     pub fn register_wasm_module(&mut self, bytes: Vec<u8>) -> Hash {
         let hash = sha256(&bytes);
         self.modules.entry(hash).or_insert_with(|| {
@@ -1070,8 +1074,12 @@ impl Kernel {
         for id in types { self.arena.type_arities.remove(id); self.type_rep_abs.remove(id); }
         for h in added_thms { self.thms.remove(h); }
         self.arena.terms.truncate(saved_terms);
+        // An older term may have been typechecked for the first time in this
+        // transaction. Its inferred function type may be about to disappear.
+        if self.arena.types.len() > saved_types || !consts.is_empty() || !types.is_empty() {
+            self.arena.terms.clear_cached_ty();
+        }
         self.arena.types.truncate(saved_types);
-        if !consts.is_empty() || !types.is_empty() { self.arena.terms.clear_cached_ty(); }
     }
 
     fn rollback(&mut self, sc: &ProofScratch) {
@@ -1186,7 +1194,7 @@ impl Kernel {
             if !stored.hyps.is_empty() {
                 return Err(rb(self, WchkVerifyErr::Hol(HolError::UnclosedHypotheses)));
             }
-            used_axioms |= stored.used_axioms.0;
+            used_axioms = crate::decisions::merge_axioms(used_axioms, stored.used_axioms.0);
             used_modules.extend_from_slice(&stored.used_modules);
             used_thms.push(th_hash);
             used_thms.extend_from_slice(&stored.used_thms);
@@ -1270,7 +1278,7 @@ impl Kernel {
             ProofOp::Trans(i1, i2) => {
                 let (t1, t2) = (get(sc, *i1)?, get(sc, *i2)?);
                 let ((ty1, l1, r1), (ty2, l2, r2)) = (self.arena.dest_eq(t1.concl)?, self.arena.dest_eq(t2.concl)?);
-                if r1 != l2 || ty1 != ty2 { return Err(HolError::TermMismatch); }
+                if !crate::decisions::trans_matches(r1.0, l2.0, ty1.0, ty2.0) { return Err(HolError::TermMismatch); }
                 let hyps = merge_spans(&mut sc.hyps, t1.hyps, t2.hyps)?;
                 sc.combine(self.arena.mk_eq_typed(ty1, l1, r2), hyps, t1, t2)
             }
@@ -1323,8 +1331,8 @@ impl Kernel {
             }
             ProofOp::DeductAntisym(i1, i2) => {
                 let (t1, t2) = (get(sc, *i1)?, get(sc, *i2)?);
-                let h1: Vec<_> = t1.hyps.slice(&sc.hyps).iter().copied().filter(|&h| h != t2.concl).collect();
-                let h2: Vec<_> = t2.hyps.slice(&sc.hyps).iter().copied().filter(|&h| h != t1.concl).collect();
+                let h1: Vec<_> = t1.hyps.slice(&sc.hyps).iter().copied().filter(|&h| crate::decisions::keep_hypothesis(h.0, t2.concl.0)).collect();
+                let h2: Vec<_> = t2.hyps.slice(&sc.hyps).iter().copied().filter(|&h| crate::decisions::keep_hypothesis(h.0, t1.concl.0)).collect();
                 let (s1, s2) = (push_span(&mut sc.hyps, &h1)?, push_span(&mut sc.hyps, &h2)?);
                 let hyps = merge_spans(&mut sc.hyps, s1, s2)?;
                 sc.combine(self.arena.mk_eq_typed(self.arena.ty_bool(), t1.concl, t2.concl), hyps, t1, t2)
