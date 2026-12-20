@@ -17,26 +17,30 @@ use std::sync::OnceLock;
 mod pr35_checkers;
 
 use archive_theories::godel_switch::{
-    mk_list_len, mk_nat_le, mk_nat_mul, C_NAT_ADD, C_NAT_BIT0, C_NAT_BIT1, C_NAT_LE, C_NAT_MOD,
-    C_NAT_MUL,
+    C_NAT_ADD, C_NAT_BIT0, C_NAT_BIT1, C_NAT_LE, C_NAT_MOD, C_NAT_MUL,
 };
-use archive_theories::logic::{mk_c_false, mk_lam, mk_lam_many, C_NOT};
+use archive_theories::logic::C_NOT;
 use archive_theories::nat_list::{
-    ty_list, ty_nat, C_CONS, C_NAT_SUC, C_NAT_ZERO, C_NIL, TY_LIST, TY_NAT,
+    C_CONS, C_NAT_SUC, C_NAT_ZERO, C_NIL, TY_LIST, TY_NAT,
 };
 use archive_theories::probability::{
-    mk_count, C_ALL_PASS, C_EQUIV_MPOLY, C_FIN_RANGE, C_IS_MAT_MOD, C_IS_MPOLY_DEG_LE, C_IS_PRIME,
+    C_ALL_PASS, C_EQUIV_MPOLY, C_FIN_RANGE, C_IS_MAT_MOD, C_IS_MPOLY_DEG_LE, C_IS_PRIME,
     C_MAT_MUL_MOD, C_MAT_VEC_MOD, C_MK_MAT, C_MPOLY_ADD, C_MPOLY_CONST, C_MPOLY_MUL, C_MPOLY_SUB,
     C_MPOLY_VAR, C_NAT_POW, C_PR_LE, C_TRIAL_SPACE,
 };
 pub use archive_theories::probability::{admit_probability_theories, ProbabilityTheoryHashes};
 use holw_core::core::Core;
-use holw_core::hol::{HolArena, TermId, TermKind, TypeId, TypeKind, CONST_EQ, CONST_EVAL_WASM, TY_FUN};
+use holw_core::hol::{
+    HolArena, TermId, TermKind, TypeId, TypeKind, CONST_CHOICE, CONST_ENCODE_I32_LE, CONST_EQ,
+    CONST_EVAL_WASM, CONST_IND_TYPE_ID, CONST_OUTCOME_OK_I32, CONST_WASM_DECODE_OK,
+    CONST_WASM_IS_OK, CONST_WASM_STEP, TY_BOOL, TY_BYTES, TY_FUN, TY_HASH, TY_OUTCOME, TY_U32,
+    TY_U64,
+};
 use holw_core::holb::hash_thm_concl;
 use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
 use holw_core::wasm::{Val, VmOutcome};
-use holw_sdk::{mk_and_rhs, mk_c_imp, mk_imp_rhs, C_AND, C_IMP, C_TRUE};
+use holw_sdk::{C_AND, C_IMP, C_TRUE};
 
 use crate::obligation::ProofScope;
 
@@ -1400,89 +1404,432 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, RiskLedgerError> {
 
 const MAX_HOL_NAT_DECODE_DEPTH: usize = 4_096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ExpectedPr35DefHashes {
-    imp_rhs: Hash,
-    and_rhs: Hash,
-    not_rhs: Hash,
-    pr_le_rhs: Hash,
+#[inline]
+fn is_builtin_hol_type(ty_id: u32) -> bool {
+    matches!(
+        ty_id,
+        TY_BOOL
+            | TY_FUN
+            | TY_BYTES
+            | TY_HASH
+            | TY_U64
+            | TY_OUTCOME
+            | TY_U32
+            | CONST_IND_TYPE_ID
+    )
 }
 
-fn expected_pr35_def_hashes() -> &'static ExpectedPr35DefHashes {
-    static CACHE: OnceLock<ExpectedPr35DefHashes> = OnceLock::new();
+#[inline]
+fn is_builtin_hol_const(cid: u32) -> bool {
+    matches!(
+        cid,
+        CONST_EQ
+            | CONST_EVAL_WASM
+            | CONST_CHOICE
+            | CONST_WASM_DECODE_OK
+            | CONST_WASM_STEP
+            | CONST_WASM_IS_OK
+            | CONST_ENCODE_I32_LE
+            | CONST_OUTCOME_OK_I32
+    )
+}
+
+#[derive(Debug, Clone)]
+struct ExpectedPr35Closure {
+    /// Every `ty_arity <= 1` `DefConst` in the transitive closure of PR-35: `const_id -> hash(rhs)`.
+    const_defs: BTreeMap<u32, Hash>,
+    /// Every `ty_arity >= 2` `DefConst` in the transitive closure of PR-35: `const_id -> def_thm_hash` (`⊢ c = rhs`, 0 axioms).
+    poly_const_defs: BTreeMap<u32, Hash>,
+    /// Every `DefType` in the transitive closure of PR-35: `ty_id -> hash(rep_abs_thm.concl)`.
+    type_rep_abs: BTreeMap<u32, Hash>,
+    /// All `abs_id`/`rep_id` bijection constants minted by `type_rep_abs`.
+    type_bijection_consts: BTreeSet<u32>,
+}
+
+fn extract_rep_abs_const_ids(arena: &HolArena, ra_concl: TermId) -> Option<(u32, u32)> {
+    let (_, _, ra_rhs) = strip_eq(arena, ra_concl)?;
+    let Ok(TermKind::Abs(_, eq_r)) = arena.terms.get(ra_rhs) else {
+        return None;
+    };
+    let (_, rep_abs_r, _) = strip_eq(arena, *eq_r)?;
+    let Ok(TermKind::App(rep_c, abs_r)) = arena.terms.get(rep_abs_r) else {
+        return None;
+    };
+    let Ok(TermKind::Const(rep_id, _)) = arena.terms.get(*rep_c) else {
+        return None;
+    };
+    let Ok(TermKind::App(abs_c, _)) = arena.terms.get(*abs_r) else {
+        return None;
+    };
+    let Ok(TermKind::Const(abs_id, _)) = arena.terms.get(*abs_c) else {
+        return None;
+    };
+    Some((*abs_id, *rep_id))
+}
+
+fn expected_pr35_closure() -> &'static ExpectedPr35Closure {
+    static CACHE: OnceLock<ExpectedPr35Closure> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let imp_rhs = {
-            let mut a = HolArena::new();
-            let rhs = mk_imp_rhs(&mut a);
-            hash_thm_concl(&a, rhs).expect("hash canonical C_IMP rhs")
-        };
-        let and_rhs = {
-            let mut a = HolArena::new();
-            let rhs = mk_and_rhs(&mut a);
-            hash_thm_concl(&a, rhs).expect("hash canonical C_AND rhs")
-        };
-        let not_rhs = {
-            let mut a = HolArena::new();
-            let b = a.ty_bool();
-            let vp = a.mk_fvar(0, b);
-            let cf = mk_c_false(&mut a);
-            let body = mk_c_imp(&mut a, vp, cf);
-            let rhs = mk_lam(&mut a, 0, b, body);
-            hash_thm_concl(&a, rhs).expect("hash canonical C_NOT rhs")
-        };
-        let pr_le_rhs = {
-            let mut a = HolArena::new();
-            let tv0 = a.ty_var(0);
-            let b = a.ty_bool();
-            let nat = ty_nat(&mut a);
-            let pty = a.ty_fun(tv0, b);
-            let l0 = ty_list(&mut a, tv0);
-            let vev = a.mk_fvar(0, pty);
-            let vsp = a.mk_fvar(1, l0);
-            let vnum = a.mk_fvar(2, nat);
-            let vden = a.mk_fvar(3, nat);
-            let cnt = mk_count(&mut a, tv0, vev, vsp);
-            let sz = mk_list_len(&mut a, tv0, vsp);
-            let lhs = mk_nat_mul(&mut a, cnt, vden);
-            let rhs_mul = mk_nat_mul(&mut a, vnum, sz);
-            let body = mk_nat_le(&mut a, lhs, rhs_mul);
-            let rhs = mk_lam_many(&mut a, &[(0, pty), (1, l0), (2, nat), (3, nat)], body);
-            hash_thm_concl(&a, rhs).expect("hash canonical C_PR_LE rhs")
-        };
-        ExpectedPr35DefHashes {
-            imp_rhs,
-            and_rhs,
-            not_rhs,
-            pr_le_rhs,
+        let mut canon = Core::in_memory();
+        let th = admit_probability_theories(&mut canon)
+            .expect("canonical PR-35 probability theories must admit");
+        let arena = canon.kernel().arena();
+
+        // Index zero-axiom defining equations `⊢ Const(cid, [tv0..tvk]) = rhs` for polymorphic
+        // `ty_arity >= 2` constants (which `Kernel::const_def` does not store directly).
+        let mut poly_def_index: BTreeMap<u32, (Hash, TermId)> = BTreeMap::new();
+        for entry in canon.entries() {
+            let Some(thm) = canon.kernel().get_thm(&entry.thm_hash) else {
+                continue;
+            };
+            if !thm.hyps.is_empty() || thm.used_axioms.0 != 0 {
+                continue;
+            }
+            let Some((_, lhs, rhs)) = strip_eq(arena, thm.concl) else {
+                continue;
+            };
+            let Ok(TermKind::Const(cid, ty_args)) = arena.terms.get(lhs) else {
+                continue;
+            };
+            if is_builtin_hol_const(*cid) || canon.kernel().const_def(*cid).is_some() {
+                continue;
+            }
+            let canonical_tvs = ty_args
+                .iter()
+                .enumerate()
+                .all(|(i, ty)| matches!(arena.types.get(*ty), Ok(TypeKind::Var(v)) if usize::from(*v) == i));
+            if canonical_tvs {
+                poly_def_index
+                    .entry(*cid)
+                    .or_insert((entry.thm_hash, rhs));
+            }
+        }
+
+        let mut const_defs: BTreeMap<u32, Hash> = BTreeMap::new();
+        let mut poly_const_defs: BTreeMap<u32, Hash> = BTreeMap::new();
+        let mut type_rep_abs: BTreeMap<u32, Hash> = BTreeMap::new();
+        let mut type_bijection_consts: BTreeSet<u32> = BTreeSet::new();
+
+        let mut term_queue: Vec<TermId> = Vec::new();
+        let mut type_queue: Vec<TypeId> = Vec::new();
+        let mut visited_terms: BTreeSet<TermId> = BTreeSet::new();
+        let mut visited_types: BTreeSet<TypeId> = BTreeSet::new();
+        let mut seen_consts: BTreeSet<u32> = BTreeSet::new();
+        let mut seen_types: BTreeSet<u32> = BTreeSet::new();
+
+        // Seed from both amplified soundness theorems + all constants/types inspected in PR-35/36.
+        for seed_thm in [
+            th.sz.schwartz_zippel_amplified_sound,
+            th.fv.freivalds_amplified_sound,
+        ] {
+            let concl = canon
+                .kernel()
+                .get_thm(&seed_thm)
+                .expect("canonical PR-35 soundness thm present")
+                .concl;
+            term_queue.push(concl);
+        }
+        let seed_consts = [
+            C_TRUE,
+            C_IMP,
+            C_AND,
+            C_NOT,
+            C_PR_LE,
+            C_TRIAL_SPACE,
+            C_FIN_RANGE,
+            C_ALL_PASS,
+            C_IS_PRIME,
+            C_IS_MPOLY_DEG_LE,
+            C_EQUIV_MPOLY,
+            C_MPOLY_CONST,
+            C_MPOLY_VAR,
+            C_MPOLY_ADD,
+            C_MPOLY_SUB,
+            C_MPOLY_MUL,
+            C_IS_MAT_MOD,
+            C_MAT_MUL_MOD,
+            C_MAT_VEC_MOD,
+            C_MK_MAT,
+            C_NAT_POW,
+            C_NAT_LE,
+            C_NAT_ADD,
+            C_NAT_MUL,
+            C_NAT_MOD,
+            C_NAT_ZERO,
+            C_NAT_SUC,
+            C_NAT_BIT0,
+            C_NAT_BIT1,
+            C_NIL,
+            C_CONS,
+        ];
+        for cid in seed_consts {
+            seen_consts.insert(cid);
+            if let Some(rhs) = canon.kernel().const_def(cid) {
+                let h = hash_thm_concl(arena, rhs).expect("hash canonical seed const def");
+                const_defs.insert(cid, h);
+                term_queue.push(rhs);
+            } else if let Some(&(def_thm_hash, rhs)) = poly_def_index.get(&cid) {
+                poly_const_defs.insert(cid, def_thm_hash);
+                term_queue.push(rhs);
+            }
+        }
+        for ty_id in [TY_NAT, TY_LIST] {
+            seen_types.insert(ty_id);
+            let ra = canon
+                .kernel()
+                .rep_abs_thm(ty_id)
+                .expect("canonical seed DefType present");
+            let ra_h = hash_thm_concl(arena, ra.concl).expect("hash canonical seed rep_abs");
+            type_rep_abs.insert(ty_id, ra_h);
+            let (abs_id, rep_id) =
+                extract_rep_abs_const_ids(arena, ra.concl).expect("extract abs/rep consts");
+            type_bijection_consts.insert(abs_id);
+            type_bijection_consts.insert(rep_id);
+            term_queue.push(ra.concl);
+        }
+
+        // Fixed-point BFS over the full transitive constant & type definition closure.
+        while !term_queue.is_empty() || !type_queue.is_empty() {
+            while let Some(tm) = term_queue.pop() {
+                if !visited_terms.insert(tm) {
+                    continue;
+                }
+                match arena.terms.get(tm).expect("valid canonical term") {
+                    TermKind::BVar(_, ty) | TermKind::FVar(_, ty) => type_queue.push(*ty),
+                    TermKind::App(f, a) => {
+                        term_queue.push(*f);
+                        term_queue.push(*a);
+                    }
+                    TermKind::Abs(ty, body) => {
+                        type_queue.push(*ty);
+                        term_queue.push(*body);
+                    }
+                    TermKind::Const(cid, ty_args) => {
+                        for &ty in ty_args {
+                            type_queue.push(ty);
+                        }
+                        if !is_builtin_hol_const(*cid) && seen_consts.insert(*cid) {
+                            if let Some(rhs) = canon.kernel().const_def(*cid) {
+                                let h = hash_thm_concl(arena, rhs)
+                                    .expect("hash canonical const def");
+                                const_defs.insert(*cid, h);
+                                term_queue.push(rhs);
+                            } else if let Some(&(def_thm_hash, rhs)) = poly_def_index.get(cid) {
+                                poly_const_defs.insert(*cid, def_thm_hash);
+                                term_queue.push(rhs);
+                            }
+                        }
+                    }
+                    TermKind::HashLit(_)
+                    | TermKind::BytesLit(_)
+                    | TermKind::U32Lit(_)
+                    | TermKind::U64Lit(_)
+                    | TermKind::OutcomeLit(_) => {}
+                }
+            }
+            while let Some(ty) = type_queue.pop() {
+                if !visited_types.insert(ty) {
+                    continue;
+                }
+                if let TypeKind::App(ty_id, args) = arena.types.get(ty).expect("valid canonical ty")
+                {
+                    for &arg in args {
+                        type_queue.push(arg);
+                    }
+                    if !is_builtin_hol_type(*ty_id) && seen_types.insert(*ty_id) {
+                        let ra = canon
+                            .kernel()
+                            .rep_abs_thm(*ty_id)
+                            .expect("canonical DefType in transitive closure must have rep_abs");
+                        let ra_h = hash_thm_concl(arena, ra.concl)
+                            .expect("hash canonical DefType rep_abs");
+                        type_rep_abs.insert(*ty_id, ra_h);
+                        let (abs_id, rep_id) = extract_rep_abs_const_ids(arena, ra.concl)
+                            .expect("extract canonical abs/rep consts");
+                        type_bijection_consts.insert(abs_id);
+                        type_bijection_consts.insert(rep_id);
+                        term_queue.push(ra.concl);
+                    }
+                }
+            }
+        }
+
+        // Invariant: zero unclassified symbols in the canonical PR-35 transitive closure.
+        for &cid in &seen_consts {
+            assert!(
+                const_defs.contains_key(&cid)
+                    || poly_const_defs.contains_key(&cid)
+                    || type_bijection_consts.contains(&cid),
+                "unclassified PR-35 constant 0x{cid:08x} in canonical closure"
+            );
+        }
+        for &ty_id in &seen_types {
+            assert!(
+                type_rep_abs.contains_key(&ty_id),
+                "unclassified PR-35 type 0x{ty_id:08x} in canonical closure"
+            );
+        }
+
+        ExpectedPr35Closure {
+            const_defs,
+            poly_const_defs,
+            type_rep_abs,
+            type_bijection_consts,
         }
     })
 }
 
-fn verify_pr35_core_defs(core: &Core) -> Result<(), RiskLedgerError> {
-    let expected = expected_pr35_def_hashes();
+fn verify_pr35_core_defs(core: &Core, checked_concls: &[TermId]) -> Result<(), RiskLedgerError> {
+    let expected = expected_pr35_closure();
     let arena = core.kernel().arena();
-    for (name, const_id, exp_hash) in [
-        ("C_IMP", C_IMP, expected.imp_rhs),
-        ("C_AND", C_AND, expected.and_rhs),
-        ("C_NOT", C_NOT, expected.not_rhs),
-        ("C_PR_LE", C_PR_LE, expected.pr_le_rhs),
-    ] {
-        let Some(rhs) = core.kernel().const_def(const_id) else {
+
+    // 1. Authenticate every `DefType` in the PR-35 transitive closure via its kernel-minted
+    //    `rep_abs_thm` (pins `ty_id`, `ty_arity`, `abs_id`, `rep_id`, and defining predicate `P`).
+    for (&ty_id, &exp_ra_hash) in &expected.type_rep_abs {
+        let Some(ra) = core.kernel().rep_abs_thm(ty_id) else {
             return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
-                "PR-35 constant {name} (0x{const_id:08x}) is not defined in Core"
+                "PR-35 type 0x{ty_id:08x} is not defined via canonical DefType in Core"
+            )));
+        };
+        if !ra.hyps.is_empty() {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "PR-35 type 0x{ty_id:08x} rep_abs theorem has open hypotheses"
+            )));
+        }
+        if (ra.used_axioms.0 & !ALLOWED_FOUNDATIONAL_AXIOMS) != 0 {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "PR-35 type 0x{ty_id:08x} rep_abs theorem uses forbidden axioms 0x{:x}",
+                ra.used_axioms.0
+            )));
+        }
+        let actual = hash_thm_concl(arena, ra.concl).map_err(|e| {
+            RiskLedgerError::ChallengeBindingMismatch(format!(
+                "hash PR-35 type 0x{ty_id:08x} rep_abs: {e:?}"
+            ))
+        })?;
+        if actual != exp_ra_hash {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "PR-35 type 0x{ty_id:08x} DefType tampered: expected {}, got {}",
+                to_hex(&exp_ra_hash),
+                to_hex(&actual)
+            )));
+        }
+    }
+
+    // 2. Authenticate every `ty_arity <= 1` `DefConst` in the PR-35 transitive closure directly
+    //    against `Kernel::const_def(cid)` (catches hostile `C_NAT_LE`, `C_COUNT`, `C_TRIAL_SPACE`,
+    //    `C_IS_PRIME`, `C_EQUIV_MPOLY`, `C_MPOLY_*`, `C_MAT_MUL_MOD`, `C_MK_MAT`, etc.).
+    for (&cid, &exp_hash) in &expected.const_defs {
+        let Some(rhs) = core.kernel().const_def(cid) else {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "PR-35 constant 0x{cid:08x} is not defined in Core"
             )));
         };
         let actual = hash_thm_concl(arena, rhs).map_err(|e| {
-            RiskLedgerError::ChallengeBindingMismatch(format!("hash {name} def: {e:?}"))
+            RiskLedgerError::ChallengeBindingMismatch(format!(
+                "hash PR-35 constant 0x{cid:08x} def: {e:?}"
+            ))
         })?;
         if actual != exp_hash {
             return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
-                "PR-35 constant {name} definition tampered: expected {}, got {}",
+                "PR-35 constant 0x{cid:08x} definition tampered: expected {}, got {}",
                 to_hex(&exp_hash),
                 to_hex(&actual)
             )));
         }
     }
+
+    // 3. Authenticate every polymorphic (`ty_arity >= 2`) `DefConst` in the PR-35 transitive
+    //    closure via its closed zero-axiom defining equation `⊢ c = canonical_rhs` in Core.
+    for (&cid, &exp_def_thm_hash) in &expected.poly_const_defs {
+        let Some(thm) = core.kernel().get_thm(&exp_def_thm_hash) else {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "PR-35 polymorphic constant 0x{cid:08x} missing canonical defining theorem {}",
+                to_hex(&exp_def_thm_hash)
+            )));
+        };
+        if !thm.hyps.is_empty() || thm.used_axioms.0 != 0 {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "PR-35 polymorphic constant 0x{cid:08x} defining theorem is not closed/axiom-free"
+            )));
+        }
+        let actual = hash_thm_concl(arena, thm.concl).map_err(|e| {
+            RiskLedgerError::ChallengeBindingMismatch(format!(
+                "hash PR-35 polymorphic constant 0x{cid:08x} def thm: {e:?}"
+            ))
+        })?;
+        if actual != exp_def_thm_hash {
+            return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                "PR-35 polymorphic constant 0x{cid:08x} defining theorem hash mismatch"
+            )));
+        }
+    }
+
+    // 4. Reject any foreign/unauthenticated constant or type ID appearing anywhere inside the
+    //    submitted soundness or target-bound theorem conclusions.
+    let mut term_stack: Vec<TermId> = checked_concls.to_vec();
+    let mut type_stack: Vec<TypeId> = Vec::new();
+    let mut seen_terms: BTreeSet<TermId> = BTreeSet::new();
+    let mut seen_types: BTreeSet<TypeId> = BTreeSet::new();
+    while !term_stack.is_empty() || !type_stack.is_empty() {
+        while let Some(tm) = term_stack.pop() {
+            if !seen_terms.insert(tm) {
+                continue;
+            }
+            let kind = arena.terms.get(tm).map_err(|e| {
+                RiskLedgerError::ChallengeBindingMismatch(format!("hol term walk: {e:?}"))
+            })?;
+            match kind {
+                TermKind::BVar(_, ty) | TermKind::FVar(_, ty) => type_stack.push(*ty),
+                TermKind::App(f, a) => {
+                    term_stack.push(*f);
+                    term_stack.push(*a);
+                }
+                TermKind::Abs(ty, body) => {
+                    type_stack.push(*ty);
+                    term_stack.push(*body);
+                }
+                TermKind::Const(cid, ty_args) => {
+                    for &ty in ty_args {
+                        type_stack.push(ty);
+                    }
+                    if !is_builtin_hol_const(*cid)
+                        && !expected.const_defs.contains_key(cid)
+                        && !expected.poly_const_defs.contains_key(cid)
+                        && !expected.type_bijection_consts.contains(cid)
+                    {
+                        return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                            "unauthenticated HOL constant 0x{cid:08x} in probabilistic theorem"
+                        )));
+                    }
+                }
+                TermKind::HashLit(_)
+                | TermKind::BytesLit(_)
+                | TermKind::U32Lit(_)
+                | TermKind::U64Lit(_)
+                | TermKind::OutcomeLit(_) => {}
+            }
+        }
+        while let Some(ty) = type_stack.pop() {
+            if !seen_types.insert(ty) {
+                continue;
+            }
+            let kind = arena.types.get(ty).map_err(|e| {
+                RiskLedgerError::ChallengeBindingMismatch(format!("hol type walk: {e:?}"))
+            })?;
+            if let TypeKind::App(ty_id, args) = kind {
+                for &arg in args {
+                    type_stack.push(arg);
+                }
+                if !is_builtin_hol_type(*ty_id) && !expected.type_rep_abs.contains_key(ty_id) {
+                    return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+                        "unauthenticated HOL type 0x{ty_id:08x} in probabilistic theorem"
+                    )));
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -2895,7 +3242,7 @@ pub fn verify_probabilistic_checker_binding(
                     to_hex(&expected_checker)
                 )));
             }
-            verify_pr35_core_defs(core)?;
+            verify_pr35_core_defs(core, &[snd_thm.concl, bnd_thm.concl])?;
             verify_sz_soundness_concl(arena, snd_thm.concl)?;
             if !thm_depends_on(core, target_bound_thm_hash, soundness_thm_hash) {
                 return Err(RiskLedgerError::ChallengeBindingMismatch(
@@ -3009,7 +3356,7 @@ pub fn verify_probabilistic_checker_binding(
                     to_hex(&expected_checker)
                 )));
             }
-            verify_pr35_core_defs(core)?;
+            verify_pr35_core_defs(core, &[snd_thm.concl, bnd_thm.concl])?;
             verify_freivalds_soundness_concl(arena, snd_thm.concl)?;
             if !thm_depends_on(core, target_bound_thm_hash, soundness_thm_hash) {
                 return Err(RiskLedgerError::ChallengeBindingMismatch(

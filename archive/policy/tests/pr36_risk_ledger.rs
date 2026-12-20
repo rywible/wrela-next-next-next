@@ -26,16 +26,19 @@ use archive_policy::{
 };
 use archive_prelude::admit_prelude;
 use archive_theories::godel_switch::{
-    admit_switch_gate_base, mk_nat_le, mk_nat_lt, mk_nat_mul, C_NAT_LT,
+    admit_switch_gate_base, mk_list_len, mk_nat_le, mk_nat_lt, mk_nat_mul, C_LIST_LEN, C_NAT_LE,
+    C_NAT_LT, C_NAT_MUL,
 };
 use archive_theories::logic::{mk_app2, mk_c_forall, mk_c_not, mk_lam, mk_lam_many};
-use archive_theories::nat_list::{mk_nat_suc, mk_nat_zero, ty_list, ty_nat};
+use archive_theories::nat_list::{admit_nat_list, mk_nat_suc, mk_nat_zero, ty_list, ty_nat};
 use archive_theories::probability::{
-    admit_probability_theories, admit_thm_prob, mk_equiv_mpoly, mk_fin_range, mk_is_mat_mod,
-    mk_is_mpoly_deg_le, mk_is_prime, mk_mat_mul_mod, mk_mat_vec_mod, mk_mk_mat, mk_mpoly_add,
-    mk_mpoly_mul, mk_mpoly_sub, mk_mpoly_var, mk_nat_pow, mk_pr_le, mk_trial_space,
-    prove_bignat_add, prove_bignat_lt, prove_bignat_suc, prove_freivalds_pow2_error_bound,
-    prove_sz_pow2_error_bound, BigNat, ProbabilityTheoryHashes, C_ALL_PASS, C_IS_MPOLY_DEG_LE,
+    admit_probability_theories, admit_thm_prob, mk_count, mk_equiv_mpoly, mk_fin_range,
+    mk_is_mat_mod, mk_is_mpoly_deg_le, mk_is_prime, mk_mat_mul_mod, mk_mat_vec_mod, mk_mk_mat,
+    mk_mpoly_add, mk_mpoly_const, mk_mpoly_mul, mk_mpoly_sub, mk_mpoly_var, mk_nat_pow, mk_pr_le,
+    mk_trial_space, prove_bignat_add, prove_bignat_lt, prove_bignat_suc,
+    prove_freivalds_pow2_error_bound, prove_sz_pow2_error_bound, BigNat, ProbabilityTheoryHashes,
+    C_ALL_PASS, C_COUNT, C_EQUIV_MPOLY, C_FIN_RANGE, C_IS_MPOLY_DEG_LE, C_IS_PRIME, C_MPOLY_CONST,
+    C_NAT_POW, C_PR_LE, C_TRIAL_SPACE,
 };
 use holw_core::core::Core;
 use holw_core::hol::{HolArena, TermKind};
@@ -43,7 +46,8 @@ use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{sha256, Hash};
 use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{
-    mk_c_and, mk_c_imp, mk_conj_list, mk_eval_eq_term, mk_le32_input, ProofBuilder, WasmBuilder,
+    mk_c_and, mk_c_imp, mk_c_true, mk_conj_list, mk_eval_eq_term, mk_le32_input, ProofBuilder,
+    WasmBuilder,
 };
 
 const TEST_SPEC_CONST_ID: u32 = 0x2000_9936;
@@ -2861,5 +2865,485 @@ fn pr36_negative_control_6_rejects_hash_refl_spoofed_checker_and_payload_mismatc
     assert!(
         matches!(err_fv_payload, RiskLedgerError::ChallengeBindingMismatch(_)),
         "Freivalds mismatched matrix payload must be rejected, got {err_fv_payload:?}"
+    );
+}
+
+// ============================================================================
+// Negative Control 7: Reject Hostile Noncanonical HOL Definitions (`C_NAT_LE = TRUE`)
+// Even When `C_IMP`, `C_AND`, `C_NOT`, and `C_PR_LE` Have Canonical RHSs
+// ============================================================================
+
+#[test]
+fn pr36_negative_control_7_rejects_hostile_noncanonical_hol_definitions() {
+    let mut core = Core::in_memory();
+    let nl = admit_nat_list(&mut core).expect("admit canonical prelude + logic + nat_list");
+    let true_thm_hash = nl.logic.prelude.refs.truth;
+
+    // Helper: define a constant in `core` via ProofOp::DefConst and return its defining thm hash.
+    let mut admit_def = |cid: u32,
+                         ty_arity: u16,
+                         build_rhs: &dyn Fn(&mut HolArena) -> holw_core::hol::TermId|
+     -> Hash {
+        let mut arena = HolArena::new();
+        let mut pb = ProofBuilder::new(&mut arena);
+        let rhs = build_rhs(pb.arena_mut());
+        let _ = pb.def_const(cid, ty_arity, rhs);
+        let holb = pb.encode_holb().expect("encode hostile def_const");
+        core.admit(&holb, Relationship::Theorem)
+            .expect("admit hostile def_const")
+            .thm_hash
+    };
+
+    // Hostile `C_NAT_LE := \a:Nat b:Nat. TRUE` makes canonical `C_PR_LE` vacuous!
+    let hostile_nat_le_def = admit_def(C_NAT_LE, 0, &|a| {
+        let nat = ty_nat(a);
+        let t = mk_c_true(a);
+        mk_lam_many(a, &[(0, nat), (1, nat)], t)
+    });
+    // Noncanonical stubs for the remaining PR-35 dependencies with matching HOL types:
+    let _ = admit_def(C_NAT_MUL, 0, &|a| {
+        let nat = ty_nat(a);
+        let z = mk_nat_zero(a);
+        mk_lam_many(a, &[(0, nat), (1, nat)], z)
+    });
+    let _ = admit_def(C_NAT_POW, 0, &|a| {
+        let nat = ty_nat(a);
+        let z = mk_nat_zero(a);
+        mk_lam_many(a, &[(0, nat), (1, nat)], z)
+    });
+    let _ = admit_def(C_LIST_LEN, 1, &|a| {
+        let tv0 = a.ty_var(0);
+        let l0 = ty_list(a, tv0);
+        let z = mk_nat_zero(a);
+        mk_lam(a, 0, l0, z)
+    });
+    let _ = admit_def(C_COUNT, 1, &|a| {
+        let tv0 = a.ty_var(0);
+        let b = a.ty_bool();
+        let pty = a.ty_fun(tv0, b);
+        let l0 = ty_list(a, tv0);
+        let z = mk_nat_zero(a);
+        mk_lam_many(a, &[(0, pty), (1, l0)], z)
+    });
+    let _ = admit_def(C_FIN_RANGE, 0, &|a| {
+        let nat = ty_nat(a);
+        let nil_n = a.mk_const(archive_theories::nat_list::C_NIL, vec![nat]);
+        mk_lam(a, 0, nat, nil_n)
+    });
+    let _ = admit_def(C_TRIAL_SPACE, 1, &|a| {
+        let tv0 = a.ty_var(0);
+        let nat = ty_nat(a);
+        let l0 = ty_list(a, tv0);
+        let ll0 = ty_list(a, l0);
+        let nil_ll = a.mk_const(archive_theories::nat_list::C_NIL, vec![l0]);
+        let _ = ll0;
+        mk_lam_many(a, &[(0, l0), (1, nat)], nil_ll)
+    });
+    let _ = admit_def(C_ALL_PASS, 1, &|a| {
+        let tv0 = a.ty_var(0);
+        let b = a.ty_bool();
+        let pty = a.ty_fun(tv0, b);
+        let l0 = ty_list(a, tv0);
+        let t = mk_c_true(a);
+        mk_lam_many(a, &[(0, pty), (1, l0)], t)
+    });
+    let _ = admit_def(C_IS_PRIME, 0, &|a| {
+        let nat = ty_nat(a);
+        let t = mk_c_true(a);
+        mk_lam(a, 0, nat, t)
+    });
+    let _ = admit_def(C_IS_MPOLY_DEG_LE, 0, &|a| {
+        let nat = ty_nat(a);
+        let lnat = ty_list(a, nat);
+        let mpoly_ty = a.ty_fun(lnat, nat);
+        let t = mk_c_true(a);
+        mk_lam_many(a, &[(0, nat), (1, nat), (2, nat), (3, mpoly_ty)], t)
+    });
+    let _ = admit_def(C_EQUIV_MPOLY, 0, &|a| {
+        let nat = ty_nat(a);
+        let lnat = ty_list(a, nat);
+        let mpoly_ty = a.ty_fun(lnat, nat);
+        let t = mk_c_true(a);
+        mk_lam_many(a, &[(0, nat), (1, nat), (2, mpoly_ty), (3, mpoly_ty)], t)
+    });
+    let _ = admit_def(C_MPOLY_CONST, 0, &|a| {
+        let nat = ty_nat(a);
+        let lnat = ty_list(a, nat);
+        let z = mk_nat_zero(a);
+        mk_lam_many(a, &[(0, nat), (1, nat), (2, lnat)], z)
+    });
+
+    // Define `C_PR_LE` with its EXACT canonical RHS (passes any naive 4-constant check!).
+    let canon_pr_le_def = admit_def(C_PR_LE, 1, &|a| {
+        let tv0 = a.ty_var(0);
+        let b = a.ty_bool();
+        let nat = ty_nat(a);
+        let pty = a.ty_fun(tv0, b);
+        let l0 = ty_list(a, tv0);
+        let vev = a.mk_fvar(0, pty);
+        let vsp = a.mk_fvar(1, l0);
+        let vnum = a.mk_fvar(2, nat);
+        let vden = a.mk_fvar(3, nat);
+        let cnt = mk_count(a, tv0, vev, vsp);
+        let sz = mk_list_len(a, tv0, vsp);
+        let lhs = mk_nat_mul(a, cnt, vden);
+        let rhs_mul = mk_nat_mul(a, vnum, sz);
+        let body = mk_nat_le(a, lhs, rhs_mul);
+        mk_lam_many(a, &[(0, pty), (1, l0), (2, nat), (3, nat)], body)
+    });
+
+    // Helper: prove `PR_LE ev sp en ed` vacuously from `canon_pr_le_def` + `hostile_nat_le_def`!
+    // Then discharge arbitrary antecedents with `imp_intro` (via `C_IMP` unfold or `nl.logic`).
+    let prove_vacuous_pr_le = |pb: &mut ProofBuilder<'_>,
+                               ev: holw_core::hol::TermId,
+                               sp: holw_core::hol::TermId,
+                               en: holw_core::hol::TermId,
+                               ed: holw_core::hol::TermId,
+                               elem_ty: holw_core::hol::TypeId|
+     -> u32 {
+        let pr_def = pb.ref_thm(canon_pr_le_def);
+        let pr_inst = pb.inst_type(pr_def, vec![(0, elem_ty)]);
+        let r_ev = pb.refl(ev);
+        let s1 = pb.mk_comb(pr_inst, r_ev);
+        let abs1 = {
+            let tv0 = elem_ty;
+            let b = pb.arena_mut().ty_bool();
+            let nat = ty_nat(pb.arena_mut());
+            let pty = pb.arena_mut().ty_fun(tv0, b);
+            let l0 = ty_list(pb.arena_mut(), tv0);
+            let vev = pb.arena_mut().mk_fvar(0, pty);
+            let vsp = pb.arena_mut().mk_fvar(1, l0);
+            let vnum = pb.arena_mut().mk_fvar(2, nat);
+            let vden = pb.arena_mut().mk_fvar(3, nat);
+            let cnt = mk_count(pb.arena_mut(), tv0, vev, vsp);
+            let sz = mk_list_len(pb.arena_mut(), tv0, vsp);
+            let lhs = mk_nat_mul(pb.arena_mut(), cnt, vden);
+            let rhs_mul = mk_nat_mul(pb.arena_mut(), vnum, sz);
+            let body = mk_nat_le(pb.arena_mut(), lhs, rhs_mul);
+            mk_lam_many(pb.arena_mut(), &[(0, pty), (1, l0), (2, nat), (3, nat)], body)
+        };
+        let b1 = pb.beta(abs1, ev);
+        let s1 = pb.trans(s1, b1);
+        let r_sp = pb.refl(sp);
+        let s2 = pb.mk_comb(s1, r_sp);
+        let abs2 = {
+            let tv0 = elem_ty;
+            let nat = ty_nat(pb.arena_mut());
+            let l0 = ty_list(pb.arena_mut(), tv0);
+            let vsp = pb.arena_mut().mk_fvar(1, l0);
+            let vnum = pb.arena_mut().mk_fvar(2, nat);
+            let vden = pb.arena_mut().mk_fvar(3, nat);
+            let cnt = mk_count(pb.arena_mut(), tv0, ev, vsp);
+            let sz = mk_list_len(pb.arena_mut(), tv0, vsp);
+            let lhs = mk_nat_mul(pb.arena_mut(), cnt, vden);
+            let rhs_mul = mk_nat_mul(pb.arena_mut(), vnum, sz);
+            let body = mk_nat_le(pb.arena_mut(), lhs, rhs_mul);
+            mk_lam_many(pb.arena_mut(), &[(1, l0), (2, nat), (3, nat)], body)
+        };
+        let b2 = pb.beta(abs2, sp);
+        let s2 = pb.trans(s2, b2);
+        let r_en = pb.refl(en);
+        let s3 = pb.mk_comb(s2, r_en);
+        let abs3 = {
+            let tv0 = elem_ty;
+            let nat = ty_nat(pb.arena_mut());
+            let vnum = pb.arena_mut().mk_fvar(2, nat);
+            let vden = pb.arena_mut().mk_fvar(3, nat);
+            let cnt = mk_count(pb.arena_mut(), tv0, ev, sp);
+            let sz = mk_list_len(pb.arena_mut(), tv0, sp);
+            let lhs = mk_nat_mul(pb.arena_mut(), cnt, vden);
+            let rhs_mul = mk_nat_mul(pb.arena_mut(), vnum, sz);
+            let body = mk_nat_le(pb.arena_mut(), lhs, rhs_mul);
+            mk_lam_many(pb.arena_mut(), &[(2, nat), (3, nat)], body)
+        };
+        let b3 = pb.beta(abs3, en);
+        let s3 = pb.trans(s3, b3);
+        let r_ed = pb.refl(ed);
+        let s4 = pb.mk_comb(s3, r_ed);
+        let abs4 = {
+            let tv0 = elem_ty;
+            let nat = ty_nat(pb.arena_mut());
+            let vden = pb.arena_mut().mk_fvar(3, nat);
+            let cnt = mk_count(pb.arena_mut(), tv0, ev, sp);
+            let sz = mk_list_len(pb.arena_mut(), tv0, sp);
+            let lhs = mk_nat_mul(pb.arena_mut(), cnt, vden);
+            let rhs_mul = mk_nat_mul(pb.arena_mut(), en, sz);
+            let body = mk_nat_le(pb.arena_mut(), lhs, rhs_mul);
+            mk_lam(pb.arena_mut(), 3, nat, body)
+        };
+        let b4 = pb.beta(abs4, ed);
+        let s4 = pb.trans(s4, b4);
+        // Now unfold hostile `C_NAT_LE lhs rhs_mul = TRUE`:
+        let (lhs, rhs_mul) = {
+            let cnt = mk_count(pb.arena_mut(), elem_ty, ev, sp);
+            let sz = mk_list_len(pb.arena_mut(), elem_ty, sp);
+            (
+                mk_nat_mul(pb.arena_mut(), cnt, ed),
+                mk_nat_mul(pb.arena_mut(), en, sz),
+            )
+        };
+        let le_def = pb.ref_thm(hostile_nat_le_def);
+        let r_lhs = pb.refl(lhs);
+        let l1 = pb.mk_comb(le_def, r_lhs);
+        let le_abs1 = {
+            let nat = ty_nat(pb.arena_mut());
+            let t = mk_c_true(pb.arena_mut());
+            mk_lam_many(pb.arena_mut(), &[(0, nat), (1, nat)], t)
+        };
+        let lb1 = pb.beta(le_abs1, lhs);
+        let l1 = pb.trans(l1, lb1);
+        let r_rm = pb.refl(rhs_mul);
+        let l2 = pb.mk_comb(l1, r_rm);
+        let le_abs2 = {
+            let nat = ty_nat(pb.arena_mut());
+            let t = mk_c_true(pb.arena_mut());
+            mk_lam(pb.arena_mut(), 1, nat, t)
+        };
+        let lb2 = pb.beta(le_abs2, rhs_mul);
+        let l2 = pb.trans(l2, lb2);
+        let pr_eq_true = pb.trans(s4, l2);
+        let b = pb.arena_mut().ty_bool();
+        let pr_tm = mk_pr_le(pb.arena_mut(), elem_ty, ev, sp, en, ed);
+        let true_eq_pr = pb.sym(pr_eq_true, pr_tm, b);
+        let t_thm = pb.ref_thm(true_thm_hash);
+        pb.eq_mp(true_eq_pr, t_thm)
+    };
+
+    // Helper: discharge `hyp -> concl` using canonical `nl.logic.imp_intro` (`P |- Q` => `|- P -> Q`):
+    // Using `imp_intro_a`: given `|- Q` and arbitrary bool `P`, prove `|- P -> Q`:
+    //   `C_IMP P Q` = `C_AND P Q = P`; under `P`, `C_AND P Q = Q = TRUE`? Simpler:
+    //   use `nl.logic.disch_thm`? Wait: `deduct_antisym` proves `|- P -> Q` directly via `imp_def`:
+    //   Actually, `archive_theories::logic::TheoryProof::disch` is already public! Use it via
+    //   `admit_thm_prob` or inline `imp_intro` from `nl.logic`.
+    let imp_intro_from_true = |pb: &mut ProofBuilder<'_>,
+                               hyp_tm: holw_core::hol::TermId,
+                               concl_step: u32,
+                               concl_tm: holw_core::hol::TermId|
+     -> u32 {
+        let b = pb.arena_mut().ty_bool();
+        let and_c = pb.arena_mut().mk_const0(holw_sdk::C_AND);
+        let imp_c = pb.arena_mut().mk_const0(holw_sdk::C_IMP);
+        let and_pq = mk_c_and(pb.arena_mut(), hyp_tm, concl_tm);
+        // 1. `P |- AND P Q`
+        let a_p = pb.assume(hyp_tm);
+        let t_thm = pb.ref_thm(true_thm_hash);
+        let t_eq_p = pb.deduct(t_thm, a_p);
+        let t_eq_q = pb.deduct(t_thm, concl_step);
+        let r_and = pb.refl(and_c);
+        let eq_and1 = pb.mk_comb(r_and, t_eq_p);
+        let eq_and = pb.mk_comb(eq_and1, t_eq_q);
+        let and_tt = pb.ref_thm(nl.logic.and_t_t);
+        let p_entails_and_pq = pb.eq_mp(eq_and, and_tt);
+        // 2. `AND P Q |- P` via `and_elim_l` + `mp`
+        let a_and = pb.assume(and_pq);
+        let el = pb.ref_thm(nl.logic.and_elim_l);
+        let el_i = pb.inst_term(el, vec![(0, b, hyp_tm), (1, b, concl_tm)]);
+        let and_eq_t = pb.deduct(a_and, t_thm);
+        let r_imp = pb.refl(imp_c);
+        let imp_1 = pb.mk_comb(r_imp, and_eq_t);
+        let r_hyp = pb.refl(hyp_tm);
+        let imp_eq_a = pb.mk_comb(imp_1, r_hyp);
+        let imp_t_p = pb.eq_mp(imp_eq_a, el_i);
+        let imp_true = pb.ref_thm(nl.logic.prelude.refs.imp_true);
+        let imp_true_p = pb.inst_term(imp_true, vec![(0, b, hyp_tm)]);
+        let and_entails_p = pb.eq_mp(imp_true_p, imp_t_p);
+        // 3. `|- (AND P Q = P)` => `|- C_IMP P Q`
+        let eq = pb.deduct(p_entails_and_pq, and_entails_p);
+        let imp_eq = pb.ref_thm(nl.logic.imp_eq);
+        let imp_eq_i = pb.inst_term(imp_eq, vec![(0, b, hyp_tm), (1, b, concl_tm)]);
+        pb.eq_mp(imp_eq_i, eq)
+    };
+
+    // 7a. Prove the EXACT Schwartz-Zippel amplified soundness theorem shape vacuously!
+    let hostile_sz_snd = {
+        let mut arena = HolArena::new();
+        let mut pb = ProofBuilder::new(&mut arena);
+        let nat = ty_nat(pb.arena_mut());
+        let lnat = ty_list(pb.arena_mut(), nat);
+        let mpoly_ty = pb.arena_mut().ty_fun(lnat, nat);
+        let vq = pb.arena_mut().mk_fvar(0, nat);
+        let vm = pb.arena_mut().mk_fvar(1, nat);
+        let vd = pb.arena_mut().mk_fvar(2, nat);
+        let vp = pb.arena_mut().mk_fvar(3, mpoly_ty);
+        let vq_poly = pb.arena_mut().mk_fvar(4, mpoly_ty);
+        let vk = pb.arena_mut().mk_fvar(5, nat);
+        let ven = pb.arena_mut().mk_fvar(6, nat);
+        let ved = pb.arena_mut().mk_fvar(7, nat);
+
+        let vv = pb.arena_mut().mk_fvar(8, lnat);
+        let pv = pb.arena_mut().mk_app(vp, vv);
+        let qv = pb.arena_mut().mk_app(vq_poly, vv);
+        let eq_pq = pb.arena_mut().mk_eq_typed(nat, pv, qv);
+        let ev_single = mk_lam(pb.arena_mut(), 8, lnat, eq_pq);
+        let ap_c = pb.arena_mut().mk_const(C_ALL_PASS, vec![lnat]);
+        let ev_all = pb.arena_mut().mk_app(ap_c, ev_single);
+        let fr_q = mk_fin_range(pb.arena_mut(), vq);
+        let ts_m = mk_trial_space(pb.arena_mut(), nat, fr_q, vm);
+        let ts_k = mk_trial_space(pb.arena_mut(), lnat, ts_m, vk);
+        let llnat = ty_list(pb.arena_mut(), lnat);
+
+        let mut cur_step = prove_vacuous_pr_le(&mut pb, ev_all, ts_k, ven, ved, llnat);
+        let mut cur_tm = mk_pr_le(pb.arena_mut(), llnat, ev_all, ts_k, ven, ved);
+
+        let h_prime = mk_is_prime(pb.arena_mut(), vq);
+        let h_deg_p = mk_is_mpoly_deg_le(pb.arena_mut(), vq, vm, vd, vp);
+        let h_deg_q = mk_is_mpoly_deg_le(pb.arena_mut(), vq, vm, vd, vq_poly);
+        let eq_mp = mk_equiv_mpoly(pb.arena_mut(), vq, vm, vp, vq_poly);
+        let h_neq = mk_c_not(pb.arena_mut(), eq_mp);
+        let dk = mk_nat_pow(pb.arena_mut(), vd, vk);
+        let qk = mk_nat_pow(pb.arena_mut(), vq, vk);
+        let dk_ed = mk_nat_mul(pb.arena_mut(), dk, ved);
+        let en_qk = mk_nat_mul(pb.arena_mut(), ven, qk);
+        let h_rat = mk_nat_le(pb.arena_mut(), dk_ed, en_qk);
+        for hyp in [h_rat, h_neq, h_deg_q, h_deg_p, h_prime] {
+            cur_step = imp_intro_from_true(&mut pb, hyp, cur_step, cur_tm);
+            cur_tm = mk_c_imp(pb.arena_mut(), hyp, cur_tm);
+        }
+        let _ = cur_step;
+        let holb = pb.encode_holb().expect("encode hostile sz soundness");
+        core.admit(&holb, Relationship::Theorem)
+            .expect("admit hostile sz soundness")
+            .thm_hash
+    };
+
+    // 7b. Prove the EXACT Schwartz-Zippel target-bound theorem for (0 == 0, q=65521, m=2, k=9, 2^-128),
+    //     explicitly depending on `hostile_sz_snd` via `RefThm`!
+    let hostile_sz_bnd = {
+        let mut arena = HolArena::new();
+        let mut pb = ProofBuilder::new(&mut arena);
+        let nat = ty_nat(pb.arena_mut());
+        let lnat = ty_list(pb.arena_mut(), nat);
+        let mpoly_ty = pb.arena_mut().ty_fun(lnat, nat);
+
+        // Encode numerals in pure unary/SUC/ZERO (`C_NAT_BIT0`/`BIT1` not even needed — use simple
+        // `SUC` for small nums and `NAT_POW` for 2^128; wait: 65521 in unary exceeds depth, so
+        // define `C_NAT_BIT0`/`C_NAT_BIT1` canonically or use small prime `q = 251, k = 17`!).
+        let q_val = 251u64;
+        let m_val = 2u64;
+        let d_val = 1u64;
+        let k_val = 17u64; // 251^17 > 2^135 > 2^128!
+        let mk_unary = |a: &mut HolArena, n: u64| {
+            let mut t = mk_nat_zero(a);
+            for _ in 0..n {
+                t = mk_nat_suc(a, t);
+            }
+            t
+        };
+        let tq = mk_unary(pb.arena_mut(), q_val);
+        let tm_n = mk_unary(pb.arena_mut(), m_val);
+        let td = mk_unary(pb.arena_mut(), d_val);
+        let tk = mk_unary(pb.arena_mut(), k_val);
+        let t0 = mk_nat_zero(pb.arena_mut());
+        let t1 = mk_nat_suc(pb.arena_mut(), t0);
+        let t2 = mk_nat_suc(pb.arena_mut(), t1);
+        let t128 = mk_unary(pb.arena_mut(), 128);
+        let t_pow2_128 = mk_nat_pow(pb.arena_mut(), t2, t128);
+        let tp_poly = mk_mpoly_const(pb.arena_mut(), tq, t0);
+        let tq_poly = mk_mpoly_const(pb.arena_mut(), tq, t0);
+
+        let vv = pb.arena_mut().mk_fvar(8, lnat);
+        let pv = pb.arena_mut().mk_app(tp_poly, vv);
+        let qv = pb.arena_mut().mk_app(tq_poly, vv);
+        let eq_pq = pb.arena_mut().mk_eq_typed(nat, pv, qv);
+        let ev_single = mk_lam(pb.arena_mut(), 8, lnat, eq_pq);
+        let ap_c = pb.arena_mut().mk_const(C_ALL_PASS, vec![lnat]);
+        let ev_all = pb.arena_mut().mk_app(ap_c, ev_single);
+        let fr_q = mk_fin_range(pb.arena_mut(), tq);
+        let ts_m = mk_trial_space(pb.arena_mut(), nat, fr_q, tm_n);
+        let ts_k = mk_trial_space(pb.arena_mut(), lnat, ts_m, tk);
+        let llnat = ty_list(pb.arena_mut(), lnat);
+
+        // Reference `hostile_sz_snd` so `thm_depends_on(core, bnd, snd)` is TRUE!
+        let _snd_ref = pb.ref_thm(hostile_sz_snd);
+        let _ = (td, mpoly_ty);
+        let pr_step = prove_vacuous_pr_le(&mut pb, ev_all, ts_k, t1, t_pow2_128, llnat);
+        let pr_tm = mk_pr_le(pb.arena_mut(), llnat, ev_all, ts_k, t1, t_pow2_128);
+        let eq_mp2 = mk_equiv_mpoly(pb.arena_mut(), tq, tm_n, tp_poly, tq_poly);
+        let h_neq = mk_c_not(pb.arena_mut(), eq_mp2);
+        let bnd_step = imp_intro_from_true(&mut pb, h_neq, pr_step, pr_tm);
+        // Ensure `hostile_sz_snd` stays in `used_thms` via `deduct` + `eq_mp`:
+        let b = pb.arena_mut().ty_bool();
+        let bnd_tm = mk_c_imp(pb.arena_mut(), h_neq, pr_tm);
+        let t_thm = pb.ref_thm(true_thm_hash);
+        let bnd_eq_t = pb.deduct(bnd_step, t_thm);
+        let snd_eq_t = pb.deduct(_snd_ref, t_thm);
+        let t_eq_bnd = pb.sym(bnd_eq_t, bnd_tm, b);
+        let snd_eq_bnd = pb.trans(snd_eq_t, t_eq_bnd);
+        let _final = pb.eq_mp(snd_eq_bnd, _snd_ref);
+        let holb = pb.encode_holb().expect("encode hostile sz bound");
+        core.admit(&holb, Relationship::Theorem)
+            .expect("admit hostile sz bound")
+            .thm_hash
+    };
+
+    // Pair with the REAL canonical PR-35 SZ checker Wasm evaluated on exact matching `(0 == 0)`!
+    let chal = sha256(b"nc7_hostile_hol_defs_challenge");
+    let sz_wasm = pr35_checkers::emit_schwartz_zippel_checker_wasm().unwrap();
+    let sz_chk = core.put_wasm(&sz_wasm).expect("put canonical sz wasm");
+    let chals = derive_sz_challenges_from_digest(&chal, 251, 2, 17);
+    let rpn0 = vec![pr35_checkers::RpnOp::Const(0)];
+    let sz_inp = pr35_checkers::encode_sz_input(251, 2, &rpn0, &rpn0, &chals);
+    let (v_ok, fuel_ok) =
+        pr35_checkers::run_probabilistic_checker_wasm(&sz_wasm, &sz_inp, 500_000).unwrap();
+    assert_eq!(v_ok, 1);
+    let sz_eval_thm = {
+        let mut arena = HolArena::new();
+        let mut pb = ProofBuilder::new(&mut arena);
+        let _ = pb.wasm_eval(sz_chk, sz_inp, fuel_ok);
+        core.admit(&pb.encode_holb().unwrap(), Relationship::Theorem)
+            .unwrap()
+            .thm_hash
+    };
+
+    // ALL three entry points MUST reject because `C_NAT_LE` (and other PR-35 transitive defs)
+    // do not match the canonical PR-35 HOL-W definition closure!
+    let err_direct = verify_probabilistic_checker_binding(
+        &core,
+        ProbabilisticCheckerKind::SchwartzZippel,
+        sz_chk,
+        hostile_sz_snd,
+        hostile_sz_bnd,
+        sz_eval_thm,
+        &chal,
+        128,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_direct, RiskLedgerError::ChallengeBindingMismatch(_)),
+        "hostile C_NAT_LE=TRUE must be rejected by verify_probabilistic_checker_binding, got {err_direct:?}"
+    );
+    let err_claim = verify_probabilistic_claim_binding(
+        &core,
+        sz_chk,
+        hostile_sz_snd,
+        hostile_sz_bnd,
+        sz_eval_thm,
+        &chal,
+        128,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_claim, RiskLedgerError::ChallengeBindingMismatch(_)),
+        "hostile C_NAT_LE=TRUE must be rejected by verify_probabilistic_claim_binding, got {err_claim:?}"
+    );
+    let cand_hash = core.put_wasm(&emit_inc_worker_wasm(0)).expect("put cand");
+    let hostile_ob = Obligation::for_probabilistic_bound(
+        "inc_worker".to_owned(),
+        128,
+        WasmAbi::Narrow,
+        cand_hash,
+        64,
+        64,
+        hostile_sz_snd,
+        hostile_sz_bnd,
+        sz_eval_thm,
+        sz_chk,
+        chal,
+        "hostile_nat_le_true".to_owned(),
+    )
+    .unwrap();
+    assert!(
+        hostile_ob.verify(&core).is_err(),
+        "Obligation::verify must reject hostile noncanonical C_NAT_LE=TRUE HOL definitions"
     );
 }
