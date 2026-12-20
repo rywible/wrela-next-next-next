@@ -8,6 +8,7 @@ use holw_core::cas::CasStore;
 use holw_core::core::Core;
 use holw_core::relation::{Relationship, ScoreRecord};
 use holw_core::sha256::{from_hex, to_hex, Hash};
+use holw_core::wasm::{DEFAULT_MAX_MEM_PAGES, MAX_MEM_PAGES};
 
 fn es<T, E: ToString>(r: Result<T, E>) -> Result<T, String> { r.map_err(|e| e.to_string()) }
 struct Flags<'a> { vals: HashMap<&'a str, &'a str>, bools: Vec<&'a str>, pos: Vec<&'a str> }
@@ -31,6 +32,16 @@ impl<'a> Flags<'a> {
     fn u64(&self, k: &str) -> Result<u64, String> { self.req(k)?.parse().map_err(|_| format!("invalid u64 for {k}")) }
     fn hash(&self, k: &str) -> Result<Hash, String> { from_hex(self.req(k)?).ok_or_else(|| format!("invalid hex hash for {k}")) }
     fn opt_hash(&self, k: &str) -> Result<Option<Hash>, String> { self.vals.get(k).map(|s| from_hex(s).ok_or_else(|| format!("invalid hex hash for {k}"))).transpose() }
+    fn opt_max_mem_pages(&self) -> Result<u32, String> {
+        match self.vals.get("--max-mem-pages") {
+            None => Ok(DEFAULT_MAX_MEM_PAGES),
+            Some(s) => {
+                let n: u32 = s.parse().map_err(|_| "invalid u32 for --max-mem-pages".to_owned())?;
+                if n > MAX_MEM_PAGES { return Err(format!("--max-mem-pages must be <= {MAX_MEM_PAGES}")); }
+                Ok(n)
+            }
+        }
+    }
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -38,12 +49,12 @@ fn run(args: &[String]) -> Result<(), String> {
     match sub {
         "put-wasm" => { let f = Flags::parse(rest, &["--cas"], &[], 1)?; println!("{}", to_hex(&es(es(CasStore::open(Path::new(f.req("--cas")?)))?.put_wasm(&es(fs::read(f.pos.first().ok_or("missing <file.wasm>")?))?))?)); }
         "admit" => {
-            let f = Flags::parse(rest, &["--cas", "--proof", "--rel"], &[], 0)?;
+            let f = Flags::parse(rest, &["--cas", "--proof", "--rel", "--max-mem-pages"], &[], 0)?;
             let rel = Relationship::parse_cli(f.vals.get("--rel").copied().unwrap_or("theorem"))?;
-            let e = es(es(Core::open(Path::new(f.req("--cas")?)))?.admit(&es(fs::read(f.req("--proof")?))?, rel))?;
+            let e = es(es(Core::open_with_max_mem_pages(Path::new(f.req("--cas")?), f.opt_max_mem_pages()?))?.admit(&es(fs::read(f.req("--proof")?))?, rel))?;
             println!("{}\n{}", to_hex(&e.thm_hash), e.to_json_line());
         }
-        "replay" => { let f = Flags::parse(rest, &["--cas"], &[], 0)?; let core = es(Core::replay(Path::new(f.req("--cas")?)))?; println!("OK: replayed {} entries ({} wasm modules)", core.entries().len(), core.wasm_count()); }
+        "replay" => { let f = Flags::parse(rest, &["--cas", "--max-mem-pages"], &[], 0)?; let core = es(Core::replay_with_max_mem_pages(Path::new(f.req("--cas")?), f.opt_max_mem_pages()?))?; println!("OK: replayed {} entries ({} wasm modules)", core.entries().len(), core.wasm_count()); }
         "record-score" => {
             let f = Flags::parse(rest, &["--cas", "--module", "--split", "--solved", "--total", "--search-fuel", "--cert-prod-fuel", "--check-fuel", "--archive-fuel", "--install-fuel", "--wall-ns", "--note"], &[], 0)?;
             let split = f.req("--split")?;
@@ -57,13 +68,13 @@ fn run(args: &[String]) -> Result<(), String> {
             es(es(CasStore::open(Path::new(f.req("--cas")?)))?.append_score(&rec))?; println!("{}", rec.to_json_line());
         }
         "inspect" => {
-            let f = Flags::parse(rest, &["--cas", "--module", "--spec"], &["--scores"], 0)?;
+            let f = Flags::parse(rest, &["--cas", "--module", "--spec", "--max-mem-pages"], &["--scores"], 0)?;
             let dir = Path::new(f.req("--cas")?);
             if f.bools.contains(&"--scores") {
                 if !dir.is_dir() { return Err("cas directory not found".into()); }
                 for s in es(es(CasStore::open(dir))?.read_scores())? { println!("{}", s.to_json_line()); }
             } else {
-                let core = es(Core::replay(dir))?;
+                let core = es(Core::replay_with_max_mem_pages(dir, f.opt_max_mem_pages()?))?;
                 let list = match (f.opt_hash("--module")?, f.opt_hash("--spec")?) {
                     (Some(m), None) => core.by_module(&m), (None, Some(s)) => core.by_spec(&s),
                     (None, None) => core.entries().iter().collect(), (Some(_), Some(_)) => return Err("cannot combine --module and --spec".into()),

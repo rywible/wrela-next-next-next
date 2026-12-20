@@ -10,6 +10,7 @@ use holw_core::isa::{decode_alu, eval_alu, AluOp, ALU_TABLE};
 use holw_core::sha256::{from_hex, sha256, to_hex};
 use holw_core::wasm::{
     eval_export, eval_module_bytes, parse_det_wasm, ParseError, Trap, Val, VmOutcome,
+    DEFAULT_MAX_MEM_PAGES, MAX_MEM_PAGES,
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -673,7 +674,7 @@ fn memory_loads_stores_data_grow_bulk_and_oob() {
 
     // load8_s(0x80) = -128, load8_u(0x80) = 128 -> sum 0
     // load16_s(0x8001) = -32767, load16_u(0x8001) = 32769 -> sum 2
-    assert_eq!(eval_export(&m, "loads32", &[], None, 1000).outcome, VmOutcome::Ok(Some(Val::I32(2))));
+    assert_eq!(eval_export(&m, "loads32", &[], None, 10_000).outcome, VmOutcome::Ok(Some(Val::I32(2))));
 
     // load32_s(0xdeadbeef) + load32_u(0xdeadbeef)
     let expected64 = (i64::from(0x80u8 as i8)
@@ -682,22 +683,22 @@ fn memory_loads_stores_data_grow_bulk_and_oob() {
         + i64::from(0x8001u16)
         + i64::from(0xdead_beefu32 as i32)
         + i64::from(0xdead_beefu32)) as u64;
-    assert_eq!(eval_export(&m, "loads64", &[], None, 1000).outcome, VmOutcome::Ok(Some(Val::I64(expected64))));
+    assert_eq!(eval_export(&m, "loads64", &[], None, 10_000).outcome, VmOutcome::Ok(Some(Val::I64(expected64))));
 
     let expected_store = 0xbbcc_33aau64.wrapping_add(0xdead_beef_eeff_07ffu64);
     assert_eq!(
-        eval_export(&m, "stores_and_read", &[], None, 1000).outcome,
+        eval_export(&m, "stores_and_read", &[], None, 10_000).outcome,
         VmOutcome::Ok(Some(Val::I64(expected_store)))
     );
 
     // grow(2) -> old 1, size -> 3, grow(1) exceeds max 3 -> -1 (0xff)
-    let grow = eval_export(&m, "grow_test", &[], None, 1000);
+    let grow = eval_export(&m, "grow_test", &[], None, 10_000);
     assert_eq!(grow.outcome, VmOutcome::Ok(Some(Val::I32((1 << 16) | (3 << 8) | 0xff))));
     assert_eq!(grow.memory.len(), 3 * 65_536);
 
-    assert_eq!(eval_export(&m, "oob_end", &[], None, 1000).outcome, VmOutcome::Trap(Trap::OutOfBounds));
-    assert_eq!(eval_export(&m, "oob_wrap", &[], None, 1000).outcome, VmOutcome::Trap(Trap::OutOfBounds));
-    assert_eq!(eval_export(&m, "bulk_ops", &[], None, 1000).outcome, VmOutcome::Ok(Some(Val::I32(0x5a5a_5a5a))));
+    assert_eq!(eval_export(&m, "oob_end", &[], None, 10_000).outcome, VmOutcome::Trap(Trap::OutOfBounds));
+    assert_eq!(eval_export(&m, "oob_wrap", &[], None, 10_000).outcome, VmOutcome::Trap(Trap::OutOfBounds));
+    assert_eq!(eval_export(&m, "bulk_ops", &[], None, 10_000).outcome, VmOutcome::Ok(Some(Val::I32(0x5a5a_5a5a))));
 }
 
 #[test]
@@ -750,7 +751,7 @@ fn eval_module_bytes_conventions() {
     );
     let search_mod = parse_det_wasm(&search_wasm).expect("parse search");
     assert_eq!(
-        eval_module_bytes(&search_mod, b"hello", 1000).outcome,
+        eval_module_bytes(&search_mod, b"hello", 10_000).outcome,
         VmOutcome::Ok(Some(Val::I32(5)))
     );
 
@@ -764,12 +765,12 @@ fn eval_module_bytes_conventions() {
     );
     let first_mod = parse_det_wasm(&first_wasm).expect("parse first");
     assert_eq!(
-        eval_module_bytes(&first_mod, b"abc", 1000).outcome,
+        eval_module_bytes(&first_mod, b"abc", 10_000).outcome,
         VmOutcome::Ok(Some(Val::I32(13)))
     );
     let oversized = vec![0u8; 65_537];
     assert_eq!(
-        eval_module_bytes(&first_mod, &oversized, 1000).outcome,
+        eval_module_bytes(&first_mod, &oversized, 10_000).outcome,
         VmOutcome::Trap(Trap::OutOfBounds)
     );
 }
@@ -836,10 +837,27 @@ fn parser_rejects_floats_imports_and_extensions() {
     let unknown = single_func_module(&[], None, &[0xff]);
     assert_eq!(parse_det_wasm(&unknown).unwrap_err(), ParseError::UnsupportedOpcode(0xff));
 
-    // Exceeding MAX_MEM_PAGES = 64
+    // Exceeding hard MAX_MEM_PAGES = 4096 rejected at parse time
     let mut big_mem = b"\0asm\x01\0\0\0".to_vec();
-    push_section(&mut big_mem, 5, &[1, 0x00, 65]);
+    let mut mem_sec = vec![1, 0x00];
+    push_u32_leb(&mut mem_sec, MAX_MEM_PAGES + 1);
+    push_section(&mut big_mem, 5, &mem_sec);
     assert!(matches!(parse_det_wasm(&big_mem), Err(ParseError::BadModule(_))));
+
+    // Exceeding DEFAULT_MAX_MEM_PAGES = 64 parses cleanly (<= 4096) and fails deterministically under default 4 MiB config
+    let mut over_default = b"\0asm\x01\0\0\0".to_vec();
+    push_section(&mut over_default, 1, &[1, 0x60, 0, 1, 0x7f]);
+    push_section(&mut over_default, 3, &[1, 0]);
+    let mut mem_sec65 = vec![1, 0x00];
+    push_u32_leb(&mut mem_sec65, DEFAULT_MAX_MEM_PAGES + 1);
+    push_section(&mut over_default, 5, &mem_sec65);
+    push_section(&mut over_default, 7, &[1, 5, b'c', b'h', b'e', b'c', b'k', 0, 0]);
+    push_section(&mut over_default, 10, &[1, 4, 0, 0x41, 1, 0x0b]);
+    let m65 = parse_det_wasm(&over_default).expect("65-page module parses under 256 MiB ceiling");
+    assert_eq!(
+        eval_module_bytes(&m65, &[], 1_000_000).outcome,
+        VmOutcome::Trap(Trap::OutOfBounds)
+    );
 }
 
 #[test]
@@ -949,7 +967,7 @@ pub extern "C" fn sort_u32(len: usize) -> u32 {
 
     let module = parse_det_wasm(&wasm_bytes).expect("parse rustc wasm");
 
-    let ptr_res = eval_export(&module, "buf_ptr", &[], None, 10_000);
+    let ptr_res = eval_export(&module, "buf_ptr", &[], None, 100_000);
     let VmOutcome::Ok(Some(Val::I32(buf_addr))) = ptr_res.outcome else {
         panic!("unexpected buf_ptr outcome: {:?}", ptr_res.outcome);
     };
@@ -1213,11 +1231,11 @@ fn wat2wasm_live_v128_simd_integer_subset_and_float_rejection() {
     }
 
     assert_eq!(
-        eval_export(&m, "oob_v128_load", &[], None, 1000).outcome,
+        eval_export(&m, "oob_v128_load", &[], None, 10_000).outcome,
         VmOutcome::Trap(Trap::OutOfBounds)
     );
     assert_eq!(
-        eval_export(&m, "oob_v128_store", &[], None, 1000).outcome,
+        eval_export(&m, "oob_v128_store", &[], None, 10_000).outcome,
         VmOutcome::Trap(Trap::OutOfBounds)
     );
 
@@ -1232,7 +1250,7 @@ fn wat2wasm_live_v128_simd_integer_subset_and_float_rejection() {
     exp_v[8..12].copy_from_slice(&33u32.to_le_bytes());
     exp_v[12..16].copy_from_slice(&44u32.to_le_bytes());
     assert_eq!(
-        eval_export(&m, "ret_v128", &[Val::V128(in_v)], None, 1000).outcome,
+        eval_export(&m, "ret_v128", &[Val::V128(in_v)], None, 10_000).outcome,
         VmOutcome::Ok(Some(Val::V128(exp_v)))
     );
 

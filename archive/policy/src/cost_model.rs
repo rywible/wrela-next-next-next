@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use holw_core::isa::{decode_alu, eval_alu, AluOp};
 use holw_core::sha256::{sha256, Hash};
 use holw_core::wasm::{
-    eval_module_bytes, parse_det_wasm, ParseError, Trap, Val, ValType, VmOutcome, MAX_MEM_PAGES,
+    eval_module_bytes, parse_det_wasm, ParseError, Trap, Val, ValType, VmOutcome,
+    DEFAULT_MAX_MEM_PAGES, MAX_MEM_PAGES, PAGE_ALLOC_FUEL,
 };
 
 const PAGE_SIZE: usize = 65_536;
@@ -1768,7 +1769,7 @@ fn run_trace_vm(
         (entry_func, 0, 0, 0, 0);
     let mut ops = module.ops_of(func);
     labels.push(Label::block(ops.len() as u32, 0, entry_type.result));
-    let mut used = 0u64;
+    let mut used = breakdown.unit_fuel;
 
     macro_rules! finish_frame {
         () => {
@@ -2098,8 +2099,18 @@ fn run_trace_vm(
                 breakdown.memory_cost = breakdown.memory_cost.saturating_add(model.mem_store_weight);
                 let (delta, _) = pop_i32(&mut stack, &mut lanes)?;
                 let cur = (memory.len() / PAGE_SIZE) as u32;
+                let eff_max = module.mem_max.min(DEFAULT_MAX_MEM_PAGES);
                 match cur.checked_add(delta) {
-                    Some(new_p) if new_p <= module.mem_max => {
+                    Some(new_p) if new_p <= eff_max => {
+                        if delta > 0 {
+                            let grow_fuel = u64::from(delta).saturating_mul(PAGE_ALLOC_FUEL);
+                            if used.saturating_add(grow_fuel) > fuel {
+                                used = fuel;
+                                return Err(Trap::OutOfFuel);
+                            }
+                            used += grow_fuel;
+                            breakdown.memory_cost = breakdown.memory_cost.saturating_add(grow_fuel);
+                        }
                         memory.resize((new_p as usize) * PAGE_SIZE, 0);
                         stack.push(Val::I32(cur));
                     }
@@ -2248,6 +2259,33 @@ fn eval_trace_module_with_state(
 
     let fidx = exp.index as usize;
     let params = module.params_of(module.types[module.funcs[fidx].type_idx as usize]);
+    if module.has_memory {
+        if module.mem_min > DEFAULT_MAX_MEM_PAGES {
+            breakdown.recompute_total();
+            return ScoredRun {
+                outcome: VmOutcome::Trap(Trap::OutOfBounds),
+                fuel_used: 0,
+                breakdown,
+                memory: Vec::new(),
+            };
+        }
+        if module.mem_min > 0 {
+            let alloc_fuel = u64::from(module.mem_min).saturating_mul(PAGE_ALLOC_FUEL);
+            if alloc_fuel > fuel {
+                breakdown.unit_fuel = fuel;
+                breakdown.memory_cost = breakdown.memory_cost.saturating_add(fuel);
+                breakdown.recompute_total();
+                return ScoredRun {
+                    outcome: VmOutcome::Trap(Trap::OutOfFuel),
+                    fuel_used: fuel,
+                    breakdown,
+                    memory: Vec::new(),
+                };
+            }
+            breakdown.unit_fuel = alloc_fuel;
+            breakdown.memory_cost = breakdown.memory_cost.saturating_add(alloc_fuel);
+        }
+    }
     let mut memory = if module.has_memory && module.mem_min > 0 {
         vec![0u8; (module.mem_min as usize) * PAGE_SIZE]
     } else {
