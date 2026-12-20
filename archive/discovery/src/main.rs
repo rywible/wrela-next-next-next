@@ -5,9 +5,10 @@ use std::time::Instant;
 use std::{env, fs, process};
 
 use archive_discovery::{
-    ensure_outside_cas_ledger, run_autonomous_lemma_mining, run_discovery,
-    run_full_definition_invention, seed_fresh_store_with_theories, write_conjectures_jsonl,
-    DefConstInventionConfig, ExplorationBudget, MiningConfig,
+    benchmark_certified_vs_brute_force, ensure_outside_cas_ledger, run_autonomous_lemma_mining,
+    run_certified_decider_discovery, run_discovery, run_full_definition_invention,
+    seed_fresh_store_with_theories, write_conjectures_jsonl, DefConstInventionConfig,
+    ExplorationBudget, MiningConfig,
 };
 use archive_prelude::admit_prelude;
 use archive_theories::rewrites::admit_rewrite_theory_package;
@@ -22,13 +23,15 @@ struct CliArgs {
     seed_theories: bool,
     mine_mode: bool,
     invent_mode: bool,
+    decide_mode: bool,
+    bench_runs: Option<usize>,
     max_round1_attempts: usize,
     max_round2_attempts: usize,
     skip_downstream_bench: bool,
 }
 
 fn usage() -> &'static str {
-    "usage:\n  wrela-discover --cas <dir> --out <conjectures.jsonl> --seed <u64> --budget <usize> [--seed-theories] [--max-depth <usize>] [--max-expressions <usize>] [--fuel <u64>] [--max-emitted <usize>] [--random-probes <usize>]\n  wrela-discover [mine | --mine] --cas <dir> [--out <conjectures.jsonl>] [--seed <u64>] [--budget <usize>] [--seed-theories] [--max-round1 <usize>] [--max-round2 <usize>] [--no-downstream-bench]\n  wrela-discover [invent | --invent] --cas <dir>"
+    "usage:\n  wrela-discover --cas <dir> --out <conjectures.jsonl> --seed <u64> --budget <usize> [--seed-theories] [--max-depth <usize>] [--max-expressions <usize>] [--fuel <u64>] [--max-emitted <usize>] [--random-probes <usize>]\n  wrela-discover [mine | --mine] --cas <dir> [--out <conjectures.jsonl>] [--seed <u64>] [--budget <usize>] [--seed-theories] [--max-round1 <usize>] [--max-round2 <usize>] [--no-downstream-bench]\n  wrela-discover [invent | --invent] --cas <dir>\n  wrela-discover [decide | --decide] --cas <dir> [--bench-runs <usize>]"
 }
 
 fn parse_args(args: &[String]) -> Result<CliArgs, String> {
@@ -39,6 +42,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut seed_theories = false;
     let mut mine_mode = false;
     let mut invent_mode = false;
+    let mut decide_mode = false;
+    let mut bench_runs: Option<usize> = None;
     let mut max_depth: Option<usize> = None;
     let mut max_expressions: Option<usize> = None;
     let mut fuel: Option<u64> = None;
@@ -55,6 +60,9 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     } else if args.get(1).map(String::as_str) == Some("invent") {
         invent_mode = true;
         i = 2;
+    } else if args.get(1).map(String::as_str) == Some("decide") {
+        decide_mode = true;
+        i = 2;
     }
 
     while i < args.len() {
@@ -70,6 +78,18 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--invent" => {
                 invent_mode = true;
                 i += 1;
+            }
+            "--decide" => {
+                decide_mode = true;
+                i += 1;
+            }
+            "--bench-runs" => {
+                let v = args.get(i + 1).ok_or("missing value for --bench-runs")?;
+                bench_runs = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid usize for --bench-runs: `{v}`"))?,
+                );
+                i += 2;
             }
             "--no-downstream-bench" => {
                 skip_downstream_bench = true;
@@ -164,7 +184,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     }
 
     let cas_dir = cas_dir.ok_or_else(|| format!("missing required --cas\n{}", usage()))?;
-    if !mine_mode && !invent_mode && out_path.is_none() {
+    if !mine_mode && !invent_mode && !decide_mode && out_path.is_none() {
         return Err(format!("missing required --out\n{}", usage()));
     }
 
@@ -193,6 +213,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         seed_theories,
         mine_mode,
         invent_mode,
+        decide_mode,
+        bench_runs,
         max_round1_attempts,
         max_round2_attempts,
         skip_downstream_bench,
@@ -368,8 +390,142 @@ fn run_invent(cfg: CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn run_decide(cfg: CliArgs) -> Result<(), String> {
+    let mut core = Core::open(&cfg.cas_dir)
+        .map_err(|e| format!("Core::open({}) failed: {e}", cfg.cas_dir.display()))?;
+
+    let report = run_certified_decider_discovery(&mut core)?;
+
+    println!(
+        "DECIDE_OK fragments={} certified_procedures={} proved_targets={} total_certified_proof_ops={} ledger_entries_before={} ledger_entries_after={} elapsed_ms={:.3}",
+        report.discovered_bases.len(),
+        report.certified_procedures.len(),
+        report.proved_targets.len(),
+        report.total_certified_proof_ops,
+        report.ledger_entries_before,
+        report.ledger_entries_after,
+        report.elapsed_ms,
+    );
+
+    for basis in &report.discovered_bases {
+        println!(
+            "DISCOVERED_BASIS fragment={} domain_size={} family_size={} probes={:?} candidates_tested={} subset_falsifications={} matches_soundness={}",
+            basis.fragment.as_str(),
+            basis.domain_size,
+            basis.function_family_size,
+            basis.discovered_probes,
+            basis.candidates_tested,
+            basis.subset_falsifications,
+            basis.matches_certified_soundness_probes,
+        );
+    }
+
+    for proc in &report.certified_procedures {
+        let canon_str = proc
+            .canonical_normalizer_thm_hash
+            .as_ref()
+            .map(to_hex)
+            .unwrap_or_else(|| "none".to_owned());
+        println!(
+            "CERTIFIED_DECIDER fragment={} name={} probes={:?} wasm_bytes={} soundness_thm={} canon_normalizer_thm={}",
+            proc.fragment.as_str(),
+            proc.procedure_name,
+            proc.separating_probes,
+            proc.checker_wasm.len(),
+            to_hex(&proc.soundness_thm_hash),
+            canon_str,
+        );
+    }
+
+    for t in &report.proved_targets {
+        println!(
+            "PROVED_TARGET fragment={} name={} probes={} ops={} holb_bytes={} wasm_ok={} reused={} soundness_thm={} thm_hash={} eq=\"{}\"",
+            t.fragment.as_str(),
+            t.name,
+            t.certified_probes,
+            t.certified_proof_ops,
+            t.certified_holb_bytes,
+            t.wasm_checker_verdict,
+            t.reused_existing,
+            to_hex(&t.cited_soundness_thm),
+            to_hex(&t.thm_hash),
+            t.description,
+        );
+    }
+
+    if let Some(runs) = cfg.bench_runs {
+        let perf = benchmark_certified_vs_brute_force(runs)?;
+        println!(
+            "PERF_GENERAL_TACTIC target=\"{}\" proved_by_levin={} elapsed_ms={:.3}",
+            perf.general_tactic_check.target_description,
+            perf.general_tactic_check.proved_by_levin_rewrite_search,
+            perf.general_tactic_check.levin_elapsed_ms,
+        );
+        for row in &perf.target_rows {
+            println!(
+                "PERF_TARGET fragment={} name={} thm_hash={} probes={}/{} ops={}/{} ({:.2}x) bytes={}/{} gen_ms={:.3}[{:.3}..{:.3}]/{:.3}[{:.3}..{:.3}] ({:.2}x) replay_ms={:.3}[{:.3}..{:.3}]/{:.3}[{:.3}..{:.3}] ({:.2}x)",
+                row.fragment.as_str(),
+                row.name,
+                to_hex(&row.thm_hash),
+                row.certified_probes,
+                row.brute_force_probes,
+                row.certified_proof_ops,
+                row.brute_force_proof_ops,
+                row.proof_op_speedup,
+                row.certified_holb_bytes,
+                row.brute_force_holb_bytes,
+                row.certified_gen_ms.median_ms,
+                row.certified_gen_ms.min_ms,
+                row.certified_gen_ms.max_ms,
+                row.brute_force_gen_ms.median_ms,
+                row.brute_force_gen_ms.min_ms,
+                row.brute_force_gen_ms.max_ms,
+                row.gen_speedup,
+                row.certified_replay_ms.median_ms,
+                row.certified_replay_ms.min_ms,
+                row.certified_replay_ms.max_ms,
+                row.brute_force_replay_ms.median_ms,
+                row.brute_force_replay_ms.min_ms,
+                row.brute_force_replay_ms.max_ms,
+                row.replay_speedup,
+            );
+        }
+        for s in &perf.fragment_summaries {
+            println!(
+                "PERF_FRAGMENT fragment={} targets={} ops={}/{} ({:.2}x) bytes={}/{} gen_ms={:.3}[{:.3}..{:.3}]/{:.3}[{:.3}..{:.3}] ({:.2}x) replay_ms={:.3}[{:.3}..{:.3}]/{:.3}[{:.3}..{:.3}] ({:.2}x)",
+                s.fragment.as_str(),
+                s.target_count,
+                s.certified_total_ops,
+                s.brute_force_total_ops,
+                s.proof_op_speedup,
+                s.certified_total_bytes,
+                s.brute_force_total_bytes,
+                s.certified_gen_ms.median_ms,
+                s.certified_gen_ms.min_ms,
+                s.certified_gen_ms.max_ms,
+                s.brute_force_gen_ms.median_ms,
+                s.brute_force_gen_ms.min_ms,
+                s.brute_force_gen_ms.max_ms,
+                s.gen_speedup,
+                s.certified_replay_ms.median_ms,
+                s.certified_replay_ms.min_ms,
+                s.certified_replay_ms.max_ms,
+                s.brute_force_replay_ms.median_ms,
+                s.brute_force_replay_ms.min_ms,
+                s.brute_force_replay_ms.max_ms,
+                s.replay_speedup,
+            );
+        }
+    }
+
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let cfg = parse_args(args)?;
+    if cfg.decide_mode {
+        return run_decide(cfg);
+    }
     if cfg.invent_mode {
         return run_invent(cfg);
     }

@@ -11,6 +11,7 @@
 //! - Empirical agreement generates conjectures only — NEVER admissions or
 //!   `RefThm` authority.
 
+pub mod decider_discovery;
 pub mod expr;
 pub mod filter;
 pub mod generator;
@@ -20,6 +21,14 @@ pub mod probes;
 pub mod separating;
 pub mod store;
 
+pub use decider_discovery::{
+    benchmark_certified_vs_brute_force, check_general_tactic_search_on_modular_target,
+    discover_fragment_separating_bases, mask_xor_bv8_tables, pr29_target_equivalence_suite,
+    quad_poly_mod32_tables, run_certified_decider_discovery, xor_affine_bv8_parity_tables,
+    DeciderDiscoveryReport, DeciderPerfReport, DeciderTargetExprPair, DeciderTargetSpec,
+    DiscoveredFragmentBasis, FragmentPerfSummary, GeneralTacticBaselineCheck,
+    ProvedTargetEquivalence, TargetPerfRow, TimingStatsMs,
+};
 pub use expr::{
     alpha_normalize_pair, expr_arity_mask, expr_cost, expr_depth, expr_description_length,
     expr_op_mask, parse_wrapping_expr, CanonicalEquation, BINARY_ALU_OPS,

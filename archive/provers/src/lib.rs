@@ -5,6 +5,7 @@
 //! Producers in this crate emit `.holb` proof artifacts from read-only inputs and
 //! never mutate `Core`'s CAS store or admission ledger.
 
+pub mod deciders;
 pub mod def_compress;
 pub mod proof_search;
 pub mod seats;
@@ -17,6 +18,22 @@ use holw_core::holb::hash_thm_concl;
 use holw_core::sha256::Hash;
 use holw_sdk::ProofBuilder;
 
+pub use deciders::{
+    admit_decider_proof_artifact, build_certified_decision_procedures,
+    decide_mask_xor_bv8_untrusted, decide_quad_poly_mod32_untrusted,
+    decide_xor_affine_bv8_untrusted, emit_mask_xor_bv8_checker_wasm,
+    emit_quad_poly_mod32_checker_wasm, emit_uncertified_always_one_checker_wasm,
+    emit_xor_affine_bv8_basis_checker_wasm, expected_bv8_equiv_thm_hash,
+    expected_quad_z32_equiv_thm_hash, pack_bv8_mask_bias_pair, pack_quad_z32_pair,
+    prove_bv8_equiv_brute_force, prove_mask_xor_bv8_equiv_certified,
+    prove_mask_xor_bv8_membership_holb, prove_quad_poly_mod32_equiv_brute_force,
+    prove_quad_poly_mod32_equiv_certified, prove_quad_poly_mod32_membership_holb,
+    prove_xor_affine_bv8_equiv_certified, prove_xor_affine_bv8_membership_holb,
+    run_fragment_checker_wasm, verify_certified_procedure_in_core,
+    verify_wasm_checker_claim_strict, Bv8Expr, CertifiedDecisionProcedure, DeciderError,
+    DeciderProofArtifact, FragmentKind, MaskXorCanonForm, QuadZ32CanonForm, QuadZ32Expr,
+    WasmCheckerVerdictRequest, XorAffineCanonForm,
+};
 pub use def_compress::{
     admit_expect_core_err, admit_invented_def_const, build_def_type_missing_witness_holb,
     build_def_type_non_app_witness_holb, build_def_type_open_hyp_witness_holb,
