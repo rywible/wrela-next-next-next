@@ -60,6 +60,7 @@ pub mod inventions;
 pub mod las_vegas;
 pub mod logic;
 pub mod nat_list;
+pub mod prov_holw;
 pub mod rewrites;
 pub mod seats;
 pub mod simulation;

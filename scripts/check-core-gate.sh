@@ -156,8 +156,10 @@ escape_patterns = [
     (r"\bpub\s+consts\s*:", "pub consts:"),
     (r"\bpub\s+type_arities\s*:", "pub type_arities:"),
     (r"\bpub\s+fn\s+put_holb\b", "pub fn put_holb"),
+    (r"\bpub\s+fn\s+put_wchk\b", "pub fn put_wchk"),
     (r"\bpub\s+fn\s+append_ledger_entry\b", "pub fn append_ledger_entry"),
     (r"\bpub\s+fn\s+remove_holb_if_new\b", "pub fn remove_holb_if_new"),
+    (r"\bpub\s+fn\s+remove_wchk_if_new\b", "pub fn remove_wchk_if_new"),
 ]
 
 rs_files = []
