@@ -8,10 +8,12 @@ pub use domain::{
     assert_disjoint_corpora, held_out_pairs, training_pairs, Op4, PairTask, Prog2, CHECKER_FUEL,
 };
 pub use horizon::{
-    certify_and_admit_checker, evaluate_finite_horizon, holb_op_count,
-    precheck_against_prepared, prepare_verification_domain, run_workload_stream_budgeted,
-    switch_overhead_costs, CertContext, CheckerStack, CostBreakdown, HorizonArmResult,
-    HorizonDecision, HorizonEvaluation, PreparedDomain, VerifiedChecker,
+    certify_and_admit_checker, decide_switch_from_training, evaluate_horizon_with_decision,
+    execute_horizon_decision, holb_op_count, precheck_against_prepared,
+    prepare_verification_domain, project_switch_from_training, project_switch_overhead_costs,
+    run_workload_stream_budgeted, switch_overhead_costs, CertContext, CheckerStack, CostBreakdown,
+    HorizonArmResult, HorizonDecision, HorizonEvaluation, PreparedDomain,
+    TrainingHorizonProjection, VerifiedChecker,
 };
 pub use search::{
     evaluate_checker_on_corpus, render_candidate_source, render_reject_all_source,
@@ -33,11 +35,13 @@ mod tests {
     };
 
     use crate::{
-        assert_disjoint_corpora, certify_and_admit_checker, evaluate_checker_on_corpus,
-        evaluate_finite_horizon, held_out_pairs, precheck_against_prepared,
-        prepare_verification_domain, render_reject_all_source, render_train_overfitter_source,
+        assert_disjoint_corpora, certify_and_admit_checker, decide_switch_from_training,
+        evaluate_checker_on_corpus, evaluate_horizon_with_decision, execute_horizon_decision,
+        held_out_pairs, precheck_against_prepared, prepare_verification_domain,
+        project_switch_overhead_costs, render_reject_all_source, render_train_overfitter_source,
         render_unsound_x0_only_source, search_best_challenger, switch_overhead_costs,
-        training_pairs, CertContext, CheckerStack, HorizonDecision, Op4, Prog2, CHECKER_FUEL,
+        training_pairs, CertContext, CheckerStack, CostBreakdown, HorizonDecision, Op4, Prog2,
+        CHECKER_FUEL,
     };
 
     fn repo_spec_path() -> PathBuf {
@@ -223,6 +227,82 @@ mod tests {
         assert!(held_winner.is_perfect());
         assert!(held_winner.total_fuel < held_baseline.total_fuel);
 
+        let projected_upfront = project_switch_overhead_costs(
+            search.total_search_fuel,
+            &v0,
+            &search.winner.wasm,
+            &search.winner.train_eval,
+            &ctx,
+        )
+        .expect("project switch overhead before promotion");
+        assert!(projected_upfront.search_fuel > 0);
+        assert!(projected_upfront.cert_prod_fuel > 0);
+        assert!(projected_upfront.check_fuel > 0);
+        assert!(projected_upfront.archive_fuel > 0);
+        assert!(projected_upfront.install_fuel > 0);
+
+        let pairs_per_sweep = train.len() as u64;
+        let h_tiny = 500_000u64;
+        let h_short = 1_450_000u64;
+        let h_long = 4_000_000u64;
+
+        let tiny_decision = decide_switch_from_training(
+            h_tiny,
+            search.baseline_train.total_fuel,
+            search.winner.train_eval.total_fuel,
+            pairs_per_sweep,
+            projected_upfront,
+        );
+        assert_eq!(tiny_decision, HorizonDecision::ContinueIncumbent);
+        assert_eq!(
+            decide_switch_from_training(h_long, 0, 100, pairs_per_sweep, projected_upfront),
+            HorizonDecision::ContinueIncumbent
+        );
+
+        let short_decision = decide_switch_from_training(
+            h_short,
+            search.baseline_train.total_fuel,
+            search.winner.train_eval.total_fuel,
+            pairs_per_sweep,
+            projected_upfront,
+        );
+        assert_eq!(short_decision, HorizonDecision::ContinueIncumbent);
+        assert_eq!(stack.active().module_hash, v0.module_hash);
+        assert!(stack.fallbacks().is_empty());
+        assert_eq!(
+            core.entries()
+                .iter()
+                .filter(|e| matches!(e.relationship, Relationship::Refines { .. }))
+                .count(),
+            0
+        );
+
+        let short_train_exec = execute_horizon_decision(
+            &stack.active().wasm,
+            &train,
+            h_short,
+            short_decision,
+            projected_upfront,
+        )
+        .expect("short train exec");
+        let short_held_exec = execute_horizon_decision(
+            &stack.active().wasm,
+            &held_out,
+            h_short,
+            short_decision,
+            projected_upfront,
+        )
+        .expect("short held exec");
+
+        let long_decision = decide_switch_from_training(
+            h_long,
+            search.baseline_train.total_fuel,
+            search.winner.train_eval.total_fuel,
+            pairs_per_sweep,
+            projected_upfront,
+        );
+        assert_eq!(long_decision, HorizonDecision::Switch);
+
         let challenger = stack
             .try_promote(
                 &mut core,
@@ -231,10 +311,17 @@ mod tests {
                 search.winner.wasm.clone(),
                 None,
             )
-            .expect("promote verified challenger")
+            .expect("promote verified challenger only after Switch decision")
             .clone();
         assert_eq!(stack.fallbacks().len(), 1);
         assert_eq!(stack.fallbacks()[0].module_hash, v0.module_hash);
+        assert_eq!(
+            core.entries()
+                .iter()
+                .filter(|e| matches!(e.relationship, Relationship::Refines { .. }))
+                .count(),
+            1
+        );
 
         for entry in core.entries() {
             assert_eq!(entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS, 0);
@@ -243,55 +330,101 @@ mod tests {
         let (ref_len, ref_ops) = stack.last_refines_cost();
         let switch_upfront =
             switch_overhead_costs(search.total_search_fuel, &challenger, ref_len, ref_ops);
-        assert!(switch_upfront.search_fuel > 0);
-        assert!(switch_upfront.cert_prod_fuel > 0);
-        assert!(switch_upfront.check_fuel > 0);
-        assert!(switch_upfront.archive_fuel > 0);
-        assert!(switch_upfront.install_fuel > 0);
+        assert_eq!(
+            projected_upfront, switch_upfront,
+            "pre-promotion projected upfront cost must match realized upfront cost"
+        );
 
-        let h_tiny = 500_000u64;
-        let tiny_held =
-            evaluate_finite_horizon(&v0.wasm, &challenger.wasm, &held_out, h_tiny, switch_upfront)
-                .expect("tiny held");
+        let tiny_held = evaluate_horizon_with_decision(
+            &v0.wasm,
+            &challenger.wasm,
+            &held_out,
+            h_tiny,
+            tiny_decision,
+            switch_upfront,
+        )
+        .expect("tiny held");
         assert_eq!(tiny_held.decision, HorizonDecision::ContinueIncumbent);
-        assert_eq!(tiny_held.switch_now.useful_checked_results, 0);
-        assert!(tiny_held.continue_incumbent.useful_checked_results > 0);
+        assert_eq!(tiny_held.counterfactual_only.useful_checked_results, 0);
+        assert!(tiny_held.executed.useful_checked_results > 0);
 
-        let h_short = 1_450_000u64;
-        let h_long = 4_000_000u64;
-
-        let short_train =
-            evaluate_finite_horizon(&v0.wasm, &challenger.wasm, &train, h_short, switch_upfront)
-                .expect("short train");
-        let short_held =
-            evaluate_finite_horizon(&v0.wasm, &challenger.wasm, &held_out, h_short, switch_upfront)
-                .expect("short held");
+        let short_train = evaluate_horizon_with_decision(
+            &v0.wasm,
+            &challenger.wasm,
+            &train,
+            h_short,
+            short_decision,
+            switch_upfront,
+        )
+        .expect("short train");
+        let short_held = evaluate_horizon_with_decision(
+            &v0.wasm,
+            &challenger.wasm,
+            &held_out,
+            h_short,
+            short_decision,
+            switch_upfront,
+        )
+        .expect("short held");
+        assert_eq!(short_train.executed, short_train_exec);
+        assert_eq!(short_held.executed, short_held_exec);
         assert_eq!(short_train.decision, HorizonDecision::ContinueIncumbent);
         assert_eq!(short_held.decision, HorizonDecision::ContinueIncumbent);
         assert!(
-            short_train.continue_incumbent.useful_checked_results
-                > short_train.switch_now.useful_checked_results
+            short_train.continue_incumbent().useful_checked_results
+                > short_train.switch_now().useful_checked_results
         );
         assert!(
-            short_held.continue_incumbent.useful_checked_results
-                > short_held.switch_now.useful_checked_results
+            short_held.continue_incumbent().useful_checked_results
+                > short_held.switch_now().useful_checked_results
         );
 
-        let long_train =
-            evaluate_finite_horizon(&v0.wasm, &challenger.wasm, &train, h_long, switch_upfront)
-                .expect("long train");
-        let long_held =
-            evaluate_finite_horizon(&v0.wasm, &challenger.wasm, &held_out, h_long, switch_upfront)
-                .expect("long held");
+        let long_train = evaluate_horizon_with_decision(
+            &v0.wasm,
+            &challenger.wasm,
+            &train,
+            h_long,
+            long_decision,
+            switch_upfront,
+        )
+        .expect("long train");
+        let long_held = evaluate_horizon_with_decision(
+            &v0.wasm,
+            &challenger.wasm,
+            &held_out,
+            h_long,
+            long_decision,
+            switch_upfront,
+        )
+        .expect("long held");
         assert_eq!(long_train.decision, HorizonDecision::Switch);
         assert_eq!(long_held.decision, HorizonDecision::Switch);
         assert!(
-            long_train.switch_now.useful_checked_results
-                > long_train.continue_incumbent.useful_checked_results
+            long_train.switch_now().useful_checked_results
+                > long_train.continue_incumbent().useful_checked_results
         );
         assert!(
-            long_held.switch_now.useful_checked_results
-                > long_held.continue_incumbent.useful_checked_results
+            long_held.switch_now().useful_checked_results
+                > long_held.continue_incumbent().useful_checked_results
+        );
+
+        let held_out_no_recompute = evaluate_horizon_with_decision(
+            &v0.wasm,
+            &challenger.wasm,
+            &held_out,
+            h_long,
+            HorizonDecision::ContinueIncumbent,
+            CostBreakdown::default(),
+        )
+        .expect("apply decision without recomputing on held-out");
+        assert_eq!(
+            held_out_no_recompute.decision,
+            HorizonDecision::ContinueIncumbent,
+            "held-out evaluation must apply the caller's training decision without recomputing"
+        );
+        assert!(
+            held_out_no_recompute.counterfactual_only.useful_checked_results
+                > held_out_no_recompute.executed.useful_checked_results
         );
 
         println!(
@@ -304,23 +437,23 @@ mod tests {
             switch_upfront.total()
         );
         println!(
-            "H_short={}: train inc={} vs sw={} ({:?}) | held inc={} vs sw={} ({:?})",
+            "H_short={}: train exec={} vs cf={} ({:?}) | held exec={} vs cf={} ({:?})",
             h_short,
-            short_train.continue_incumbent.useful_checked_results,
-            short_train.switch_now.useful_checked_results,
+            short_train.executed.useful_checked_results,
+            short_train.counterfactual_only.useful_checked_results,
             short_train.decision,
-            short_held.continue_incumbent.useful_checked_results,
-            short_held.switch_now.useful_checked_results,
+            short_held.executed.useful_checked_results,
+            short_held.counterfactual_only.useful_checked_results,
             short_held.decision,
         );
         println!(
-            "H_long={}: train inc={} vs sw={} ({:?}) | held inc={} vs sw={} ({:?})",
+            "H_long={}: train exec={} vs cf={} ({:?}) | held exec={} vs cf={} ({:?})",
             h_long,
-            long_train.continue_incumbent.useful_checked_results,
-            long_train.switch_now.useful_checked_results,
+            long_train.executed.useful_checked_results,
+            long_train.counterfactual_only.useful_checked_results,
             long_train.decision,
-            long_held.continue_incumbent.useful_checked_results,
-            long_held.switch_now.useful_checked_results,
+            long_held.executed.useful_checked_results,
+            long_held.counterfactual_only.useful_checked_results,
             long_held.decision,
         );
     }

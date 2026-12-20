@@ -11,6 +11,14 @@ No proof-carrying extraction, translation validation, or compiler equivalence pr
 - The `define_det_wasm_isa!` macro in `core/src/isa.rs` keeps opcode bytes, `AluOp` variants, `ALU_TABLE`, `decode_alu`, and `eval_alu` synchronized inside Rust. That macro is a code-generation convenience inside the Rust crate. It is not a formal proof that `core/src/isa.rs` agrees with `metatheory/Metatheory/DetWasmRefl.lean`.
 - A bug in `core/src/wasm.rs`, `core/src/hol.rs`, or `core/src/holb.rs` can break soundness in the compiled Rust binary even when `lake env leanchecker Metatheory` passes.
 
+### Semantic divergence outside the 34-opcode narrow fragment
+
+Lean and Rust agree on the 34-opcode narrow fragment, and they diverge semantically outside it.
+
+- In `metatheory/Metatheory/HolCore.lean` (lines 897 to 904), `semEvalWasm` decodes modules with `decodeNarrowWasm` and evaluates any module outside the 34-opcode narrow fragment to `Trap(BadFunc)`. Likewise, `semDecodeOk` (lines 888 to 895) returns `false` for non-narrow modules, and `Derivable.wasmEval` (line 305) is restricted to modules accepted by `decodeNarrowWasm`.
+- In `core/src/hol.rs` (lines 937 to 951), `ProofOp::WasmEval` parses with `parse_det_wasm` and executes `eval_module_bytes`, reflecting any valid integer-only Wasm 1.0 module (`i64`, linear memory, globals, `call`, `call_indirect`, `br_table`, and bulk memory operations).
+- For any valid non-narrow module, `HolCore.lean` assigns `Trap(BadFunc)` while Rust `holw-core` derives the module's concrete `VmOutcome`. The Lean soundness theorem therefore does not model `WasmEval` reflection for modules outside the narrow fragment.
+
 ### What the 1,000-case differential conformance suite covers and misses
 
 The test suite in `core/tests/metatheory_conformance_tests.rs` runs 1,000 distinct Wasm 1.0 binaries through both `holw_core::wasm::parse_det_wasm` with `eval_module_bytes` and the compiled Lean binary `metatheory/.lake/build/bin/conformance_cli` (`metatheory/Metatheory/ConformanceCli.lean`). Every case checks exact agreement on both `VmOutcome` and `fuel_used`.
@@ -62,13 +70,20 @@ Regenerate the conformance check with:
 
 The following parts of `core/src/` are not mechanized in `HolCore.lean`:
 
-- **`ProofOp::DefConst` (`core/src/hol.rs`).** Constant definition introduces a new constant symbol equal to a closed RHS term. Conservativity of acyclic definitional extensions and mutable `consts` table rollback on error are not yet proved in `HolCore.lean`.
+- **`ProofOp::DefConst` (`core/src/hol.rs`).** Constant definition introduces a new constant symbol equal to a closed RHS term. Conservativity of acyclic definitional extensions and mutable `consts` table rollback on error are not yet proved in `HolCore.lean`. Every admitted archive theorem in `PR-5` (`archive-experiment`) and `PR-8` (`archive-policy` and `archive-submit`) uses `DefConst` through prelude constants (`C_TRUE`, `C_AND`, `C_IMP`) and compiled spec definitions (`eq_checker_spec`). As a result, `HolCore.hol_core_sound` proves soundness of the core 10-rule HOL calculus, the formalized foundational axioms, and narrow `WasmEval` reflection, and it does not yet cover the `DefConst`-dependent archive ledger theorems until `DefConst` conservativity is mechanized.
 - **`ProofOp::DefType` (`core/src/hol.rs`).** Type definition introduces a new type constructor and `abs`/`rep` bijection pair from a nonemptiness witness theorem `P w` and caches `type_rep_abs`. Nonempty subset bijection soundness and rollback are not yet proved in `HolCore.lean`.
 - **`FoundationalAxiomKind::HolInfinity` (`core/src/hol.rs`).** The axiom of infinity asserts an injective, non-surjective function on `ind` (`CONST_IND_TYPE_ID`). `HolType` in `HolCore.lean` does not yet include `ind` or prove satisfaction via `Nat`.
 - **`ProofOp::RefThm` and hash-consed arenas (`core/src/hol.rs`).** Stored theorem lookup by conclusion hash, `TypeArena` and `TermArena` interning caches, `bvar_depth` and `has_fvar` metadata caches, and `ProofScratch` span merging are implementation optimizations in Rust that are not modeled in Lean.
 - **`.holb` binary codec and canonical hashing (`core/src/holb.rs`).** `decode_holb`, `encode_holb`, and `hash_thm_concl` parse proof objects and hash conclusions. A collision or ambiguity in `hash_thm_concl` could conflate two distinct theorems under `RefThm`.
 - **SHA-256 (`core/src/sha256.rs`).** The pure-Rust SHA-256 implementation authenticates module bytes (`WasmEval`) and theorem hashes (`RefThm`, CAS objects). Lean models `ModuleEnv` as an abstract map `WasmHash -> Option ByteArray` and does not verify SHA-256 or collision resistance.
-- **CAS, ledger replay, and admission policy (`core/src/cas.rs`, `core/src/core.rs`, `core/src/relation.rs`, `core/src/main.rs`).** Disk persistence, ledger sequencing (`entry_id`), `ALLOWED_FOUNDATIONAL_AXIOMS` bitmask enforcement, `Relationship` target binding (`term_contains_hash_lit`, `term_contains_u64_lit`), and CLI argument handling are outside the Lean metatheory.
+- **CAS, ledger replay, and admission policy (`core/src/cas.rs`, `core/src/core.rs`, `core/src/relation.rs`, `core/src/main.rs`).** Disk persistence, ledger sequencing (`entry_id`), `ALLOWED_FOUNDATIONAL_AXIOMS` bitmask enforcement, and CLI argument handling live outside the Lean metatheory. `Core::admit` and `Core::replay` in `core/src/core.rs` enforce structural `Relationship` checks (`check_rel_targets` and `check_rel_binding`, inspecting `term_contains_hash_lit`, `term_contains_u64_lit`, and `used_thms`) in Rust rather than inside `HolCore.lean`.
+
+### Finite-domain vs. universal proof scope in v1
+
+The v1 archive experiments prove bounded finite-domain specifications rather than universally quantified program equivalence.
+
+- **`PR-5` (`archive-experiment`).** `Implements` and `SoundChecker` theorems prove exhaustive agreement over `Fin 16` (all 16 4-bit inputs `0..15`, and policy surjectivity across all 16 opcodes).
+- **`PR-8` (`archive-policy` and `archive-submit`).** `SoundChecker` proves bounded finite-domain agreement on the 24 training pairs (12 equivalent pairs across 16 inputs plus 12 inequivalent witness inputs, totaling 204 concrete packed words). Universal soundness over all `2^20` inputs (`eq_checker_sound_all` in `archive/specs/eq_checker.rs`) remains unproved in v1. Held-out correctness is checked empirically in `DetVm` against reference semantics, and `Refines` proves that both incumbent and challenger satisfy the bounded-domain spec rather than behavioral equivalence on unproved inputs.
 
 ## 4. Toolchain and hardware TCB
 

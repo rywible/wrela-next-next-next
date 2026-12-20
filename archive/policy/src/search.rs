@@ -276,6 +276,7 @@ pub struct CorpusEval {
     pub false_rejects: usize,
     pub total_fuel: u64,
     pub max_pair_fuel: u64,
+    pub per_pair_fuel: Vec<u64>,
 }
 
 impl CorpusEval {
@@ -297,6 +298,7 @@ pub fn evaluate_checker_on_corpus(
     let mut false_rejects = 0usize;
     let mut total_fuel = 0u64;
     let mut max_pair_fuel = 0u64;
+    let mut per_pair_fuel = Vec::with_capacity(corpus.len());
 
     for pair in corpus {
         if pair.expected_equiv {
@@ -307,6 +309,7 @@ pub fn evaluate_checker_on_corpus(
         if run.fuel_used > max_pair_fuel {
             max_pair_fuel = run.fuel_used;
         }
+        per_pair_fuel.push(run.fuel_used);
         match (run.outcome, pair.expected_equiv) {
             (VmOutcome::Ok(Some(Val::I32(1))), true) => {
                 correct += 1;
@@ -339,6 +342,7 @@ pub fn evaluate_checker_on_corpus(
         false_rejects,
         total_fuel,
         max_pair_fuel,
+        per_pair_fuel,
     })
 }
 
