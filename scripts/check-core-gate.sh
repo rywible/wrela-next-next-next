@@ -2,6 +2,18 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BASE_REF=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --base) BASE_REF="${2:?missing ref after --base}"; shift 2 ;;
+    -h|--help)
+      echo "usage: check-core-gate.sh [--base <git-ref>]" >&2
+      exit 0
+      ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
 CORE_DIR="$ROOT_DIR/core"
 CORE_SRC="$CORE_DIR/src"
 CORE_LIB="$CORE_SRC/lib.rs"
@@ -300,7 +312,14 @@ if not os.path.isfile(codeowners):
     print(f"FAIL: missing {codeowners}", file=sys.stderr)
     sys.exit(1)
 co_lines = [l.strip() for l in open(codeowners, "r", encoding="utf-8") if l.strip() and not l.strip().startswith("#")]
-required_paths = ["/core/", "/scripts/check-core-gate.sh", "/docs/tcb.lock", "/specs/"]
+required_paths = [
+    "/core/",
+    "/scripts/check-core-gate.sh",
+    "/scripts/check-scope-isolation.sh",
+    "/docs/tcb.lock",
+    "/specs/",
+    "/.github/workflows/",
+]
 for req in required_paths:
     if not any(l.split()[0] in (req, req.lstrip("/")) and len(l.split()) >= 2 for l in co_lines):
         print(f"FAIL: .github/CODEOWNERS missing required TCB ownership entry for {req}", file=sys.stderr)
@@ -308,3 +327,7 @@ for req in required_paths:
 
 print(f"PASS: Layer 1 TCB gate verified ({len(expected_files)} locked files, 6 axioms, 18 ProofOps, 0 panic paths, 0 escape hatches).")
 PY
+
+if [[ -n "$BASE_REF" ]]; then
+  "$ROOT_DIR/scripts/check-scope-isolation.sh" "$BASE_REF"
+fi

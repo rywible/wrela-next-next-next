@@ -4,5 +4,7 @@
 
 /core/ @ryanwible
 /scripts/check-core-gate.sh @ryanwible
+/scripts/check-scope-isolation.sh @ryanwible
 /docs/tcb.lock @ryanwible
 /specs/ @ryanwible
+/.github/workflows/ @ryanwible

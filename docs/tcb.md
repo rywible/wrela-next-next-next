@@ -268,7 +268,7 @@ PR-39 is the final Stage-3 Layer 1 change (`core/src/{cas.rs,core.rs,hol.rs,holb
 ### Governance & sign-off
 
 - **Layer 1 lockfile:** `docs/tcb.lock` pins SHA-256 digests of `core/Cargo.toml` and all 13 files in `core/src/*.rs`.
-- **Code ownership:** `.github/CODEOWNERS` covers `/core/`, `/scripts/check-core-gate.sh`, `/docs/tcb.lock`, `/archive/policy/src/activate.rs`, and `/tcb-targets/`.
+- **Code ownership:** `.github/CODEOWNERS` covers `/core/`, `/scripts/check-core-gate.sh`, `/scripts/check-scope-isolation.sh`, `/docs/tcb.lock`, `/specs/`, and `/.github/workflows/`.
 - **Status:** PR-23 audit/lock complete; PR-24 Lean retirement complete (`metatheory/` and historical `docs/trust-gap.md` deleted; `docs/tcb.md` is now the sole TCB specification, awaiting final operator review sign-off on the explicit assurance trade-off below).
 
 ## Lean Retirement Ledger (PR-24)
@@ -302,3 +302,18 @@ Retiring `metatheory/` and deleting `docs/trust-gap.md` makes an intentional, ex
    - `./scripts/check-core-gate.sh` (zero external deps, `#![forbid(unsafe_code)]`, 0 panic paths, 0 escape hatches, exact 6 foundational axiom bits `0x3f`, exact 18 `ProofOp` variants),
    - the 120,000-input deterministic fuzz/audit suite (`core/tests/tcb_audit_tests.rs`) and 5,302+ SHA-256-locked PR-22 regression fixtures (`tests/fixtures/`).
 4. **Foundational honesty:** Replaying `.holb` proofs in `holw-core` checks derivations against the locked Rust kernel — it does **not** constitute an independent metatheory proof of `holw-core` itself. As documented in [bytecode-reflection-research.md](bytecode-reflection-research.md) (PR-25), Layer 1 remains frozen across PR-16..PR-31 with zero new foundational axioms or `ProofOp` variants.
+
+## Stage 4 Epistemic Separation & Disjoint Write Zones (PR-42 & PR-43)
+
+Stage 4 PR-42 separates all human-audited specifications into top-level `specs/` (`specs/targets/`, `specs/bridges/`, `specs/policy/`, `specs/contracts/`) so `archive/` stays 100% untrusted with zero exceptions. PR-43 enforces disjoint write-zone isolation mechanically in CI via `scripts/check-scope-isolation.sh` and `scripts/check-core-gate.sh --base <ref>`:
+
+| Write zone | Allowed paths | Blocked paths | Purpose |
+| --- | --- | --- | --- |
+| `kernel` | `core/`, `docs/tcb.md`, `docs/tcb.lock`, `scripts/check-core-gate.sh`, `scripts/check-scope-isolation.sh`, `scripts/test-scope-isolation.sh`, `scripts/verify-kseed-release.sh`, `.github/CODEOWNERS`, `.github/workflows/`, `verification/` | `specs/`, `archive/`, `tools/` | Isolate immutable kernel, TCB gates, CI, and offline verification proofs |
+| `specs` | `specs/` | `core/`, `docs/tcb.lock`, `archive/`, `tools/`, `verification/` | Isolate human-audited ISA tables, pinned reflection bridges, Layer-2 policy gates, and `.wrela` contracts |
+| `archive-proofs` | `archive/` (excluding `archive/catalog/curated/`), `tools/`, `tests/`, non-kernel `scripts/` | `core/`, `docs/tcb.lock`, `specs/`, `archive/catalog/curated/`, `verification/` | Isolate untrusted provers, optimizers, discovery, checkers, and mechanical catalog rows |
+| `catalog-curation` | `archive/catalog/curated/` | `core/`, `docs/tcb.lock`, `specs/`, `verification/`, `Cargo.toml`, `Cargo.lock`, all non-curated `archive/` and `tools/` paths | Enforce blind semantic naming strictly over pre-existing `thm_hash` rows from `<base-ref>:archive/catalog/mechanical.jsonl` with unique active `canonical_name` |
+
+- **Neutral paths.** Non-TCB documentation under `docs/` (excluding `docs/tcb.md` and `docs/tcb.lock`), `LICENSE`, `.gitignore`, `README.md`, `AGENTS.md`, `.agents/`, and workspace manifests (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` — explicitly forbidden in `catalog-curation`) may appear alone or alongside one active zone without unlocking a second zone. Unclassified paths fail closed.
+- **Additive-first cross-zone API migration.** Whenever a `kernel` or `specs` PR changes a public Rust signature called by `archive/` or `tools/`, it lands in three single-zone steps: (1) add the new API alongside the legacy signature in `kernel` or `specs`, (2) migrate callers in `archive-proofs`, and (3) remove the deprecated signature in a follow-up `kernel` or `specs` PR.
+- **PR-42 verification record.** Post-PR-42 Lean-free `--release` workspace tests passed 100%, `cargo clippy --all-targets -- -D warnings` passed with 0 warnings, `specs_contracts_sanity` verified non-vacuity witnesses and counterexamples across all 8 `specs/contracts/*.wrela` files, `holw-core replay` on the 368-entry `K_1`/`K_2` genesis CAS measured median `1354.651 ms` vs `1357.514 ms` baseline (`-0.21%`, well under `+1%`), and `core/src/*.rs` + `docs/tcb.lock` had zero diffs.

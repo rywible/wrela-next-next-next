@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Unit & performance fixture tests for scripts/check-scope-isolation.sh (PR-43).
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT="$ROOT_DIR/scripts/check-scope-isolation.sh"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+git -C "$TMP" init -q
+git -C "$TMP" config user.name "Test"
+git -C "$TMP" config user.email "test@example.com"
+
+mkdir -p "$TMP/core/src" "$TMP/specs/contracts" "$TMP/archive/theories/src" \
+         "$TMP/archive/catalog/curated/arith" "$TMP/docs" "$TMP/scripts"
+cp "$SCRIPT" "$TMP/scripts/check-scope-isolation.sh"
+chmod +x "$TMP/scripts/check-scope-isolation.sh"
+
+THM1="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+THM2="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+THM_NEW="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+DIG1="1111111111111111111111111111111111111111111111111111111111111111"
+DIG2="2222222222222222222222222222222222222222222222222222222222222222"
+
+cat > "$TMP/archive/catalog/mechanical.jsonl" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","entry_id":1,"thm_hash":"$THM1","statement_digest":"$DIG1"}
+{"schema_version":1,"digest_alg":"v1:sha256","entry_id":2,"thm_hash":"$THM2","statement_digest":"$DIG2"}
+EOF
+echo "// base" > "$TMP/core/src/lib.rs"
+echo "// spec" > "$TMP/specs/contracts/seats.wrela"
+echo "// theory" > "$TMP/archive/theories/src/lib.rs"
+echo "# doc" > "$TMP/docs/notes.md"
+
+git -C "$TMP" add .
+git -C "$TMP" commit -q -m "base"
+BASE="$(git -C "$TMP" rev-parse HEAD)"
+
+run_gate() {
+  "$TMP/scripts/check-scope-isolation.sh" "$BASE"
+}
+
+reset_base() {
+  git -C "$TMP" reset --hard -q "$BASE"
+  git -C "$TMP" clean -fdx -q
+}
+
+assert_pass() {
+  local label="$1"
+  if ! out="$(run_gate 2>&1)"; then
+    echo "FAIL ($label): expected PASS, got FAIL: $out" >&2
+    exit 1
+  fi
+  echo "OK (pass): $label -> $out"
+}
+
+assert_fail() {
+  local label="$1"
+  if out="$(run_gate 2>&1)"; then
+    echo "FAIL ($label): expected FAIL, got PASS: $out" >&2
+    exit 1
+  fi
+  echo "OK (fail): $label -> $(echo "$out" | head -n 1)"
+}
+
+# 1. Single zone: kernel (including .github/ dotfiles)
+reset_base
+mkdir -p "$TMP/.github/workflows"
+echo "// kernel tweak" >> "$TMP/core/src/lib.rs"
+echo "name: ci" > "$TMP/.github/workflows/ci.yml"
+echo "# ignore" > "$TMP/.gitignore"
+git -C "$TMP" add . && git -C "$TMP" commit -m "kernel" -q
+assert_pass "single zone kernel"
+
+# 2. Single zone: specs + neutral doc
+reset_base
+echo "// spec tweak" >> "$TMP/specs/contracts/seats.wrela"
+echo "note" >> "$TMP/docs/notes.md"
+git -C "$TMP" commit -am "specs + neutral" -q
+assert_pass "specs + neutral doc"
+
+# 3. Single zone: archive-proofs
+reset_base
+echo "// proof" >> "$TMP/archive/theories/src/lib.rs"
+git -C "$TMP" commit -am "archive-proofs" -q
+assert_pass "single zone archive-proofs"
+
+# 4. Single zone: valid catalog-curation referencing pre-existing THM1
+reset_base
+mkdir -p "$TMP/archive/catalog/curated/arith"
+cat > "$TMP/archive/catalog/curated/arith/${THM1:0:16}.json" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM1","statement_digest":"$DIG1","canonical_name":"arith.zero","aliases":[],"meaning":"Zero.","tags":["arith"],"status":"curated","superseded_by":null}
+EOF
+git -C "$TMP" add . && git -C "$TMP" commit -m "curate thm1" -q
+assert_pass "valid catalog-curation"
+
+# 5. Mixed kernel + archive-proofs (must fail)
+reset_base
+echo "// kernel" >> "$TMP/core/src/lib.rs"
+echo "// proof" >> "$TMP/archive/theories/src/lib.rs"
+git -C "$TMP" commit -am "mix kernel+archive" -q
+assert_fail "mixed kernel + archive-proofs"
+
+# 6. Mixed specs + archive-proofs (must fail)
+reset_base
+echo "// spec" >> "$TMP/specs/contracts/seats.wrela"
+echo "// proof" >> "$TMP/archive/theories/src/lib.rs"
+git -C "$TMP" commit -am "mix specs+archive" -q
+assert_fail "mixed specs + archive-proofs"
+
+# 7. Mixed archive-proofs + catalog-curation (must fail)
+reset_base
+mkdir -p "$TMP/archive/catalog/curated/arith"
+echo "// proof" >> "$TMP/archive/theories/src/lib.rs"
+cat > "$TMP/archive/catalog/curated/arith/${THM1:0:16}.json" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM1","statement_digest":"$DIG1","canonical_name":"arith.zero","aliases":[],"meaning":"Zero.","tags":["arith"],"status":"curated","superseded_by":null}
+EOF
+git -C "$TMP" add . && git -C "$TMP" commit -m "mix archive+curate" -q
+assert_fail "mixed archive-proofs + catalog-curation"
+
+# 8. Curated entry naming a newly introduced thm_hash absent from base mechanical.jsonl (must fail)
+reset_base
+mkdir -p "$TMP/archive/catalog/curated/arith"
+cat > "$TMP/archive/catalog/curated/arith/${THM_NEW:0:16}.json" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM_NEW","statement_digest":"$DIG1","canonical_name":"arith.new","aliases":[],"meaning":"New.","tags":["arith"],"status":"curated","superseded_by":null}
+EOF
+git -C "$TMP" add . && git -C "$TMP" commit -m "curate unseen thm" -q
+assert_fail "curated unseen thm_hash"
+
+# 9. Duplicate active canonical_name across domain directories (must fail)
+reset_base
+mkdir -p "$TMP/archive/catalog/curated/arith" "$TMP/archive/catalog/curated/logic"
+cat > "$TMP/archive/catalog/curated/arith/${THM1:0:16}.json" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM1","statement_digest":"$DIG1","canonical_name":"shared.dup_name","aliases":[],"meaning":"First.","tags":["arith"],"status":"curated","superseded_by":null}
+EOF
+cat > "$TMP/archive/catalog/curated/logic/${THM2:0:16}.json" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM2","statement_digest":"$DIG2","canonical_name":"shared.dup_name","aliases":[],"meaning":"Second.","tags":["logic"],"status":"curated","superseded_by":null}
+EOF
+git -C "$TMP" add . && git -C "$TMP" commit -m "duplicate canonical_name" -q
+assert_fail "duplicate active canonical_name"
+
+# 10. Perf gate: 500-file synthetic diff must finish in <= 500 ms
+reset_base
+mkdir -p "$TMP/archive/theories/src/synth"
+python3 - "$TMP" <<'PY'
+import pathlib, sys
+d = pathlib.Path(sys.argv[1]) / "archive/theories/src/synth"
+for i in range(500):
+    (d / f"f_{i:04d}.rs").write_text(f"// file {i}\n")
+PY
+git -C "$TMP" add . && git -C "$TMP" commit -m "500 files" -q
+python3 - "$TMP" "$BASE" <<'PY'
+import subprocess, time, sys
+tmp, base = sys.argv[1:3]
+t0 = time.perf_counter()
+r = subprocess.run([f"{tmp}/scripts/check-scope-isolation.sh", base], check=True, capture_output=True, text=True)
+dt_ms = (time.perf_counter() - t0) * 1000.0
+print(f"PERF 500-file diff: {dt_ms:.2f} ms ({r.stdout.strip()})")
+if dt_ms > 500.0:
+    raise SystemExit(f"FAIL: exceeded 500 ms perf gate ({dt_ms:.2f} ms)")
+PY
+
+echo "PASS: all PR-43 scope-isolation unit and perf tests passed."

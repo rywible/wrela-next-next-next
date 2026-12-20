@@ -9,6 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -30,8 +32,13 @@ jobs:
       - name: Verify Node.js runtime
         run: node --version
 
-      - name: Run zero-dependency core gate
-        run: ./scripts/check-core-gate.sh
+      - name: Run zero-dependency core gate and write-zone isolation
+        run: |
+          if [ -n "${GITHUB_BASE_REF:-}" ]; then
+            ./scripts/check-core-gate.sh --base "origin/${GITHUB_BASE_REF}"
+          else
+            ./scripts/check-core-gate.sh
+          fi
 
       - name: Verify single TCB specification and build workspace
         run: |
