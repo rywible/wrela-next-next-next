@@ -38,7 +38,9 @@ pub struct CostModel {
     pub alu_cheap_weight: u64,
     pub alu_mul_weight: u64,
     pub alu_div_rem_weight: u64,
+    pub alu_const_div_rem_weight: u64,
     pub control_flow_weight: u64,
+    pub struct_ctrl_weight: u64,
     pub mem_load_weight: u64,
     pub mem_store_weight: u64,
     pub mem_bulk_per_byte_weight: u64,
@@ -46,6 +48,7 @@ pub struct CostModel {
     pub cache_line_bytes: u64,
     pub stride_sequential_penalty: u64,
     pub stride_miss_penalty: u64,
+    pub stride_miss_only_on_l1_miss: bool,
     pub l1_capacity_lines: u64,
     pub l2_capacity_lines: u64,
     pub l1_capacity_miss_penalty: u64,
@@ -54,8 +57,15 @@ pub struct CostModel {
     pub simd_scalar_lane_factor: u64,
     pub lane_divergence_penalty: u64,
     pub branch_mispredict_penalty: u64,
+    pub loop_branch_mispredict_penalty: u64,
     pub branch_flip_penalty: u64,
     pub code_size_weight_per_byte: u64,
+    pub call_entry_cost: u64,
+    pub charge_page_alloc_fuel: bool,
+    pub model_jit_licm: bool,
+    pub cache_mode: CacheMode,
+    pub cold_flush_entry_penalty: u64,
+    pub cold_flush_line_fill_weight: u64,
 }
 
 impl CostModel {
@@ -65,7 +75,9 @@ impl CostModel {
             alu_cheap_weight: 1,
             alu_mul_weight: 1,
             alu_div_rem_weight: 1,
+            alu_const_div_rem_weight: 1,
             control_flow_weight: 1,
+            struct_ctrl_weight: 1,
             mem_load_weight: 1,
             mem_store_weight: 1,
             mem_bulk_per_byte_weight: 1,
@@ -73,6 +85,7 @@ impl CostModel {
             cache_line_bytes: 64,
             stride_sequential_penalty: 0,
             stride_miss_penalty: 0,
+            stride_miss_only_on_l1_miss: false,
             l1_capacity_lines: L1_CACHE_LINES,
             l2_capacity_lines: L2_CACHE_LINES,
             l1_capacity_miss_penalty: 0,
@@ -81,8 +94,15 @@ impl CostModel {
             simd_scalar_lane_factor: 1,
             lane_divergence_penalty: 0,
             branch_mispredict_penalty: 0,
+            loop_branch_mispredict_penalty: 0,
             branch_flip_penalty: 0,
             code_size_weight_per_byte: 0,
+            call_entry_cost: 0,
+            charge_page_alloc_fuel: true,
+            model_jit_licm: false,
+            cache_mode: CacheMode::Warm,
+            cold_flush_entry_penalty: 0,
+            cold_flush_line_fill_weight: 0,
         }
     }
 
@@ -92,7 +112,9 @@ impl CostModel {
             alu_cheap_weight: 1,
             alu_mul_weight: 3,
             alu_div_rem_weight: 18,
+            alu_const_div_rem_weight: 4,
             control_flow_weight: 2,
+            struct_ctrl_weight: 1,
             mem_load_weight: 4,
             mem_store_weight: 3,
             mem_bulk_per_byte_weight: 1,
@@ -100,6 +122,7 @@ impl CostModel {
             cache_line_bytes: 64,
             stride_sequential_penalty: 0,
             stride_miss_penalty: 6,
+            stride_miss_only_on_l1_miss: true,
             l1_capacity_lines: L1_CACHE_LINES,
             l2_capacity_lines: L2_CACHE_LINES,
             l1_capacity_miss_penalty: 12,
@@ -107,9 +130,16 @@ impl CostModel {
             simd_v128_op_weight: 1,
             simd_scalar_lane_factor: 1,
             lane_divergence_penalty: 6,
-            branch_mispredict_penalty: 12,
+            branch_mispredict_penalty: 10,
+            loop_branch_mispredict_penalty: 0,
             branch_flip_penalty: 2,
             code_size_weight_per_byte: 0,
+            call_entry_cost: 6,
+            charge_page_alloc_fuel: false,
+            model_jit_licm: true,
+            cache_mode: CacheMode::Warm,
+            cold_flush_entry_penalty: 32_000,
+            cold_flush_line_fill_weight: 120,
         }
     }
 
@@ -119,7 +149,9 @@ impl CostModel {
             alu_cheap_weight: 1,
             alu_mul_weight: 3,
             alu_div_rem_weight: 12,
+            alu_const_div_rem_weight: 4,
             control_flow_weight: 2,
+            struct_ctrl_weight: 2,
             mem_load_weight: 3,
             mem_store_weight: 3,
             mem_bulk_per_byte_weight: 1,
@@ -127,6 +159,7 @@ impl CostModel {
             cache_line_bytes: 64,
             stride_sequential_penalty: 1,
             stride_miss_penalty: 40,
+            stride_miss_only_on_l1_miss: false,
             l1_capacity_lines: L1_CACHE_LINES,
             l2_capacity_lines: L2_CACHE_LINES,
             l1_capacity_miss_penalty: 24,
@@ -135,8 +168,15 @@ impl CostModel {
             simd_scalar_lane_factor: 1,
             lane_divergence_penalty: 4,
             branch_mispredict_penalty: 6,
+            loop_branch_mispredict_penalty: 6,
             branch_flip_penalty: 1,
             code_size_weight_per_byte: 0,
+            call_entry_cost: 0,
+            charge_page_alloc_fuel: true,
+            model_jit_licm: false,
+            cache_mode: CacheMode::Warm,
+            cold_flush_entry_penalty: 28_000,
+            cold_flush_line_fill_weight: 160,
         }
     }
 
@@ -146,7 +186,9 @@ impl CostModel {
             alu_cheap_weight: 4,
             alu_mul_weight: 12,
             alu_div_rem_weight: 32,
+            alu_const_div_rem_weight: 12,
             control_flow_weight: 6,
+            struct_ctrl_weight: 6,
             mem_load_weight: 4,
             mem_store_weight: 4,
             mem_bulk_per_byte_weight: 1,
@@ -154,6 +196,7 @@ impl CostModel {
             cache_line_bytes: 64,
             stride_sequential_penalty: 0,
             stride_miss_penalty: 12,
+            stride_miss_only_on_l1_miss: false,
             l1_capacity_lines: L1_CACHE_LINES,
             l2_capacity_lines: L2_CACHE_LINES,
             l1_capacity_miss_penalty: 16,
@@ -162,8 +205,15 @@ impl CostModel {
             simd_scalar_lane_factor: 4,
             lane_divergence_penalty: 24,
             branch_mispredict_penalty: 16,
+            loop_branch_mispredict_penalty: 16,
             branch_flip_penalty: 6,
             code_size_weight_per_byte: 0,
+            call_entry_cost: 0,
+            charge_page_alloc_fuel: true,
+            model_jit_licm: false,
+            cache_mode: CacheMode::Warm,
+            cold_flush_entry_penalty: 28_000,
+            cold_flush_line_fill_weight: 120,
         }
     }
 
@@ -173,7 +223,9 @@ impl CostModel {
             alu_cheap_weight: 1,
             alu_mul_weight: 2,
             alu_div_rem_weight: 6,
+            alu_const_div_rem_weight: 3,
             control_flow_weight: 1,
+            struct_ctrl_weight: 1,
             mem_load_weight: 2,
             mem_store_weight: 2,
             mem_bulk_per_byte_weight: 1,
@@ -181,6 +233,7 @@ impl CostModel {
             cache_line_bytes: 64,
             stride_sequential_penalty: 0,
             stride_miss_penalty: 4,
+            stride_miss_only_on_l1_miss: false,
             l1_capacity_lines: L1_CACHE_LINES,
             l2_capacity_lines: L2_CACHE_LINES,
             l1_capacity_miss_penalty: 8,
@@ -189,9 +242,28 @@ impl CostModel {
             simd_scalar_lane_factor: 1,
             lane_divergence_penalty: 2,
             branch_mispredict_penalty: 4,
+            loop_branch_mispredict_penalty: 4,
             branch_flip_penalty: 1,
             code_size_weight_per_byte: 8,
+            call_entry_cost: 0,
+            charge_page_alloc_fuel: true,
+            model_jit_licm: false,
+            cache_mode: CacheMode::Warm,
+            cold_flush_entry_penalty: 28_000,
+            cold_flush_line_fill_weight: 120,
         }
+    }
+
+    pub fn for_cache_mode(&self, cache_mode: CacheMode) -> Self {
+        let mut out = self.clone();
+        out.cache_mode = if self.cold_flush_entry_penalty == 0
+            && self.cold_flush_line_fill_weight == 0
+        {
+            CacheMode::Warm
+        } else {
+            cache_mode
+        };
+        out
     }
 
     pub fn from_preset_name(name: &str) -> Result<Self, String> {
@@ -223,6 +295,7 @@ pub struct CostScoreBreakdown {
     pub l1_capacity_misses: u64,
     pub l2_capacity_misses: u64,
     pub capacity_miss_penalty: u64,
+    pub cold_fill_penalty: u64,
     pub simd_cost: u64,
     pub branch_divergence_penalty: u64,
     pub code_size_penalty: u64,
@@ -241,6 +314,7 @@ impl CostScoreBreakdown {
             .saturating_add(self.memory_cost)
             .saturating_add(self.stride_penalty)
             .saturating_add(self.capacity_miss_penalty)
+            .saturating_add(self.cold_fill_penalty)
             .saturating_add(self.simd_cost)
             .saturating_add(self.branch_divergence_penalty)
             .saturating_add(self.code_size_penalty);
@@ -808,7 +882,7 @@ enum Op {
     Unreachable,
     Nop,
     Block { end_pc: u32, result: Option<ValType> },
-    Loop { result: Option<ValType> },
+    Loop { end_pc: u32, result: Option<ValType> },
     If { else_pc: u32, end_pc: u32, result: Option<ValType> },
     Else { end_pc: u32 },
     End,
@@ -853,6 +927,7 @@ pub struct TraceModule {
     funcs: Vec<CompiledFunc>,
     func_locals: Vec<ValType>,
     ops: Vec<Op>,
+    op_licm_hoistable: Vec<bool>,
     br_tables: Vec<u32>,
     globals: Vec<GlobalDef>,
     exports: Vec<Export>,
@@ -889,6 +964,11 @@ impl TraceModule {
     }
 
     pub fn entry_export_and_arity(&self) -> Option<(&str, usize)> {
+        self.entry_export_signature()
+            .map(|(name, arity, _)| (name, arity))
+    }
+
+    fn entry_export_signature(&self) -> Option<(&str, usize, Option<ValType>)> {
         let find = |n: &str| {
             self.exports
                 .iter()
@@ -899,8 +979,9 @@ impl TraceModule {
             .or_else(|| find("search"))
             .or_else(|| self.exports.iter().find(|e| e.kind == ExportKind::Func))?;
         let fidx = exp.index as usize;
-        let params = self.params_of(self.types[self.funcs[fidx].type_idx as usize]);
-        Some((exp.name.as_str(), params.len()))
+        let ft = self.types[self.funcs[fidx].type_idx as usize];
+        let params = self.params_of(ft);
+        Some((exp.name.as_str(), params.len(), ft.result))
     }
 }
 
@@ -1110,6 +1191,7 @@ fn read_block_type(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Option<ValT
 
 struct ParsePools {
     ops: Vec<Op>,
+    op_licm_hoistable: Vec<bool>,
     func_locals: Vec<ValType>,
     br_tables: Vec<u32>,
     ctrl: Vec<CtrlFrame>,
@@ -1169,7 +1251,7 @@ fn parse_func_body(
                 let op_idx = pools.ops.len() - ops_start;
                 let (kind, op) = match byte {
                     0x02 => (CtrlKind::Block, Op::Block { end_pc: 0, result }),
-                    0x03 => (CtrlKind::Loop, Op::Loop { result }),
+                    0x03 => (CtrlKind::Loop, Op::Loop { end_pc: 0, result }),
                     _ => (
                         CtrlKind::If,
                         Op::If {
@@ -1226,7 +1308,13 @@ fn parse_func_body(
                             pools.ops[ops_start + ep] = Op::Else { end_pc };
                         }
                     }
-                    CtrlKind::Loop | CtrlKind::Func => {}
+                    CtrlKind::Loop => {
+                        pools.ops[ops_start + frame.op_idx] = Op::Loop {
+                            end_pc,
+                            result: frame.result,
+                        };
+                    }
+                    CtrlKind::Func => {}
                 }
                 pools.ops.push(Op::End);
             }
@@ -1365,13 +1453,189 @@ fn parse_func_body(
     }
 
     ensure(r.is_eof(), "trailing bytes in function body")?;
+    let ops_len = pools.ops.len() - ops_start;
+    mark_licm_hoistable(
+        &pools.ops[ops_start..],
+        total_locals as usize,
+        &mut pools.op_licm_hoistable,
+    );
     Ok(CompiledFunc {
         type_idx,
         ops_start: ops_start as u32,
-        ops_len: (pools.ops.len() - ops_start) as u32,
+        ops_len: ops_len as u32,
         locals_start,
         locals_len: local_cnt as u16,
     })
+}
+
+/// Conservative static intra-loop LICM analysis modeling optimizing Wasm JITs (Cranelift, V8 TurboFan).
+/// Marks pure, non-trapping ALU/Const/Local ops inside innermost straight-line loops whose operands
+/// depend solely on loop-invariant locals and constants.
+fn mark_licm_hoistable(ops: &[Op], total_locals: usize, out: &mut Vec<bool>) {
+    let base = out.len();
+    out.resize(base + ops.len(), false);
+    for (lpc, &op) in ops.iter().enumerate() {
+        let Op::Loop { end_pc, .. } = op else {
+            continue;
+        };
+        let end_idx = end_pc as usize;
+        if end_idx <= lpc + 1 || end_idx > ops.len() {
+            continue;
+        }
+        let body = &ops[lpc + 1..end_idx];
+        // Stay strictly conservative: only analyze straight-line innermost loops with no nested
+        // control flow, calls, globals mutations, or bulk memory ops.
+        let has_complex = body.iter().any(|x| {
+            matches!(
+                x,
+                Op::Block { .. }
+                    | Op::Loop { .. }
+                    | Op::If { .. }
+                    | Op::Else { .. }
+                    | Op::Call(_)
+                    | Op::CallIndirect(_)
+                    | Op::BrTable { .. }
+                    | Op::MemCopy
+                    | Op::MemFill
+                    | Op::MemGrow
+                    | Op::GlobalSet(_)
+                    | Op::Return
+                    | Op::Unreachable
+            )
+        });
+        if has_complex {
+            continue;
+        }
+
+        let mut write_count = vec![0u32; total_locals];
+        let mut seen_write = vec![false; total_locals];
+        let mut read_before_write = vec![false; total_locals];
+        for &x in body {
+            match x {
+                Op::LocalGet(idx) => {
+                    if let Some(&sw) = seen_write.get(idx as usize) {
+                        if !sw {
+                            read_before_write[idx as usize] = true;
+                        }
+                    }
+                }
+                Op::LocalSet(idx) | Op::LocalTee(idx) => {
+                    if let Some(wc) = write_count.get_mut(idx as usize) {
+                        *wc = wc.saturating_add(1);
+                        seen_write[idx as usize] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut inv_local: Vec<bool> = write_count.iter().map(|&c| c == 0).collect();
+        for _ in 0..4 {
+            let mut next_inv = inv_local.clone();
+            let mut stk: Vec<(bool, Vec<usize>)> = Vec::with_capacity(16);
+            let mut mark: Vec<usize> = Vec::new();
+            for (rel_pc, &x) in body.iter().enumerate() {
+                match x {
+                    Op::I32Const(_) | Op::I64Const(_) => stk.push((true, vec![rel_pc])),
+                    Op::LocalGet(idx) => {
+                        let inv = inv_local.get(idx as usize).copied().unwrap_or(false);
+                        stk.push((inv, if inv { vec![rel_pc] } else { Vec::new() }));
+                    }
+                    Op::LocalSet(idx) => {
+                        let (v_inv, pcs) = stk.pop().unwrap_or((false, Vec::new()));
+                        let i = idx as usize;
+                        if v_inv
+                            && write_count.get(i).copied() == Some(1)
+                            && !read_before_write.get(i).copied().unwrap_or(true)
+                        {
+                            next_inv[i] = true;
+                            mark.extend(pcs);
+                            mark.push(rel_pc);
+                        }
+                    }
+                    Op::LocalTee(idx) => {
+                        let (v_inv, pcs) = stk
+                            .last()
+                            .cloned()
+                            .unwrap_or((false, Vec::new()));
+                        let i = idx as usize;
+                        if v_inv
+                            && write_count.get(i).copied() == Some(1)
+                            && !read_before_write.get(i).copied().unwrap_or(true)
+                        {
+                            next_inv[i] = true;
+                            mark.extend(pcs);
+                            mark.push(rel_pc);
+                        }
+                    }
+                    Op::Drop => {
+                        let _ = stk.pop();
+                    }
+                    Op::Select => {
+                        let _ = stk.pop();
+                        let _ = stk.pop();
+                        let _ = stk.pop();
+                        stk.push((false, Vec::new()));
+                    }
+                    Op::GlobalGet(_) | Op::MemSize => stk.push((false, Vec::new())),
+                    Op::Load(..) => {
+                        let _ = stk.pop();
+                        stk.push((false, Vec::new()));
+                    }
+                    Op::Store(..) => {
+                        let _ = stk.pop();
+                        let _ = stk.pop();
+                    }
+                    Op::BrIf(_) => {
+                        let _ = stk.pop();
+                    }
+                    Op::Alu(alu) => {
+                        let pure = !matches!(
+                            alu,
+                            AluOp::I32DivS
+                                | AluOp::I32DivU
+                                | AluOp::I32RemS
+                                | AluOp::I32RemU
+                                | AluOp::I64DivS
+                                | AluOp::I64DivU
+                                | AluOp::I64RemS
+                                | AluOp::I64RemU
+                        );
+                        if alu_arity(alu) == 1 {
+                            let (a_inv, mut a_pcs) = stk.pop().unwrap_or((false, Vec::new()));
+                            if pure && a_inv {
+                                a_pcs.push(rel_pc);
+                                mark.extend(a_pcs.iter().copied());
+                                stk.push((true, a_pcs));
+                            } else {
+                                stk.push((false, Vec::new()));
+                            }
+                        } else {
+                            let (b_inv, b_pcs) = stk.pop().unwrap_or((false, Vec::new()));
+                            let (a_inv, mut a_pcs) = stk.pop().unwrap_or((false, Vec::new()));
+                            if pure && a_inv && b_inv {
+                                a_pcs.extend(b_pcs);
+                                a_pcs.push(rel_pc);
+                                mark.extend(a_pcs.iter().copied());
+                                stk.push((true, a_pcs));
+                            } else {
+                                stk.push((false, Vec::new()));
+                            }
+                        }
+                    }
+                    Op::Nop | Op::Br(_) | Op::End => {}
+                    _ => {}
+                }
+            }
+            if next_inv == inv_local {
+                for rel_pc in mark {
+                    out[base + lpc + 1 + rel_pc] = true;
+                }
+                break;
+            }
+            inv_local = next_inv;
+        }
+    }
 }
 
 pub fn parse_trace_module(bytes: &[u8]) -> Result<TraceModule, ParseError> {
@@ -1385,6 +1649,7 @@ pub fn parse_trace_module(bytes: &[u8]) -> Result<TraceModule, ParseError> {
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut pools = ParsePools {
         ops: Vec::new(),
+        op_licm_hoistable: Vec::new(),
         func_locals: Vec::new(),
         br_tables: Vec::new(),
         ctrl: Vec::new(),
@@ -1579,6 +1844,7 @@ pub fn parse_trace_module(bytes: &[u8]) -> Result<TraceModule, ParseError> {
         funcs,
         func_locals: pools.func_locals,
         ops: pools.ops,
+        op_licm_hoistable: pools.op_licm_hoistable,
         br_tables: pools.br_tables,
         globals,
         exports,
@@ -1597,6 +1863,7 @@ struct Label {
     br_type: Option<ValType>,
     result_type: Option<ValType>,
     is_loop: bool,
+    loop_iters: u64,
 }
 
 impl Label {
@@ -1607,6 +1874,7 @@ impl Label {
             br_type: result,
             result_type: result,
             is_loop: false,
+            loop_iters: 0,
         }
     }
 
@@ -1617,6 +1885,7 @@ impl Label {
             br_type: None,
             result_type: result,
             is_loop: true,
+            loop_iters: 0,
         }
     }
 }
@@ -1754,7 +2023,13 @@ struct CacheWorkingSet {
 }
 
 impl CacheWorkingSet {
-    fn record_line(&mut self, line: u64, model: &CostModel, breakdown: &mut CostScoreBreakdown) {
+    /// Records an access to cache line `line` and returns whether it was an L1 hit.
+    fn record_line(
+        &mut self,
+        line: u64,
+        model: &CostModel,
+        breakdown: &mut CostScoreBreakdown,
+    ) -> bool {
         let line_bytes = model.cache_line_bytes.max(1);
         self.distinct.insert(line);
         breakdown.working_set_bytes = breakdown
@@ -1779,6 +2054,7 @@ impl CacheWorkingSet {
                     .saturating_add(model.l2_capacity_miss_penalty);
             }
         }
+        l1_hit
     }
 
     fn record_range(
@@ -1795,7 +2071,7 @@ impl CacheWorkingSet {
         let first_line = start_ea / line_bytes;
         let last_line = start_ea.saturating_add(len - 1) / line_bytes;
         for line in first_line..=last_line {
-            self.record_line(line, model, breakdown);
+            let _ = self.record_line(line, model, breakdown);
         }
     }
 }
@@ -2044,7 +2320,7 @@ fn is_swar_propagating_alu(op: AluOp) -> bool {
     )
 }
 
-fn alu_weight(op: AluOp, model: &CostModel) -> u64 {
+fn alu_weight(op: AluOp, rhs_is_const: bool, model: &CostModel) -> u64 {
     match op {
         AluOp::I32Mul | AluOp::I64Mul => model.alu_mul_weight,
         AluOp::I32DivS
@@ -2054,7 +2330,13 @@ fn alu_weight(op: AluOp, model: &CostModel) -> u64 {
         | AluOp::I64DivS
         | AluOp::I64DivU
         | AluOp::I64RemS
-        | AluOp::I64RemU => model.alu_div_rem_weight,
+        | AluOp::I64RemU => {
+            if rhs_is_const {
+                model.alu_const_div_rem_weight
+            } else {
+                model.alu_div_rem_weight
+            }
+        }
         _ => model.alu_cheap_weight,
     }
 }
@@ -2066,14 +2348,19 @@ fn record_branch(
     site: (u32, u32),
     taken: bool,
     lane_active: bool,
+    is_loop_branch: bool,
 ) {
     let pred = state.predictors.entry(site).or_default();
     let predicted_taken = pred.counter >= 2;
     if predicted_taken != taken {
         breakdown.branch_mispredicts = breakdown.branch_mispredicts.saturating_add(1);
-        breakdown.branch_divergence_penalty = breakdown
-            .branch_divergence_penalty
-            .saturating_add(model.branch_mispredict_penalty);
+        let pen = if is_loop_branch {
+            model.loop_branch_mispredict_penalty
+        } else {
+            model.branch_mispredict_penalty
+        };
+        breakdown.branch_divergence_penalty =
+            breakdown.branch_divergence_penalty.saturating_add(pen);
     }
     if let Some(prev) = pred.last_taken {
         if prev != taken {
@@ -2109,12 +2396,16 @@ fn record_mem_access(
     } else {
         model.mem_load_weight
     });
+    let line_bytes = model.cache_line_bytes.max(1);
+    let l1_hit = state
+        .working_set
+        .record_line(ea / line_bytes, model, breakdown);
     if let Some(prev) = state.last_mem_addr {
         if ea.abs_diff(prev) <= model.cache_line_bytes {
             breakdown.stride_penalty = breakdown
                 .stride_penalty
                 .saturating_add(model.stride_sequential_penalty);
-        } else {
+        } else if !model.stride_miss_only_on_l1_miss || !l1_hit {
             breakdown.stride_penalty = breakdown
                 .stride_penalty
                 .saturating_add(model.stride_miss_penalty);
@@ -2122,8 +2413,66 @@ fn record_mem_access(
         }
     }
     state.last_mem_addr = Some(ea);
-    let line_bytes = model.cache_line_bytes.max(1);
-    state.working_set.record_line(ea / line_bytes, model, breakdown);
+}
+
+fn load_width(kind: LoadKind) -> usize {
+    match kind {
+        LoadKind::I32S8 | LoadKind::I32U8 | LoadKind::I64S8 | LoadKind::I64U8 => 1,
+        LoadKind::I32S16 | LoadKind::I32U16 | LoadKind::I64S16 | LoadKind::I64U16 => 2,
+        LoadKind::I32 | LoadKind::I64S32 | LoadKind::I64U32 => 4,
+        LoadKind::I64 => 8,
+    }
+}
+
+fn store_width(kind: StoreKind) -> usize {
+    match kind {
+        StoreKind::I32_8 | StoreKind::I64_8 => 1,
+        StoreKind::I32_16 | StoreKind::I64_16 => 2,
+        StoreKind::I32 | StoreKind::I64_32 => 4,
+        StoreKind::I64 => 8,
+    }
+}
+
+struct MemReadAudit {
+    dirty_from_prev: Vec<bool>,
+    written_this_run: Vec<bool>,
+    rbw_min: usize,
+    rbw_max: usize,
+    grew_memory: bool,
+}
+
+impl MemReadAudit {
+    fn new(dirty_from_prev: Vec<bool>) -> Self {
+        let len = dirty_from_prev.len();
+        Self {
+            dirty_from_prev,
+            written_this_run: vec![false; len],
+            rbw_min: usize::MAX,
+            rbw_max: 0,
+            grew_memory: false,
+        }
+    }
+
+    fn record_read(&mut self, start: usize, len: usize) {
+        let end = start.saturating_add(len).min(self.dirty_from_prev.len());
+        for a in start..end {
+            if self.dirty_from_prev[a] && !self.written_this_run[a] {
+                if a < self.rbw_min {
+                    self.rbw_min = a;
+                }
+                if a + 1 > self.rbw_max {
+                    self.rbw_max = a + 1;
+                }
+            }
+        }
+    }
+
+    fn record_write(&mut self, start: usize, len: usize) {
+        let end = start.saturating_add(len).min(self.written_this_run.len());
+        for slot in &mut self.written_this_run[start..end] {
+            *slot = true;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2137,6 +2486,7 @@ fn run_trace_vm(
     model: &CostModel,
     scoring: &mut TraceScoringState,
     breakdown: &mut CostScoreBreakdown,
+    mut mem_audit: Option<&mut MemReadAudit>,
 ) -> Result<Option<Val>, Trap> {
     for seg in &module.data_segments {
         let end = seg
@@ -2236,6 +2586,7 @@ fn run_trace_vm(
             }
             if target.is_loop {
                 labels.truncate(label_idx + 1);
+                labels[label_idx].loop_iters = labels[label_idx].loop_iters.saturating_add(1);
                 pc = target.target_pc as usize;
             } else {
                 labels.truncate(label_idx);
@@ -2296,6 +2647,13 @@ fn run_trace_vm(
         let op_pc = pc as u32;
         let op = ops[pc];
         pc += 1;
+        let licm_hoisted = model.model_jit_licm
+            && module.op_licm_hoistable[(module.funcs[cur_func].ops_start + op_pc) as usize]
+            && labels[label_base..]
+                .iter()
+                .rev()
+                .find(|lb| lb.is_loop)
+                .is_some_and(|lb| lb.loop_iters > 0);
 
         match op {
             Op::Unreachable => {
@@ -2306,11 +2664,11 @@ fn run_trace_vm(
                 breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.alu_cheap_weight);
             }
             Op::Block { end_pc, result } => {
-                breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.control_flow_weight);
+                breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.struct_ctrl_weight);
                 labels.push(Label::block(end_pc + 1, stack.len(), result));
             }
-            Op::Loop { result } => {
-                breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.control_flow_weight);
+            Op::Loop { result, .. } => {
+                breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.struct_ctrl_weight);
                 labels.push(Label::loop_label(pc as u32, stack.len(), result));
             }
             Op::If {
@@ -2328,6 +2686,7 @@ fn run_trace_vm(
                     (cur_func as u32, op_pc),
                     taken,
                     lane > 1,
+                    false,
                 );
                 if taken || else_pc != 0 {
                     labels.push(Label::block(end_pc + 1, stack.len(), result));
@@ -2339,13 +2698,13 @@ fn run_trace_vm(
                 }
             }
             Op::Else { end_pc } => {
-                breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.control_flow_weight);
+                breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.struct_ctrl_weight);
                 let label = labels.pop().ok_or(Trap::Unreachable)?;
                 check_block_end(&stack, label)?;
                 pc = (end_pc as usize) + 1;
             }
             Op::End => {
-                breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.control_flow_weight);
+                breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.struct_ctrl_weight);
                 let label = labels.pop().ok_or(Trap::Unreachable)?;
                 check_block_end(&stack, label)?;
                 if labels.len() == label_base {
@@ -2360,6 +2719,7 @@ fn run_trace_vm(
                 breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.control_flow_weight);
                 let (cond, lane) = pop_i32(&mut stack, &mut lanes)?;
                 let taken = cond != 0;
+                let in_loop = labels[label_base..].iter().any(|lb| lb.is_loop);
                 record_branch(
                     scoring,
                     breakdown,
@@ -2367,6 +2727,7 @@ fn run_trace_vm(
                     (cur_func as u32, op_pc),
                     taken,
                     lane > 1,
+                    in_loop,
                 );
                 if taken {
                     do_branch!(depth);
@@ -2391,6 +2752,7 @@ fn run_trace_vm(
                     (cur_func as u32, op_pc),
                     idx < len,
                     lane > 1,
+                    false,
                 );
                 do_branch!(depth);
             }
@@ -2442,11 +2804,15 @@ fn run_trace_vm(
                 let slot = locals_base + idx as usize;
                 let v = *locals.get(slot).ok_or(Trap::BadLocal)?;
                 let lane = *local_lanes.get(slot).unwrap_or(&1);
-                if lane > 1 {
-                    breakdown.simd_ops = breakdown.simd_ops.saturating_add(1);
-                    breakdown.simd_cost = breakdown.simd_cost.saturating_add(model.simd_v128_op_weight);
-                } else {
-                    breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.alu_cheap_weight);
+                if !licm_hoisted {
+                    if lane > 1 {
+                        breakdown.simd_ops = breakdown.simd_ops.saturating_add(1);
+                        breakdown.simd_cost =
+                            breakdown.simd_cost.saturating_add(model.simd_v128_op_weight);
+                    } else {
+                        breakdown.alu_cost =
+                            breakdown.alu_cost.saturating_add(model.alu_cheap_weight);
+                    }
                 }
                 stack.push(v);
                 lanes.push(lane);
@@ -2459,11 +2825,15 @@ fn run_trace_vm(
                 if let Some(ll) = local_lanes.get_mut(slot) {
                     *ll = lane;
                 }
-                if lane > 1 {
-                    breakdown.simd_ops = breakdown.simd_ops.saturating_add(1);
-                    breakdown.simd_cost = breakdown.simd_cost.saturating_add(model.simd_v128_op_weight);
-                } else {
-                    breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.alu_cheap_weight);
+                if !licm_hoisted {
+                    if lane > 1 {
+                        breakdown.simd_ops = breakdown.simd_ops.saturating_add(1);
+                        breakdown.simd_cost =
+                            breakdown.simd_cost.saturating_add(model.simd_v128_op_weight);
+                    } else {
+                        breakdown.alu_cost =
+                            breakdown.alu_cost.saturating_add(model.alu_cheap_weight);
+                    }
                 }
             }
             Op::LocalTee(idx) => {
@@ -2474,11 +2844,15 @@ fn run_trace_vm(
                 if let Some(ll) = local_lanes.get_mut(slot) {
                     *ll = lane;
                 }
-                if lane > 1 {
-                    breakdown.simd_ops = breakdown.simd_ops.saturating_add(1);
-                    breakdown.simd_cost = breakdown.simd_cost.saturating_add(model.simd_v128_op_weight);
-                } else {
-                    breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.alu_cheap_weight);
+                if !licm_hoisted {
+                    if lane > 1 {
+                        breakdown.simd_ops = breakdown.simd_ops.saturating_add(1);
+                        breakdown.simd_cost =
+                            breakdown.simd_cost.saturating_add(model.simd_v128_op_weight);
+                    } else {
+                        breakdown.alu_cost =
+                            breakdown.alu_cost.saturating_add(model.alu_cheap_weight);
+                    }
                 }
             }
             Op::GlobalGet(idx) => {
@@ -2501,10 +2875,16 @@ fn run_trace_vm(
             }
             Op::Load(kind, offset) => {
                 let ea = exec_load(kind, offset, &mut stack, &mut lanes, memory)?;
+                if let Some(audit) = mem_audit.as_deref_mut() {
+                    audit.record_read(ea as usize, load_width(kind));
+                }
                 record_mem_access(scoring, breakdown, model, ea, false);
             }
             Op::Store(kind, offset) => {
                 let ea = exec_store(kind, offset, &mut stack, &mut lanes, memory)?;
+                if let Some(audit) = mem_audit.as_deref_mut() {
+                    audit.record_write(ea as usize, store_width(kind));
+                }
                 record_mem_access(scoring, breakdown, model, ea, true);
             }
             Op::MemSize => {
@@ -2527,6 +2907,9 @@ fn run_trace_vm(
                             }
                             used += grow_fuel;
                             breakdown.memory_cost = breakdown.memory_cost.saturating_add(grow_fuel);
+                            if let Some(audit) = mem_audit.as_deref_mut() {
+                                audit.grew_memory = true;
+                            }
                         }
                         memory.resize((new_p as usize) * PAGE_SIZE, 0);
                         stack.push(Val::I32(cur));
@@ -2545,6 +2928,10 @@ fn run_trace_vm(
                     u64::from(src) + n64 <= ml && u64::from(dst) + n64 <= ml,
                     Trap::OutOfBounds,
                 )?;
+                if let Some(audit) = mem_audit.as_deref_mut() {
+                    audit.record_read(src as usize, n as usize);
+                    audit.record_write(dst as usize, n as usize);
+                }
                 memory.copy_within(src as usize..(src as usize + n as usize), dst as usize);
                 breakdown.mem_ops = breakdown.mem_ops.saturating_add(1);
                 let bulk_chunks = if n64 == 0 {
@@ -2583,6 +2970,9 @@ fn run_trace_vm(
                     u64::from(dst) + n64 <= memory.len() as u64,
                     Trap::OutOfBounds,
                 )?;
+                if let Some(audit) = mem_audit.as_deref_mut() {
+                    audit.record_write(dst as usize, n as usize);
+                }
                 memory[dst as usize..(dst as usize + n as usize)].fill(val as u8);
                 breakdown.mem_ops = breakdown.mem_ops.saturating_add(1);
                 let bulk_chunks = if n64 == 0 {
@@ -2603,17 +2993,23 @@ fn run_trace_vm(
             }
             Op::I32Const(v) => {
                 let lane = swar_const_lanes(v);
-                if lane > 1 {
-                    breakdown.simd_ops = breakdown.simd_ops.saturating_add(1);
-                    breakdown.simd_cost = breakdown.simd_cost.saturating_add(model.simd_v128_op_weight);
-                } else {
-                    breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.alu_cheap_weight);
+                if !licm_hoisted {
+                    if lane > 1 {
+                        breakdown.simd_ops = breakdown.simd_ops.saturating_add(1);
+                        breakdown.simd_cost =
+                            breakdown.simd_cost.saturating_add(model.simd_v128_op_weight);
+                    } else {
+                        breakdown.alu_cost =
+                            breakdown.alu_cost.saturating_add(model.alu_cheap_weight);
+                    }
                 }
                 stack.push(Val::I32(v));
                 lanes.push(lane);
             }
             Op::I64Const(v) => {
-                breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.alu_cheap_weight);
+                if !licm_hoisted {
+                    breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.alu_cheap_weight);
+                }
                 stack.push(Val::I64(v));
                 lanes.push(1);
             }
@@ -2633,11 +3029,21 @@ fn run_trace_vm(
                     1
                 };
                 lanes.push(out_lane);
-                if max_lane > 1 && is_swar_propagating_alu(alu) {
-                    breakdown.simd_ops = breakdown.simd_ops.saturating_add(1);
-                    breakdown.simd_cost = breakdown.simd_cost.saturating_add(model.simd_v128_op_weight);
-                } else {
-                    breakdown.alu_cost = breakdown.alu_cost.saturating_add(alu_weight(alu, model));
+                if !licm_hoisted {
+                    if max_lane > 1 && is_swar_propagating_alu(alu) {
+                        breakdown.simd_ops = breakdown.simd_ops.saturating_add(1);
+                        breakdown.simd_cost =
+                            breakdown.simd_cost.saturating_add(model.simd_v128_op_weight);
+                    } else {
+                        let rhs_is_const = op_pc > 0
+                            && matches!(
+                                ops[(op_pc - 1) as usize],
+                                Op::I32Const(_) | Op::I64Const(_)
+                            );
+                        breakdown.alu_cost = breakdown
+                            .alu_cost
+                            .saturating_add(alu_weight(alu, rhs_is_const, model));
+                    }
                 }
             }
         }
@@ -2709,9 +3115,12 @@ fn eval_trace_module_with_state(
                 };
             }
             breakdown.unit_fuel = alloc_fuel;
-            breakdown.memory_cost = breakdown.memory_cost.saturating_add(alloc_fuel);
+            if model.charge_page_alloc_fuel {
+                breakdown.memory_cost = breakdown.memory_cost.saturating_add(alloc_fuel);
+            }
         }
     }
+    breakdown.alu_cost = breakdown.alu_cost.saturating_add(model.call_entry_cost);
     let mut memory = if module.has_memory && module.mem_min > 0 {
         vec![0u8; (module.mem_min as usize) * PAGE_SIZE]
     } else {
@@ -2746,6 +3155,7 @@ fn eval_trace_module_with_state(
         model,
         scoring,
         &mut breakdown,
+        None,
     ) {
         Ok(v) => VmOutcome::Ok(v),
         Err(t) => VmOutcome::Trap(t),
@@ -2756,6 +3166,20 @@ fn eval_trace_module_with_state(
         fuel_used: breakdown.unit_fuel,
         breakdown,
         memory,
+    }
+}
+
+fn apply_cold_fill_penalty(breakdown: &mut CostScoreBreakdown, model: &CostModel) {
+    if model.cache_mode == CacheMode::ColdFlush
+        && (model.cold_flush_entry_penalty > 0 || model.cold_flush_line_fill_weight > 0)
+    {
+        let cold_bytes =
+            (breakdown.code_size_bytes as u64).saturating_add(breakdown.working_set_bytes);
+        let cold_lines = cold_bytes.div_ceil(model.cache_line_bytes.max(1));
+        breakdown.cold_fill_penalty = model
+            .cold_flush_entry_penalty
+            .saturating_add(cold_lines.saturating_mul(model.cold_flush_line_fill_weight));
+        breakdown.recompute_total();
     }
 }
 
@@ -2772,7 +3196,9 @@ pub fn score_module_bytes(
 
     let trace_module = parse_trace_module(wasm)?;
     let mut state = TraceScoringState::new();
-    let scored = eval_trace_module_with_state(&trace_module, input_bytes, fuel, model, &mut state, true);
+    let mut scored =
+        eval_trace_module_with_state(&trace_module, input_bytes, fuel, model, &mut state, true);
+    apply_cold_fill_penalty(&mut scored.breakdown, model);
 
     if det_run.outcome != scored.outcome || det_run.fuel_used != scored.fuel_used {
         return Err(CostEvalError::SemanticParityMismatch {
@@ -2821,6 +3247,7 @@ pub fn score_module_trace(
         outcomes.push(det_run.outcome);
     }
     total.recompute_total();
+    apply_cold_fill_penalty(&mut total, model);
     Ok((total, peak_input_cost, outcomes))
 }
 
@@ -3373,6 +3800,11 @@ impl CalibrationReport {
             );
             let _ = writeln!(
                 out,
+                "      \"cold_fill_penalty\": {},",
+                e.breakdown.cold_fill_penalty
+            );
+            let _ = writeln!(
+                out,
                 "      \"native_iters_per_round\": {},",
                 e.native_iters_per_round
             );
@@ -3483,6 +3915,11 @@ impl CalibrationReport {
                 .map(JsonValue::as_u64)
                 .transpose()?
                 .unwrap_or(0);
+            let cold_fill_penalty = e
+                .get("cold_fill_penalty")
+                .map(JsonValue::as_u64)
+                .transpose()?
+                .unwrap_or(0);
             let native_iters_per_round = e
                 .get("native_iters_per_round")
                 .map(JsonValue::as_usize)
@@ -3553,6 +3990,7 @@ impl CalibrationReport {
                 l1_capacity_misses,
                 l2_capacity_misses,
                 capacity_miss_penalty,
+                cold_fill_penalty,
                 code_size_bytes,
                 ..CostScoreBreakdown::default()
             };
@@ -4522,6 +4960,491 @@ fn flush_host_caches(scratch: &mut [u8], salt: u8) -> u8 {
     std::hint::black_box(acc)
 }
 
+fn write_u32_leb_raw(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn write_i32_leb_raw(out: &mut Vec<u8>, mut v: i32) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        let sign = (b & 0x40) != 0;
+        v >>= 7;
+        let done = (v == 0 && !sign) || (v == -1 && sign);
+        out.push(if done { b } else { b | 0x80 });
+        if done {
+            break;
+        }
+    }
+}
+
+fn parse_wasm_sections(wasm: &[u8]) -> Result<BTreeMap<u8, Vec<u8>>, CostEvalError> {
+    if wasm.len() < 8 || &wasm[..8] != b"\0asm\x01\0\0\0" {
+        return Err(CostEvalError::Parse(ParseError::BadHeader));
+    }
+    let mut r = Reader::new(&wasm[8..]);
+    let mut secs = BTreeMap::new();
+    while !r.is_eof() {
+        let sid = r.read_u8()?;
+        let slen = r.read_u32()? as usize;
+        let payload = r.read_slice(slen)?;
+        if sid != 0 {
+            secs.insert(sid, payload.to_vec());
+        }
+    }
+    Ok(secs)
+}
+
+fn encode_wasm_sections(secs: &BTreeMap<u8, Vec<u8>>) -> Vec<u8> {
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    for (&sid, payload) in secs {
+        out.push(sid);
+        write_u32_leb_raw(&mut out, payload.len() as u32);
+        out.extend_from_slice(payload);
+    }
+    out
+}
+
+fn find_export_func_index(export_sec: &[u8], export_name: &str) -> Result<(u32, usize, u32), CostEvalError> {
+    let mut r = Reader::new(export_sec);
+    let count = r.read_u32()?;
+    let after_count = r.pos;
+    for _ in 0..count {
+        let name = r.read_name()?;
+        let kind = r.read_u8()?;
+        let idx = r.read_u32()?;
+        if kind == 0x00 && name == export_name {
+            return Ok((count, after_count, idx));
+        }
+    }
+    Err(CostEvalError::Calibration(format!(
+        "export `{export_name}` not found when wrapping calibration batch module"
+    )))
+}
+
+/// Wraps a pure scalar Wasm module (`!has_memory`, entry `(i32) -> i32`) in a deterministic
+/// in-Wasm batch loop exporting `__wrela_batch(ptr: i32, count: i32, reps: i32, scratch_ptr: i32) -> i32`
+/// and linear memory `"memory"` pre-populated with `inputs_u32` at offset `0`.
+/// Eliminates N-fold host-to-Wasm FFI trampoline pollution while keeping the target function
+/// body 100% unmodified and preventing cross-rep hoisting via a runtime-aliased `i32.store`.
+fn wrap_scalar_batch_wasm(
+    wasm: &[u8],
+    export_name: &str,
+    inputs_u32: &[u32],
+) -> Result<Vec<u8>, CostEvalError> {
+    let mut secs = parse_wasm_sections(wasm)?;
+    if secs.contains_key(&5) || secs.contains_key(&11) {
+        return Err(CostEvalError::Calibration(
+            "wrap_scalar_batch_wasm requires memory-less module".to_owned(),
+        ));
+    }
+    let type_sec = secs
+        .get(&1)
+        .ok_or_else(|| CostEvalError::Calibration("missing type section".to_owned()))?;
+    let mut tr = Reader::new(type_sec);
+    let tcnt = tr.read_u32()?;
+    let new_type_idx = tcnt;
+    let mut new_type_sec = Vec::with_capacity(type_sec.len() + 16);
+    write_u32_leb_raw(&mut new_type_sec, tcnt + 1);
+    new_type_sec.extend_from_slice(&type_sec[tr.pos..]);
+    // (param i32 i32 i32 i32) (result i32)
+    new_type_sec.extend_from_slice(&[0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]);
+
+    let func_sec = secs
+        .get(&3)
+        .ok_or_else(|| CostEvalError::Calibration("missing func section".to_owned()))?;
+    let mut fr = Reader::new(func_sec);
+    let fcnt = fr.read_u32()?;
+    let new_func_idx = fcnt;
+    let mut new_func_sec = Vec::with_capacity(func_sec.len() + 8);
+    write_u32_leb_raw(&mut new_func_sec, fcnt + 1);
+    new_func_sec.extend_from_slice(&func_sec[fr.pos..]);
+    write_u32_leb_raw(&mut new_func_sec, new_type_idx);
+
+    let exp_sec = secs
+        .get(&7)
+        .ok_or_else(|| CostEvalError::Calibration("missing export section".to_owned()))?;
+    let (ecnt, after_ecnt, entry_func_idx) = find_export_func_index(exp_sec, export_name)?;
+    let mut new_exp_sec = Vec::with_capacity(exp_sec.len() + 32);
+    write_u32_leb_raw(&mut new_exp_sec, ecnt + 2);
+    new_exp_sec.extend_from_slice(&exp_sec[after_ecnt..]);
+    let batch_name = b"__wrela_batch";
+    write_u32_leb_raw(&mut new_exp_sec, batch_name.len() as u32);
+    new_exp_sec.extend_from_slice(batch_name);
+    new_exp_sec.push(0x00);
+    write_u32_leb_raw(&mut new_exp_sec, new_func_idx);
+    new_exp_sec.push(6);
+    new_exp_sec.extend_from_slice(b"memory");
+    new_exp_sec.extend_from_slice(&[0x02, 0x00]);
+
+    let in_byte_len = inputs_u32.len().saturating_mul(4);
+    let mem_pages = (in_byte_len.saturating_add(4)).div_ceil(PAGE_SIZE).max(1) as u32;
+    let mut new_mem_sec = vec![1, 0x01];
+    write_u32_leb_raw(&mut new_mem_sec, mem_pages);
+    write_u32_leb_raw(&mut new_mem_sec, mem_pages);
+
+    // Body: params 0=ptr, 1=count, 2=reps, 3=scratch_ptr; locals 4=r, 5=p, 6=end_ptr, 7=acc
+    let mut body = Vec::with_capacity(96);
+    body.extend_from_slice(&[1, 4, 0x7f]);
+    // end_ptr = ptr + (count << 2)
+    body.extend_from_slice(&[0x20, 0x00, 0x20, 0x01, 0x41, 0x02, 0x74, 0x6a, 0x21, 0x06]);
+    // acc = 0; r = 0
+    body.extend_from_slice(&[0x41, 0x00, 0x21, 0x07, 0x41, 0x00, 0x21, 0x04]);
+    // block { loop { if r >= reps br 1; p = ptr; block { loop { if p >= end_ptr br 1;
+    body.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    body.extend_from_slice(&[0x20, 0x04, 0x20, 0x02, 0x4f, 0x0d, 0x01]);
+    body.extend_from_slice(&[0x20, 0x00, 0x21, 0x05]);
+    body.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    body.extend_from_slice(&[0x20, 0x05, 0x20, 0x06, 0x4f, 0x0d, 0x01]);
+    // acc = i32.rotl(acc, 1) ^ call entry(i32.load(p))
+    body.extend_from_slice(&[0x20, 0x07, 0x41, 0x01, 0x77]);
+    body.extend_from_slice(&[0x20, 0x05, 0x28, 0x02, 0x00]);
+    body.push(0x10);
+    write_u32_leb_raw(&mut body, entry_func_idx);
+    body.extend_from_slice(&[0x73, 0x21, 0x07]);
+    // p += 4; br 0; end; end
+    body.extend_from_slice(&[0x20, 0x05, 0x41, 0x04, 0x6a, 0x21, 0x05]);
+    body.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b]);
+    // i32.store(scratch_ptr, acc) -- aliasing barrier against cross-rep hoisting
+    body.extend_from_slice(&[0x20, 0x03, 0x20, 0x07, 0x36, 0x02, 0x00]);
+    // r += 1; br 0; end; end; return acc
+    body.extend_from_slice(&[0x20, 0x04, 0x41, 0x01, 0x6a, 0x21, 0x04]);
+    body.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b, 0x20, 0x07, 0x0b]);
+
+    let code_sec = secs
+        .get(&10)
+        .ok_or_else(|| CostEvalError::Calibration("missing code section".to_owned()))?;
+    let mut cr = Reader::new(code_sec);
+    let ccnt = cr.read_u32()?;
+    let mut new_code_sec = Vec::with_capacity(code_sec.len() + body.len() + 16);
+    write_u32_leb_raw(&mut new_code_sec, ccnt + 1);
+    new_code_sec.extend_from_slice(&code_sec[cr.pos..]);
+    write_u32_leb_raw(&mut new_code_sec, body.len() as u32);
+    new_code_sec.extend_from_slice(&body);
+
+    let mut new_data_sec = Vec::with_capacity(in_byte_len + 16);
+    new_data_sec.extend_from_slice(&[1, 0, 0x41, 0x00, 0x0b]);
+    write_u32_leb_raw(&mut new_data_sec, in_byte_len as u32);
+    for &v in inputs_u32 {
+        new_data_sec.extend_from_slice(&v.to_le_bytes());
+    }
+
+    secs.insert(1, new_type_sec);
+    secs.insert(3, new_func_sec);
+    secs.insert(5, new_mem_sec);
+    secs.insert(7, new_exp_sec);
+    secs.insert(10, new_code_sec);
+    secs.insert(11, new_data_sec);
+    Ok(encode_wasm_sections(&secs))
+}
+
+/// Wraps a linear-memory Wasm module in a deterministic warm batch loop exporting
+/// `__wrela_mem_batch(in_len: i32, reps: i32) -> i32`, optionally zeroing only the minimal
+/// proved read-before-write dirty span `[dirty_lo, dirty_lo + dirty_len)` via `memory.fill`.
+fn wrap_mem_batch_wasm(
+    wasm: &[u8],
+    export_name: &str,
+    arity: usize,
+    has_i32_result: bool,
+    dirty_lo: u32,
+    dirty_len: u32,
+) -> Result<Vec<u8>, CostEvalError> {
+    let mut secs = parse_wasm_sections(wasm)?;
+    if !secs.contains_key(&5) {
+        return Err(CostEvalError::Calibration(
+            "wrap_mem_batch_wasm requires module with linear memory".to_owned(),
+        ));
+    }
+    let type_sec = secs
+        .get(&1)
+        .ok_or_else(|| CostEvalError::Calibration("missing type section".to_owned()))?;
+    let mut tr = Reader::new(type_sec);
+    let tcnt = tr.read_u32()?;
+    let new_type_idx = tcnt;
+    let mut new_type_sec = Vec::with_capacity(type_sec.len() + 16);
+    write_u32_leb_raw(&mut new_type_sec, tcnt + 1);
+    new_type_sec.extend_from_slice(&type_sec[tr.pos..]);
+    // (param i32 i32) (result i32)
+    new_type_sec.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 1, 0x7f]);
+
+    let func_sec = secs
+        .get(&3)
+        .ok_or_else(|| CostEvalError::Calibration("missing func section".to_owned()))?;
+    let mut fr = Reader::new(func_sec);
+    let fcnt = fr.read_u32()?;
+    let new_func_idx = fcnt;
+    let mut new_func_sec = Vec::with_capacity(func_sec.len() + 8);
+    write_u32_leb_raw(&mut new_func_sec, fcnt + 1);
+    new_func_sec.extend_from_slice(&func_sec[fr.pos..]);
+    write_u32_leb_raw(&mut new_func_sec, new_type_idx);
+
+    let exp_sec = secs
+        .get(&7)
+        .ok_or_else(|| CostEvalError::Calibration("missing export section".to_owned()))?;
+    let (ecnt, after_ecnt, entry_func_idx) = find_export_func_index(exp_sec, export_name)?;
+    let mut new_exp_sec = Vec::with_capacity(exp_sec.len() + 32);
+    write_u32_leb_raw(&mut new_exp_sec, ecnt + 1);
+    new_exp_sec.extend_from_slice(&exp_sec[after_ecnt..]);
+    let batch_name = b"__wrela_mem_batch";
+    write_u32_leb_raw(&mut new_exp_sec, batch_name.len() as u32);
+    new_exp_sec.extend_from_slice(batch_name);
+    new_exp_sec.push(0x00);
+    write_u32_leb_raw(&mut new_exp_sec, new_func_idx);
+
+    // params: 0=in_len, 1=reps; locals: 2=r, 3=acc
+    let mut body = Vec::with_capacity(80);
+    body.extend_from_slice(&[1, 2, 0x7f]);
+    body.extend_from_slice(&[0x41, 0x00, 0x21, 0x02, 0x41, 0x00, 0x21, 0x03]);
+    body.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    body.extend_from_slice(&[0x20, 0x02, 0x20, 0x01, 0x4f, 0x0d, 0x01]);
+    if dirty_len > 0 {
+        body.push(0x41);
+        write_i32_leb_raw(&mut body, dirty_lo as i32);
+        body.extend_from_slice(&[0x41, 0x00, 0x41]);
+        write_i32_leb_raw(&mut body, dirty_len as i32);
+        body.extend_from_slice(&[0xfc, 0x0b, 0x00]);
+    }
+    if has_i32_result {
+        body.extend_from_slice(&[0x20, 0x03, 0x41, 0x01, 0x77]);
+    }
+    match arity {
+        0 => {}
+        1 => body.extend_from_slice(&[0x20, 0x00]),
+        _ => body.extend_from_slice(&[0x41, 0x00, 0x20, 0x00]),
+    }
+    body.push(0x10);
+    write_u32_leb_raw(&mut body, entry_func_idx);
+    if has_i32_result {
+        body.extend_from_slice(&[0x73, 0x21, 0x03]);
+    } else {
+        body.extend_from_slice(&[0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03]);
+    }
+    body.extend_from_slice(&[0x20, 0x02, 0x41, 0x01, 0x6a, 0x21, 0x02]);
+    body.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b, 0x20, 0x03, 0x0b]);
+
+    let code_sec = secs
+        .get(&10)
+        .ok_or_else(|| CostEvalError::Calibration("missing code section".to_owned()))?;
+    let mut cr = Reader::new(code_sec);
+    let ccnt = cr.read_u32()?;
+    let mut new_code_sec = Vec::with_capacity(code_sec.len() + body.len() + 16);
+    write_u32_leb_raw(&mut new_code_sec, ccnt + 1);
+    new_code_sec.extend_from_slice(&code_sec[cr.pos..]);
+    write_u32_leb_raw(&mut new_code_sec, body.len() as u32);
+    new_code_sec.extend_from_slice(&body);
+
+    secs.insert(1, new_type_sec);
+    secs.insert(3, new_func_sec);
+    secs.insert(7, new_exp_sec);
+    secs.insert(10, new_code_sec);
+    Ok(encode_wasm_sections(&secs))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemResetPlan {
+    needs_reset: bool,
+    dirty_lo: usize,
+    dirty_len: usize,
+    all_zero_init: bool,
+}
+
+/// Proves minimal memory-reset requirements for repeated execution of a single-input linear-memory
+/// Wasm module via exact read-before-write auditing and inductive verification.
+fn analyze_mem_dirty_reset(tm: &TraceModule, input: &[u8], fuel: u64) -> MemResetPlan {
+    let conservative_full = MemResetPlan {
+        needs_reset: true,
+        dirty_lo: 0,
+        dirty_len: (tm.mem_min as usize).saturating_mul(PAGE_SIZE),
+        all_zero_init: false,
+    };
+    if !tm.has_memory || tm.mem_min == 0 || tm.mem_min > DEFAULT_MAX_MEM_PAGES {
+        return MemResetPlan {
+            needs_reset: false,
+            dirty_lo: 0,
+            dirty_len: 0,
+            all_zero_init: true,
+        };
+    }
+    let Some((exp_name, arity, _)) = tm.entry_export_signature() else {
+        return conservative_full;
+    };
+    let Some(exp) = tm
+        .exports
+        .iter()
+        .find(|e| e.kind == ExportKind::Func && e.name == exp_name)
+    else {
+        return conservative_full;
+    };
+    let fidx = exp.index as usize;
+    let mem_bytes = (tm.mem_min as usize).saturating_mul(PAGE_SIZE);
+    if input.len() > mem_bytes {
+        return conservative_full;
+    }
+
+    let mut prepared_mem = vec![0u8; mem_bytes];
+    for seg in &tm.data_segments {
+        let Some(end) = seg.offset.checked_add(seg.bytes.len()) else {
+            return conservative_full;
+        };
+        if end > mem_bytes {
+            return conservative_full;
+        }
+        prepared_mem[seg.offset..end].copy_from_slice(&seg.bytes);
+    }
+    prepared_mem[..input.len()].copy_from_slice(input);
+
+    let len_val = Val::I32(input.len() as u32);
+    let args: Vec<Val> = match arity {
+        0 => Vec::new(),
+        2 => vec![Val::I32(0), len_val],
+        _ => vec![len_val],
+    };
+
+    let unit = CostModel::unit_fuel();
+    // Run 1 on clean prepared_mem
+    let mut mem1 = prepared_mem.clone();
+    let mut scoring1 = TraceScoringState::new();
+    let mut bd1 = CostScoreBreakdown::default();
+    let Ok(out1) = run_trace_vm(
+        tm,
+        fidx,
+        &args,
+        None,
+        &mut mem1,
+        fuel,
+        &unit,
+        &mut scoring1,
+        &mut bd1,
+        None,
+    ) else {
+        return conservative_full;
+    };
+    if mem1.len() != mem_bytes {
+        return conservative_full;
+    }
+
+    let mut dirty_from_run1 = vec![false; mem_bytes];
+    let mut full_lo = usize::MAX;
+    let mut full_hi = 0usize;
+    for i in 0..mem_bytes {
+        if mem1[i] != prepared_mem[i] {
+            dirty_from_run1[i] = true;
+            if i < full_lo {
+                full_lo = i;
+            }
+            full_hi = i + 1;
+        }
+    }
+    if full_lo >= full_hi {
+        return MemResetPlan {
+            needs_reset: false,
+            dirty_lo: 0,
+            dirty_len: 0,
+            all_zero_init: true,
+        };
+    }
+
+    let full_all_zero = prepared_mem[full_lo..full_hi].iter().all(|&b| b == 0);
+    let full_dirty_plan = MemResetPlan {
+        needs_reset: true,
+        dirty_lo: full_lo,
+        dirty_len: full_hi - full_lo,
+        all_zero_init: full_all_zero,
+    };
+
+    // Modules with active data segments re-copy segments in run_trace_vm; stay conservative.
+    if !tm.data_segments.is_empty() {
+        return full_dirty_plan;
+    }
+
+    // Run 2 directly on mem1 without resetting memory, auditing any read-before-write on dirty bytes.
+    let mut mem2 = mem1.clone();
+    let mut scoring2 = TraceScoringState::new();
+    let mut bd2 = CostScoreBreakdown::default();
+    let mut audit2 = MemReadAudit::new(dirty_from_run1.clone());
+    let res2 = run_trace_vm(
+        tm,
+        fidx,
+        &args,
+        None,
+        &mut mem2,
+        fuel,
+        &unit,
+        &mut scoring2,
+        &mut bd2,
+        Some(&mut audit2),
+    );
+    let Ok(out2) = res2 else {
+        return full_dirty_plan;
+    };
+    if audit2.grew_memory || mem2.len() != mem_bytes {
+        return full_dirty_plan;
+    }
+    if audit2.rbw_min >= audit2.rbw_max && out2 == out1 && mem2 == mem1 {
+        // Proved idempotent by induction: run 2 read zero dirty bytes before overwriting them
+        // and reproduced identical output and final memory state.
+        return MemResetPlan {
+            needs_reset: false,
+            dirty_lo: 0,
+            dirty_len: 0,
+            all_zero_init: true,
+        };
+    }
+
+    // Otherwise verify inductively whether resetting ONLY the read-before-write span
+    // `[audit2.rbw_min, audit2.rbw_max)` is sufficient for exact equivalence on Run 3.
+    if audit2.rbw_min < audit2.rbw_max {
+        let lo = audit2.rbw_min;
+        let hi = audit2.rbw_max;
+        let mut mem3 = mem1.clone();
+        mem3[lo..hi].copy_from_slice(&prepared_mem[lo..hi]);
+        let mut remaining_dirty = dirty_from_run1;
+        for slot in &mut remaining_dirty[lo..hi] {
+            *slot = false;
+        }
+        let mut scoring3 = TraceScoringState::new();
+        let mut bd3 = CostScoreBreakdown::default();
+        let mut audit3 = MemReadAudit::new(remaining_dirty);
+        if let Ok(out3) = run_trace_vm(
+            tm,
+            fidx,
+            &args,
+            None,
+            &mut mem3,
+            fuel,
+            &unit,
+            &mut scoring3,
+            &mut bd3,
+            Some(&mut audit3),
+        ) {
+            if !audit3.grew_memory
+                && audit3.rbw_min >= audit3.rbw_max
+                && out3 == out1
+                && mem3 == mem1
+            {
+                let span_all_zero = prepared_mem[lo..hi].iter().all(|&b| b == 0);
+                return MemResetPlan {
+                    needs_reset: true,
+                    dirty_lo: lo,
+                    dirty_len: hi - lo,
+                    all_zero_init: span_all_zero,
+                };
+            }
+        }
+    }
+
+    full_dirty_plan
+}
+
 fn write_calibration_manifest(
     dir: &Path,
     cases: &[CalibrationCase],
@@ -4544,8 +5467,8 @@ fn write_calibration_manifest(
 
     for (idx, c) in cases.iter().enumerate() {
         let tm = parse_trace_module(&c.wasm)?;
-        let (exp_name, arity) = tm
-            .entry_export_and_arity()
+        let (exp_name, arity, result_ty) = tm
+            .entry_export_signature()
             .ok_or_else(|| CostEvalError::Calibration(format!("no exported func in {}", c.name)))?;
         let wasm_path = dir.join(format!("case_{idx}.wasm"));
         fs::write(&wasm_path, &c.wasm).map_err(|e| CostEvalError::Calibration(e.to_string()))?;
@@ -4557,19 +5480,103 @@ fn write_calibration_manifest(
             inp_paths.push(p);
         }
 
+        // Build deterministic in-Wasm batch wrappers and minimal dirty-reset metadata:
+        // 1. Multi-input pure scalar modules -> `__wrela_batch(ptr, count, reps, scratch_ptr)`
+        // 2. Single-input linear-memory modules -> exact minimal dirty span + `__wrela_mem_batch(in_len, reps)`
+        let mut batch_wasm_path: Option<PathBuf> = None;
+        let mut batch_export: Option<&'static str> = None;
+        let mut batch_kind: Option<&'static str> = None;
+        let mut batch_count: usize = 0;
+        let mut mem_reset = MemResetPlan {
+            needs_reset: tm.has_memory(),
+            dirty_lo: 0,
+            dirty_len: 0,
+            all_zero_init: false,
+        };
+
+        if !tm.has_memory()
+            && arity == 1
+            && result_ty == Some(ValType::I32)
+            && c.inputs.len() > 1
+            && c.inputs.iter().all(|b| b.len() == 4)
+        {
+            let u32s: Vec<u32> = c
+                .inputs
+                .iter()
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            if let Ok(bwasm) = wrap_scalar_batch_wasm(&c.wasm, exp_name, &u32s) {
+                let bp = dir.join(format!("case_{idx}_batch.wasm"));
+                fs::write(&bp, &bwasm).map_err(|e| CostEvalError::Calibration(e.to_string()))?;
+                batch_wasm_path = Some(bp);
+                batch_export = Some("__wrela_batch");
+                batch_kind = Some("scalar");
+                batch_count = u32s.len();
+            }
+        } else if tm.has_memory()
+            && c.inputs.len() == 1
+            && arity <= 2
+            && matches!(result_ty, None | Some(ValType::I32))
+        {
+            mem_reset = analyze_mem_dirty_reset(&tm, &c.inputs[0], c.fuel_cap);
+            let can_in_wasm_reset = !mem_reset.needs_reset || mem_reset.all_zero_init;
+            if can_in_wasm_reset {
+                let dlo = if mem_reset.needs_reset {
+                    mem_reset.dirty_lo as u32
+                } else {
+                    0
+                };
+                let dlen = if mem_reset.needs_reset {
+                    mem_reset.dirty_len as u32
+                } else {
+                    0
+                };
+                if let Ok(bwasm) = wrap_mem_batch_wasm(
+                    &c.wasm,
+                    exp_name,
+                    arity,
+                    result_ty == Some(ValType::I32),
+                    dlo,
+                    dlen,
+                ) {
+                    let bp = dir.join(format!("case_{idx}_batch.wasm"));
+                    fs::write(&bp, &bwasm)
+                        .map_err(|e| CostEvalError::Calibration(e.to_string()))?;
+                    batch_wasm_path = Some(bp);
+                    batch_export = Some("__wrela_mem_batch");
+                    batch_kind = Some("mem");
+                    batch_count = 1;
+                }
+            }
+        }
+
         if idx > 0 {
             manifest.push(',');
         }
         use std::fmt::Write as _;
         let _ = write!(
             manifest,
-            "{{\"wasm\":{},\"export\":{},\"arity\":{},\"has_memory\":{},\"iters\":{},\"inputs\":[",
+            "{{\"wasm\":{},\"export\":{},\"arity\":{},\"has_memory\":{},\"iters\":{},\"needs_mem_reset\":{},\"dirty_lo\":{},\"dirty_len\":{}",
             json_escape(&wasm_path.to_string_lossy()),
             json_escape(exp_name),
             arity,
             tm.has_memory(),
             c.native_iters_per_round.max(1),
+            mem_reset.needs_reset,
+            mem_reset.dirty_lo,
+            mem_reset.dirty_len,
         );
+        if let (Some(bp), Some(bexp), Some(bkind)) = (batch_wasm_path, batch_export, batch_kind) {
+            let _ = write!(
+                manifest,
+                ",\"batch_wasm\":{},\"batch_export\":{},\"batch_kind\":{},\"batch_count\":{}",
+                json_escape(&bp.to_string_lossy()),
+                json_escape(bexp),
+                json_escape(bkind),
+                batch_count,
+            );
+        }
+        manifest.push_str(",\"inputs\":[");
         for (j, p) in inp_paths.iter().enumerate() {
             if j > 0 {
                 manifest.push(',');
@@ -4797,8 +5804,36 @@ const fs = require('fs');
 const manifest = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const coldMode = manifest.cache_mode === 'cold_flush';
 const coldScratch = coldMode ? new Uint8Array(manifest.cold_scratch_bytes || (32 * 1024 * 1024)) : null;
+const coldScratch32 = coldScratch ? new Int32Array(coldScratch.buffer) : null;
 const coldBatches = manifest.cold_batches_per_round || 64;
+const batchNsBuf = coldMode ? new Float64Array(coldBatches) : null;
+const floorBuf = new Float64Array(256);
+if (coldScratch32) {
+  // Fault in distinct physical RAM pages once at startup so subsequent read-only 32 MiB
+  // cache-eviction sweeps touch real physical cache lines without dirty writeback stalls.
+  for (let off = 0; off < coldScratch32.length; off += 16) {
+    coldScratch32[off] = ((off * 2654435761) ^ 0x5a5a5a5a) | 0;
+  }
+}
 const rngState = { s: ((manifest.seed >>> 0) || 1) >>> 0 };
+
+// Separate zero-memory noop module used exclusively in cold_flush mode to pre-warm V8's
+// shared signature-specific JS-to-Wasm trampoline and hrtime vDSO after the 32 MiB flush
+// without touching any target module's JIT code or linear memory.
+const noopWasmBytes = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x18, 0x04, 0x60, 0x00, 0x01, 0x7f,
+  0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x04, 0x7f, 0x7f,
+  0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x05, 0x04, 0x00, 0x01, 0x02, 0x03, 0x07, 0x21, 0x04, 0x05,
+  0x6e, 0x6f, 0x6f, 0x70, 0x30, 0x00, 0x00, 0x05, 0x6e, 0x6f, 0x6f, 0x70, 0x31, 0x00, 0x01,
+  0x05, 0x6e, 0x6f, 0x6f, 0x70, 0x32, 0x00, 0x02, 0x05, 0x6e, 0x6f, 0x6f, 0x70, 0x34, 0x00,
+  0x03, 0x0a, 0x15, 0x04, 0x04, 0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x20, 0x00, 0x0b, 0x04,
+  0x00, 0x20, 0x00, 0x0b, 0x04, 0x00, 0x20, 0x00, 0x0b
+]);
+const noopInst = new WebAssembly.Instance(new WebAssembly.Module(noopWasmBytes));
+const noop0 = noopInst.exports.noop0;
+const noop1 = noopInst.exports.noop1;
+const noop2 = noopInst.exports.noop2;
+const noop4 = noopInst.exports.noop4;
 
 function rngNext() {
   let x = rngState.s >>> 0;
@@ -4810,15 +5845,96 @@ function rngNext() {
 }
 
 function flushL2L3(salt) {
-  if (!coldScratch) return 0;
-  let acc = salt & 0xff;
-  for (let off = 0; off < coldScratch.length; off += 64) {
-    const v = (coldScratch[off] + acc + 1) & 0xff;
-    coldScratch[off] = v;
-    acc ^= v;
+  if (!coldScratch32) return 0;
+  let a0 = salt | 0;
+  let a1 = (salt + 17) | 0;
+  let a2 = (salt + 31) | 0;
+  let a3 = (salt + 53) | 0;
+  const n = coldScratch32.length;
+  let off = 0;
+  for (; off + 63 < n; off += 64) {
+    a0 = (a0 + coldScratch32[off]) | 0;
+    a1 = (a1 + coldScratch32[off + 16]) | 0;
+    a2 = (a2 + coldScratch32[off + 32]) | 0;
+    a3 = (a3 + coldScratch32[off + 48]) | 0;
   }
-  return acc;
+  for (; off < n; off += 16) {
+    a0 = (a0 + coldScratch32[off]) | 0;
+  }
+  return (a0 ^ a1 ^ a2 ^ a3) | 0;
 }
+
+function iqm(buf, count) {
+  const n = count;
+  if (n === 0) return 0;
+  const view = n === buf.length ? buf : buf.subarray(0, n);
+  view.sort();
+  const lo = Math.floor(n / 4);
+  const hi = n - lo;
+  let sum = 0;
+  for (let i = lo; i < hi; i++) sum += view[i];
+  return sum / Math.max(1, hi - lo);
+}
+
+let sink = 0;
+for (let i = 0; i < 4000; i++) {
+  sink ^= noop0() ^ noop1(i) ^ noop2(0, i) ^ noop4(0, 1, 1, i);
+}
+
+function measureFloorTimer() {
+  for (let i = 0; i < floorBuf.length; i++) {
+    const a = process.hrtime.bigint();
+    const b = process.hrtime.bigint();
+    floorBuf[i] = Number(b - a);
+  }
+  return iqm(floorBuf, floorBuf.length);
+}
+
+function measureFloorNoop0() {
+  for (let i = 0; i < floorBuf.length; i++) {
+    const a = process.hrtime.bigint();
+    sink ^= noop0();
+    const b = process.hrtime.bigint();
+    floorBuf[i] = Number(b - a);
+  }
+  return iqm(floorBuf, floorBuf.length);
+}
+
+function measureFloorNoop1() {
+  for (let i = 0; i < floorBuf.length; i++) {
+    const a = process.hrtime.bigint();
+    sink ^= noop1(i);
+    const b = process.hrtime.bigint();
+    floorBuf[i] = Number(b - a);
+  }
+  return iqm(floorBuf, floorBuf.length);
+}
+
+function measureFloorNoop2() {
+  for (let i = 0; i < floorBuf.length; i++) {
+    const a = process.hrtime.bigint();
+    sink ^= noop2(0, i);
+    const b = process.hrtime.bigint();
+    floorBuf[i] = Number(b - a);
+  }
+  return iqm(floorBuf, floorBuf.length);
+}
+
+function measureFloorNoop4() {
+  for (let i = 0; i < floorBuf.length; i++) {
+    const a = process.hrtime.bigint();
+    sink ^= noop4(0, 1, 1, i);
+    const b = process.hrtime.bigint();
+    floorBuf[i] = Number(b - a);
+  }
+  return iqm(floorBuf, floorBuf.length);
+}
+
+let timerFloorNs = 0;
+let noopFloor0 = 0;
+let noopFloor1 = 0;
+let noopFloor2 = 0;
+let noopFloor4 = 0;
 
 const prepared = manifest.cases.map((c) => {
   const wasmBytes = fs.readFileSync(c.wasm);
@@ -4830,14 +5946,65 @@ const prepared = manifest.cases.map((c) => {
   const initMem = memU8 ? memU8.slice() : null;
   const inputs = c.inputs.map((p) => fs.readFileSync(p));
   const args32 = inputs.map((buf) => (buf.length === 4 ? buf.readInt32LE(0) : 0));
+  const preparedMem = (c.has_memory && memU8 && inputs.length === 1) ? initMem.slice() : null;
+  if (preparedMem) {
+    preparedMem.set(inputs[0], 0);
+  }
+  const needsMemReset = c.needs_mem_reset !== undefined ? Boolean(c.needs_mem_reset) : Boolean(c.has_memory);
+  const dirtyLo = c.dirty_lo || 0;
+  const dirtyLen = c.dirty_len || 0;
+  const dirtyInitSlice = (preparedMem && dirtyLen > 0) ? preparedMem.slice(dirtyLo, dirtyLo + dirtyLen) : null;
+
+  let batchFn = null;
+  let batchKind = c.batch_kind || null;
+  let batchCount = c.batch_count || 0;
+  let batchMemU8 = null;
+  if (c.batch_wasm && c.batch_export) {
+    const bmod = new WebAssembly.Module(fs.readFileSync(c.batch_wasm));
+    const binst = new WebAssembly.Instance(bmod);
+    batchFn = binst.exports[c.batch_export];
+    const bmem = binst.exports.memory || null;
+    batchMemU8 = bmem ? new Uint8Array(bmem.buffer) : null;
+    if (batchKind === 'mem' && batchMemU8 && preparedMem) {
+      batchMemU8.set(preparedMem);
+    }
+  }
   const effIters = coldMode ? coldBatches : c.iters;
-  return { c, fn, mem, memU8, initMem, inputs, args32, effIters, roundMs: [], outputs: [] };
+  return {
+    c,
+    fn,
+    mem,
+    memU8,
+    initMem,
+    preparedMem,
+    needsMemReset,
+    dirtyLo,
+    dirtyLen,
+    dirtyInitSlice,
+    batchFn,
+    batchKind,
+    batchCount,
+    batchMemU8,
+    inputs,
+    args32,
+    effIters,
+    roundMs: [],
+    outputs: [],
+  };
 });
 
-function prepSingleMemInput(p) {
-  if (p.c.has_memory && p.memU8 && p.inputs.length === 1) {
-    p.memU8.set(p.initMem);
-    p.memU8.set(p.inputs[0], 0);
+function prepSingleMemFull(p) {
+  if (p.c.has_memory && p.memU8 && p.preparedMem) {
+    p.memU8.set(p.preparedMem);
+  }
+}
+
+function restoreSingleMemDirty(p) {
+  if (!p.c.has_memory || !p.memU8 || !p.needsMemReset) return;
+  if (p.dirtyInitSlice) {
+    p.memU8.set(p.dirtyInitSlice, p.dirtyLo);
+  } else if (p.preparedMem) {
+    p.memU8.set(p.preparedMem);
   }
 }
 
@@ -4871,15 +6038,143 @@ function runOnce(p, collect) {
   return acc;
 }
 
-// Parity + JIT warmup
-let sink = 0;
+function prewarmNoopForCase(p, b) {
+  if (p.batchFn && p.batchKind === 'scalar') {
+    sink ^= noop4(0, 1, 1, b);
+  } else if (p.c.arity === 0) {
+    sink ^= noop0();
+  } else if (p.c.arity === 2) {
+    sink ^= noop2(0, b);
+  } else {
+    sink ^= noop1(b);
+  }
+}
+
+function measureCaseFloor(p) {
+  if (p.batchFn && p.batchKind === 'scalar') return noopFloor4;
+  if (p.c.arity === 0) return noopFloor0;
+  if (p.c.arity === 2) return noopFloor2;
+  return noopFloor1;
+}
+
+function measureColdScalar(p, r, idx, count) {
+  const fn = p.batchFn;
+  const n = p.batchCount;
+  const scratchPtr = n * 4;
+  const floor = noopFloor4;
+  for (let b = 0; b < count; b++) {
+    sink ^= flushL2L3((r * 31 + idx * 7 + b + 1) & 0xff);
+    sink ^= noop4(0, 1, 1, b);
+    const _wt = process.hrtime.bigint();
+    const t0 = process.hrtime.bigint();
+    sink ^= fn(0, n, 1, scratchPtr);
+    const t1 = process.hrtime.bigint();
+    if (_wt === 0n) sink ^= 1;
+    const v = Number(t1 - t0) - floor;
+    batchNsBuf[b] = v > 1 ? v : 1;
+  }
+  return iqm(batchNsBuf, count);
+}
+
+function measureColdSingleMem(p, r, idx, count) {
+  const fn = p.fn;
+  const arity = p.c.arity;
+  const inLen = p.inputs[0].length;
+  const floor = arity === 0 ? noopFloor0 : (arity === 2 ? noopFloor2 : noopFloor1);
+  prepSingleMemFull(p);
+  for (let b = 0; b < count; b++) {
+    restoreSingleMemDirty(p);
+    sink ^= flushL2L3((r * 31 + idx * 7 + b + 1) & 0xff);
+    if (arity === 0) sink ^= noop0();
+    else if (arity === 2) sink ^= noop2(0, b);
+    else sink ^= noop1(b);
+    const _wt = process.hrtime.bigint();
+    const t0 = process.hrtime.bigint();
+    if (arity === 0) sink ^= fn();
+    else if (arity === 2) sink ^= fn(0, inLen);
+    else sink ^= fn(inLen);
+    const t1 = process.hrtime.bigint();
+    if (_wt === 0n) sink ^= 1;
+    const v = Number(t1 - t0) - floor;
+    batchNsBuf[b] = v > 1 ? v : 1;
+  }
+  return iqm(batchNsBuf, count);
+}
+
+function measureColdGeneric(p, r, idx, count) {
+  const floor = measureCaseFloor(p);
+  for (let b = 0; b < count; b++) {
+    sink ^= flushL2L3((r * 31 + idx * 7 + b + 1) & 0xff);
+    prewarmNoopForCase(p, b);
+    const _wt = process.hrtime.bigint();
+    const t0 = process.hrtime.bigint();
+    sink ^= runOnce(p, false);
+    const t1 = process.hrtime.bigint();
+    if (_wt === 0n) sink ^= 1;
+    const v = Number(t1 - t0) - floor;
+    batchNsBuf[b] = v > 1 ? v : 1;
+  }
+  return iqm(batchNsBuf, count);
+}
+
+// Parity verification on original unmodified module + thorough TurboFan JIT warmup
 for (const p of prepared) {
   sink ^= runOnce(p, true);
-  const warm = Math.max(5, Math.min(200, Math.floor(p.c.iters / 4)));
-  for (let k = 0; k < warm; k++) sink ^= runOnce(p, false);
+  if (p.c.has_memory && p.preparedMem) {
+    prepSingleMemFull(p);
+  }
+  if (p.batchFn && p.batchKind === 'scalar') {
+    const burst = Math.max(500, Math.min(2000, p.c.iters));
+    for (let k = 0; k < 6; k++) {
+      sink ^= p.batchFn(0, p.batchCount, burst, p.batchCount * 4);
+    }
+  } else if (p.batchFn && p.batchKind === 'mem') {
+    if (p.batchMemU8 && p.preparedMem) p.batchMemU8.set(p.preparedMem);
+    const burst = Math.max(200, Math.min(600, p.c.iters));
+    for (let k = 0; k < 6; k++) {
+      sink ^= p.batchFn(p.inputs[0].length, burst);
+    }
+    // Also warm original single-mem export used by cold_flush
+    prepSingleMemFull(p);
+    for (let k = 0; k < 600; k++) {
+      restoreSingleMemDirty(p);
+      sink ^= runSingleMemPrepared(p, false);
+    }
+  } else {
+    const warm = Math.max(200, Math.min(1200, p.c.iters));
+    for (let k = 0; k < warm; k++) sink ^= runOnce(p, false);
+  }
 }
+
 if (coldMode) {
-  sink ^= flushL2L3(1);
+  const preCount = Math.min(4, coldBatches);
+  for (let i = 0; i < prepared.length; i++) {
+    const p = prepared[i];
+    const singleMem = p.c.has_memory && p.memU8 && p.inputs.length === 1;
+    if (p.batchFn && p.batchKind === 'scalar') {
+      sink ^= measureColdScalar(p, 0, i, preCount) | 0;
+    } else if (singleMem) {
+      sink ^= measureColdSingleMem(p, 0, i, preCount) | 0;
+    } else {
+      sink ^= measureColdGeneric(p, 0, i, preCount) | 0;
+    }
+  }
+}
+
+// Measure continuous IQM timer/trampoline floor ONCE after full JIT warmup (zero startup bias,
+// zero round-to-round clock-quantum snapping).
+for (let w = 0; w < 6; w++) {
+  sink ^= measureFloorTimer() | 0;
+  if (coldMode) {
+    sink ^= (measureFloorNoop0() | 0) ^ (measureFloorNoop1() | 0) ^ (measureFloorNoop2() | 0) ^ (measureFloorNoop4() | 0);
+  }
+}
+timerFloorNs = measureFloorTimer();
+if (coldMode) {
+  noopFloor0 = measureFloorNoop0();
+  noopFloor1 = measureFloorNoop1();
+  noopFloor2 = measureFloorNoop2();
+  noopFloor4 = measureFloorNoop4();
 }
 
 // Counterbalanced randomized interleaved A/B rounds:
@@ -4901,25 +6196,44 @@ for (let r = 0; r < manifest.rounds; r++) {
   }
   for (const idx of indices) {
     const p = prepared[idx];
+    const singleMem = p.c.has_memory && p.memU8 && p.inputs.length === 1;
     if (coldMode) {
-      let totalNs = 0n;
-      const singleMem = p.c.has_memory && p.memU8 && p.inputs.length === 1;
-      for (let b = 0; b < coldBatches; b++) {
-        if (singleMem) prepSingleMemInput(p);
-        sink ^= flushL2L3((r * 31 + idx * 7 + b + 1) & 0xff);
-        const t0 = process.hrtime.bigint();
-        sink ^= singleMem ? runSingleMemPrepared(p, false) : runOnce(p, false);
-        const t1 = process.hrtime.bigint();
-        totalNs += (t1 - t0);
+      let iqmNs;
+      if (p.batchFn && p.batchKind === 'scalar') {
+        iqmNs = measureColdScalar(p, r, idx, coldBatches);
+      } else if (singleMem) {
+        iqmNs = measureColdSingleMem(p, r, idx, coldBatches);
+      } else {
+        iqmNs = measureColdGeneric(p, r, idx, coldBatches);
       }
-      p.roundMs.push(Number(totalNs) / 1e6);
+      p.roundMs.push((iqmNs * coldBatches) / 1e6);
+    } else if (p.batchFn && p.batchKind === 'scalar') {
+      const t0 = process.hrtime.bigint();
+      sink ^= p.batchFn(0, p.batchCount, p.c.iters, p.batchCount * 4);
+      const t1 = process.hrtime.bigint();
+      p.roundMs.push(Math.max(1, Number(t1 - t0) - timerFloorNs) / 1e6);
+    } else if (p.batchFn && p.batchKind === 'mem') {
+      if (p.batchMemU8 && p.preparedMem) p.batchMemU8.set(p.preparedMem);
+      const t0 = process.hrtime.bigint();
+      sink ^= p.batchFn(p.inputs[0].length, p.c.iters);
+      const t1 = process.hrtime.bigint();
+      p.roundMs.push(Math.max(1, Number(t1 - t0) - timerFloorNs) / 1e6);
+    } else if (singleMem) {
+      prepSingleMemFull(p);
+      const t0 = process.hrtime.bigint();
+      for (let k = 0; k < p.c.iters; k++) {
+        if (p.needsMemReset) restoreSingleMemDirty(p);
+        sink ^= runSingleMemPrepared(p, false);
+      }
+      const t1 = process.hrtime.bigint();
+      p.roundMs.push(Math.max(1, Number(t1 - t0) - timerFloorNs) / 1e6);
     } else {
       const t0 = process.hrtime.bigint();
       for (let k = 0; k < p.c.iters; k++) {
         sink ^= runOnce(p, false);
       }
       const t1 = process.hrtime.bigint();
-      p.roundMs.push(Number(t1 - t0) / 1e6);
+      p.roundMs.push(Math.max(1, Number(t1 - t0) - timerFloorNs) / 1e6);
     }
   }
 }
@@ -4941,7 +6255,10 @@ if (sink === 0x7fffffff) process.stderr.write('');
     let script_path = dir.join("calib.js");
     fs::write(&script_path, js_script).map_err(|e| CostEvalError::Calibration(e.to_string()))?;
 
-    let output = Command::new("node")
+    // Run V8 with `--no-liftoff` so all Wasm modules compile synchronously to TurboFan
+    // with zero background tier-up jitter mid-benchmark; fall back cleanly if unsupported.
+    let mut output = Command::new("node")
+        .arg("--no-liftoff")
         .arg(&script_path)
         .arg(&manifest_path)
         .output()
@@ -4949,6 +6266,18 @@ if (sink === 0x7fffffff) process.stderr.write('');
             let _ = fs::remove_dir_all(&dir);
             CostEvalError::Calibration(format!("failed to execute node: {e}"))
         })?;
+    if !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("bad option")
+    {
+        output = Command::new("node")
+            .arg(&script_path)
+            .arg(&manifest_path)
+            .output()
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&dir);
+                CostEvalError::Calibration(format!("failed to execute node: {e}"))
+            })?;
+    }
 
     let _ = fs::remove_dir_all(&dir);
 
@@ -5084,12 +6413,13 @@ pub fn calibrate_cost_model_with_options(
     let rounds = rounds.max(1);
     let cpu = cpu_label.map_or_else(default_host_cpu_label, str::to_owned);
 
+    let effective_model = model.for_cache_mode(cache_mode);
     let mut det_scored: Vec<(CostScoreBreakdown, Vec<VmOutcome>)> =
         Vec::with_capacity(cases.len());
     let mut family_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, case) in cases.iter().enumerate() {
         let (breakdown, _peak, det_outcomes) =
-            score_module_trace(&case.wasm, &case.inputs, case.fuel_cap, model)?;
+            score_module_trace(&case.wasm, &case.inputs, case.fuel_cap, &effective_model)?;
         det_scored.push((breakdown, det_outcomes));
         family_indices
             .entry(case.family.clone())
@@ -6003,5 +7333,289 @@ mod tests {
             super::CalibrationReport::from_json(&rep.to_json()).expect("report json roundtrip");
         assert_eq!(roundtrip.cache_mode, CacheMode::ColdFlush);
         assert_eq!(roundtrip.entries.len(), 2);
+        for (a, b) in rep.entries.iter().zip(&roundtrip.entries) {
+            assert!(a.breakdown.cold_fill_penalty > 0);
+            assert_eq!(a.breakdown.cold_fill_penalty, b.breakdown.cold_fill_penalty);
+        }
+    }
+
+    #[test]
+    fn cache_mode_cold_fill_physics_leaves_unit_fuel_exact_and_penalizes_footprint() {
+        use super::{score_module_trace, CacheMode};
+
+        let unit_warm = CostModel::unit_fuel();
+        let unit_cold = CostModel::unit_fuel().for_cache_mode(CacheMode::ColdFlush);
+        let x86_warm = CostModel::throughput_x86();
+        let x86_cold = CostModel::throughput_x86().for_cache_mode(CacheMode::ColdFlush);
+
+        // 1. Working-set probes (16 KiB vs 1 MiB)
+        let wasm_16k = emit_working_set_probe_wasm(16, 16 * 1024, 4_096, 64);
+        let wasm_1m = emit_working_set_probe_wasm(16, 1024 * 1024, 4_096, 64);
+        let inp = [0u8; 64];
+
+        let uw = score_module_bytes(&wasm_1m, &inp, 500_000, &unit_warm).expect("uw");
+        let uc = score_module_bytes(&wasm_1m, &inp, 500_000, &unit_cold).expect("uc");
+        assert_eq!(uc.breakdown.cold_fill_penalty, 0);
+        assert_eq!(uc.breakdown.total_cost, uw.fuel_used);
+        assert_eq!(uc.breakdown.unit_fuel, uw.fuel_used);
+
+        let w16 = score_module_bytes(&wasm_16k, &inp, 500_000, &x86_warm).expect("w16");
+        let c16 = score_module_bytes(&wasm_16k, &inp, 500_000, &x86_cold).expect("c16");
+        let c1m = score_module_bytes(&wasm_1m, &inp, 500_000, &x86_cold).expect("c1m");
+        assert_eq!(w16.breakdown.cold_fill_penalty, 0);
+        assert!(c16.breakdown.cold_fill_penalty > 0);
+        assert_eq!(c16.breakdown.unit_fuel, w16.breakdown.unit_fuel);
+        assert!(
+            c1m.breakdown.cold_fill_penalty > c16.breakdown.cold_fill_penalty,
+            "1 MiB working set must incur strictly larger cold_fill_penalty than 16 KiB"
+        );
+        assert!(c1m.breakdown.total_cost > c16.breakdown.total_cost);
+
+        // 2. Code-size footprint under ColdFlush: prog2_unrolled_sep3 (2652B) > prog2_swar3_fast (1096B)
+        let cases = default_prog2_calibration_cases().expect("prog2 cases");
+        let unrolled = cases
+            .iter()
+            .find(|c| c.name == "prog2_unrolled_sep3")
+            .expect("unrolled");
+        let swar = cases
+            .iter()
+            .find(|c| c.name == "prog2_swar3_fast")
+            .expect("swar");
+        let (bd_unr_c, _, _) =
+            score_module_trace(&unrolled.wasm, &unrolled.inputs, unrolled.fuel_cap, &x86_cold)
+                .expect("unrolled cold");
+        let (bd_swar_c, _, _) =
+            score_module_trace(&swar.wasm, &swar.inputs, swar.fuel_cap, &x86_cold)
+                .expect("swar cold");
+        assert!(
+            bd_unr_c.cold_fill_penalty > bd_swar_c.cold_fill_penalty,
+            "larger code footprint must pay strictly more I-cache cold fill penalty"
+        );
+    }
+
+    #[test]
+    fn throughput_x86_models_const_divisor_strength_reduction_and_jit_licm() {
+        // 1. Constant divisor (`i32.const 5; i32.div_u`) vs dynamic divisor (`local.get 0; i32.div_u`)
+        let emit_div = |const_rhs: bool| -> Vec<u8> {
+            let mut wb = WasmBuilder::with_export("check");
+            wb.local_i32s(1);
+            wb.local_get(0).i32_const(1).i32_or().local_set(1);
+            wb.local_get(0);
+            if const_rhs {
+                wb.i32_const(5);
+            } else {
+                wb.local_get(1);
+            }
+            wb.i32_div_u();
+            wb.finish_narrow_verified().expect("div wasm")
+        };
+        let c_wasm = emit_div(true);
+        let d_wasm = emit_div(false);
+        let inp = 125u32.to_le_bytes();
+        let x86 = CostModel::throughput_x86();
+        let unit = CostModel::unit_fuel();
+
+        let cu = score_module_bytes(&c_wasm, &inp, 1_000, &unit).expect("const unit");
+        let du = score_module_bytes(&d_wasm, &inp, 1_000, &unit).expect("dyn unit");
+        assert_eq!(cu.breakdown.unit_fuel, du.breakdown.unit_fuel);
+
+        let cx = score_module_bytes(&c_wasm, &inp, 1_000, &x86).expect("const x86");
+        let dx = score_module_bytes(&d_wasm, &inp, 1_000, &x86).expect("dyn x86");
+        assert!(
+            cx.breakdown.alu_cost < dx.breakdown.alu_cost,
+            "constant divisor strength reduction must be cheaper than dynamic div"
+        );
+
+        // 2. Intra-loop LICM on a pure loop-invariant expression (`(arg * 3) + 7`)
+        let mut wb = WasmBuilder::with_export("check");
+        // locals: 0=arg, 1=i, 2=acc, 3=inv_tmp
+        wb.local_i32s(3);
+        wb.i32_const(0).local_set(1);
+        wb.i32_const(0).local_set(2);
+        wb.block_void().loop_void();
+        wb.local_get(1).i32_const(64).i32_ge_u().br_if(1);
+        wb.local_get(0)
+            .i32_const(3)
+            .i32_mul()
+            .i32_const(7)
+            .i32_add()
+            .local_set(3);
+        wb.local_get(2)
+            .local_get(3)
+            .i32_add()
+            .local_get(1)
+            .i32_add()
+            .local_set(2);
+        wb.local_get(1).i32_const(1).i32_add().local_set(1);
+        wb.br(0);
+        wb.end().end();
+        wb.local_get(2);
+        let licm_wasm = wb.finish_narrow_verified().expect("licm wasm");
+
+        let mut no_licm = CostModel::throughput_x86();
+        no_licm.model_jit_licm = false;
+        let det_mod = parse_det_wasm(&licm_wasm).expect("parse licm");
+        let det = eval_module_bytes(&det_mod, &11u32.to_le_bytes(), 100_000);
+        let with_licm =
+            score_module_bytes(&licm_wasm, &11u32.to_le_bytes(), 100_000, &x86).expect("licm");
+        let without_licm = score_module_bytes(&licm_wasm, &11u32.to_le_bytes(), 100_000, &no_licm)
+            .expect("no licm");
+        let unit_licm =
+            score_module_bytes(&licm_wasm, &11u32.to_le_bytes(), 100_000, &unit).expect("unit");
+
+        assert_eq!(with_licm.outcome, det.outcome);
+        assert_eq!(with_licm.breakdown.unit_fuel, det.fuel_used);
+        assert_eq!(unit_licm.breakdown.total_cost, det.fuel_used);
+        assert!(
+            with_licm.breakdown.alu_cost < without_licm.breakdown.alu_cost,
+            "JIT LICM must reduce loop-invariant ALU cost on iterations >= 1"
+        );
+    }
+
+    #[test]
+    fn in_wasm_batch_wrappers_and_mem_dirty_reset_preserve_exact_det_vm_parity() {
+        use holw_core::wasm::{Val, VmOutcome};
+        use super::{
+            analyze_mem_dirty_reset, parse_trace_module, wrap_mem_batch_wasm,
+            wrap_scalar_batch_wasm,
+        };
+
+        // 1. Scalar batch wrapper on prog2_swar3_fast (24 inputs)
+        let cases = default_prog2_calibration_cases().expect("prog2 cases");
+        let swar = cases
+            .iter()
+            .find(|c| c.name == "prog2_swar3_fast")
+            .expect("swar");
+        let u32_inputs: Vec<u32> = swar
+            .inputs
+            .iter()
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let det_orig = parse_det_wasm(&swar.wasm).expect("parse orig swar");
+        let mut expected_acc = 0u32;
+        for _rep in 0..2 {
+            for b in &swar.inputs {
+                let r = eval_module_bytes(&det_orig, b, CHECKER_FUEL);
+                let VmOutcome::Ok(Some(Val::I32(v))) = r.outcome else {
+                    panic!("unexpected swar outcome: {:?}", r.outcome);
+                };
+                expected_acc = expected_acc.rotate_left(1) ^ v;
+            }
+        }
+        let batch_wasm =
+            wrap_scalar_batch_wasm(&swar.wasm, "check", &u32_inputs).expect("wrap scalar batch");
+        let tm_batch = parse_trace_module(&batch_wasm).expect("parse trace batch");
+        let batch_fidx = tm_batch
+            .exports
+            .iter()
+            .find(|e| e.name == "__wrela_batch")
+            .expect("export __wrela_batch")
+            .index as usize;
+        let mut bmem = vec![0u8; 65_536];
+        let mut bscore = super::TraceScoringState::new();
+        let mut bbd = super::CostScoreBreakdown::default();
+        let batch_out = super::run_trace_vm(
+            &tm_batch,
+            batch_fidx,
+            &[
+                Val::I32(0),
+                Val::I32(u32_inputs.len() as u32),
+                Val::I32(2),
+                Val::I32((u32_inputs.len() * 4) as u32),
+            ],
+            None,
+            &mut bmem,
+            500_000,
+            &CostModel::unit_fuel(),
+            &mut bscore,
+            &mut bbd,
+            None,
+        )
+        .expect("run __wrela_batch");
+        assert_eq!(batch_out, Some(Val::I32(expected_acc)));
+
+        // 2. Read-only linear-memory module -> proved needs_reset == false
+        let ro_wasm = emit_strided_mem_sum_wasm(16, 4, false);
+        let tm_ro = parse_trace_module(&ro_wasm).expect("parse ro");
+        let ro_plan = analyze_mem_dirty_reset(&tm_ro, &[1u8; 128], 100_000);
+        assert!(!ro_plan.needs_reset);
+
+        // 3. Stateful read-modify-write module touching [4096, 4100) on 1-page memory
+        let mut body = vec![0u8]; // 0 extra locals; params: 0=ptr, 1=len
+        // v = i32.load(4096) + i32.load(0) + 1; i32.store(4096, v); return v
+        body.extend_from_slice(&[0x41]);
+        write_i32_leb(&mut body, 4096);
+        body.extend_from_slice(&[0x41]);
+        write_i32_leb(&mut body, 4096);
+        body.extend_from_slice(&[0x28, 0x02, 0x00, 0x41, 0x00, 0x28, 0x02, 0x00, 0x6a, 0x41, 0x01, 0x6a]);
+        body.extend_from_slice(&[0x36, 0x02, 0x00, 0x41]);
+        write_i32_leb(&mut body, 4096);
+        body.extend_from_slice(&[0x28, 0x02, 0x00, 0x0b]);
+
+        let mut rw_wasm = b"\0asm\x01\0\0\0".to_vec();
+        rw_wasm.extend_from_slice(&[1, 7, 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]);
+        rw_wasm.extend_from_slice(&[3, 2, 1, 0]);
+        rw_wasm.extend_from_slice(&[5, 4, 1, 0x01, 1, 1]);
+        let mut exp_sec = vec![2, 5];
+        exp_sec.extend_from_slice(b"check");
+        exp_sec.extend_from_slice(&[0x00, 0, 6]);
+        exp_sec.extend_from_slice(b"memory");
+        exp_sec.extend_from_slice(&[0x02, 0]);
+        rw_wasm.push(7);
+        write_u32_leb(&mut rw_wasm, exp_sec.len() as u32);
+        rw_wasm.extend_from_slice(&exp_sec);
+        let mut code_sec = vec![1];
+        write_u32_leb(&mut code_sec, body.len() as u32);
+        code_sec.extend_from_slice(&body);
+        rw_wasm.push(10);
+        write_u32_leb(&mut rw_wasm, code_sec.len() as u32);
+        rw_wasm.extend_from_slice(&code_sec);
+
+        let inp_rw = 0x1234_5678u32.to_le_bytes();
+        let tm_rw = parse_trace_module(&rw_wasm).expect("parse rw");
+        let rw_plan = analyze_mem_dirty_reset(&tm_rw, &inp_rw, 100_000);
+        assert!(rw_plan.needs_reset);
+        assert!(rw_plan.all_zero_init);
+        assert_eq!(rw_plan.dirty_lo, 4096);
+        assert_eq!(rw_plan.dirty_len, 4);
+
+        let mem_batch = wrap_mem_batch_wasm(
+            &rw_wasm,
+            "check",
+            2,
+            true,
+            rw_plan.dirty_lo as u32,
+            rw_plan.dirty_len as u32,
+        )
+        .expect("wrap mem batch");
+        let tm_mb = parse_trace_module(&mem_batch).expect("parse mem batch");
+        let mb_fidx = tm_mb
+            .exports
+            .iter()
+            .find(|e| e.name == "__wrela_mem_batch")
+            .expect("export __wrela_mem_batch")
+            .index as usize;
+        let mut mb_mem = vec![0u8; 65_536];
+        let mut mb_score = super::TraceScoringState::new();
+        let mut mb_bd = super::CostScoreBreakdown::default();
+        let mb_out = super::run_trace_vm(
+            &tm_mb,
+            mb_fidx,
+            &[Val::I32(4), Val::I32(3)],
+            Some(&inp_rw),
+            &mut mb_mem,
+            100_000,
+            &CostModel::unit_fuel(),
+            &mut mb_score,
+            &mut mb_bd,
+            None,
+        )
+        .expect("run __wrela_mem_batch");
+        // Each rep returns 0 + 0x1234_5678 + 1 = 0x1234_5679 because [4096..4100) is reset to 0 before each rep
+        let mut exp_mb = 0u32;
+        for _ in 0..3 {
+            exp_mb = exp_mb.rotate_left(1) ^ 0x1234_5679u32;
+        }
+        assert_eq!(mb_out, Some(Val::I32(exp_mb)));
     }
 }
