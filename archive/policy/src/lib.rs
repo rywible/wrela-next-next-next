@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
 pub mod activate;
+pub mod cost_model;
 pub mod domain;
 pub mod frontier;
 pub mod horizon;
 pub mod miner;
 pub mod search;
+pub mod utility;
 
 pub use activate::{
     compute_archive_root, verify_activation_audit_log, ActivationError, ActivationPatch,
@@ -13,6 +15,14 @@ pub use activate::{
     MigrationProofStatus, PatchKind, RolloutDeployment, RolloutOutcome, RolloutPatchSpec,
     RolloutSearchPolicy, RolloutWorker, SwitchCertificate, ACTIVATION_AUDIT_SPLIT,
 };
+pub use cost_model::{
+    calibrate_cost_model_native, decode_simd_v128_preview_ops, default_prog2_calibration_cases,
+    parse_trace_module, rescore_preserving_proofs, score_module_bytes, score_module_trace,
+    score_simd_v128_stream, CachedProofRecord, CalibrationCase, CalibrationEntry,
+    CalibrationReport, CostEvalError, CostModel, CostScoreBreakdown, RescoredProofPreserving,
+    ScoredRun, SimdV128Op, TraceModule, TraceScoringState,
+};
+pub use utility::{select_for_deployment, DeploymentSelection, DeploymentUtility};
 
 pub use domain::{
     assert_disjoint_corpora, held_out_pairs, training_pairs, Op4, PairTask, Prog2, CHECKER_FUEL,

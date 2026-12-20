@@ -1,0 +1,18 @@
+[package]
+name = "wrela-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "wrela"
+path = "src/main.rs"
+
+[dependencies]
+holw-core = { path = "../../core" }
+holw_sdk = { path = "../../archive/sdk/holw_sdk" }
+archive-prelude = { path = "../../archive/prelude" }
+archive-policy = { path = "../../archive/policy" }
+mini_rust_to_wasm = { path = "../../archive/compilers/mini_rust_to_wasm" }
+wrela-ir = { path = "../wrela_ir" }
+wrela-lower = { path = "../wrela_lower" }
+wrela-opt = { path = "../wrela_opt" }
