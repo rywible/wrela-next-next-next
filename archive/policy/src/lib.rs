@@ -11,10 +11,11 @@ pub mod search;
 pub mod utility;
 
 pub use activate::{
-    compute_archive_root, verify_activation_audit_log, ActivationError, ActivationPatch,
-    ActivationRecord, ActivationSnapshot, Activator, ContinuationRollout, CoreAdmitObligation,
-    MigrationProofStatus, PatchKind, RolloutDeployment, RolloutOutcome, RolloutPatchSpec,
-    RolloutSearchPolicy, RolloutWorker, SwitchCertificate, ACTIVATION_AUDIT_SPLIT,
+    compute_archive_root, verify_activation_audit_log, ActivationError, ActivationMode,
+    ActivationPatch, ActivationRecord, ActivationSnapshot, Activator, ContinuationRollout,
+    CoreAdmitObligation, MigrationProofStatus, PatchKind, RolloutDeployment, RolloutOutcome,
+    RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker, SwitchCertificate, SwitchProofEvidence,
+    ACTIVATION_AUDIT_SPLIT,
 };
 pub use cost_model::{
     calibrate_cost_model_native, decode_simd_v128_preview_ops, default_prog2_calibration_cases,
@@ -47,12 +48,12 @@ pub use frontier::{
     ParetoArchive, PlanMetrics, SizeTier,
 };
 pub use horizon::{
-    certify_and_admit_checker, decide_switch_from_training, evaluate_horizon_with_decision,
-    execute_horizon_decision, holb_op_count, precheck_against_prepared,
-    prepare_verification_domain, project_switch_from_training, project_switch_overhead_costs,
-    run_workload_stream_budgeted, switch_overhead_costs, CertContext, CheckerStack, CostBreakdown,
-    HorizonArmResult, HorizonDecision, HorizonEvaluation, PreparedDomain,
-    TrainingHorizonProjection, VerifiedChecker,
+    certify_and_admit_checker, decide_switch_from_rollout, decide_switch_from_training,
+    evaluate_horizon_with_decision, execute_horizon_decision, holb_op_count,
+    precheck_against_prepared, prepare_verification_domain, project_switch_from_training,
+    project_switch_overhead_costs, run_workload_stream_budgeted, switch_overhead_costs,
+    CertContext, CheckerStack, CostBreakdown, HorizonArmResult, HorizonDecision,
+    HorizonEvaluation, PreparedDomain, TrainingHorizonProjection, VerifiedChecker,
 };
 pub use miner::{
     analyze_prog2_classes, compile_recipe, emit_class_lut64_wasm, emit_singleton_bitmask_lut6_wasm,

@@ -28,6 +28,7 @@ name = "archive-policy"
 version = "0.1.0"
 dependencies = [
  "archive-prelude",
+ "archive-theories",
  "holw-core",
  "holw_sdk",
  "mini_rust_to_wasm",

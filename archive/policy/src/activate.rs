@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use archive_theories::godel_switch::{
+    admit_switch_gate_base, admit_switch_gate_instance, verify_switch_gate_claim,
+    SwitchGateInstanceParams,
+};
 use holw_core::core::Core;
 use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
@@ -611,6 +615,25 @@ impl SwitchCertificate {
         sha256(&buf)
     }
 
+    pub fn compute_cold_install_digest(
+        expected_snapshot_id: &Hash,
+        expected_cursor: u64,
+        expected_horizon: u64,
+        patch_hash: &Hash,
+        migration_tag: u8,
+        obligation_digest: &Hash,
+    ) -> Hash {
+        let mut buf = Vec::with_capacity(144);
+        buf.extend_from_slice(b"wrela.cold_install_cert.v1");
+        buf.extend_from_slice(expected_snapshot_id);
+        buf.extend_from_slice(&expected_cursor.to_le_bytes());
+        buf.extend_from_slice(&expected_horizon.to_le_bytes());
+        buf.extend_from_slice(patch_hash);
+        buf.push(migration_tag);
+        buf.extend_from_slice(obligation_digest);
+        sha256(&buf)
+    }
+
     pub fn issue(
         snapshot: &ActivationSnapshot,
         patch: &ActivationPatch,
@@ -735,6 +758,52 @@ impl fmt::Display for ActivationError {
 
 impl std::error::Error for ActivationError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationMode {
+    /// Initial certified bootstrap installation of a first worker when no prior
+    /// incumbent activation exists (`seq == 0`). Carries no switch theorem and
+    /// zero continuation-rollout comparison claims.
+    ColdInstall,
+    /// Continuation-dominating upgrade over a live incumbent policy or worker.
+    /// Requires a kernel-checked `switch_thm_hash` admitted into `Core` with
+    /// foundational axioms only whose conclusion matches `C_SWITCH_GATE_CLAIM`.
+    ProvedUpgrade,
+}
+
+impl ActivationMode {
+    pub const fn tag(&self) -> &'static str {
+        match self {
+            Self::ColdInstall => "cold_install",
+            Self::ProvedUpgrade => "proved_upgrade",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "cold_install" => Some(Self::ColdInstall),
+            "proved_upgrade" => Some(Self::ProvedUpgrade),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ActivationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.tag())
+    }
+}
+
+/// Optional caller-supplied switch-theorem proof evidence for `Activator::activate_with_switch_proof`.
+#[derive(Debug, Clone, Copy)]
+pub enum SwitchProofEvidence<'a> {
+    /// `.holb` proof bytes to be verified against the exact `C_SWITCH_GATE_CLAIM`
+    /// conclusion before admission into `Core`.
+    Holb(&'a [u8]),
+    /// Theorem hash already admitted in `Core` to be verified against the exact
+    /// `C_SWITCH_GATE_CLAIM` conclusion (rejects `ConcreteWitness` or mismatched claims).
+    AdmittedThm(Hash),
+}
+
 #[derive(Debug, Clone)]
 pub struct CoreAdmitObligation<'a> {
     pub holb: &'a [u8],
@@ -760,6 +829,7 @@ pub struct ActivationChain {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivationRecord {
     pub policy_ver: u32,
+    pub activation_mode: ActivationMode,
     pub kind_tag: String,
     pub label: String,
     pub prev_snapshot_id: Hash,
@@ -782,6 +852,9 @@ pub struct ActivationRecord {
     pub check_overhead_fuel: u64,
     pub migration_fuel: u64,
     pub install_fuel: u64,
+    pub install_apply_cost: u64,
+    pub continue_search_cost: u64,
+    pub switch_thm_hash: Option<Hash>,
     pub migration_thm_hash: Option<Hash>,
     pub refines_thm_hash: Option<Hash>,
     pub obligation: Option<PersistedObligation>,
@@ -798,6 +871,8 @@ const CHAIN_AUDIT_KEYS: &[&str] = &[
     "seq", "prev_rec", "rec_hash", "prev_arch_n", "prev_arch_root", "new_arch_n", "new_arch_root",
     "next_cursor", "next_horizon", "mig_hash", "prior_order",
 ];
+
+const PR21_SWITCH_AUDIT_KEYS: &[&str] = &["act_mode", "switch_thm", "apply_cost", "cont_search"];
 
 const V2_OBLIGATION_KEYS: &[&str] = &[
     "policy_ver", "contract_id", "scope", "trace_only", "abi", "spec_cid", "spec_hash",
@@ -842,15 +917,64 @@ impl ActivationRecord {
         self.chain.as_ref().map(|c| c.record_hash)
     }
 
+    pub fn has_pr21_switch_binding(&self) -> bool {
+        self.activation_mode == ActivationMode::ColdInstall || self.switch_thm_hash.is_some()
+    }
+
+    pub fn switch_gate_params(&self) -> Option<SwitchGateInstanceParams> {
+        if self.activation_mode != ActivationMode::ProvedUpgrade {
+            return None;
+        }
+        Some(SwitchGateInstanceParams {
+            prev_snapshot_id: self.prev_snapshot_id,
+            prev_module_hash: self.prev_module_hash,
+            prev_policy_hash: self.prev_policy_hash,
+            candidate_module_hash: self.activated_hash(),
+            patch_hash: self.patch_hash,
+            cert_digest: self.cert_digest,
+            search_cursor: self.search_cursor,
+            remaining_horizon: self.remaining_horizon,
+            check_overhead_fuel: self.check_overhead_fuel,
+            install_apply_cost: self.install_apply_cost,
+            continue_search_cost: self.continue_search_cost,
+            proven_install_lower_bound: self.proven_install_lower_bound,
+            proven_continue_upper_bound: self.proven_continue_upper_bound,
+            install_now_value: self.install_now_value,
+            continue_current_value: self.continue_current_value,
+            migration_verified: self.migration_tag == 1 || self.migration_tag == 2,
+            is_policy_self_upgrade: self.kind_tag != PatchKind::WorkerUpgrade.tag(),
+        })
+    }
+
     pub fn compute_record_hash(
         &self,
         chain: &ActivationChain,
         score_module_hash: &Hash,
         score_wall_ns: u64,
     ) -> Hash {
-        let mut buf = Vec::with_capacity(512 + self.label.len());
-        buf.extend_from_slice(b"wrela.activation_record.v2");
+        let pr21 = self.has_pr21_switch_binding();
+        let mut buf = Vec::with_capacity(576 + self.label.len());
+        buf.extend_from_slice(if pr21 {
+            b"wrela.activation_record.v3"
+        } else {
+            b"wrela.activation_record.v2"
+        });
         buf.extend_from_slice(&self.policy_ver.to_le_bytes());
+        if pr21 {
+            buf.push(match self.activation_mode {
+                ActivationMode::ColdInstall => 0,
+                ActivationMode::ProvedUpgrade => 1,
+            });
+            match self.switch_thm_hash {
+                Some(h) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&h);
+                }
+                None => buf.push(0),
+            }
+            buf.extend_from_slice(&self.install_apply_cost.to_le_bytes());
+            buf.extend_from_slice(&self.continue_search_cost.to_le_bytes());
+        }
         buf.extend_from_slice(&chain.seq.to_le_bytes());
         buf.extend_from_slice(&chain.prev_record_hash);
         buf.extend_from_slice(score_module_hash);
@@ -983,6 +1107,19 @@ impl ActivationRecord {
                 prior_order,
             ));
         }
+        if self.has_pr21_switch_binding() {
+            let sw_thm = self
+                .switch_thm_hash
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), to_hex);
+            note.push_str(&format!(
+                ";act_mode={};switch_thm={};apply_cost={};cont_search={}",
+                self.activation_mode.tag(),
+                sw_thm,
+                self.install_apply_cost,
+                self.continue_search_cost,
+            ));
+        }
         if self.policy_ver >= POLICY_VER_V2 {
             if let Some(ref ob) = self.obligation {
                 ob.encode_fields(&mut note);
@@ -1072,15 +1209,57 @@ impl ActivationRecord {
             return Err("v2 activation record missing required hash-chain fields".to_owned());
         }
 
+        let pr21_key_count = PR21_SWITCH_AUDIT_KEYS
+            .iter()
+            .filter(|&&k| fields.contains_key(k))
+            .count();
+        if pr21_key_count != 0 && pr21_key_count != PR21_SWITCH_AUDIT_KEYS.len() {
+            return Err("incomplete PR-21 switch-proof audit fields".to_owned());
+        }
+        if pr21_key_count > 0 && chain_key_count == 0 {
+            return Err("PR-21 activation record missing required hash-chain fields".to_owned());
+        }
+
         for &k in fields.keys() {
             let allowed = BASE_AUDIT_KEYS.contains(&k)
                 || (chain_key_count > 0 && CHAIN_AUDIT_KEYS.contains(&k))
+                || (pr21_key_count > 0 && PR21_SWITCH_AUDIT_KEYS.contains(&k))
                 || (policy_ver == POLICY_VER_V2 && V2_OBLIGATION_KEYS.contains(&k))
                 || (policy_ver == POLICY_VER_V1 && k == "policy_ver");
             if !allowed {
                 return Err(format!("unknown activation audit field: {k}"));
             }
         }
+
+        let (activation_mode, switch_thm_hash, install_apply_cost, continue_search_cost) =
+            if pr21_key_count == PR21_SWITCH_AUDIT_KEYS.len() {
+                let mode_str = req("act_mode")?;
+                let mode = ActivationMode::from_tag(mode_str)
+                    .ok_or_else(|| format!("invalid activation mode: {mode_str}"))?;
+                let sw_thm = opt_hash("switch_thm")?;
+                match mode {
+                    ActivationMode::ColdInstall if sw_thm.is_some() => {
+                        return Err(
+                            "cold_install activation record must not carry switch_thm".to_owned()
+                        );
+                    }
+                    ActivationMode::ProvedUpgrade if sw_thm.is_none() => {
+                        return Err(
+                            "proved_upgrade activation record missing required switch_thm"
+                                .to_owned(),
+                        );
+                    }
+                    _ => {}
+                }
+                (
+                    mode,
+                    sw_thm,
+                    req_u64("apply_cost")?,
+                    req_u64("cont_search")?,
+                )
+            } else {
+                (ActivationMode::ProvedUpgrade, None, 0, 0)
+            };
 
         let kind_tag = req("kind")?;
         if kind_tag != "worker_upgrade" && kind_tag != "policy_self_upgrade" {
@@ -1163,6 +1342,7 @@ impl ActivationRecord {
 
         Ok(Self {
             policy_ver,
+            activation_mode,
             kind_tag: kind_tag.to_owned(),
             label: label.to_owned(),
             prev_snapshot_id: req_hash("prev_snap")?,
@@ -1185,6 +1365,9 @@ impl ActivationRecord {
             check_overhead_fuel: score.check_fuel,
             migration_fuel: score.archive_fuel,
             install_fuel: score.install_fuel,
+            install_apply_cost,
+            continue_search_cost,
+            switch_thm_hash,
             migration_thm_hash,
             refines_thm_hash: opt_hash("ref_thm")?,
             obligation,
@@ -1274,6 +1457,216 @@ impl Activator {
         &self.snapshot
     }
 
+    /// Cold installation of a certified initial worker when no prior incumbent
+    /// activation exists (`seq == 0`). Distinct from `activate` / proved upgrades:
+    /// requires no synthetic incumbent baseline, emits `ActivationMode::ColdInstall`
+    /// with `switch_thm_hash: None` and zero rollout claims, and rejects any attempt
+    /// to run after a prior activation or on a `Refines` upgrade obligation.
+    pub fn cold_install(
+        &mut self,
+        core: &mut Core,
+        label: String,
+        candidate_module_hash: Hash,
+        migration_status: MigrationProofStatus,
+        contract_obligation: &Obligation,
+    ) -> Result<ActivationRecord, ActivationError> {
+        validate_label(&label).map_err(ActivationError::CoreAdmitFailed)?;
+        let expected_snap_id = ActivationSnapshot::compute_snapshot_id(
+            &self.snapshot.active_module_hash,
+            &self.snapshot.active_policy_hash,
+            self.snapshot.search_cursor,
+            self.snapshot.remaining_horizon,
+            self.snapshot.archive_entries,
+            &self.snapshot.archive_root,
+        );
+        if self.snapshot.snapshot_id != expected_snap_id
+            || self.snapshot.archive_entries != core.entries().len()
+            || self.snapshot.archive_root != compute_archive_root(core.entries())
+        {
+            return Err(ActivationError::StaleSnapshot);
+        }
+
+        if !self.history.is_empty() {
+            return Err(ActivationError::CoreAdmitFailed(
+                "cold_install is only permitted when no prior activation exists".to_owned(),
+            ));
+        }
+        let existing_scores = core
+            .scores()
+            .map_err(|e| ActivationError::CoreAdmitFailed(format!("read existing audit log: {e}")))?;
+        if existing_scores
+            .iter()
+            .any(|s| s.split == ACTIVATION_AUDIT_SPLIT)
+        {
+            return Err(ActivationError::CoreAdmitFailed(
+                "cold_install rejected: CAS audit log already contains a prior activation"
+                    .to_owned(),
+            ));
+        }
+
+        if contract_obligation.is_upgrade() {
+            return Err(ActivationError::CoreAdmitFailed(
+                "cold_install rejected: upgrade obligation with old_module_hash requires a proved switch upgrade"
+                    .to_owned(),
+            ));
+        }
+        if contract_obligation.candidate_module_hash != candidate_module_hash {
+            return Err(ActivationError::CoreAdmitFailed(format!(
+                "cold_install obligation candidate {} != module {}",
+                to_hex(&contract_obligation.candidate_module_hash),
+                to_hex(&candidate_module_hash)
+            )));
+        }
+        if core.get_wasm(&candidate_module_hash).is_err() {
+            return Err(ActivationError::CoreAdmitFailed(format!(
+                "candidate wasm module {} is not registered in CAS",
+                to_hex(&candidate_module_hash)
+            )));
+        }
+
+        match migration_status {
+            MigrationProofStatus::Unverified => {
+                return Err(ActivationError::UnverifiedMigration);
+            }
+            MigrationProofStatus::Verified { thm_hash, .. } => {
+                let entries = core.entries_by_thm(&thm_hash);
+                if entries.is_empty()
+                    || !entries
+                        .iter()
+                        .any(|e| e.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS == 0)
+                {
+                    return Err(ActivationError::UnverifiedMigration);
+                }
+            }
+            MigrationProofStatus::NotRequired => {}
+        }
+        if contract_obligation.migration_required {
+            let Some(ref mig) = contract_obligation.migration else {
+                return Err(ActivationError::UnverifiedMigration);
+            };
+            let expected_fwd = mig
+                .expected_forward_thm_hash()
+                .map_err(map_obligation_err)?;
+            match migration_status {
+                MigrationProofStatus::Verified {
+                    migration_hash,
+                    thm_hash,
+                } if migration_hash == mig.forward_module_hash && thm_hash == expected_fwd => {}
+                _ => return Err(ActivationError::UnverifiedMigration),
+            }
+        } else if let (
+            Some(ref mig),
+            MigrationProofStatus::Verified {
+                migration_hash,
+                thm_hash,
+            },
+        ) = (&contract_obligation.migration, migration_status)
+        {
+            let expected_fwd = mig
+                .expected_forward_thm_hash()
+                .map_err(map_obligation_err)?;
+            if migration_hash != mig.forward_module_hash || thm_hash != expected_fwd {
+                return Err(ActivationError::UnverifiedMigration);
+            }
+        }
+
+        let verified = contract_obligation.verify(core).map_err(map_obligation_err)?;
+        let persisted = contract_obligation
+            .to_persisted()
+            .map_err(map_obligation_err)?;
+        let ob_digest = contract_obligation.digest().map_err(map_obligation_err)?;
+
+        let patch = ActivationPatch {
+            candidate_module_hash,
+            label,
+            kind: PatchKind::WorkerUpgrade,
+            migration_status,
+        };
+        let actual_patch_hash = patch.patch_hash();
+        let prev_snapshot = self.snapshot.clone();
+        let cert_digest = SwitchCertificate::compute_cold_install_digest(
+            &prev_snapshot.snapshot_id,
+            prev_snapshot.search_cursor,
+            prev_snapshot.remaining_horizon,
+            &actual_patch_hash,
+            migration_status.tag_byte(),
+            &ob_digest,
+        );
+
+        let new_snapshot = ActivationSnapshot::from_core(
+            core,
+            candidate_module_hash,
+            prev_snapshot.active_policy_hash,
+            prev_snapshot.search_cursor,
+            prev_snapshot.remaining_horizon,
+        );
+        let migration_hash = match migration_status {
+            MigrationProofStatus::Verified { migration_hash, .. } => Some(migration_hash),
+            MigrationProofStatus::NotRequired | MigrationProofStatus::Unverified => None,
+        };
+        let migration_thm_hash = verified
+            .migration_thm_hash
+            .or_else(|| migration_status.thm_hash());
+
+        let mut chain = ActivationChain {
+            seq: 0,
+            prev_record_hash: [0u8; 32],
+            record_hash: [0u8; 32],
+            prev_archive_entries: prev_snapshot.archive_entries,
+            prev_archive_root: prev_snapshot.archive_root,
+            new_archive_entries: new_snapshot.archive_entries,
+            new_archive_root: new_snapshot.archive_root,
+            next_cursor: new_snapshot.search_cursor,
+            next_horizon: new_snapshot.remaining_horizon,
+            migration_hash,
+            new_prior_order: Vec::new(),
+            wall_ns: 0,
+        };
+        let mut record = ActivationRecord {
+            policy_ver: POLICY_VER_V2,
+            activation_mode: ActivationMode::ColdInstall,
+            kind_tag: PatchKind::WorkerUpgrade.tag().to_owned(),
+            label: patch.label,
+            prev_snapshot_id: prev_snapshot.snapshot_id,
+            new_snapshot_id: new_snapshot.snapshot_id,
+            prev_module_hash: prev_snapshot.active_module_hash,
+            new_module_hash: candidate_module_hash,
+            prev_policy_hash: prev_snapshot.active_policy_hash,
+            new_policy_hash: prev_snapshot.active_policy_hash,
+            search_cursor: prev_snapshot.search_cursor,
+            remaining_horizon: prev_snapshot.remaining_horizon,
+            patch_hash: actual_patch_hash,
+            cert_digest,
+            migration_tag: migration_status.tag_byte(),
+            proven_install_lower_bound: 0,
+            proven_continue_upper_bound: 0,
+            install_now_value: 0,
+            continue_current_value: 0,
+            search_fuel: 0,
+            cert_check_fuel: 0,
+            check_overhead_fuel: 0,
+            migration_fuel: 0,
+            install_fuel: 0,
+            install_apply_cost: 0,
+            continue_search_cost: 0,
+            switch_thm_hash: None,
+            migration_thm_hash,
+            refines_thm_hash: None,
+            obligation: Some(persisted),
+            chain: None,
+        };
+        let activated = record.activated_hash();
+        chain.record_hash = record.compute_record_hash(&chain, &activated, chain.wall_ns);
+        record.chain = Some(chain);
+
+        core.record_score(record.to_score_record())
+            .map_err(|e| ActivationError::CoreAdmitFailed(format!("record cold_install log: {e}")))?;
+
+        self.snapshot = new_snapshot;
+        self.history.push(record.clone());
+        Ok(record)
+    }
+
     pub fn activate(
         &mut self,
         core: &mut Core,
@@ -1283,7 +1676,16 @@ impl Activator {
         cert: &SwitchCertificate,
         admit_obligation: Option<CoreAdmitObligation<'_>>,
     ) -> Result<ActivationRecord, ActivationError> {
-        self.activate_inner(core, deployment, rollout, patch, cert, admit_obligation, None)
+        self.activate_inner(
+            core,
+            deployment,
+            rollout,
+            patch,
+            cert,
+            admit_obligation,
+            None,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1305,6 +1707,35 @@ impl Activator {
             cert,
             admit_obligation,
             Some(contract_obligation),
+            None,
+        )
+    }
+
+    /// Proved upgrade accepting explicit caller-supplied switch-theorem proof evidence
+    /// (`.holb` bytes or an already-admitted theorem hash). Rejects `ConcreteWitness`
+    /// or any theorem whose conclusion does not exactly match `C_SWITCH_GATE_CLAIM`
+    /// without mutating active state or the `Core` ledger.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_with_switch_proof(
+        &mut self,
+        core: &mut Core,
+        deployment: &RolloutDeployment,
+        rollout: &ContinuationRollout,
+        patch: &ActivationPatch,
+        cert: &SwitchCertificate,
+        admit_obligation: Option<CoreAdmitObligation<'_>>,
+        contract_obligation: Option<&Obligation>,
+        switch_proof: SwitchProofEvidence<'_>,
+    ) -> Result<ActivationRecord, ActivationError> {
+        self.activate_inner(
+            core,
+            deployment,
+            rollout,
+            patch,
+            cert,
+            admit_obligation,
+            contract_obligation,
+            Some(switch_proof),
         )
     }
 
@@ -1318,6 +1749,7 @@ impl Activator {
         cert: &SwitchCertificate,
         admit_obligation: Option<CoreAdmitObligation<'_>>,
         contract_obligation: Option<&Obligation>,
+        switch_proof: Option<SwitchProofEvidence<'_>>,
     ) -> Result<ActivationRecord, ActivationError> {
         if cert.expected_cursor != self.snapshot.search_cursor {
             return Err(ActivationError::StaleCursor);
@@ -1448,6 +1880,62 @@ impl Activator {
                 "candidate wasm module {} is not registered in CAS",
                 to_hex(&patch.candidate_module_hash)
             )));
+        }
+
+        let install_apply_cost = rollout.candidate_patch.apply_cost();
+        let continue_search_cost = rollout.current_policy.step_cost;
+        let switch_params = SwitchGateInstanceParams {
+            prev_snapshot_id: self.snapshot.snapshot_id,
+            prev_module_hash: self.snapshot.active_module_hash,
+            prev_policy_hash: self.snapshot.active_policy_hash,
+            candidate_module_hash: patch.candidate_module_hash,
+            patch_hash: actual_patch_hash,
+            cert_digest: cert.cert_digest,
+            search_cursor: self.snapshot.search_cursor,
+            remaining_horizon: self.snapshot.remaining_horizon,
+            check_overhead_fuel: outcome.check_overhead_charged,
+            install_apply_cost,
+            continue_search_cost,
+            proven_install_lower_bound: cert.proven_install_lower_bound,
+            proven_continue_upper_bound: cert.proven_continue_upper_bound,
+            install_now_value: outcome.install_now,
+            continue_current_value: outcome.continue_current,
+            migration_verified: true,
+            is_policy_self_upgrade: matches!(patch.kind, PatchKind::PolicySelfUpgrade { .. }),
+        };
+
+        // Pre-validate caller-supplied switch proof BEFORE any ledger mutation!
+        if let Some(evidence) = switch_proof {
+            match evidence {
+                SwitchProofEvidence::AdmittedThm(thm_hash) => {
+                    verify_switch_gate_claim(core, &switch_params, thm_hash).map_err(|e| {
+                        ActivationError::CoreAdmitFailed(format!(
+                            "switch theorem rejected: {e}"
+                        ))
+                    })?;
+                }
+                SwitchProofEvidence::Holb(holb_bytes) => {
+                    let mut scratch = Core::in_memory();
+                    admit_switch_gate_base(&mut scratch).map_err(|e| {
+                        ActivationError::CoreAdmitFailed(format!(
+                            "scratch switch gate base admit failed: {e}"
+                        ))
+                    })?;
+                    let scratch_entry = scratch
+                        .admit(holb_bytes, Relationship::Theorem)
+                        .map_err(|e| {
+                            ActivationError::CoreAdmitFailed(format!(
+                                "supplied switch proof holb failed kernel check: {e}"
+                            ))
+                        })?;
+                    verify_switch_gate_claim(&scratch, &switch_params, scratch_entry.thm_hash)
+                        .map_err(|e| {
+                            ActivationError::CoreAdmitFailed(format!(
+                                "supplied switch proof does not prove required switch gate claim: {e}"
+                            ))
+                        })?;
+                }
+            }
         }
 
         let (policy_ver, persisted_obligation, refines_thm_hash, migration_thm_hash) =
@@ -1590,6 +2078,53 @@ impl Activator {
                 )
             };
 
+        // Admit (or verify) the checked HOL-W switch theorem into `Core` AFTER all
+        // obligation/pre-admit checks pass so rejected activations never pollute `Core`.
+        let switch_thm_hash = match switch_proof {
+            Some(SwitchProofEvidence::AdmittedThm(thm_hash)) => {
+                verify_switch_gate_claim(core, &switch_params, thm_hash).map_err(|e| {
+                    ActivationError::CoreAdmitFailed(format!(
+                        "switch theorem verification failed: {e}"
+                    ))
+                })?;
+                thm_hash
+            }
+            Some(SwitchProofEvidence::Holb(holb_bytes)) => {
+                admit_switch_gate_base(core).map_err(|e| {
+                    ActivationError::CoreAdmitFailed(format!(
+                        "admit switch gate base failed: {e}"
+                    ))
+                })?;
+                let entry = core
+                    .admit(holb_bytes, Relationship::Theorem)
+                    .map_err(|e| {
+                        ActivationError::CoreAdmitFailed(format!(
+                            "admit supplied switch proof failed: {e}"
+                        ))
+                    })?;
+                verify_switch_gate_claim(core, &switch_params, entry.thm_hash).map_err(|e| {
+                    ActivationError::CoreAdmitFailed(format!(
+                        "admitted switch proof failed claim verification: {e}"
+                    ))
+                })?;
+                entry.thm_hash
+            }
+            None => {
+                let thm_hash =
+                    admit_switch_gate_instance(core, &switch_params).map_err(|e| {
+                        ActivationError::CoreAdmitFailed(format!(
+                            "admit switch gate theorem failed: {e}"
+                        ))
+                    })?;
+                verify_switch_gate_claim(core, &switch_params, thm_hash).map_err(|e| {
+                    ActivationError::CoreAdmitFailed(format!(
+                        "verify admitted switch gate theorem failed: {e}"
+                    ))
+                })?;
+                thm_hash
+            }
+        };
+
         let prev_snapshot = self.snapshot.clone();
         let (new_module_hash, new_policy_hash, next_prior_order, patch_prior_order) =
             match &patch.kind {
@@ -1609,9 +2144,16 @@ impl Activator {
 
         let spent = outcome
             .check_overhead_charged
-            .saturating_add(rollout.candidate_patch.apply_cost());
+            .saturating_add(install_apply_cost);
         let next_horizon = prev_snapshot.remaining_horizon.saturating_sub(spent);
-        let next_cursor = prev_snapshot.search_cursor.saturating_add(1);
+        let next_cursor = match (&patch.kind, &rollout.candidate_patch) {
+            (PatchKind::PolicySelfUpgrade { .. }, _)
+            | (_, RolloutPatchSpec::PolicySelfUpgrade { .. })
+            | (_, RolloutPatchSpec::WorkerUpgrade { next_policy: Some(_), .. }) => 0,
+            (PatchKind::WorkerUpgrade, RolloutPatchSpec::WorkerUpgrade { next_policy: None, .. }) => {
+                prev_snapshot.search_cursor
+            }
+        };
         let new_snapshot = ActivationSnapshot::from_core(
             core,
             new_module_hash,
@@ -1640,6 +2182,7 @@ impl Activator {
         };
         let mut record = ActivationRecord {
             policy_ver,
+            activation_mode: ActivationMode::ProvedUpgrade,
             kind_tag: patch.kind.tag().to_owned(),
             label: patch.label.clone(),
             prev_snapshot_id: prev_snapshot.snapshot_id,
@@ -1662,6 +2205,9 @@ impl Activator {
             check_overhead_fuel: outcome.check_overhead_charged,
             migration_fuel: deployment.migration_fuel,
             install_fuel: deployment.install_fuel,
+            install_apply_cost,
+            continue_search_cost,
+            switch_thm_hash: Some(switch_thm_hash),
             migration_thm_hash,
             refines_thm_hash,
             obligation: persisted_obligation,
@@ -1704,31 +2250,86 @@ pub fn verify_activation_audit_log_with_tip(
     let mut verified: Vec<ActivationRecord> = Vec::new();
     let mut saw_chained = false;
     let mut saw_v2 = false;
+    let mut saw_pr21 = false;
 
     for score in &scores {
         if score.split != ACTIVATION_AUDIT_SPLIT {
             continue;
         }
         let rec = ActivationRecord::from_score_record(score)?;
-        if rec.install_now_value <= rec.continue_current_value {
-            return Err(format!(
-                "activation {} failed strict continuation inequality ({} <= {})",
-                rec.label, rec.install_now_value, rec.continue_current_value
-            ));
+        let seq_idx = verified.len() as u64;
+
+        match rec.activation_mode {
+            ActivationMode::ColdInstall => {
+                if seq_idx != 0 {
+                    return Err(format!(
+                        "activation {} attempted cold_install at seq {} (must be 0)",
+                        rec.label, seq_idx
+                    ));
+                }
+                if rec.kind_tag != PatchKind::WorkerUpgrade.tag() {
+                    return Err(format!(
+                        "activation {} cold_install must be worker_upgrade, got {}",
+                        rec.label, rec.kind_tag
+                    ));
+                }
+                if rec.policy_ver != POLICY_VER_V2 || rec.obligation.is_none() {
+                    return Err(format!(
+                        "activation {} cold_install requires policy_ver=2 and persisted obligation",
+                        rec.label
+                    ));
+                }
+                if rec.switch_thm_hash.is_some() || rec.refines_thm_hash.is_some() {
+                    return Err(format!(
+                        "activation {} cold_install must not carry switch_thm or ref_thm",
+                        rec.label
+                    ));
+                }
+                if rec.install_now_value != 0
+                    || rec.continue_current_value != 0
+                    || rec.proven_install_lower_bound != 0
+                    || rec.proven_continue_upper_bound != 0
+                    || rec.check_overhead_fuel != 0
+                    || rec.install_apply_cost != 0
+                    || rec.continue_search_cost != 0
+                {
+                    return Err(format!(
+                        "activation {} cold_install must carry zero rollout comparison values",
+                        rec.label
+                    ));
+                }
+            }
+            ActivationMode::ProvedUpgrade => {
+                if rec.install_now_value <= rec.continue_current_value {
+                    return Err(format!(
+                        "activation {} failed strict continuation inequality ({} <= {})",
+                        rec.label, rec.install_now_value, rec.continue_current_value
+                    ));
+                }
+                if rec.proven_install_lower_bound <= rec.proven_continue_upper_bound
+                    || rec.proven_install_lower_bound > rec.install_now_value
+                    || rec.continue_current_value > rec.proven_continue_upper_bound
+                {
+                    return Err(format!(
+                        "activation {} has inconsistent rollout bounds",
+                        rec.label
+                    ));
+                }
+                if rec.check_overhead_fuel == 0 || rec.check_overhead_fuel > rec.remaining_horizon {
+                    return Err(format!(
+                        "activation {} has invalid switch check overhead {} for horizon {}",
+                        rec.label, rec.check_overhead_fuel, rec.remaining_horizon
+                    ));
+                }
+            }
         }
-        if rec.proven_install_lower_bound <= rec.proven_continue_upper_bound
-            || rec.proven_install_lower_bound > rec.install_now_value
-            || rec.continue_current_value > rec.proven_continue_upper_bound
-        {
+
+        if rec.has_pr21_switch_binding() {
+            saw_pr21 = true;
+        } else if saw_pr21 {
             return Err(format!(
-                "activation {} has inconsistent rollout bounds",
+                "activation {} attempted pre-PR-21 record downgrade after PR-21 switch-bound record",
                 rec.label
-            ));
-        }
-        if rec.check_overhead_fuel == 0 || rec.check_overhead_fuel > rec.remaining_horizon {
-            return Err(format!(
-                "activation {} has invalid switch check overhead {} for horizon {}",
-                rec.label, rec.check_overhead_fuel, rec.remaining_horizon
             ));
         }
 
@@ -1737,14 +2338,13 @@ pub fn verify_activation_audit_log_with_tip(
         }
         if rec.chain.is_some() {
             saw_chained = true;
-        } else if saw_chained || saw_v2 {
+        } else if saw_chained || saw_v2 || saw_pr21 {
             return Err(format!(
                 "activation {} attempted unchained legacy record after chained/v2 record",
                 rec.label
             ));
         }
 
-        let seq_idx = verified.len() as u64;
         if let Some(prev) = verified.last() {
             if rec.prev_module_hash != prev.new_module_hash
                 || rec.prev_policy_hash != prev.new_policy_hash
@@ -1874,6 +2474,50 @@ pub fn verify_activation_audit_log_with_tip(
                     rec.label
                 ));
             }
+
+            // PR-21: verify checked HOL-W switch theorem for every proved upgrade!
+            if rec.activation_mode == ActivationMode::ProvedUpgrade && rec.has_pr21_switch_binding()
+            {
+                let sw_thm = rec.switch_thm_hash.ok_or_else(|| {
+                    format!(
+                        "activation {} proved_upgrade missing switch_thm_hash",
+                        rec.label
+                    )
+                })?;
+                let sw_params = rec.switch_gate_params().ok_or_else(|| {
+                    format!(
+                        "activation {} failed to reconstruct switch_gate_params",
+                        rec.label
+                    )
+                })?;
+                verify_switch_gate_claim(core, &sw_params, sw_thm).map_err(|e| {
+                    format!(
+                        "activation {} switch_thm_hash {} failed Core verification: {e}",
+                        rec.label,
+                        to_hex(&sw_thm)
+                    )
+                })?;
+                let admitted_before_tip = core.entries()[..ch.new_archive_entries]
+                    .iter()
+                    .any(|e| {
+                        e.thm_hash == sw_thm
+                            && e.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS == 0
+                    });
+                if !admitted_before_tip {
+                    return Err(format!(
+                        "activation {} switch_thm_hash {} not admitted within archive slice 0..{}",
+                        rec.label,
+                        to_hex(&sw_thm),
+                        ch.new_archive_entries
+                    ));
+                }
+                if rec.kind_tag != PatchKind::WorkerUpgrade.tag() && ch.next_cursor != 0 {
+                    return Err(format!(
+                        "activation {} policy_self_upgrade next_cursor={} (expected 0)",
+                        rec.label, ch.next_cursor
+                    ));
+                }
+            }
         }
 
         if rec.policy_ver == POLICY_VER_V2 {
@@ -1900,20 +2544,30 @@ pub fn verify_activation_audit_log_with_tip(
                 None
             };
             let ob_digest = persisted.digest(old_opt, activated);
-            let expected_cert = SwitchCertificate::compute_digest_v2(
-                &rec.prev_snapshot_id,
-                rec.search_cursor,
-                rec.remaining_horizon,
-                &rec.patch_hash,
-                rec.migration_tag,
-                rec.proven_install_lower_bound,
-                rec.proven_continue_upper_bound,
-                &ob_digest,
-            );
+            let expected_cert = match rec.activation_mode {
+                ActivationMode::ColdInstall => SwitchCertificate::compute_cold_install_digest(
+                    &rec.prev_snapshot_id,
+                    rec.search_cursor,
+                    rec.remaining_horizon,
+                    &rec.patch_hash,
+                    rec.migration_tag,
+                    &ob_digest,
+                ),
+                ActivationMode::ProvedUpgrade => SwitchCertificate::compute_digest_v2(
+                    &rec.prev_snapshot_id,
+                    rec.search_cursor,
+                    rec.remaining_horizon,
+                    &rec.patch_hash,
+                    rec.migration_tag,
+                    rec.proven_install_lower_bound,
+                    rec.proven_continue_upper_bound,
+                    &ob_digest,
+                ),
+            };
             if expected_cert != rec.cert_digest {
                 return Err(format!(
-                    "activation {} failed v2 certificate digest verification",
-                    rec.label
+                    "activation {} failed {} certificate digest verification",
+                    rec.label, rec.activation_mode
                 ));
             }
 
@@ -2284,8 +2938,10 @@ mod tests {
         assert_eq!(activator.active_policy_hash(), adaptive_policy_hash);
         assert_eq!(activator.active_prior_order(), new_order.as_slice());
         assert_eq!(activator.snapshot().snapshot_id, record.new_snapshot_id);
-        assert_eq!(activator.snapshot().search_cursor, 1);
+        assert_eq!(activator.snapshot().search_cursor, 0);
         assert_eq!(activator.snapshot().remaining_horizon, 95);
+        assert_eq!(record.activation_mode, super::ActivationMode::ProvedUpgrade);
+        assert!(record.switch_thm_hash.is_some());
         assert_eq!(activator.history().len(), 1);
 
         let replayed = Core::replay(&cas_dir).expect("clean-slate Core::replay");
@@ -2351,6 +3007,7 @@ mod tests {
         assert_eq!(activator.snapshot(), &snap100);
         assert_eq!(activator.active_module_hash(), incumbent_hash);
         assert!(activator.history().is_empty());
+        assert_eq!(core.entries().len(), 0);
 
         for post_check_h in [60u64, 80, 100, 200, 1000] {
             activator.set_remaining_horizon(post_check_h + 1);
@@ -2364,6 +3021,7 @@ mod tests {
                 activator.activate(&mut core, &deployment, &rollout, &patch_a, &cert, None),
                 Err(ActivationError::ContinuationNotBetter { .. })
             ));
+            assert_eq!(core.entries().len(), 0);
         }
 
         activator.set_remaining_horizon(41);
@@ -2379,6 +3037,7 @@ mod tests {
             })
         );
         assert_eq!(activator.active_module_hash(), incumbent_hash);
+        assert_eq!(core.entries().len(), 0);
 
         activator.set_remaining_horizon(35);
         let short_out = rollout.evaluate(&deployment, activator.snapshot());
@@ -2570,6 +3229,7 @@ mod tests {
         assert_eq!(activator.snapshot(), &snap0);
         assert_eq!(activator.active_policy_hash(), old_policy);
         assert!(activator.history().is_empty());
+        assert_eq!(core.entries().len(), 0);
 
         let mut moved_cursor = activator.clone();
         moved_cursor.advance_cursor(1);
@@ -3335,5 +3995,479 @@ mod tests {
         let out = rollout.evaluate(&deploy, &snap);
         assert!(out.continue_current > 0);
         assert!(out.install_now > 0);
+    }
+
+    #[test]
+    fn pr21_concrete_witness_does_not_satisfy_general_switch_theorem() {
+        use archive_theories::godel_switch::{
+            admit_switch_gate_base, prove_switch_gate_instance, SwitchGateInstanceParams,
+        };
+        use holw_core::hol::HolArena;
+        use holw_sdk::ProofBuilder;
+
+        let cas_dir = temp_cas("pr21_concrete_witness_rejected");
+        let mut core = Core::open(&cas_dir).expect("open cas");
+        let prelude = admit_prelude(&mut core).expect("admit prelude");
+
+        let base_worker_hash = core.put_wasm(&dummy_wasm(20)).expect("put base worker");
+        let flat_policy_hash = core.put_wasm(&dummy_wasm(100)).expect("put flat policy");
+        let adaptive_policy_hash = core
+            .put_wasm(&dummy_wasm(101))
+            .expect("put adaptive policy");
+
+        // Admit a genuine single passing sample rollout witness (`WasmEval` concrete witness).
+        let witness_wasm = dummy_wasm(42);
+        let witness_input = [0u8, 0, 0, 0];
+        let witness_fuel = holw_core::wasm::eval_module_bytes(
+            &holw_core::wasm::parse_det_wasm(&witness_wasm).expect("parse witness"),
+            &witness_input,
+            100,
+        )
+        .fuel_used;
+        let witness_mod = core.put_wasm(&witness_wasm).expect("put witness wasm");
+        let witness_holb = {
+            let mut arena = HolArena::new();
+            let mut pb = ProofBuilder::new(&mut arena);
+            let _ = pb.wasm_eval(witness_mod, witness_input.to_vec(), witness_fuel);
+            pb.encode_holb().expect("encode witness holb")
+        };
+        let witness_entry = core
+            .admit(
+                &witness_holb,
+                Relationship::ResourceBound {
+                    module_hash: witness_mod,
+                    max_fuel: witness_fuel,
+                },
+            )
+            .expect("admit concrete witness theorem");
+
+        let initial_snap =
+            ActivationSnapshot::from_core(&core, base_worker_hash, flat_policy_hash, 0, 101);
+        let mut activator = Activator::new(initial_snap.clone(), vec![1, 2, 3, 4]);
+        let (deployment, rollout, new_order) = build_self_mod_fixture();
+        let outcome = rollout.evaluate(&deployment, activator.snapshot());
+        let patch = ActivationPatch {
+            candidate_module_hash: adaptive_policy_hash,
+            label: "pr21_witness_spoof_test".to_owned(),
+            kind: PatchKind::PolicySelfUpgrade {
+                new_prior_order: new_order,
+            },
+            migration_status: MigrationProofStatus::Verified {
+                migration_hash: adaptive_policy_hash,
+                thm_hash: prelude.refs.truth,
+            },
+        };
+        let cert = SwitchCertificate::issue(activator.snapshot(), &patch, &outcome);
+        let entries_before = core.entries().len();
+
+        // 1. Offering an admitted single-sample concrete witness theorem as switch theorem
+        //    MUST fail and leave active state and `Core` ledger completely untouched!
+        assert!(activator
+            .activate_with_switch_proof(
+                &mut core,
+                &deployment,
+                &rollout,
+                &patch,
+                &cert,
+                None,
+                None,
+                super::SwitchProofEvidence::AdmittedThm(witness_entry.thm_hash),
+            )
+            .is_err());
+        assert_eq!(activator.snapshot(), &initial_snap);
+        assert_eq!(activator.active_policy_hash(), flat_policy_hash);
+        assert!(activator.history().is_empty());
+        assert_eq!(core.entries().len(), entries_before);
+
+        // 2. Offering raw concrete witness `.holb` bytes MUST also fail without polluting ledger!
+        assert!(activator
+            .activate_with_switch_proof(
+                &mut core,
+                &deployment,
+                &rollout,
+                &patch,
+                &cert,
+                None,
+                None,
+                super::SwitchProofEvidence::Holb(&witness_holb),
+            )
+            .is_err());
+        assert_eq!(activator.snapshot(), &initial_snap);
+        assert!(activator.history().is_empty());
+        assert_eq!(core.entries().len(), entries_before);
+
+        // 3. Offering the real checked `.holb` switch theorem SUCCEEDS and verifies on replay!
+        let base_hashes =
+            admit_switch_gate_base(&mut Core::in_memory()).expect("compute deterministic base");
+        let valid_params = SwitchGateInstanceParams {
+            prev_snapshot_id: initial_snap.snapshot_id,
+            prev_module_hash: base_worker_hash,
+            prev_policy_hash: flat_policy_hash,
+            candidate_module_hash: adaptive_policy_hash,
+            patch_hash: patch.patch_hash(),
+            cert_digest: cert.cert_digest,
+            search_cursor: initial_snap.search_cursor,
+            remaining_horizon: initial_snap.remaining_horizon,
+            check_overhead_fuel: outcome.check_overhead_charged,
+            install_apply_cost: rollout.candidate_patch.apply_cost(),
+            continue_search_cost: rollout.current_policy.step_cost,
+            proven_install_lower_bound: cert.proven_install_lower_bound,
+            proven_continue_upper_bound: cert.proven_continue_upper_bound,
+            install_now_value: outcome.install_now,
+            continue_current_value: outcome.continue_current,
+            migration_verified: true,
+            is_policy_self_upgrade: true,
+        };
+        let (switch_holb, expected_sw_hash) =
+            prove_switch_gate_instance(&base_hashes, &valid_params)
+                .expect("prove switch gate instance");
+        let rec = activator
+            .activate_with_switch_proof(
+                &mut core,
+                &deployment,
+                &rollout,
+                &patch,
+                &cert,
+                None,
+                None,
+                super::SwitchProofEvidence::Holb(&switch_holb),
+            )
+            .expect("valid switch theorem holb succeeds");
+        assert_eq!(rec.activation_mode, super::ActivationMode::ProvedUpgrade);
+        assert_eq!(rec.switch_thm_hash, Some(expected_sw_hash));
+
+        let replayed = Core::replay(&cas_dir).expect("clean-slate replay");
+        let verified = verify_activation_audit_log(&replayed).expect("verify switch_thm_hash");
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].switch_thm_hash, Some(expected_sw_hash));
+
+        // 4. Rewriting `switch_thm` in scores.jsonl to the concrete witness hash AND
+        //    recomputing `rec_hash` MUST STILL be rejected by `verify_activation_audit_log`!
+        let mut forged_rec = rec.clone();
+        forged_rec.switch_thm_hash = Some(witness_entry.thm_hash);
+        let mut forged_chain = forged_rec.chain.clone().unwrap();
+        let act_h = forged_rec.activated_hash();
+        forged_chain.record_hash =
+            forged_rec.compute_record_hash(&forged_chain, &act_h, forged_chain.wall_ns);
+        forged_rec.chain = Some(forged_chain);
+        let forged_score = forged_rec.to_score_record();
+        let scores_path = cas_dir.join("scores.jsonl");
+        let line = forged_score.to_json_line();
+        fs::write(&scores_path, format!("{line}\n")).expect("write forged witness score");
+        let forged_replayed = Core::replay(&cas_dir).expect("replay forged cas");
+        assert!(
+            verify_activation_audit_log(&forged_replayed).is_err(),
+            "ConcreteWitness substituted as switch_thm_hash must be rejected on replay"
+        );
+
+        let _ = fs::remove_dir_all(&cas_dir);
+    }
+
+    #[test]
+    fn pr21_cold_install_vs_proved_upgrade_separation_and_impersonation_controls() {
+        use holw_core::hol::{HolArena, TermKind};
+        use holw_core::sha256::Hash;
+        use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+        use holw_sdk::{mk_eval_eq_term, ProofBuilder};
+
+        use crate::obligation::{
+            EncodedTraceObligationSpec, Obligation, WasmAbi, C_STORE_TRACE_SPEC,
+        };
+
+        let cas_dir = temp_cas("pr21_cold_vs_proved");
+        let mut core = Core::open(&cas_dir).expect("open cas");
+        let prelude = admit_prelude(&mut core).expect("admit prelude");
+
+        let trace = [7u8, 8, 9, 10];
+        let v0_wasm = {
+            let mut wb = WasmBuilder::with_export("check");
+            wb.i32_const(77)
+                .i32_const(0)
+                .i32_add()
+                .i32_const(0)
+                .i32_add();
+            wb.finish_narrow_verified().expect("v0 wasm")
+        };
+        let v1_wasm = dummy_wasm(77);
+        let v0_hash = core.put_wasm(&v0_wasm).expect("put v0");
+        let v1_hash = core.put_wasm(&v1_wasm).expect("put v1");
+        let pol_hash = core.put_wasm(&dummy_wasm(1)).expect("put pol");
+
+        let v0_fuel = eval_module_bytes(&parse_det_wasm(&v0_wasm).unwrap(), &trace, 1024).fuel_used;
+        let v1_fuel = eval_module_bytes(&parse_det_wasm(&v1_wasm).unwrap(), &trace, 1024).fuel_used;
+        assert!(v1_fuel < v0_fuel);
+
+        let spec_holb = {
+            let mut arena = HolArena::new();
+            let ty_h = arena.ty_hash();
+            let ty_u64 = arena.ty_u64();
+            let m = arena.mk_bvar(1, ty_h);
+            let f = arena.mk_bvar(0, ty_u64);
+            let inp = arena.intern_bytes(&trace);
+            let body = mk_eval_eq_term(&mut arena, m, inp, f, VmOutcome::Ok(Some(Val::I32(77))));
+            let af = arena.mk_abs(ty_u64, body);
+            let rhs = arena.mk_abs(ty_h, af);
+            let mut pb = ProofBuilder::new(&mut arena);
+            pb.def_const(C_STORE_TRACE_SPEC, 0, rhs);
+            pb.encode_holb().unwrap()
+        };
+        let spec_thm = core
+            .admit(&spec_holb, Relationship::Theorem)
+            .expect("admit spec")
+            .thm_hash;
+
+        let prove_impl = |mod_h: Hash, fuel: u64| -> Vec<u8> {
+            let mut arena = HolArena::new();
+            let ty_h = arena.ty_hash();
+            let ty_u64 = arena.ty_u64();
+            let ty_b = arena.ty_bool();
+            let inp = arena.intern_bytes(&trace);
+            let m_bv = arena.mk_bvar(1, ty_h);
+            let f_bv = arena.mk_bvar(0, ty_u64);
+            let body = mk_eval_eq_term(&mut arena, m_bv, inp, f_bv, VmOutcome::Ok(Some(Val::I32(77))));
+            let af = arena.mk_abs(ty_u64, body);
+            let rhs = arena.mk_abs(ty_h, af);
+            let mod_t = arena.intern_term(TermKind::HashLit(mod_h));
+            let fuel_t = arena.intern_term(TermKind::U64Lit(fuel));
+            let body_m = mk_eval_eq_term(&mut arena, mod_t, inp, f_bv, VmOutcome::Ok(Some(Val::I32(77))));
+            let af_m = arena.mk_abs(ty_u64, body_m);
+            let spec_c = arena.mk_const(C_STORE_TRACE_SPEC, Vec::new());
+            let spec_m = arena.mk_app(spec_c, mod_t);
+            let spec_app = arena.mk_app(spec_m, fuel_t);
+            let mut pb = ProofBuilder::new(&mut arena);
+            let d = pb.ref_thm(spec_thm);
+            let r_m = pb.refl(mod_t);
+            let c1 = pb.mk_comb(d, r_m);
+            let b1 = pb.beta_reduce(rhs, mod_t);
+            let t1 = pb.trans(c1, b1);
+            let r_f = pb.refl(fuel_t);
+            let c2 = pb.mk_comb(t1, r_f);
+            let b2 = pb.beta_reduce(af_m, fuel_t);
+            let t2 = pb.trans(c2, b2);
+            let ev = pb.wasm_eval(mod_h, trace.to_vec(), fuel);
+            let sym_t2 = pb.sym(t2, spec_app, ty_b);
+            pb.eq_mp(sym_t2, ev);
+            pb.encode_holb().unwrap()
+        };
+
+        let impl0_holb = prove_impl(v0_hash, v0_fuel);
+        let impl0_thm = core
+            .admit(
+                &impl0_holb,
+                Relationship::Implements {
+                    spec_hash: spec_thm,
+                    module_hash: v0_hash,
+                },
+            )
+            .expect("admit impl0")
+            .thm_hash;
+        let impl1_holb = prove_impl(v1_hash, v1_fuel);
+        let impl1_thm = core
+            .admit(
+                &impl1_holb,
+                Relationship::Implements {
+                    spec_hash: spec_thm,
+                    module_hash: v1_hash,
+                },
+            )
+            .expect("admit impl1")
+            .thm_hash;
+
+        for (mh, mf) in [(v0_hash, v0_fuel), (v1_hash, v1_fuel)] {
+            let rb_holb = {
+                let mut arena = HolArena::new();
+                let mut pb = ProofBuilder::new(&mut arena);
+                let _ = pb.wasm_eval(mh, trace.to_vec(), mf);
+                pb.encode_holb().unwrap()
+            };
+            let _ = core
+                .admit(
+                    &rb_holb,
+                    Relationship::ResourceBound {
+                        module_hash: mh,
+                        max_fuel: mf,
+                    },
+                )
+                .expect("admit rb");
+        }
+
+        let refines_holb = {
+            let mut arena = HolArena::new();
+            let om = arena.intern_term(TermKind::HashLit(v0_hash));
+            let of = arena.intern_term(TermKind::U64Lit(v0_fuel));
+            let nm = arena.intern_term(TermKind::HashLit(v1_hash));
+            let nf = arena.intern_term(TermKind::U64Lit(v1_fuel));
+            let c = arena.mk_const(C_STORE_TRACE_SPEC, Vec::new());
+            let po1 = arena.mk_app(c, om);
+            let p_old = arena.mk_app(po1, of);
+            let pn1 = arena.mk_app(c, nm);
+            let p_new = arena.mk_app(pn1, nf);
+            let mut pb = ProofBuilder::new(&mut arena);
+            let truth = pb.ref_thm(prelude.refs.truth);
+            let and_def = pb.ref_thm(prelude.refs.and_def);
+            let to = pb.ref_thm(impl0_thm);
+            let tn = pb.ref_thm(impl1_thm);
+            let _ = pb.conj(to, p_old, tn, p_new, truth, and_def);
+            pb.encode_holb().unwrap()
+        };
+
+        let cold_ob = Obligation::for_encoded_trace(EncodedTraceObligationSpec {
+            contract_id: "store".to_owned(),
+            abi: WasmAbi::Narrow,
+            spec_const_id: C_STORE_TRACE_SPEC,
+            input_bytes: &trace,
+            expected_digest: 77,
+            trace_only_declared: true,
+            old_module_hash: None,
+            old_fuel: None,
+            candidate_module_hash: v0_hash,
+            candidate_fuel: v0_fuel,
+            fuel_cap: 1024,
+        })
+        .expect("cold ob");
+
+        let upgrade_ob = Obligation::for_encoded_trace(EncodedTraceObligationSpec {
+            contract_id: "store".to_owned(),
+            abi: WasmAbi::Narrow,
+            spec_const_id: C_STORE_TRACE_SPEC,
+            input_bytes: &trace,
+            expected_digest: 77,
+            trace_only_declared: true,
+            old_module_hash: Some(v0_hash),
+            old_fuel: Some(v0_fuel),
+            candidate_module_hash: v1_hash,
+            candidate_fuel: v1_fuel,
+            fuel_cap: 1024,
+        })
+        .expect("upgrade ob");
+
+        let snap0 = ActivationSnapshot::from_core(&core, v0_hash, pol_hash, 0, 100_000);
+        let mut activator = Activator::new(snap0.clone(), vec![1]);
+
+        // Negative 1: cold_install MUST reject an upgrade obligation (`old_module_hash: Some(...)`)!
+        let entries_before = core.entries().len();
+        assert!(activator
+            .cold_install(
+                &mut core,
+                "bad_cold_with_upgrade_ob".to_owned(),
+                v1_hash,
+                MigrationProofStatus::NotRequired,
+                &upgrade_ob,
+            )
+            .is_err());
+        assert!(activator.history().is_empty());
+        assert_eq!(core.entries().len(), entries_before);
+
+        // Positive 1: cold_install succeeds at seq 0 with zero rollout numbers & no switch_thm!
+        let cold_rec = activator
+            .cold_install(
+                &mut core,
+                "cold_install_v0".to_owned(),
+                v0_hash,
+                MigrationProofStatus::NotRequired,
+                &cold_ob,
+            )
+            .expect("valid cold_install at seq 0");
+        assert_eq!(cold_rec.activation_mode, super::ActivationMode::ColdInstall);
+        assert_eq!(cold_rec.switch_thm_hash, None);
+        assert_eq!(cold_rec.install_now_value, 0);
+        assert_eq!(cold_rec.continue_current_value, 0);
+        assert_eq!(cold_rec.check_overhead_fuel, 0);
+
+        // Negative 2: cold_install MUST be rejected at seq > 0 (once an incumbent exists)!
+        assert!(activator
+            .cold_install(
+                &mut core,
+                "second_cold_install_rejected".to_owned(),
+                v0_hash,
+                MigrationProofStatus::NotRequired,
+                &cold_ob,
+            )
+            .is_err());
+        assert_eq!(activator.history().len(), 1);
+
+        // Positive 2: a real ProvedUpgrade at seq 1 follows ColdInstall and binds a checked
+        // HOL-W switch theorem admitted into `Core`!
+        let snap1 = activator.snapshot().clone();
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 10,
+            search_step_fuel: 5,
+            cert_check_fuel: 5,
+            migration_fuel: 0,
+            install_fuel: 5,
+            workload_cost_per_job: v0_fuel,
+            job_reward: 1,
+        };
+        let rollout = ContinuationRollout::for_worker_upgrade(v0_fuel, v1_fuel, 1, 5, 0, 5);
+        let patch = ActivationPatch {
+            candidate_module_hash: v1_hash,
+            label: "proved_upgrade_v0_to_v1".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let outcome = rollout.evaluate(&deploy, &snap1);
+        assert!(outcome.install_now > outcome.continue_current);
+        let cert = SwitchCertificate::issue_with_obligation(&snap1, &patch, &outcome, &upgrade_ob)
+            .expect("issue upgrade cert");
+        let admit_ob = CoreAdmitObligation {
+            holb: &refines_holb,
+            relationship: Relationship::Refines {
+                old_module_hash: v0_hash,
+                new_module_hash: v1_hash,
+                spec_hash: spec_thm,
+            },
+        };
+        let upgrade_rec = activator
+            .activate_with_obligation(
+                &mut core,
+                &deploy,
+                &rollout,
+                &patch,
+                &cert,
+                Some(admit_ob),
+                &upgrade_ob,
+            )
+            .expect("proved upgrade at seq 1");
+        assert_eq!(
+            upgrade_rec.activation_mode,
+            super::ActivationMode::ProvedUpgrade
+        );
+        assert!(
+            upgrade_rec.switch_thm_hash.is_some(),
+            "ProvedUpgrade must record an admitted switch_thm_hash"
+        );
+        assert!(upgrade_rec.install_now_value > upgrade_rec.continue_current_value);
+
+        // Replay verifies BOTH ColdInstall (seq 0) and ProvedUpgrade (seq 1) cleanly from genesis!
+        let replayed = Core::replay(&cas_dir).expect("replay cold_install + proved_upgrade");
+        let verified = verify_activation_audit_log(&replayed)
+            .expect("verify cold_install + proved_upgrade log");
+        assert_eq!(verified.len(), 2);
+        assert_eq!(verified[0], cold_rec);
+        assert_eq!(verified[1], upgrade_rec);
+
+        // Negative 3: ColdInstall record CANNOT impersonate a ProvedUpgrade by editing act_mode!
+        let scores_path = cas_dir.join("scores.jsonl");
+        let orig = fs::read_to_string(&scores_path).expect("read scores");
+        let impersonated_up = orig.replacen("act_mode=cold_install", "act_mode=proved_upgrade", 1);
+        assert_ne!(orig, impersonated_up);
+        fs::write(&scores_path, &impersonated_up).expect("write impersonated upgrade");
+        assert!(
+            verify_activation_audit_log(&Core::replay(&cas_dir).unwrap()).is_err(),
+            "cold_install impersonating proved_upgrade must be rejected"
+        );
+
+        // Negative 4: ProvedUpgrade record CANNOT impersonate a ColdInstall by editing act_mode!
+        let impersonated_cold =
+            orig.replacen("act_mode=proved_upgrade", "act_mode=cold_install", 1);
+        assert_ne!(orig, impersonated_cold);
+        fs::write(&scores_path, &impersonated_cold).expect("write impersonated cold");
+        assert!(
+            verify_activation_audit_log(&Core::replay(&cas_dir).unwrap()).is_err(),
+            "proved_upgrade impersonating cold_install must be rejected"
+        );
+        fs::write(&scores_path, &orig).expect("restore");
+
+        let _ = fs::remove_dir_all(&cas_dir);
     }
 }

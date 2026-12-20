@@ -52,6 +52,7 @@
 //! seats_live_migration_obs_eq, seats_live_migration_back_obs_eq,
 //! seats_migrate_back_narrow_mod_exact_16, seats_ref_narrow_mod_exact_128}`.
 
+pub mod godel_switch;
 pub mod logic;
 pub mod nat_list;
 pub mod seats;

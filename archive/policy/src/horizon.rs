@@ -14,9 +14,9 @@ use mini_rust_to_wasm::{
 };
 
 use crate::activate::{
-    ActivationError, ActivationPatch, ActivationRecord, ActivationSnapshot, Activator,
-    ContinuationRollout, CoreAdmitObligation, MigrationProofStatus, PatchKind, RolloutDeployment,
-    SwitchCertificate,
+    ActivationError, ActivationMode, ActivationPatch, ActivationRecord, ActivationSnapshot,
+    Activator, ContinuationRollout, CoreAdmitObligation, MigrationProofStatus, PatchKind,
+    RolloutDeployment, RolloutOutcome, SwitchCertificate,
 };
 use crate::domain::{PairTask, Prog2, CHECKER_FUEL};
 use crate::obligation::Obligation;
@@ -142,6 +142,57 @@ impl CheckerStack {
         }
     }
 
+    /// Cold-install a certified initial checker when no prior incumbent exists in `core`.
+    ///
+    /// Unlike `try_promote_gated` (which requires a proved continuation-dominance switch theorem
+    /// `ActivationMode::ProvedUpgrade`), `cold_install` records an explicit
+    /// `ActivationMode::ColdInstall` audit entry without fabricating a synthetic baseline.
+    pub fn cold_install(
+        core: &mut Core,
+        ctx: &CertContext<'_>,
+        incumbent: VerifiedChecker,
+        remaining_horizon: u64,
+    ) -> Result<(Self, ActivationRecord), ActivationError> {
+        let policy_hash = sha256(b"wrela.checker_search_policy.v1");
+        let initial_snapshot = ActivationSnapshot::from_core(
+            core,
+            incumbent.module_hash,
+            policy_hash,
+            0,
+            remaining_horizon,
+        );
+        let mut activator = Activator::new(initial_snapshot, Vec::new());
+        let cold_ob = Obligation::for_prog2_checker(
+            ctx.spec,
+            ctx.prepared.domain.clone(),
+            None,
+            incumbent.module_hash,
+            CHECKER_FUEL,
+        )
+        .map_err(|e| {
+            ActivationError::CoreAdmitFailed(format!("build prog2 cold_install obligation: {e}"))
+        })?;
+        let record = activator.cold_install(
+            core,
+            format!("cold_install:{}", incumbent.label),
+            incumbent.module_hash,
+            MigrationProofStatus::NotRequired,
+            &cold_ob,
+        )?;
+        debug_assert_eq!(record.activation_mode, ActivationMode::ColdInstall);
+        debug_assert!(record.switch_thm_hash.is_none());
+        Ok((
+            Self {
+                active: incumbent,
+                fallbacks: Vec::new(),
+                activator,
+                last_refines_holb_len: 0,
+                last_refines_ops: 0,
+            },
+            record,
+        ))
+    }
+
     pub fn active(&self) -> &VerifiedChecker {
         &self.active
     }
@@ -179,6 +230,20 @@ impl CheckerStack {
         search_cursor: u64,
         remaining_horizon: u64,
     ) -> Result<(&VerifiedChecker, ActivationRecord), ActivationError> {
+        // Gate on continuation comparison against the real active policy BEFORE admitting
+        // challenger proofs so a rejected switch never pollutes the CAS ledger.
+        let pre_snap = self
+            .activator
+            .sync_observation(core, search_cursor, remaining_horizon)
+            .clone();
+        let pre_outcome = rollout.evaluate(deployment, &pre_snap);
+        if pre_outcome.install_now <= pre_outcome.continue_current {
+            return Err(ActivationError::ContinuationNotBetter {
+                install_now: pre_outcome.install_now,
+                continue_current: pre_outcome.continue_current,
+            });
+        }
+
         let verified = certify_and_admit_checker(
             core,
             ctx,
@@ -250,6 +315,8 @@ impl CheckerStack {
             &contract_obligation,
         )?;
         debug_assert_eq!(self.activator.active_module_hash(), verified.module_hash);
+        debug_assert_eq!(record.activation_mode, ActivationMode::ProvedUpgrade);
+        debug_assert!(record.switch_thm_hash.is_some());
 
         self.last_refines_holb_len = ref_holb.len();
         self.last_refines_ops = ref_ops;
@@ -701,6 +768,23 @@ pub fn decide_switch_from_training(
     .decision
 }
 
+/// Continuation-aware switch decision comparing `install_now` against continuing the real
+/// active search policy (`continue_current`, including any pending search) rather than a
+/// frozen incumbent baseline. Ties stay on `HorizonDecision::ContinueIncumbent`.
+pub fn decide_switch_from_rollout(
+    deployment: &RolloutDeployment,
+    rollout: &ContinuationRollout,
+    snapshot: &ActivationSnapshot,
+) -> (HorizonDecision, RolloutOutcome) {
+    let outcome = rollout.evaluate(deployment, snapshot);
+    let decision = if outcome.install_now > outcome.continue_current {
+        HorizonDecision::Switch
+    } else {
+        HorizonDecision::ContinueIncumbent
+    };
+    (decision, outcome)
+}
+
 pub fn run_workload_stream_budgeted(
     checker_wasm: &[u8],
     workload: &[PairTask],
@@ -819,4 +903,138 @@ pub fn evaluate_horizon_with_decision(
         executed,
         counterfactual_only,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use archive_prelude::admit_prelude;
+    use holw_core::core::Core;
+    use mini_rust_to_wasm::{
+        admit_eq_checker_spec, compile_file_to_wasm, load_eq_checker_spec,
+    };
+
+    use super::{
+        certify_and_admit_checker, decide_switch_from_rollout, prepare_verification_domain,
+        CertContext, CheckerStack, HorizonDecision,
+    };
+    use crate::activate::{
+        verify_activation_audit_log, ActivationError, ActivationMode, ContinuationRollout,
+        RolloutDeployment,
+    };
+    use crate::domain::training_pairs;
+    use crate::search::search_best_challenger;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let id = CTR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "wrela_horizon_pr21_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn checker_stack_cold_install_then_rejected_and_proved_upgrade_replay_cleanly() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let spec = load_eq_checker_spec(&root.join("archive/specs/eq_checker.rs")).expect("spec");
+        let v0_wasm =
+            compile_file_to_wasm(&root.join("archive/checkers/eq_checker_v0.rs")).expect("compile v0");
+        let train = training_pairs();
+
+        let cas_dir = temp_dir("cold_then_proved");
+        let mut core = Core::open(&cas_dir).expect("open cas");
+        let prelude = admit_prelude(&mut core).expect("admit prelude");
+        admit_eq_checker_spec(&mut core, &spec).expect("admit spec");
+        let prepared = prepare_verification_domain(&mut core, &train).expect("prepare domain");
+        let ctx = CertContext {
+            prelude: &prelude,
+            spec: &spec,
+            prepared: &prepared,
+        };
+
+        let v0 = certify_and_admit_checker(&mut core, &ctx, "eq_checker_v0".into(), v0_wasm, None)
+            .expect("certify v0");
+        let (mut stack, cold_rec) =
+            CheckerStack::cold_install(&mut core, &ctx, v0.clone(), 100_000)
+                .expect("cold_install v0");
+        assert_eq!(cold_rec.activation_mode, ActivationMode::ColdInstall);
+        assert_eq!(cold_rec.switch_thm_hash, None);
+
+        let search = search_best_challenger(&v0.wasm, &train).expect("search");
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 10,
+            search_step_fuel: 5,
+            cert_check_fuel: 5,
+            migration_fuel: 0,
+            install_fuel: 5,
+            workload_cost_per_job: 20,
+            job_reward: 1,
+        };
+
+        // Tie / short-horizon rollout MUST be rejected WITHOUT mutating Core ledger or active checker!
+        let tie_rollout = ContinuationRollout::for_worker_upgrade(10, 10, 1, 0, 0, 0);
+        let (tie_dec, _) = decide_switch_from_rollout(&deploy, &tie_rollout, stack.snapshot());
+        assert_eq!(tie_dec, HorizonDecision::ContinueIncumbent);
+        let entries_before = core.entries().len();
+        let tie_err = stack
+            .try_promote_gated(
+                &mut core,
+                &ctx,
+                search.winner.label.clone(),
+                search.winner.wasm.clone(),
+                None,
+                &deploy,
+                &tie_rollout,
+                1,
+                100_000,
+            )
+            .expect_err("tie rollout must be rejected");
+        assert!(matches!(
+            tie_err,
+            ActivationError::ContinuationNotBetter { .. }
+        ));
+        assert_eq!(core.entries().len(), entries_before);
+        assert_eq!(stack.active().module_hash, v0.module_hash);
+
+        // Positive rollout MUST succeed with ActivationMode::ProvedUpgrade + verified switch_thm_hash!
+        let win_rollout = ContinuationRollout::for_worker_upgrade(20, 5, 1, 5, 0, 5);
+        let (win_dec, _) = decide_switch_from_rollout(&deploy, &win_rollout, stack.snapshot());
+        assert_eq!(win_dec, HorizonDecision::Switch);
+        let (promoted, up_rec) = stack
+            .try_promote_gated(
+                &mut core,
+                &ctx,
+                search.winner.label.clone(),
+                search.winner.wasm.clone(),
+                None,
+                &deploy,
+                &win_rollout,
+                1,
+                100_000,
+            )
+            .expect("positive upgrade must succeed");
+        assert_ne!(promoted.module_hash, v0.module_hash);
+        assert_eq!(up_rec.activation_mode, ActivationMode::ProvedUpgrade);
+        assert!(up_rec.switch_thm_hash.is_some());
+
+        let replayed = Core::replay(&cas_dir).expect("replay horizon cas");
+        let verified = verify_activation_audit_log(&replayed).expect("verify horizon audit log");
+        assert_eq!(verified.len(), 2);
+        assert_eq!(verified[0], cold_rec);
+        assert_eq!(verified[1], up_rec);
+
+        let _ = fs::remove_dir_all(&cas_dir);
+    }
 }

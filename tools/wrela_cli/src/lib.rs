@@ -11,13 +11,13 @@ use archive_policy::{
     calibrate_cost_model_native, certify_and_admit_checker, default_prog2_calibration_cases,
     held_out_pairs, mine_all_families, prepare_verification_domain, run_levin_search,
     score_module_trace, select_for_deployment_checked, training_pairs,
-    verify_activation_audit_log, ActivationError, ActivationPatch, ActivationRecord,
-    ActivationSnapshot, Activator, ArchivePlanEntry, ArchivePrimitiveIndex, CalibrationCase,
-    CalibrationReport, CandidateFamily, CertContext, ContinuationRollout, CoreAdmitObligation,
-    CostModel, DeploymentSelection, DeploymentUtility, EmitterKind, LevinSearchConfig,
-    MigrationObligation, MigrationProofStatus, Obligation, ParetoArchive, PatchKind, PlanMetrics,
-    ProofScope, RolloutDeployment, RolloutPatchSpec, RolloutSearchPolicy, RolloutWorker,
-    SeatsObligationSpec, SwitchCertificate, VerifiedObligation, WasmAbi,
+    verify_activation_audit_log, ActivationError, ActivationMode, ActivationPatch,
+    ActivationRecord, ActivationSnapshot, Activator, ArchivePlanEntry, ArchivePrimitiveIndex,
+    CalibrationCase, CalibrationReport, CandidateFamily, CertContext, ContinuationRollout,
+    CoreAdmitObligation, CostModel, DeploymentSelection, DeploymentUtility, EmitterKind,
+    LevinSearchConfig, MigrationObligation, MigrationProofStatus, Obligation, ParetoArchive,
+    PatchKind, PlanMetrics, ProofScope, RolloutDeployment, SeatsObligationSpec, SwitchCertificate,
+    VerifiedObligation, WasmAbi,
 };
 use archive_optimizers::{
     build_seats_trace_inputs, emit_baseline_only_strategy_wasm, emit_default_egraph_strategy_wasm,
@@ -2242,51 +2242,8 @@ pub fn activate_cli_bootstrap(
     migration_status: MigrationProofStatus,
     obligation: &Obligation,
 ) -> Result<ActivationRecord, ActivationError> {
-    let champ_cost = candidate_cost.max(1);
-    let rollout = ContinuationRollout {
-        current_worker: RolloutWorker::per_sweep(
-            champ_cost.saturating_mul(2),
-            jobs_per_workload,
-            true,
-        ),
-        current_policy: RolloutSearchPolicy::halted(0),
-        candidate_patch: RolloutPatchSpec::WorkerUpgrade {
-            new_worker: RolloutWorker::per_sweep(champ_cost, jobs_per_workload, true),
-            install_cost: 100,
-            migration_cost: 0,
-            proof_check_cost: 100,
-            next_policy: Some(RolloutSearchPolicy::halted(1)),
-        },
-        catalog: BTreeMap::new(),
-    };
-    let rollout_deploy = RolloutDeployment {
-        check_overhead_fuel: 16,
-        search_step_fuel: 100,
-        cert_check_fuel: 100,
-        migration_fuel: 0,
-        install_fuel: 100,
-        workload_cost_per_job: champ_cost.saturating_mul(2),
-        job_reward: 1,
-    };
-    let patch = ActivationPatch {
-        candidate_module_hash: candidate_hash,
-        label,
-        kind: PatchKind::WorkerUpgrade,
-        migration_status,
-    };
-    let outcome = rollout.evaluate(&rollout_deploy, activator.snapshot());
-    let cert =
-        SwitchCertificate::issue_with_obligation(activator.snapshot(), &patch, &outcome, obligation)
-            .map_err(|e| ActivationError::CoreAdmitFailed(format!("issue bootstrap cert: {e}")))?;
-    activator.activate_with_obligation(
-        core,
-        &rollout_deploy,
-        &rollout,
-        &patch,
-        &cert,
-        None,
-        obligation,
-    )
+    let _ = (candidate_cost, jobs_per_workload);
+    activator.cold_install(core, label, candidate_hash, migration_status, obligation)
 }
 
 fn format_verified_obligation_section(out: &mut String, verified: &VerifiedObligation, trace_only_declared: bool) {
@@ -2641,14 +2598,30 @@ fn cmd_deploy(
             persisted.abi,
         );
     }
-    let _ = writeln!(
-        out,
-        "activation: label={} install_now={} > continue_current={} cert={}",
-        act_rec.label,
-        act_rec.install_now_value,
-        act_rec.continue_current_value,
-        &to_hex(&act_rec.cert_digest)[..16]
-    );
+    match act_rec.activation_mode {
+        ActivationMode::ColdInstall => {
+            let _ = writeln!(
+                out,
+                "activation: mode=cold_install label={} cert={}",
+                act_rec.label,
+                &to_hex(&act_rec.cert_digest)[..16]
+            );
+        }
+        ActivationMode::ProvedUpgrade => {
+            let _ = writeln!(
+                out,
+                "activation: mode=proved_upgrade label={} install_now={} > continue_current={} switch_thm={} cert={}",
+                act_rec.label,
+                act_rec.install_now_value,
+                act_rec.continue_current_value,
+                act_rec
+                    .switch_thm_hash
+                    .as_ref()
+                    .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned()),
+                &to_hex(&act_rec.cert_digest)[..16]
+            );
+        }
+    }
     let _ = writeln!(
         out,
         "cas: dir={} wasm_modules={} ledger_entries={} non_foundational_axioms=0",
@@ -2691,24 +2664,46 @@ fn cmd_replay(cas_dir: &Path) -> Result<String, String> {
             .expected_thm_hash()
             .as_ref()
             .map_or_else(|| "none".to_owned(), to_hex);
-        let _ = writeln!(
-            out,
-            "  activation: label={} kind={} policy_ver={} scope={} thm_hash={} active={} install_now={} > continue={} refines={} migration={}",
-            rec.label,
-            rec.kind_tag,
-            rec.policy_ver,
-            scope_str,
-            thm_str,
-            &to_hex(&rec.activated_hash())[..16],
-            rec.install_now_value,
-            rec.continue_current_value,
-            rec.refines_thm_hash
-                .as_ref()
-                .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned()),
-            rec.migration_thm_hash
-                .as_ref()
-                .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned())
-        );
+        match rec.activation_mode {
+            ActivationMode::ColdInstall => {
+                let _ = writeln!(
+                    out,
+                    "  activation: mode=cold_install label={} kind={} policy_ver={} scope={} thm_hash={} active={} migration={}",
+                    rec.label,
+                    rec.kind_tag,
+                    rec.policy_ver,
+                    scope_str,
+                    thm_str,
+                    &to_hex(&rec.activated_hash())[..16],
+                    rec.migration_thm_hash
+                        .as_ref()
+                        .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned())
+                );
+            }
+            ActivationMode::ProvedUpgrade => {
+                let _ = writeln!(
+                    out,
+                    "  activation: mode=proved_upgrade label={} kind={} policy_ver={} scope={} thm_hash={} active={} install_now={} > continue={} switch_thm={} refines={} migration={}",
+                    rec.label,
+                    rec.kind_tag,
+                    rec.policy_ver,
+                    scope_str,
+                    thm_str,
+                    &to_hex(&rec.activated_hash())[..16],
+                    rec.install_now_value,
+                    rec.continue_current_value,
+                    rec.switch_thm_hash
+                        .as_ref()
+                        .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned()),
+                    rec.refines_thm_hash
+                        .as_ref()
+                        .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned()),
+                    rec.migration_thm_hash
+                        .as_ref()
+                        .map_or_else(|| "none".to_owned(), |h| to_hex(h)[..16].to_owned())
+                );
+            }
+        }
     }
     Ok(out)
 }
@@ -2937,10 +2932,10 @@ mod tests {
     #[test]
     fn cli_bootstrap_rejects_insufficient_evidence_and_preserves_incumbent() {
         use archive_policy::{
-            ActivationError, ActivationPatch, ActivationSnapshot, Activator, ContinuationRollout,
-            EncodedTraceObligationSpec, MigrationObligation, MigrationProofStatus, Obligation,
-            PatchKind, ProofScope, RolloutDeployment, SeatsObligationSpec, SwitchCertificate,
-            WasmAbi,
+            ActivationError, ActivationMode, ActivationPatch, ActivationSnapshot, Activator,
+            ContinuationRollout, EncodedTraceObligationSpec, MigrationObligation,
+            MigrationProofStatus, Obligation, PatchKind, ProofScope, RolloutDeployment,
+            SeatsObligationSpec, SwitchCertificate, WasmAbi,
         };
         use archive_prelude::admit_prelude;
         use holw_core::core::Core;
@@ -3224,9 +3219,12 @@ mod tests {
         )
         .expect("valid full-evidence Seats bootstrap succeeds");
         assert_eq!(rec.verified_scope(), Some(ProofScope::FiniteDomain));
+        assert_eq!(rec.activation_mode, ActivationMode::ColdInstall);
+        assert_eq!(rec.switch_thm_hash, None);
         let cas_seats_s = cas_seats.to_string_lossy().into_owned();
         let replayed_boot = run_args(&["wrela", "replay", "--cas", &cas_seats_s]);
         assert!(replayed_boot.contains("REPLAY_OK"));
+        assert!(replayed_boot.contains("mode=cold_install"));
         assert!(replayed_boot.contains("policy_ver=2"));
         assert!(replayed_boot.contains("scope=FiniteDomain"));
 
@@ -3438,10 +3436,12 @@ mod tests {
             // 3. Both CAS directories replay cleanly from genesis.
             let rep_eg_cli = run_args(&["wrela", "replay", "--cas", &cas_egraph_s]);
             assert!(rep_eg_cli.contains("REPLAY_OK"));
+            assert!(rep_eg_cli.contains("mode=proved_upgrade"));
             assert!(rep_eg_cli.contains("activations_verified=1"));
 
             let rep_noop_cli = run_args(&["wrela", "replay", "--cas", &cas_noop_s]);
             assert!(rep_noop_cli.contains("REPLAY_OK"));
+            assert!(rep_noop_cli.contains("mode=cold_install"));
             assert!(rep_noop_cli.contains("activations_verified=1"));
 
             let replayed_noop = Core::replay(&cas_noop).expect("Core::replay noop CAS");
