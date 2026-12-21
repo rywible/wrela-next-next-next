@@ -251,6 +251,12 @@ class HolWasmSpec:
                     raise H.HolV2Error(f"{label}: duplicate ext_id {form.ext_id:#x}")
                 defs[form.ext_id] = form.rhs
 
+        # Verify local conservative NAT_OF_U16 helper matches canonical prov_holw_v2.rs definition
+        expected_u16 = H.mk_nat_of_u16_rhs()
+        for uid in (0x3019000F, 0x3019100F, 0x3019200F):
+            if defs.get(uid) != expected_u16:
+                raise H.HolV2Error(f"missing or mutated canonical NAT_OF_U16 def at {uid:#x}")
+
         # --- Extract decode.hol ---
         magic = H.decode_bytes(defs[0x30190000])
 
@@ -1717,37 +1723,37 @@ class WasmInstance:
                     else:
                         raise RuntimeError(f"unhandled 0x3017 math_id {mid:#x}")
 
-                # --- Linear Memory ops (0x3014_xxxx) ---
+                # --- Linear Memory ops (0x3014_xxxx: linmem.rs 0x3014_0012..0018 + adapters 0x3014_01xx) ---
                 elif hi == 0x3014:
                     assert mem is not None
-                    if 0x30140010 <= mid <= 0x3014001C:  # loads
+                    if mid in (H.C_MEM_LOAD_U32_LE, H.C_MEM_LOAD_U64_LE) or (0x30140110 <= mid <= 0x3014011A):  # loads
                         _align, offset = ins.imm  # type: ignore[misc]
                         addr = int(stack.pop()) & 0xFFFFFFFF
                         ea = addr + offset  # exact non-wrapping u64 addition
                         raw = mem.read(ea, mw, oob_name, check=bool(tmask & T_OOB_MEM))
-                        if mid == 0x3014001C:  # v128.load
+                        if mid == 0x3014011A:  # v128.load
                             stack.append(raw)
                         else:
                             val = int.from_bytes(raw, "little", signed=(sem == 2))
                             out_mask = 0xFFFFFFFF if ent.lift_id == 0x30170066 else 0xFFFFFFFFFFFFFFFF
                             stack.append(val & out_mask)
-                    elif 0x30140020 <= mid <= 0x30140027:  # stores
+                    elif mid in (H.C_MEM_STORE_U32_LE, H.C_MEM_STORE_U64_LE) or (0x30140120 <= mid <= 0x30140125):  # stores
                         _align, offset = ins.imm  # type: ignore[misc]
                         v = stack.pop()
                         addr = int(stack.pop()) & 0xFFFFFFFF
                         ea = addr + offset
-                        if mid == 0x30140027:  # v128.store
+                        if mid == 0x30140125:  # v128.store
                             raw = bytes(v)  # type: ignore[arg-type]
                         else:
                             iv = int(v) & ((1 << (mw * 8)) - 1)  # type: ignore[arg-type]
                             raw = iv.to_bytes(mw, "little")
                         mem.write(ea, raw, oob_name)
-                    elif mid == 0x30140030:  # mem_size
+                    elif mid == 0x30140130:  # mem_size
                         stack.append(mem.pages & 0xFFFFFFFF)
-                    elif mid == 0x30140031:  # mem_grow
+                    elif mid == H.C_MEM_GROW_BOUNDED:  # mem_grow (0x30140018)
                         delta = int(stack.pop()) & 0xFFFFFFFF
                         stack.append(mem.grow(delta))
-                    elif mid == 0x30140032:  # mem_copy
+                    elif mid == 0x30140132:  # mem_copy
                         n = int(stack.pop()) & 0xFFFFFFFF
                         s = int(stack.pop()) & 0xFFFFFFFF
                         d = int(stack.pop()) & 0xFFFFFFFF
@@ -1756,7 +1762,7 @@ class WasmInstance:
                         if n > 0:
                             buf = mem.read(s, n, oob_name)
                             mem.write(d, buf, oob_name)
-                    elif mid == 0x30140033:  # mem_fill
+                    elif mid == 0x30140133:  # mem_fill
                         n = int(stack.pop()) & 0xFFFFFFFF
                         val_b = int(stack.pop()) & 0xFF
                         d = int(stack.pop()) & 0xFFFFFFFF
@@ -1785,11 +1791,11 @@ class WasmInstance:
         imm: object,
         stack: List[Val],
     ) -> None:
-        # --- Bv32 (0x3013_01xx) ---
-        if 0x30130100 <= mid <= 0x301301FF:
+        # --- Bv32 (bv.rs 0x3013_0038..0043 + extended Wasm 0x3013_01xx) ---
+        if (0x30130038 <= mid <= 0x30130043) or (0x30130100 <= mid <= 0x301301FF):
             if mid == 0x30130100:  # bv32_eqz
                 stack.append(1 if (int(stack.pop()) & 0xFFFFFFFF) == 0 else 0)
-            elif mid == 0x30130101:  # bv32_eq
+            elif mid == H.C_BV32_EQ:  # bv32_eq (0x30130042)
                 b, a = int(stack.pop()) & 0xFFFFFFFF, int(stack.pop()) & 0xFFFFFFFF
                 stack.append(1 if a == b else 0)
             elif mid == 0x30130102:  # bv32_ne
@@ -1798,7 +1804,7 @@ class WasmInstance:
             elif mid == 0x30130103:  # bv32_lt_s
                 b, a = _s32(int(stack.pop())), _s32(int(stack.pop()))
                 stack.append(1 if a < b else 0)
-            elif mid == 0x30130104:  # bv32_lt_u
+            elif mid == H.C_BV32_LTU:  # bv32_lt_u (0x30130043)
                 b, a = int(stack.pop()) & 0xFFFFFFFF, int(stack.pop()) & 0xFFFFFFFF
                 stack.append(1 if a < b else 0)
             elif mid == 0x30130105:  # bv32_gt_s
@@ -1825,13 +1831,13 @@ class WasmInstance:
                 stack.append(_ctz(int(stack.pop()), 32))
             elif mid == 0x30130112:  # bv32_popcnt
                 stack.append(_popcnt(int(stack.pop()), 32))
-            elif mid == 0x30130113:  # bv32_add
+            elif mid == H.C_BV32_ADD:  # bv32_add (0x30130038)
                 b, a = int(stack.pop()), int(stack.pop())
                 stack.append((a + b) & 0xFFFFFFFF)
-            elif mid == 0x30130114:  # bv32_sub
+            elif mid == H.C_BV32_SUB:  # bv32_sub (0x30130039)
                 b, a = int(stack.pop()), int(stack.pop())
                 stack.append((a - b) & 0xFFFFFFFF)
-            elif mid == 0x30130115:  # bv32_mul
+            elif mid == H.C_BV32_MUL:  # bv32_mul (0x3013003a)
                 b, a = int(stack.pop()), int(stack.pop())
                 stack.append((a * b) & 0xFFFFFFFF)
             elif mid == 0x30130116:  # bv32_div_s_checked
@@ -1841,7 +1847,7 @@ class WasmInstance:
                 if a == -0x80000000 and b == -1 and (tmask & T_INT_OVERFLOW):
                     raise self._trap(2, "integer overflow")
                 stack.append(_trunc_div_s(a, b) & 0xFFFFFFFF)
-            elif mid == 0x30130117:  # bv32_div_u_checked
+            elif mid == H.C_BV32_DIVU:  # bv32_div_u (0x3013003b)
                 b, a = int(stack.pop()) & 0xFFFFFFFF, int(stack.pop()) & 0xFFFFFFFF
                 if b == 0 and (tmask & T_DIV_ZERO):
                     raise self._trap(1, "integer divide by zero")
@@ -1854,27 +1860,27 @@ class WasmInstance:
                     stack.append(0)
                 else:
                     stack.append(_trunc_rem_s(a, b) & 0xFFFFFFFF)
-            elif mid == 0x30130119:  # bv32_rem_u_checked
+            elif mid == H.C_BV32_MODU:  # bv32_rem_u (0x3013003c)
                 b, a = int(stack.pop()) & 0xFFFFFFFF, int(stack.pop()) & 0xFFFFFFFF
                 if b == 0 and (tmask & T_DIV_ZERO):
                     raise self._trap(1, "integer divide by zero")
                 stack.append((a % b) & 0xFFFFFFFF)
-            elif mid == 0x3013011A:  # bv32_and
+            elif mid == H.C_BV32_AND:  # bv32_and (0x3013003d)
                 b, a = int(stack.pop()), int(stack.pop())
                 stack.append((a & b) & 0xFFFFFFFF)
-            elif mid == 0x3013011B:  # bv32_or
+            elif mid == H.C_BV32_OR:  # bv32_or (0x3013003e)
                 b, a = int(stack.pop()), int(stack.pop())
                 stack.append((a | b) & 0xFFFFFFFF)
-            elif mid == 0x3013011C:  # bv32_xor
+            elif mid == H.C_BV32_XOR:  # bv32_xor (0x3013003f)
                 b, a = int(stack.pop()), int(stack.pop())
                 stack.append((a ^ b) & 0xFFFFFFFF)
-            elif mid == 0x3013011D:  # bv32_shl
+            elif mid == H.C_BV32_SHL:  # bv32_shl (0x30130040)
                 b, a = int(stack.pop()) & mw, int(stack.pop()) & 0xFFFFFFFF
                 stack.append((a << b) & 0xFFFFFFFF)
             elif mid == 0x3013011E:  # bv32_shr_s
                 b, a = int(stack.pop()) & mw, _s32(int(stack.pop()))
                 stack.append((a >> b) & 0xFFFFFFFF)
-            elif mid == 0x3013011F:  # bv32_shr_u
+            elif mid == H.C_BV32_SHRU:  # bv32_shr_u (0x30130041)
                 b, a = int(stack.pop()) & mw, int(stack.pop()) & 0xFFFFFFFF
                 stack.append((a >> b) & 0xFFFFFFFF)
             elif mid == 0x30130120:  # bv32_rotl
@@ -1893,11 +1899,11 @@ class WasmInstance:
                 raise RuntimeError(f"unhandled bv32 math_id {mid:#x}")
             return
 
-        # --- Bv64 (0x3013_02xx) ---
-        if 0x30130200 <= mid <= 0x301302FF:
+        # --- Bv64 (bv.rs 0x3013_0057..0062 + extended Wasm 0x3013_02xx) ---
+        if (0x30130057 <= mid <= 0x30130062) or (0x30130200 <= mid <= 0x301302FF):
             if mid == 0x30130200:  # bv64_eqz
                 stack.append(1 if (int(stack.pop()) & 0xFFFFFFFFFFFFFFFF) == 0 else 0)
-            elif mid == 0x30130201:  # bv64_eq
+            elif mid == H.C_BV64_EQ:  # bv64_eq (0x30130061)
                 b, a = int(stack.pop()) & 0xFFFFFFFFFFFFFFFF, int(stack.pop()) & 0xFFFFFFFFFFFFFFFF
                 stack.append(1 if a == b else 0)
             elif mid == 0x30130202:  # bv64_ne
@@ -1906,7 +1912,7 @@ class WasmInstance:
             elif mid == 0x30130203:  # bv64_lt_s
                 b, a = _s64(int(stack.pop())), _s64(int(stack.pop()))
                 stack.append(1 if a < b else 0)
-            elif mid == 0x30130204:  # bv64_lt_u
+            elif mid == H.C_BV64_LTU:  # bv64_lt_u (0x30130062)
                 b, a = int(stack.pop()) & 0xFFFFFFFFFFFFFFFF, int(stack.pop()) & 0xFFFFFFFFFFFFFFFF
                 stack.append(1 if a < b else 0)
             elif mid == 0x30130205:  # bv64_gt_s
@@ -1933,13 +1939,13 @@ class WasmInstance:
                 stack.append(_ctz(int(stack.pop()), 64))
             elif mid == 0x30130212:  # bv64_popcnt
                 stack.append(_popcnt(int(stack.pop()), 64))
-            elif mid == 0x30130213:  # bv64_add
+            elif mid == H.C_BV64_ADD:  # bv64_add (0x30130057)
                 b, a = int(stack.pop()), int(stack.pop())
                 stack.append((a + b) & 0xFFFFFFFFFFFFFFFF)
-            elif mid == 0x30130214:  # bv64_sub
+            elif mid == H.C_BV64_SUB:  # bv64_sub (0x30130058)
                 b, a = int(stack.pop()), int(stack.pop())
                 stack.append((a - b) & 0xFFFFFFFFFFFFFFFF)
-            elif mid == 0x30130215:  # bv64_mul
+            elif mid == H.C_BV64_MUL:  # bv64_mul (0x30130059)
                 b, a = int(stack.pop()), int(stack.pop())
                 stack.append((a * b) & 0xFFFFFFFFFFFFFFFF)
             elif mid == 0x30130216:  # bv64_div_s_checked
@@ -1949,7 +1955,7 @@ class WasmInstance:
                 if a == -0x8000000000000000 and b == -1 and (tmask & T_INT_OVERFLOW):
                     raise self._trap(2, "integer overflow")
                 stack.append(_trunc_div_s(a, b) & 0xFFFFFFFFFFFFFFFF)
-            elif mid == 0x30130217:  # bv64_div_u_checked
+            elif mid == H.C_BV64_DIVU:  # bv64_div_u (0x3013005a)
                 b, a = int(stack.pop()) & 0xFFFFFFFFFFFFFFFF, int(stack.pop()) & 0xFFFFFFFFFFFFFFFF
                 if b == 0 and (tmask & T_DIV_ZERO):
                     raise self._trap(1, "integer divide by zero")
@@ -1962,27 +1968,27 @@ class WasmInstance:
                     stack.append(0)
                 else:
                     stack.append(_trunc_rem_s(a, b) & 0xFFFFFFFFFFFFFFFF)
-            elif mid == 0x30130219:  # bv64_rem_u_checked
+            elif mid == H.C_BV64_MODU:  # bv64_rem_u (0x3013005b)
                 b, a = int(stack.pop()) & 0xFFFFFFFFFFFFFFFF, int(stack.pop()) & 0xFFFFFFFFFFFFFFFF
                 if b == 0 and (tmask & T_DIV_ZERO):
                     raise self._trap(1, "integer divide by zero")
                 stack.append((a % b) & 0xFFFFFFFFFFFFFFFF)
-            elif mid == 0x3013021A:  # bv64_and
+            elif mid == H.C_BV64_AND:  # bv64_and (0x3013005c)
                 b, a = int(stack.pop()), int(stack.pop())
                 stack.append((a & b) & 0xFFFFFFFFFFFFFFFF)
-            elif mid == 0x3013021B:  # bv64_or
+            elif mid == H.C_BV64_OR:  # bv64_or (0x3013005d)
                 b, a = int(stack.pop()), int(stack.pop())
                 stack.append((a | b) & 0xFFFFFFFFFFFFFFFF)
-            elif mid == 0x3013021C:  # bv64_xor
+            elif mid == H.C_BV64_XOR:  # bv64_xor (0x3013005e)
                 b, a = int(stack.pop()), int(stack.pop())
                 stack.append((a ^ b) & 0xFFFFFFFFFFFFFFFF)
-            elif mid == 0x3013021D:  # bv64_shl
+            elif mid == H.C_BV64_SHL:  # bv64_shl (0x3013005f)
                 b, a = int(stack.pop()) & mw, int(stack.pop()) & 0xFFFFFFFFFFFFFFFF
                 stack.append((a << b) & 0xFFFFFFFFFFFFFFFF)
             elif mid == 0x3013021E:  # bv64_shr_s
                 b, a = int(stack.pop()) & mw, _s64(int(stack.pop()))
                 stack.append((a >> b) & 0xFFFFFFFFFFFFFFFF)
-            elif mid == 0x3013021F:  # bv64_shr_u
+            elif mid == H.C_BV64_SHRU:  # bv64_shr_u (0x30130060)
                 b, a = int(stack.pop()) & mw, int(stack.pop()) & 0xFFFFFFFFFFFFFFFF
                 stack.append((a >> b) & 0xFFFFFFFFFFFFFFFF)
             elif mid == 0x30130220:  # bv64_rotl
@@ -2062,21 +2068,21 @@ class WasmInstance:
             stack.append(_pack_lanes(res, mw))
             return
 
-        # Bitwise & any_true (0x3013_0350..0x3013_0356)
-        if 0x30130350 <= mid <= 0x30130356:
+        # Bitwise & any_true (bv.rs 0x3013_007c..007e + extended 0x3013_0350..0356)
+        if mid in (H.C_BV128_AND, H.C_BV128_OR, H.C_BV128_XOR) or (0x30130350 <= mid <= 0x30130356):
             if mid == 0x30130350:  # not
                 a = _v128_int(bytes(stack.pop()))  # type: ignore[arg-type]
                 stack.append(_int_v128(~a))
-            elif mid == 0x30130351:  # and
+            elif mid == H.C_BV128_AND:  # and (0x3013007c)
                 b, a = _v128_int(bytes(stack.pop())), _v128_int(bytes(stack.pop()))  # type: ignore[arg-type]
                 stack.append(_int_v128(a & b))
             elif mid == 0x30130352:  # andnot
                 b, a = _v128_int(bytes(stack.pop())), _v128_int(bytes(stack.pop()))  # type: ignore[arg-type]
                 stack.append(_int_v128(a & (~b)))
-            elif mid == 0x30130353:  # or
+            elif mid == H.C_BV128_OR:  # or (0x3013007d)
                 b, a = _v128_int(bytes(stack.pop())), _v128_int(bytes(stack.pop()))  # type: ignore[arg-type]
                 stack.append(_int_v128(a | b))
-            elif mid == 0x30130354:  # xor
+            elif mid == H.C_BV128_XOR:  # xor (0x3013007e)
                 b, a = _v128_int(bytes(stack.pop())), _v128_int(bytes(stack.pop()))  # type: ignore[arg-type]
                 stack.append(_int_v128(a ^ b))
             elif mid == 0x30130355:  # bitselect

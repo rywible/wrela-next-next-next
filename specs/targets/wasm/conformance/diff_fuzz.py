@@ -996,8 +996,8 @@ def run_negative_control(
     val_src = open(os.path.join(WASM_DIR, "validate.hol"), "r", encoding="utf-8").read()
     exe_src = open(os.path.join(WASM_DIR, "exec_wasm_op.hol"), "r", encoding="utf-8").read()
 
-    # Mutate i32.add (0x30130113) -> bv32_sub (0x30130114)
-    mut_exe = exe_src.replace("(const 0x30130113)", "(const 0x30130114)", 1)
+    # Mutate i32.add (C_BV32_ADD 0x30130038) -> C_BV32_SUB (0x30130039)
+    mut_exe = exe_src.replace("(const 0x30130038)", "(const 0x30130039)", 1)
     assert mut_exe != exe_src
     mut_spec = E.HolWasmSpec.from_sources(dec_src, val_src, mut_exe, verify_pin=False)
 

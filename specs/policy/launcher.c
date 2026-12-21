@@ -121,6 +121,7 @@ int main(int argc, char **argv) {
     char *cas_dir = NULL, *ptr_path = NULL, *seed_bin = NULL, *target_str = NULL;
     const char *hex_args[4] = { NULL, NULL, NULL, NULL };
     size_t arg_lens[4] = { 0u, 0u, 0u, 0u }, pos = 0u, j;
+    HashV2 hv;
     uint8_t digest[128];
     char hex_digest[257];
     int i;
@@ -144,7 +145,9 @@ int main(int argc, char **argv) {
     g_canon[pos++] = 0x13u; g_canon[pos++] = 0x13u; g_canon[pos++] = 0x13u; g_canon[pos++] = 0x13u;
     if (emit_const0(&pos, ACTIVATE_AUTH_EXT) != 0) return 1;
     for (j = 0u; j < 4u; j++) if (emit_bytes_lit(&pos, g_arg[j], arg_lens[j]) != 0) return 1;
-    hv2_tagged(thm_tag, 13u, g_canon, pos, digest);
+    hv2_init(&hv, thm_tag, 13u);
+    hv2_update(&hv, g_canon, (uint32_t)pos);
+    hv2_final(&hv, digest);
     for (j = 0u; j < 128u; j++) {
         hex_digest[j * 2u] = hex_chars[(digest[j] >> 4) & 0x0Fu];
         hex_digest[j * 2u + 1u] = hex_chars[digest[j] & 0x0Fu];

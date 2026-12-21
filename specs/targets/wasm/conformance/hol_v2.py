@@ -29,50 +29,110 @@ TY_IND = 2
 CONST_EQ = 0
 CONST_CHOICE = 1
 
-# Locked kernel / byte-literal / combinator IDs (§3.5)
-C_NIB_BASE = 0x30110020  # 0x30110020..0x3011002f => nibbles 0..15
-C_W32 = 0x30110013
-C_BNIL = 0x30120000
-C_BCONS = 0x30120001
-C_B8 = 0x30120002
+# Locked kernel / byte-literal / foundational IDs (archive/theories/ at PR-47 ee20126)
+C_BOOL_TRUE = 0x00000064   # holw_sdk::proof::C_TRUE (100)
+C_BOOL_FALSE = 0x30000002  # archive/theories/src/logic.rs::C_FALSE
 
-# Proof combinators (0x3016_xxxx)
-TY_NAT = 0x30160000
-TY_PAIR = 0x30160001
-TY_LIST = 0x30160002
-TY_OPTION = 0x30160003
-TY_RESULT = 0x30160004
-TY_BYTES = 0x30160005
-TY_BYTE = 0x30160006
-TY_WORD32 = 0x30160007
-TY_NIB = 0x30160008
+TY_PAIR = 0x30000022       # archive/theories/src/logic.rs::TY_PAIR
+C_PAIR_MK = 0x30000025     # archive/theories/src/logic.rs::C_PAIR
 
-C_BOOL_TRUE = 0x30160010
-C_BOOL_FALSE = 0x30160011
-C_NAT_ZERO = 0x30160020
-C_NAT_SUC = 0x30160021
-C_NAT_OF_W32 = 0x30160022
-C_NAT_OF_B8 = 0x30160029
-C_NAT_OF_U16 = 0x3016002A
-C_PAIR_MK = 0x30160030
-C_LIST_NIL = 0x30160040
-C_LIST_CONS = 0x30160041
+TY_NAT = 0x30000104        # archive/theories/src/nat_list.rs::TY_NAT
+C_NAT_ZERO = 0x30000107    # archive/theories/src/nat_list.rs::C_NAT_ZERO
+C_NAT_SUC = 0x30000108     # archive/theories/src/nat_list.rs::C_NAT_SUC
 
-# Bitvector types (0x3013_xxxx)
-TY_BV8 = 0x30130000
-TY_BV16 = 0x30130001
-TY_BV32 = 0x30130002
-TY_BV64 = 0x30130003
-TY_BV128 = 0x30130004
+TY_LIST = 0x30000123       # archive/theories/src/nat_list.rs::TY_LIST
+C_LIST_NIL = 0x30000126    # archive/theories/src/nat_list.rs::C_NIL
+C_LIST_CONS = 0x30000127   # archive/theories/src/nat_list.rs::C_CONS
 
-# LinMem type (0x3014_xxxx)
-TY_LINMEM = 0x30140000
+TY_OPTION = 0x30030040     # archive/theories/src/godel_switch.rs::TY_OPTION
 
-# Abstract VM types (0x3017_xxxx)
-TY_VMSTATE = 0x30170000
-TY_VAL = 0x30170001
-TY_TRAP = 0x30170002
-TY_OUTCOME = 0x30170003
+# Locked §3.5 reflection / byte-literal / Nat-byte primitives (chkvm.rs & prov_holw_v2.rs)
+C_W32 = 0x30110013         # archive/theories/src/chkvm.rs::C_W32
+C_NIB_BASE = 0x30110020    # 0x30110020..0x3011002f => nibbles 0..15 (prov_holw_v2.rs)
+C_BNIL = 0x30120000        # archive/theories/src/prov_holw_v2.rs::C_BNIL
+C_BCONS = 0x30120001       # archive/theories/src/prov_holw_v2.rs::C_BCONS
+C_B8 = 0x30120002          # archive/theories/src/prov_holw_v2.rs::C_B8
+C_NAT_ADD = 0x30120012     # archive/theories/src/prov_holw_v2.rs::C_NAT_ADD
+C_NAT_MUL = 0x30120014     # archive/theories/src/prov_holw_v2.rs::C_NAT_MUL
+C_BYTE_TO_NAT = 0x3012001E # archive/theories/src/prov_holw_v2.rs::C_BYTE_TO_NAT
+C_NAT_OF_B8 = C_BYTE_TO_NAT
+C_POW2_8 = 0x30120036      # archive/theories/src/prov_holw_v2.rs::C_POW2_8
+
+# Proof combinators (archive/theories/src/proof_combinators.rs, 0x3016_xxxx)
+TY_SUM = 0x30160010
+TY_RESULT = TY_SUM
+C_IS_SUM_REP = 0x30160011
+C_ABS_SUM = 0x30160012
+C_REP_SUM = 0x30160013
+C_INL = 0x30160014
+C_INR = 0x30160015
+C_SUM_CASE = 0x30160016
+C_FIX_LFP = 0x30160030
+C_MONOTONE = 0x30160031
+
+# Bitvector types & canonical ops (archive/theories/src/bv.rs, 0x3013_xxxx)
+TY_BV8 = 0x30130010
+TY_BV32 = 0x30130030
+C_BV32_ADD = 0x30130038
+C_BV32_SUB = 0x30130039
+C_BV32_MUL = 0x3013003A
+C_BV32_DIVU = 0x3013003B
+C_BV32_MODU = 0x3013003C
+C_BV32_AND = 0x3013003D
+C_BV32_OR = 0x3013003E
+C_BV32_XOR = 0x3013003F
+C_BV32_SHL = 0x30130040
+C_BV32_SHRU = 0x30130041
+C_BV32_EQ = 0x30130042
+C_BV32_LTU = 0x30130043
+
+TY_BV64 = 0x30130050
+C_BV64_ADD = 0x30130057
+C_BV64_SUB = 0x30130058
+C_BV64_MUL = 0x30130059
+C_BV64_DIVU = 0x3013005A
+C_BV64_MODU = 0x3013005B
+C_BV64_AND = 0x3013005C
+C_BV64_OR = 0x3013005D
+C_BV64_XOR = 0x3013005E
+C_BV64_SHL = 0x3013005F
+C_BV64_SHRU = 0x30130060
+C_BV64_EQ = 0x30130061
+C_BV64_LTU = 0x30130062
+
+TY_BV128 = 0x30130070
+C_BV128_AND = 0x3013007C
+C_BV128_OR = 0x3013007D
+C_BV128_XOR = 0x3013007E
+
+# LinMem type & canonical ops (archive/theories/src/linmem.rs, 0x3014_xxxx)
+TY_LINMEM = 0x30140001
+C_MEM_LOAD_U8 = 0x30140010
+C_MEM_LOAD_LE4 = 0x30140011
+C_MEM_LOAD_U32_LE = 0x30140012
+C_MEM_LOAD_U64_LE = 0x30140013
+C_MEM_STORE_U8 = 0x30140014
+C_MEM_STORE_LE4 = 0x30140015
+C_MEM_STORE_U32_LE = 0x30140016
+C_MEM_STORE_U64_LE = 0x30140017
+C_MEM_GROW_BOUNDED = 0x30140018
+
+# Abstract VM combinators (archive/theories/src/abstract_vm.rs, 0x3017_0001..0006)
+C_VM_STEP_N = 0x30170001
+C_VM_IS_HALTED = 0x30170002
+C_VM_STEP_HALTED = 0x30170003
+C_VM_RUN_HALTED = 0x30170004
+C_VM_STEP_COMPOSE = 0x30170005
+C_VM_STEP_N_FN = 0x30170006
+
+# DetWasm VM semantic types (0x3017_0100..0103, disjoint from abstract_vm.rs 0x3017_0001..0006)
+TY_VMSTATE = 0x30170100
+TY_VAL = 0x30170101
+TY_TRAP = 0x30170102
+TY_OUTCOME = 0x30170103
+
+# Local conservative NAT_OF_U16 helper IDs defined in specs/targets/wasm/*.hol
+WASM_NAT_OF_U16_IDS = frozenset((0x3019000F, 0x3019100F, 0x3019200F))
 
 HOLFILE_DOMAIN_TAG = b"WRELA-V2-HOLFILE\x00"
 
@@ -170,20 +230,6 @@ class HolV2Error(ValueError):
 T_BOOL = TyApp(TY_BOOL, ())
 T_IND = TyApp(TY_IND, ())
 T_NAT = TyApp(TY_NAT, ())
-T_BYTES = TyApp(TY_BYTES, ())
-T_BYTE = TyApp(TY_BYTE, ())
-T_WORD32 = TyApp(TY_WORD32, ())
-T_NIB = TyApp(TY_NIB, ())
-T_BV8 = TyApp(TY_BV8, ())
-T_BV16 = TyApp(TY_BV16, ())
-T_BV32 = TyApp(TY_BV32, ())
-T_BV64 = TyApp(TY_BV64, ())
-T_BV128 = TyApp(TY_BV128, ())
-T_LINMEM = TyApp(TY_LINMEM, ())
-T_VMSTATE = TyApp(TY_VMSTATE, ())
-T_VAL = TyApp(TY_VAL, ())
-T_TRAP = TyApp(TY_TRAP, ())
-T_OUTCOME = TyApp(TY_OUTCOME, ())
 
 
 def t_fun(a: HolType, b: HolType) -> HolType:
@@ -201,6 +247,22 @@ def t_list(a: HolType) -> HolType:
 def t_res(a: HolType, b: HolType) -> HolType:
     return TyApp(TY_RESULT, (a, b))
 
+
+# Exact compound type aliases matching archive/theories/src/{prov_holw_v2,chkvm}.rs
+T_NIB = t_pair(t_pair(T_BOOL, T_BOOL), t_pair(T_BOOL, T_BOOL))
+T_BYTE = t_pair(T_NIB, T_NIB)
+T_BYTES = t_list(T_BYTE)
+T_WORD32 = t_pair(t_pair(T_BYTE, T_BYTE), t_pair(T_BYTE, T_BYTE))
+
+T_BV8 = TyApp(TY_BV8, ())
+T_BV32 = TyApp(TY_BV32, ())
+T_BV64 = TyApp(TY_BV64, ())
+T_BV128 = TyApp(TY_BV128, ())
+T_LINMEM = TyApp(TY_LINMEM, ())
+T_VMSTATE = TyApp(TY_VMSTATE, ())
+T_VAL = TyApp(TY_VAL, ())
+T_TRAP = TyApp(TY_TRAP, ())
+T_OUTCOME = TyApp(TY_OUTCOME, ())
 
 T_VMOPSEM = t_fun(T_VMSTATE, T_OUTCOME)
 
@@ -601,9 +663,17 @@ def mk_byte(b: int) -> HolTerm:
     return TmApp(TmApp(TmConst(C_B8), mk_nib(b & 0xF)), mk_nib((b >> 4) & 0xF))
 
 
-def mk_u16(v: int) -> HolTerm:
+def mk_nat_of_u16_rhs() -> HolTerm:
+    """Conservative 0x07 definition of Byte -> Byte -> Nat from prov_holw_v2.rs primitives."""
+    lo_nat = TmApp(TmConst(C_BYTE_TO_NAT), TmBVar(1, T_BYTE))
+    hi_nat = TmApp(TmConst(C_BYTE_TO_NAT), TmBVar(0, T_BYTE))
+    hi_scaled = TmApp(TmApp(TmConst(C_NAT_MUL), TmConst(C_POW2_8)), hi_nat)
+    return TmLam(T_BYTE, TmLam(T_BYTE, TmApp(TmApp(TmConst(C_NAT_ADD), lo_nat), hi_scaled)))
+
+
+def mk_u16(v: int, u16_const_id: int = 0x3019000F) -> HolTerm:
     assert 0 <= v <= 0xFFFF
-    return TmApp(TmApp(TmConst(C_NAT_OF_U16), mk_byte(v & 0xFF)), mk_byte((v >> 8) & 0xFF))
+    return TmApp(TmApp(TmConst(u16_const_id), mk_byte(v & 0xFF)), mk_byte((v >> 8) & 0xFF))
 
 
 def mk_bytes(bs: bytes) -> HolTerm:
@@ -654,13 +724,14 @@ def decode_byte(tm: HolTerm) -> int:
     raise HolV2Error(f"expected C_B8(lo, hi), got {print_term(tm)}")
 
 
-def decode_u16(tm: HolTerm) -> int:
+def decode_u16(tm: HolTerm, u16_const_ids: Sequence[int] = ()) -> int:
     head, args = unfold_app(tm)
-    if isinstance(head, TmConst) and head.ext_id == C_NAT_OF_U16 and len(args) == 2:
+    allowed = u16_const_ids if u16_const_ids else WASM_NAT_OF_U16_IDS
+    if isinstance(head, TmConst) and head.ext_id in allowed and len(args) == 2:
         lo = decode_byte(args[0])
         hi = decode_byte(args[1])
         return lo | (hi << 8)
-    raise HolV2Error(f"expected C_NAT_OF_U16(lo, hi), got {print_term(tm)}")
+    raise HolV2Error(f"expected NAT_OF_U16(lo, hi), got {print_term(tm)}")
 
 
 def decode_bool(tm: HolTerm) -> bool:

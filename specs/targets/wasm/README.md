@@ -50,14 +50,15 @@ Every `DetWasm` opcode (236 total: 110 core single-byte opcodes, 2 `0xFC` bulk-m
 - `0x30192002` (`EXEC_MEM_CONFIG`): 64 KiB page size, 65,536-page Wasm32 max, exact 64-bit unsigned `addr + offset` overflow checking, `-1` (`0xffffffff`) on failed `memory.grow`, 256 call-depth bound.
 - `0x30192020` (`EXEC_ROW`) and `0x30192FFF` (`EXEC_WASM_OP_TABLE`): flat list of all 236 `(op_id, lifted_0x07_math_op, shift_mask_or_width, trap_mask, sem_tag)` rows binding every opcode onto its `0x3013_xxxx` (`Bv32`/`Bv64`/`Bv128`), `0x3014_xxxx` (`LinMem`), or `0x3017_xxxx` (`VmState`) primitive with exact trap guards (`INT32_MIN / -1`, `INT64_MIN / -1`, `/ 0`, `% 0`, OOB memory).
 
-### External `0x07` ID Block Alignment (`m2_locked_abi_spec.md` §3.5)
+### External `0x07` ID Block Alignment (`m2_locked_abi_spec.md` §3.5 & `archive/theories/`)
 
-- `0x3011_0020..0x3011_002F`: `C_NIB_0..C_NIB_15`
-- `0x3012_0000..0x3012_0002`: `C_BNIL`, `C_BCONS`, `C_B8`
-- `0x3013_0000..0x3013_03CF`: `Bv8`/`Bv16`/`Bv32`/`Bv64`/`Bv128` types and bitvector/SIMD operations
-- `0x3014_0000..0x3014_0033`: `LinMem` loads, stores, `mem_size`, `mem_grow`, `mem_copy`, `mem_fill`
-- `0x3016_0000..0x3016_0041`: core `Nat`, `Pair`, `List`, `Result`, `Bytes`, `Byte`, `Nib` combinators
-- `0x3017_0000..0x3017_006E`: `VmState`, `Trap`, `Outcome`, control primitives, and typed `VmOpSem` lift combinators
+- `0x0000_0064`, `0x3000_0002..0x3000_0127`, `0x3003_0040`: canonical `True`/`False`, `Pair`/`PairMk`, `Nat`/`Zero`/`Suc`, `List`/`Nil`/`Cons`, `Option` (`holw_sdk::proof`, `logic.rs`, `nat_list.rs`, `godel_switch.rs`)
+- `0x3011_0013`, `0x3011_0020..0x3011_002F`: `C_W32`, `C_NIB_0..C_NIB_15` (`chkvm.rs`, `prov_holw_v2.rs`)
+- `0x3012_0000..0x3012_0036`: `C_BNIL`, `C_BCONS`, `C_B8`, `C_NAT_ADD`, `C_NAT_MUL`, `C_BYTE_TO_NAT`, `C_POW2_8` (`prov_holw_v2.rs`; `Nib`/`Byte`/`Bytes`/`Word32` are compound `Pair`/`List` aliases)
+- `0x3013_0010..0x3013_007E` + `0x3013_0100..0x3013_03CF`: canonical `Bv8`/`Bv32`/`Bv64`/`Bv128` types and ops (`bv.rs`) plus disjoint extended Wasm/SIMD ops
+- `0x3014_0001..0x3014_0018` + `0x3014_0110..0x3014_0133`: canonical `LinMem` type and `load_u32_le`/`load_u64_le`/`store_u32_le`/`store_u64_le`/`grow_bounded` (`linmem.rs`) plus disjoint Wasm narrow/bulk/v128 memory adapters
+- `0x3016_0010..0x3016_0031`: `Sum`/`Result` and fixpoint proof combinators (`proof_combinators.rs`)
+- `0x3017_0010..0x3017_0071` + `0x3017_0100..0x3017_0103`: `Trap` constructors, control primitives, typed `VmOpSem` lifts, and `VmState`/`Val`/`Trap`/`Outcome` types (strictly disjoint from `abstract_vm.rs` `0x3017_0001..0x3017_0006`)
 
 ## Conformance & 4-Engine Differential Verification (`conformance/`)
 
