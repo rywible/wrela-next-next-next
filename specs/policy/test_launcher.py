@@ -282,12 +282,13 @@ def test_loc_and_c99_strictness() -> None:
 
 
 def test_all_hol_v2_files() -> None:
+    # Stage 4 contracts live in block 0x301B; Stage 5 wrela_compiler.{wrela,hol} lives in 0x3023 (tested by test_stage5_specs.py).
     expected_contracts = sorted(
         os.path.splitext(fn)[0] + ".hol"
         for fn in os.listdir(CONTRACTS_DIR)
-        if fn.endswith(".wrela") or fn == "eq_checker.rs"
+        if (fn.endswith(".wrela") and fn != "wrela_compiler.wrela") or fn == "eq_checker.rs"
     )
-    assert len(expected_contracts) == 9, f"expected 9 contract .hol files, got {expected_contracts}"
+    assert len(expected_contracts) == 9, f"expected 9 Stage 4 contract .hol files, got {expected_contracts}"
 
     targets = [("specs/policy/policy_laws.hol", POLICY_HOL, 0x301A0000, 0x301AFFFF)]
     for fn in expected_contracts:

@@ -1,0 +1,164 @@
+machine WrelaCompiler strength exact_io defaults SafeDefaultsV1 {
+  type EffectTag = 0..9
+  type PartId = 0..4
+  type ExitCode = 0..63
+  type StreamId = 1..2
+
+  part lex_parse: LexParse strength exact_bijection   allows []
+  part check:     Check    strength one_sided_sound   allows [CoreAdmit, CoreRegisterChecker, CoreQuery, EmitJson]
+  part search:    Search   strength underspec_detpar  allows [EmitJson]
+  part mine:      Mine     strength non_authoritative allows [EmitJson, Conjecture, CatalogEntry]
+
+  effect Exit(code: U32)
+  effect ReadFile(path: Bytes)
+  effect WriteFile(path: Bytes, data: Bytes)
+  effect CoreAdmit(ipc: Bytes)
+  effect CoreRegisterChecker(ipc: Bytes)
+  effect CoreQuery(ipc: Bytes)
+  effect Activate(h_policy: Bytes, h_contract: Bytes, s_cur: Bytes, manifest: Bytes)
+  effect EmitJson(stream: U32, data: Bytes)
+  effect Conjecture(line: Bytes)
+  effect CatalogEntry(out: Bytes, data: Bytes)
+
+  state coordinator_mask: U32 = 231
+  state lex_parse_mask: U32 = 0
+  state check_mask: U32 = 184
+  state search_mask: U32 = 128
+  state mine_mask: U32 = 896
+  state authoritative_mask: U32 = 92
+  state mine_authoritative_emissions: U32 = 0
+  state coordinator_admit_emissions: U32 = 0
+  state holes_submitted_to_core: U32 = 0
+  state total_frames_emitted: U32 = 0
+  state honest_label_frames: U32 = 0
+  state check_activate_proofs: U32 = 0
+  state activations_committed: U32 = 0
+  state activation_authorized: Bool = false
+  state last_exit_code: ExitCode = 0
+  durable state active_manifest: Bytes cap 656 = ""
+  state active_policy: Bytes cap 128 = ""
+  state active_contract: Bytes cap 128 = ""
+  state pending_proposal: Bytes cap 16777216 = ""
+
+  view mine_allowed_tags: Set<EffectTag> = {7, 8, 9}
+  view authoritative_tags: Set<EffectTag> = {2, 3, 4, 6}
+  view check_allowed_tags: Set<EffectTag> = {3, 4, 5, 7}
+  view search_allowed_tags: Set<EffectTag> = {7}
+  view coordinator_allowed_tags: Set<EffectTag> = {0, 1, 2, 5, 6, 7}
+  view is_activation_ready: Bool = activation_authorized
+
+  invariant mine_non_authority_mask: mine_mask == 896
+  invariant mine_zero_authoritative_emissions: mine_authoritative_emissions == 0
+  invariant lex_parse_zero_effects: lex_parse_mask == 0
+  invariant check_permission_mask: check_mask == 184
+  invariant search_permission_mask: search_mask == 128
+  invariant coordinator_permission_mask: coordinator_mask == 231
+  invariant coordinator_never_admits: coordinator_admit_emissions == 0
+  invariant no_hole_reaches_core: holes_submitted_to_core == 0
+  invariant compose_labels_honest: honest_label_frames == total_frames_emitted
+  invariant activate_requires_admitted_proof: activations_committed <= check_activate_proofs
+
+  contract wrela_compiler_four_part_composition {
+    require mine_authoritative_emissions == 0
+    require coordinator_admit_emissions == 0
+    require holes_submitted_to_core == 0
+    require honest_label_frames == total_frames_emitted
+    require activations_committed <= check_activate_proofs
+  }
+
+  contract mine_non_authority_contract {
+    require mine_mask == 896
+    require authoritative_mask == 92
+    require mine_authoritative_emissions == 0
+  }
+
+  on run_lex_parse(src_path: Bytes, src_bytes: Bytes) auth public within 10_000_000 fuel and 16_777_216 bytes {
+    emit ReadFile(src_path)
+    lex_parse.parse_elaborate(src_bytes)
+    next total_frames_emitted = total_frames_emitted + 1
+    next honest_label_frames = honest_label_frames + 1
+    reply Ok
+  }
+
+  on run_check(mir_bytes: Bytes, blob_bytes: Bytes, is_hole_draft: Bool, authorizes_activation: Bool, report_json: Bytes) auth public within 50_000_000 fuel and 67_108_864 bytes {
+    require is_hole_draft == false else Rejected
+    check.submit_claim(mir_bytes, blob_bytes)
+    next check_activate_proofs = if authorizes_activation then check_activate_proofs + 1 else check_activate_proofs
+    next activation_authorized = authorizes_activation
+    emit EmitJson(1, report_json)
+    next total_frames_emitted = total_frames_emitted + 1
+    next honest_label_frames = honest_label_frames + 1
+    reply Ok
+  }
+
+  on run_search(mir_bytes: Bytes, weights: Bytes, proposal_out: Bytes, report_json: Bytes) auth public within 500_000_000 fuel and 268_435_456 bytes {
+    search.compile_joint(mir_bytes, weights)
+    next pending_proposal = proposal_out
+    emit EmitJson(1, report_json)
+    next total_frames_emitted = total_frames_emitted + 1
+    next honest_label_frames = honest_label_frames + 1
+    reply Ok
+  }
+
+  on run_mine(query_bytes: Bytes, report_json: Bytes, conjecture_line: Bytes, catalog_out: Bytes, catalog_data: Bytes) auth public within 500_000_000 fuel and 268_435_456 bytes {
+    mine.discover(query_bytes, conjecture_line, catalog_out, catalog_data)
+    emit EmitJson(1, report_json)
+    next total_frames_emitted = total_frames_emitted + 1
+    next honest_label_frames = honest_label_frames + 1
+    reply Ok
+  }
+
+  on query_core(ipc_query: Bytes, report_json: Bytes) auth public within 5_000_000 fuel and 16_777_216 bytes {
+    emit CoreQuery(ipc_query)
+    emit EmitJson(1, report_json)
+    next total_frames_emitted = total_frames_emitted + 2
+    next honest_label_frames = honest_label_frames + 2
+    reply Ok
+  }
+
+  on write_artifact(out_path: Bytes, data: Bytes) auth public within 5_000_000 fuel and 16_777_216 bytes {
+    emit WriteFile(out_path, data)
+    next total_frames_emitted = total_frames_emitted + 1
+    next honest_label_frames = honest_label_frames + 1
+    reply Ok
+  }
+
+  on activate_candidate(h_policy: Bytes, h_contract: Bytes, s_cur: Bytes, wam2: Bytes) auth activation_authorized == true else Unauthorized within 10_000_000 fuel and 16_777_216 bytes {
+    require activations_committed < check_activate_proofs else Unauthorized
+    emit Activate(h_policy, h_contract, s_cur, wam2)
+    next active_policy = h_policy
+    next active_contract = h_contract
+    next active_manifest = wam2
+    next activations_committed = activations_committed + 1
+    next activation_authorized = false
+    next total_frames_emitted = total_frames_emitted + 1
+    next honest_label_frames = honest_label_frames + 1
+    reply Activated
+  }
+
+  internal on record_emitted_frame(producer: PartId, label: PartId, tag: EffectTag) within 1_000_000 fuel and 1_048_576 bytes {
+    require producer == label else Rejected
+    require producer != 1 else Rejected
+    require producer != 4 or tag in mine_allowed_tags else Rejected
+    require producer != 0 or tag in coordinator_allowed_tags else Rejected
+    require producer != 2 or tag in check_allowed_tags else Rejected
+    require producer != 3 or tag in search_allowed_tags else Rejected
+    next total_frames_emitted = total_frames_emitted + 1
+    next honest_label_frames = honest_label_frames + 1
+    reply Ok
+  }
+
+  on finish_cli(code: ExitCode) auth public within 1_000_000 fuel and 65_536 bytes {
+    emit Exit(code)
+    next last_exit_code = code
+    next total_frames_emitted = total_frames_emitted + 1
+    next honest_label_frames = honest_label_frames + 1
+    reply Ok
+  }
+}
+
+deploy WrelaCompiler on wasm.mem {
+  require code_size <= 2 MiB
+  require memory <= 256 MiB
+  minimize fuel_used over stage5_self_compile_trace within 500_000_000 fuel
+}
