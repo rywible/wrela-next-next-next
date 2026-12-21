@@ -54,6 +54,7 @@
 
 pub mod bytecode_bridge;
 pub mod bytecode_reflection;
+pub mod chkvm;
 pub mod deciders;
 #[cfg(test)]
 #[allow(dead_code)]
@@ -77,6 +78,7 @@ pub mod logic;
 pub mod nat_list;
 pub mod probability;
 pub mod prov_holw;
+pub mod prov_holw_v2;
 pub mod rewrites;
 pub mod seats;
 pub mod simulation;

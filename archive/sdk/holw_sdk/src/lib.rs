@@ -2,6 +2,7 @@
 
 pub mod proof;
 pub mod proofs;
+pub mod v2;
 pub mod wasm_asm;
 
 pub const SDK_VERSION: u32 = 1;
