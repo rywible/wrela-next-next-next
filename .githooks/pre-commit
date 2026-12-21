@@ -76,14 +76,26 @@ if scratch_violations:
 # 3. If core/ or docs/tcb.lock is staged, verify staged core/ blobs against staged docs/tcb.lock.
 if core_touched:
     ls_stage = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "ls-files", "--stage", "-z", "--", "core/Cargo.toml", "core/src", "docs/tcb.lock"],
+        ["git", "-c", "core.quotepath=false", "ls-files", "--stage", "-z", "--", "core/Cargo.toml", "core/src", "core/seed", "docs/tcb.lock"],
         cwd=root_dir,
         capture_output=True,
     )
     if ls_stage.returncode != 0:
         print("FAIL [.githooks/pre-commit]: git ls-files --stage failed", file=sys.stderr)
         sys.exit(1)
-    staged_blobs = {}
+    v1_blobs = {}
+    v2_blobs = {}
+    lock_blob_sha = None
+    seed_locked_set = {
+        "core/seed/Makefile",
+        "core/seed/core.h",
+        "core/seed/hash.c",
+        "core/seed/hash.h",
+        "core/seed/hol.c",
+        "core/seed/ledger.c",
+        "core/seed/main.c",
+        "core/seed/vm.c",
+    }
     for entry_b in ls_stage.stdout.split(b"\x00"):
         if not entry_b:
             continue
@@ -94,10 +106,17 @@ if core_touched:
         if len(meta) != 3 or meta[2] != "0":
             continue
         rel = entry_b[tab + 1 :].decode("utf-8", errors="replace")
-        if rel == "core/Cargo.toml" or rel == "docs/tcb.lock" or (rel.startswith("core/src/") and rel.endswith(".rs")):
-            staged_blobs[rel] = meta[1]
+        if rel == "docs/tcb.lock":
+            lock_blob_sha = meta[1]
+        elif rel == "core/Cargo.toml" or (rel.startswith("core/src/") and rel.endswith(".rs")):
+            v1_blobs[rel] = meta[1]
+        elif rel in seed_locked_set:
+            v2_blobs[rel] = meta[1]
+        elif rel.startswith("core/seed/") and "/" not in rel[len("core/seed/"):] and rel.endswith((".c", ".h")):
+            print(f"FAIL [.githooks/pre-commit]: unlocked core/ edit in unexpected core/seed/ source {rel}", file=sys.stderr)
+            sys.exit(1)
 
-    if "docs/tcb.lock" not in staged_blobs:
+    if lock_blob_sha is None:
         print("FAIL [.githooks/pre-commit]: missing staged docs/tcb.lock while modifying core/", file=sys.stderr)
         sys.exit(1)
 
@@ -107,28 +126,58 @@ if core_touched:
             raise RuntimeError(f"git cat-file blob {sha} failed")
         return r.stdout
 
-    lock_text = cat_blob(staged_blobs["docs/tcb.lock"]).decode("utf-8")
-    lock_entries = {}
+    lock_text = cat_blob(lock_blob_sha).decode("utf-8")
+    lock_v1 = {}
+    lock_v2 = {}
+    seen_v2_header = False
     for lineno, raw_line in enumerate(lock_text.splitlines(), 1):
         line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if not line:
             continue
-        m = re.match(r"^([0-9a-f]{64})  (\S+)$", line)
-        if not m:
-            print(f"FAIL [.githooks/pre-commit]: malformed staged docs/tcb.lock line {lineno}", file=sys.stderr)
-            sys.exit(1)
-        lock_entries[m.group(2)] = m.group(1)
-
-    expected_files = sorted(k for k in staged_blobs if k != "docs/tcb.lock")
-    if sorted(lock_entries.keys()) != expected_files:
-        print("FAIL [.githooks/pre-commit]: staged core/ file inventory does not match staged docs/tcb.lock", file=sys.stderr)
+        if line == "# v2:sha512+sha3_512":
+            seen_v2_header = True
+            continue
+        if line.startswith("#"):
+            continue
+        m1 = re.match(r"^([0-9a-f]{64})  (\S+)$", line)
+        if m1:
+            lock_v1[m1.group(2)] = m1.group(1)
+            continue
+        m2 = re.match(r"^([0-9a-f]{128}) ([0-9a-f]{128})  (\S+)$", line)
+        if m2 and seen_v2_header:
+            lock_v2[m2.group(3)] = (m2.group(1), m2.group(2))
+            continue
+        print(f"FAIL [.githooks/pre-commit]: malformed staged docs/tcb.lock line {lineno}", file=sys.stderr)
         sys.exit(1)
 
-    for rel in expected_files:
-        actual = hashlib.sha256(cat_blob(staged_blobs[rel])).hexdigest()
-        if actual != lock_entries[rel]:
+    expected_v1 = sorted(v1_blobs.keys())
+    if sorted(lock_v1.keys()) != expected_v1:
+        print("FAIL [.githooks/pre-commit]: staged core/ Layer-1 file inventory does not match staged docs/tcb.lock", file=sys.stderr)
+        sys.exit(1)
+
+    expected_v2 = sorted(v2_blobs.keys())
+    if sorted(lock_v2.keys()) != expected_v2 or expected_v2 != sorted(seed_locked_set):
+        print("FAIL [.githooks/pre-commit]: staged core/seed/ Layer-0 file inventory does not match staged docs/tcb.lock", file=sys.stderr)
+        sys.exit(1)
+
+    for rel in expected_v1:
+        actual = hashlib.sha256(cat_blob(v1_blobs[rel])).hexdigest()
+        if actual != lock_v1[rel]:
             print(
-                f"FAIL [.githooks/pre-commit]: unlocked core/ edit in {rel} (staged SHA-256 {actual} != docs/tcb.lock {lock_entries[rel]}).",
+                f"FAIL [.githooks/pre-commit]: unlocked core/ edit in {rel} (staged SHA-256 {actual} != docs/tcb.lock {lock_v1[rel]}).",
+                file=sys.stderr,
+            )
+            print("Update docs/tcb.lock alongside audited core/ changes and re-run ./scripts/check-core-gate.sh.", file=sys.stderr)
+            sys.exit(1)
+
+    for rel in expected_v2:
+        data = cat_blob(v2_blobs[rel])
+        actual_512 = hashlib.sha512(data).hexdigest()
+        actual_3_512 = hashlib.sha3_512(data).hexdigest()
+        exp_512, exp_3_512 = lock_v2[rel]
+        if actual_512 != exp_512 or actual_3_512 != exp_3_512:
+            print(
+                f"FAIL [.githooks/pre-commit]: unlocked core/ edit in {rel} (staged v2 digest mismatch against docs/tcb.lock).",
                 file=sys.stderr,
             )
             print("Update docs/tcb.lock alongside audited core/ changes and re-run ./scripts/check-core-gate.sh.", file=sys.stderr)

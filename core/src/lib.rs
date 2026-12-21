@@ -8,6 +8,7 @@ pub mod isa;
 mod pins;
 mod decisions;
 pub mod relation;
+pub mod seed;
 pub mod sha256;
 pub mod wasm;
 pub mod wasm_axioms;
