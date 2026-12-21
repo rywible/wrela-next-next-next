@@ -2,7 +2,16 @@
 #include <string.h>
 
 /* Pinned v2:sha512+sha3_512 defgraph digest over the 25 reflection roots (ABI §3.5). */
-static const uint8_t PIN_REFLECT_DEFGRAPH[128] = { 0 };
+static const uint8_t PIN_REFLECT_DEFGRAPH[128] = {
+    0xbfu, 0xa9u, 0x50u, 0x09u, 0x21u, 0xf9u, 0xf1u, 0x57u, 0x67u, 0x8eu, 0x02u, 0xb0u, 0xceu, 0xd1u, 0x62u, 0xefu,
+    0x45u, 0x82u, 0x6bu, 0xbau, 0x9du, 0x04u, 0x21u, 0x5au, 0x46u, 0x52u, 0x21u, 0xefu, 0xeeu, 0xe3u, 0xe6u, 0x5fu,
+    0x88u, 0x84u, 0xd7u, 0xddu, 0x74u, 0xd7u, 0x40u, 0x5fu, 0xcdu, 0xf0u, 0xdfu, 0x77u, 0x8cu, 0x5au, 0x0bu, 0xfau,
+    0x2au, 0x7au, 0x2au, 0x0au, 0xd3u, 0x43u, 0x0bu, 0x8au, 0xc7u, 0xc4u, 0x03u, 0x80u, 0xe1u, 0x1eu, 0x22u, 0x64u,
+    0xd4u, 0x88u, 0x4au, 0x1eu, 0x89u, 0xe3u, 0x57u, 0xf4u, 0x23u, 0x5cu, 0xa7u, 0x36u, 0x41u, 0x97u, 0xa1u, 0xcau,
+    0x18u, 0xe1u, 0x80u, 0xf4u, 0xfcu, 0xa6u, 0x3du, 0x27u, 0xcfu, 0x99u, 0x96u, 0xe3u, 0x9bu, 0xdfu, 0xf3u, 0x51u,
+    0x8au, 0x7au, 0x5au, 0xaau, 0x45u, 0xbau, 0x85u, 0xc8u, 0x3du, 0x17u, 0xbcu, 0xc9u, 0x56u, 0xfcu, 0xf1u, 0x51u,
+    0x56u, 0xe7u, 0xfeu, 0x53u, 0xeeu, 0x21u, 0xa2u, 0x5fu, 0x00u, 0x37u, 0xe3u, 0x48u, 0x8au, 0x76u, 0xd1u, 0xa3u
+};
 #ifdef WRELA_TEST_CUSTOM_PIN
 static uint8_t g_test_pin[128]; static int g_test_pin_set = 0;
 void core_test_set_pin(const uint8_t pin[128]) { memcpy(g_test_pin, pin, 128u); g_test_pin_set = 1; }
@@ -38,20 +47,20 @@ static uint32_t h_tm(const TermNode *n, const uint32_t *a) {
     if (n->tag == TM_CONST) { for (i = 0u; i < n->n; i++) h = MIX(h, a[i]); } else h = MIX(h, n->b);
     return BKT(h, HT_TERMS - 1u);
 }
-TxMark hol_mark(const CoreState *st) {
-    TxMark m; m.n_types = st->n_types; m.n_ty_args = st->n_ty_args; m.n_terms = st->n_terms; m.n_ctors = st->n_ctors;
-    m.n_consts = st->n_consts; m.n_thms = st->n_thms; m.n_checkers = st->n_checkers; m.n_chk_code = st->n_chk_code; return m;
+void hol_mark(const CoreState *st, TxMark *m) {
+    m->n_types = st->n_types; m->n_ty_args = st->n_ty_args; m->n_terms = st->n_terms; m->n_ctors = st->n_ctors;
+    m->n_consts = st->n_consts; m->n_thms = st->n_thms; m->n_checkers = st->n_checkers; m->n_chk_code = st->n_chk_code;
 }
-void hol_rollback(CoreState *st, TxMark m) {
+void hol_rollback(CoreState *st, const TxMark *m) {
     uint32_t i;
-    for (i = st->n_types; i > m.n_types; i--) st->ht_ty_h[h_ty(&st->types[i - 1u], st->ty_args + st->types[i - 1u].off)] = st->ht_ty_n[i - 1u];
-    for (i = st->n_terms; i > m.n_terms; i--) st->ht_tm_h[h_tm(&st->terms[i - 1u], st->ty_args + st->terms[i - 1u].b)] = st->ht_tm_n[i - 1u];
-    for (i = st->n_ctors; i > m.n_ctors; i--) st->ht_ct_h[BKT(st->ctors[i - 1u].ext_id * 2654435761u, HT_CTORS - 1u)] = st->ht_ct_n[i - 1u];
-    for (i = st->n_consts; i > m.n_consts; i--) st->ht_cn_h[BKT(st->consts[i - 1u].ext_id * 2654435761u, HT_CONSTS - 1u)] = st->ht_cn_n[i - 1u];
-    for (i = st->n_thms; i > m.n_thms; i--) st->ht_th_h[BKT(le_rd32(st->thms[i - 1u].digest.b), HT_THMS - 1u)] = st->ht_th_n[i - 1u];
-    for (i = st->n_checkers; i > m.n_checkers; i--) st->ht_ck_h[BKT(le_rd32(st->checkers[i - 1u].hash.b), HT_CHKS - 1u)] = st->ht_ck_n[i - 1u];
-    st->n_types = m.n_types; st->n_ty_args = m.n_ty_args; st->n_terms = m.n_terms; st->n_ctors = m.n_ctors;
-    st->n_consts = m.n_consts; st->n_thms = m.n_thms; st->n_checkers = m.n_checkers; st->n_chk_code = m.n_chk_code;
+    for (i = st->n_types; i > m->n_types; i--) st->ht_ty_h[h_ty(&st->types[i - 1u], st->ty_args + st->types[i - 1u].off)] = st->ht_ty_n[i - 1u];
+    for (i = st->n_terms; i > m->n_terms; i--) st->ht_tm_h[h_tm(&st->terms[i - 1u], st->ty_args + st->terms[i - 1u].b)] = st->ht_tm_n[i - 1u];
+    for (i = st->n_ctors; i > m->n_ctors; i--) st->ht_ct_h[BKT(st->ctors[i - 1u].ext_id * 2654435761u, HT_CTORS - 1u)] = st->ht_ct_n[i - 1u];
+    for (i = st->n_consts; i > m->n_consts; i--) st->ht_cn_h[BKT(st->consts[i - 1u].ext_id * 2654435761u, HT_CONSTS - 1u)] = st->ht_cn_n[i - 1u];
+    for (i = st->n_thms; i > m->n_thms; i--) st->ht_th_h[BKT(le_rd32(st->thms[i - 1u].digest.b), HT_THMS - 1u)] = st->ht_th_n[i - 1u];
+    for (i = st->n_checkers; i > m->n_checkers; i--) st->ht_ck_h[BKT(le_rd32(st->checkers[i - 1u].hash.b), HT_CHKS - 1u)] = st->ht_ck_n[i - 1u];
+    st->n_types = m->n_types; st->n_ty_args = m->n_ty_args; st->n_terms = m->n_terms; st->n_ctors = m->n_ctors;
+    st->n_consts = m->n_consts; st->n_thms = m->n_thms; st->n_checkers = m->n_checkers; st->n_chk_code = m->n_chk_code;
 }
 uint32_t hol_find_ctor(const CoreState *st, uint32_t e) { uint32_t c; for (c = st->ht_ct_h[BKT(e * 2654435761u, HT_CTORS - 1u)]; c; c = st->ht_ct_n[c - 1u]) if (st->ctors[c - 1u].ext_id == e) return c - 1u; return NONE_IDX; }
 uint32_t hol_find_const(const CoreState *st, uint32_t e) { uint32_t c; for (c = st->ht_cn_h[BKT(e * 2654435761u, HT_CONSTS - 1u)]; c; c = st->ht_cn_n[c - 1u]) if (st->consts[c - 1u].ext_id == e) return c - 1u; return NONE_IDX; }
@@ -528,7 +537,7 @@ int hol_reg_chk_body(CoreState *st, const uint8_t *code, uint32_t ni, const Dige
 }
 void core_c_new(CoreState *st) {
     uint32_t idx, tv0, tvb, eq_ty, ch_ty;
-    if (st->initialized == 0x57524C32u) { TxMark z; memset(&z, 0, sizeof(z)); hol_rollback(st, z); if (st->mem_hi > 0u) { memset(st->vm_mem, 0, st->mem_hi); st->mem_hi = 0u; } }
+    if (st->initialized == 0x57524C32u) { TxMark z; memset(&z, 0, sizeof(z)); hol_rollback(st, &z); if (st->mem_hi > 0u) { memset(st->vm_mem, 0, st->mem_hi); st->mem_hi = 0u; } }
     else st->n_types = st->n_ty_args = st->n_terms = st->n_ctors = st->n_consts = st->n_thms = st->n_checkers = st->n_chk_code = st->mem_hi = 0u;
     st->n_entries = 0u; memset(&st->tip, 0, sizeof(st->tip)); memset(&st->last_vm, 0, sizeof(st->last_vm)); st->initialized = 0x57524C32u;
     (void)add_ctor(st, TY_BOOL, 0u, 0u, &idx); (void)add_ctor(st, TY_FUN, 2u, 0u, &idx); (void)add_ctor(st, TY_IND, 0u, 0u, &idx);

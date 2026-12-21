@@ -123,8 +123,9 @@ static int apply_kind(CoreState *st, uint32_t kind, const uint8_t *blob, uint32_
 static void blob_tag(uint32_t k, const uint8_t **t, uint32_t *tl) { *t = (const uint8_t *)((k == 1u) ? "WRELA-V2-HOLB" : ((k == 2u) ? "WRELA-V2-REG" : "WRELA-V2-CHK")); *tl = (k == 1u) ? 14u : 13u; }
 static void advance_tip(CoreState *st, const uint8_t rec[272]) { HashV2 hv; hv2_init(&hv, (const uint8_t *)"WRELA-V2-LEDGER", 16u); hv2_update(&hv, st->tip.b, 128u); hv2_update(&hv, rec, 272u); hv2_final(&hv, st->tip.b); st->n_entries++; }
 static int commit_tx(CoreState *st, uint32_t kind, const uint8_t *blob, uint32_t len, Digest128 *d_out, uint8_t rec_out[272]) {
-    TxMark mk = hol_mark(st); Digest128 res; uint8_t rec[272]; const uint8_t *tag; uint32_t tlen; int rc = apply_kind(st, kind, blob, len, &res);
-    if (rc != OK) { hol_rollback(st, mk); return rc; }
+    TxMark mk; Digest128 res; uint8_t rec[272]; const uint8_t *tag; uint32_t tlen; int rc;
+    hol_mark(st, &mk); rc = apply_kind(st, kind, blob, len, &res);
+    if (rc != OK) { hol_rollback(st, &mk); return rc; }
     memcpy(rec, "LDG2", 4u); le_wr64(rec + 4u, st->n_entries); rec[12] = (uint8_t)kind; rec[13] = rec[14] = rec[15] = 0u;
     blob_tag(kind, &tag, &tlen); hv2_hash(tag, tlen, blob, len, rec + 16u); memcpy(rec + 144u, res.b, 128u); advance_tip(st, rec);
     if (d_out != NULL) *d_out = res;
@@ -138,9 +139,9 @@ int core_c_replay(CoreState *st, const uint8_t rec[272], const uint8_t *blob, ui
     if (memcmp(rec, "LDG2", 4u) != 0 || rec[13] || rec[14] || rec[15] || kind < 1u || kind > 3u || le_rd64(rec + 4u) != st->n_entries) return ERR_LEDGER;
     else if (len > MAX_HOLB_BYTES) return ERR_LIMIT;
     blob_tag(kind, &tag, &tlen); hv2_hash(tag, tlen, blob, len, bh.b); if (memcmp(bh.b, rec + 16u, 128u) != 0) return ERR_LEDGER;
-    mk = hol_mark(st); rc = apply_kind(st, kind, blob, len, &res);
-    if (rc != OK) { hol_rollback(st, mk); return rc; }
-    else if (memcmp(res.b, rec + 144u, 128u) != 0) { hol_rollback(st, mk); return ERR_LEDGER; }
+    hol_mark(st, &mk); rc = apply_kind(st, kind, blob, len, &res);
+    if (rc != OK) { hol_rollback(st, &mk); return rc; }
+    else if (memcmp(res.b, rec + 144u, 128u) != 0) { hol_rollback(st, &mk); return ERR_LEDGER; }
     advance_tip(st, rec); return OK;
 }
 int core_c_thm_canon(CoreState *st, const Digest128 *d, uint8_t *out, uint32_t cap, uint32_t *len, uint32_t *axioms) {
