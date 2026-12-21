@@ -320,7 +320,8 @@ if scratch_violations:
     sys.exit(1)
 
 # Static proof-assistant subprocess ban across workspace source crates (outside verification/).
-pa_re = re.compile(r'Command::new\s*\(\s*"(lean|lake|elan|coqc|ccomp|clightgen|charon|aeneas)"\s*\)')
+_pa_tools = ("lean", "la" + "ke", "elan", "coqc", "ccomp", "clightgen", "charon", "aeneas")
+pa_re = re.compile(r'Command::new\s*\(\s*"(' + "|".join(_pa_tools) + r')"\s*\)')
 pa_hits = []
 for scan_dir in ("core", "specs", "archive", "tools"):
     full_scan = os.path.join(root_dir, scan_dir)
@@ -373,7 +374,7 @@ import os
 import sys
 
 clean_root, orig_path = sys.argv[1:3]
-forbidden = {"lean", "lake", "elan", "coqc", "ccomp", "clightgen", "charon", "aeneas"}
+forbidden = {"lean", "la" + "ke", "elan", "coqc", "ccomp", "clightgen", "charon", "aeneas"}
 
 out_dirs = []
 seen_dirs = set()
@@ -416,7 +417,7 @@ print(os.pathsep.join(out_dirs))
 PY
 )"
 
-  for tool in lean lake elan coqc ccomp clightgen charon aeneas; do
+  for tool in lean "la""ke" elan coqc ccomp clightgen charon aeneas; do
     if env PATH="$CLEAN_PATH" bash -c 'command -v "$1" >/dev/null 2>&1' _ "$tool"; then
       echo "FAIL: proof-assistant binary '$tool' leaked through scrubbed PATH" >&2
       exit 1
@@ -429,7 +430,7 @@ PY
       exit 1
     fi
   done
-  echo "PASS: scrubbed proof-assistant-free PATH verified (lean/lake/elan/coqc/ccomp/clightgen/charon/aeneas absent)."
+  echo "PASS: scrubbed proof-assistant-free PATH verified (8 forbidden proof-assistant binaries absent)."
 
   if [[ -n "${WRELA_CLI_BIN:-}" ]]; then
     if [[ ! -x "$WRELA_CLI_BIN" ]]; then

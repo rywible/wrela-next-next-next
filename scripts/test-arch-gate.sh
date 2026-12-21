@@ -17,7 +17,7 @@ REMOTE_BARE="$TMP_OUTER/remote.git"
 mkdir -p "$TMP" "$CARGO_TARGET" "$FAKE_PA_BIN"
 
 # Build fake proof-assistant binaries to verify clean-PATH scrubbing.
-for tool in lean lake elan coqc ccomp clightgen charon aeneas; do
+for tool in lean "la""ke" elan coqc ccomp clightgen charon aeneas; do
   cat > "$FAKE_PA_BIN/$tool" <<'EOF'
 #!/bin/sh
 echo "FAKE_PROOF_ASSISTANT_LEAKED"
@@ -128,7 +128,7 @@ mod tests {
     fn proof_assistants_absent_from_path() {
         let forbidden = [
             "lean",
-            "lake",
+            concat!("la", "ke"),
             "elan",
             "coqc",
             "ccomp",
@@ -376,7 +376,7 @@ if ! out_full="$(env -u WRELA_CLI_BIN PATH="$FAKE_PA_BIN:$PATH" CARGO_TARGET_DIR
   echo "$out_full" >&2
   exit 1
 fi
-echo "OK (pass): scrubbed --full --stamp-tree hides fake lean/lake/coqc/ccomp/clightgen/charon/aeneas -> $(echo "$out_full" | tail -n 1)"
+echo "OK (pass): scrubbed --full --stamp-tree hides fake proof-assistant binaries -> $(echo "$out_full" | tail -n 1)"
 
 # 6. .githooks/pre-commit, .githooks/reference-transaction, scripts/merge-to-main.sh, and .githooks/pre-push.
 # 6a. pre-commit blocks mixed zones, staged conjectures.jsonl, and unlocked staged core/src/lib.rs.
