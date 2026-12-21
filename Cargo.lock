@@ -93,6 +93,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "checker-forge"
+version = "0.1.0"
+dependencies = [
+ "archive-theories",
+ "holw-core",
+ "holw_sdk",
+]
+
+[[package]]
 name = "holw-core"
 version = "0.1.0"
 
