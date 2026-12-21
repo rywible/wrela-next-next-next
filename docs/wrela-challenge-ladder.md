@@ -1,6 +1,6 @@
 # Wrela 14-Pillar Challenge Ladder and In-Universe Neural RSI (Post-Stage 6)
 
-This document defines the post-Stage-6 recursive self-improvement (RSI) benchmark suite and cross-domain knowledge-building architecture for Wrela, extending [wrela-target-architecture.md](wrela-target-architecture.md) and [wrela-stage6-native-targets-plan.md](wrela-stage6-native-targets-plan.md).
+This document defines the post-Stage-6 recursive self-improvement (RSI) benchmark suite and cross-domain knowledge-building architecture for Wrela, extending [wrela-target-architecture.md](wrela-target-architecture.md) and [wrela-stage6-native-targets-plan.md](wrela-stage6-native-targets-plan.md), and executed in Stage 7 ([wrela-stage7-challenge-ladder-plan.md](wrela-stage7-challenge-ladder-plan.md), `PR-67` to `PR-75`).
 
 ## Purpose and anti-Goodharting design
 
