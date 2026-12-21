@@ -57,6 +57,7 @@ pub mod bv;
 pub mod bytecode_bridge;
 pub mod bytecode_reflection;
 pub mod chkvm;
+pub mod constant_time;
 pub mod deciders;
 pub mod detpar;
 pub mod detwasm_laws;
