@@ -1,6 +1,6 @@
 # Wrela target architecture (post-Stage 4 and Stage 5)
 
-This document defines the unified target architecture for Wrela once Stage 4 ([wrela-stage4-trust-architecture-plan.md](wrela-stage4-trust-architecture-plan.md)) and Stage 5 ([wrela-stage5-self-hosted-compiler-plan.md](wrela-stage5-self-hosted-compiler-plan.md)) complete. It supersedes the earlier two-tier Rust Layer-1 design in [wrela-self-improving-architecture.md](wrela-self-improving-architecture.md) and records the exact trust boundary between the Layer-0 kernel, minimal audited specifications, untrusted archive producers, and the self-hosted composite compiler.
+This document defines the unified target architecture for Wrela across Stage 4 ([wrela-stage4-trust-architecture-plan.md](wrela-stage4-trust-architecture-plan.md)), Stage 5 ([wrela-stage5-self-hosted-compiler-plan.md](wrela-stage5-self-hosted-compiler-plan.md)), and Stage 6 ([wrela-stage6-native-targets-plan.md](wrela-stage6-native-targets-plan.md)). It supersedes the earlier two-tier Rust Layer-1 design in [wrela-self-improving-architecture.md](wrela-self-improving-architecture.md) and records the exact trust boundary between the Layer-0 kernel, minimal audited specifications, untrusted archive producers, and the self-hosted composite compiler.
 
 ## Design principles
 
