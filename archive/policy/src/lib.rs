@@ -1,20 +1,25 @@
 #![forbid(unsafe_code)]
 
-pub use specs_policy::{activate, obligation, risk_ledger};
+pub mod activate;
 pub mod checker_registry;
 pub mod constraint_advisory;
+pub mod cost_band;
 pub mod cost_model;
+pub mod discovery_gate;
 pub mod domain;
 pub mod effect_obligation;
 pub mod frontier;
 pub mod horizon;
 pub mod las_vegas_cost;
 pub mod miner;
+pub mod obligation;
 pub mod profile_archive;
 pub mod proof_cost;
+pub mod risk_ledger;
 pub mod search;
 pub mod submit_gate;
 pub mod utility;
+pub mod wasm_abi_check;
 
 pub use activate::{
     compute_archive_root, proof_scope_satisfies_minimum, reconstruct_risk_ledger_summary,
@@ -75,6 +80,7 @@ pub use risk_ledger::{
     EscalationTrigger, ExactBigUint, HostEntropySource, OsHostEntropy, ProbabilisticCheckerKind,
     ProbabilisticPromotionEvidence, ProofEscalationJob, RiskAllocation, RiskAuditRecord,
     RiskLedger, RiskLedgerError, RiskLedgerReplaySummary, RiskPolicySpec, ScriptedHostEntropy,
+    CANONICAL_FREIVALDS_CHECKER_WASM_SHA256, CANONICAL_SZ_CHECKER_WASM_SHA256,
     MAX_DYADIC_RISK_SHIFT, PR36_RISK_AUDIT_KEYS,
 };
 pub use utility::{

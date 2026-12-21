@@ -5,6 +5,5 @@ edition = "2021"
 
 [dependencies]
 holw-core = { path = "../../core" }
-specs-bridges = { path = "../../specs/bridges" }
 archive-prelude = { path = "../prelude" }
 holw_sdk = { path = "../sdk/holw_sdk" }

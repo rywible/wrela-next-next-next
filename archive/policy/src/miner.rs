@@ -1696,7 +1696,7 @@ pub fn run_levin_search(
 // PR-31: Archive-Hosted Metered WebAssembly Discovery & Proof-Search Policies
 // ============================================================================
 
-pub use specs_policy::discovery_gate::{
+pub use crate::discovery_gate::{
     eval_cas_discovery_policy, eval_discovery_policy_wasm, verify_discovery_policy_wasm_strict,
     CounterexampleProbeSchedule, DemandCuriosityBudgetSplit, DiscoveryPolicyContext,
     DiscoveryPolicyEvaluation, DiscoveryPolicyFallbackReason, DiscoveryPolicyParams,
