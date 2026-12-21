@@ -73,7 +73,7 @@ void le_wr16(uint8_t *p, uint16_t v); void le_wr32(uint8_t *p, uint32_t v); void
 uint32_t vm_run(const uint8_t *code, uint32_t ni, uint8_t *mem, uint32_t ro_end, uint64_t fuel, uint32_t *mem_hi, VmOut *out);
 int rd_u8(const uint8_t *b, uint32_t l, uint32_t *p, uint8_t *o); int rd_u16(const uint8_t *b, uint32_t l, uint32_t *p, uint16_t *o);
 int rd_u32(const uint8_t *b, uint32_t l, uint32_t *p, uint32_t *o); int rd_u64(const uint8_t *b, uint32_t l, uint32_t *p, uint64_t *o);
-TxMark hol_mark(const CoreState *st); void hol_rollback(CoreState *st, TxMark m);
+void hol_mark(const CoreState *st, TxMark *m); void hol_rollback(CoreState *st, const TxMark *m);
 uint32_t hol_find_ctor(const CoreState *st, uint32_t e); uint32_t hol_find_const(const CoreState *st, uint32_t e); uint32_t hol_find_thm(const CoreState *st, const Digest128 *d);
 int hol_mk_ty(CoreState *st, uint8_t tag, uint32_t a, const uint32_t *args, uint16_t n, uint32_t *out);
 int hol_mk_tm(CoreState *st, uint8_t tag, uint32_t a, uint32_t b, const uint32_t *args, uint16_t n, uint32_t *out);
