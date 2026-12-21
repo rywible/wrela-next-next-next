@@ -303,17 +303,107 @@ Retiring `metatheory/` and deleting `docs/trust-gap.md` makes an intentional, ex
    - the 120,000-input deterministic fuzz/audit suite (`core/tests/tcb_audit_tests.rs`) and 5,302+ SHA-256-locked PR-22 regression fixtures (`tests/fixtures/`).
 4. **Foundational honesty:** Replaying `.holb` proofs in `holw-core` checks derivations against the locked Rust kernel — it does **not** constitute an independent metatheory proof of `holw-core` itself. As documented in [bytecode-reflection-research.md](bytecode-reflection-research.md) (PR-25), Layer 1 remains frozen across PR-16..PR-31 with zero new foundational axioms or `ProofOp` variants.
 
-## Stage 4 Epistemic Separation & Disjoint Write Zones (PR-42 & PR-43)
+## Stage 4 Epistemic Separation & Disjoint Write Zones (PR-42, PR-43 & PR-46c)
 
-Stage 4 PR-42 separates all human-audited specifications into top-level `specs/` (`specs/targets/`, `specs/bridges/`, `specs/policy/`, `specs/contracts/`) so `archive/` stays 100% untrusted with zero exceptions. PR-43 enforces disjoint write-zone isolation mechanically in CI via `scripts/check-scope-isolation.sh` and `scripts/check-core-gate.sh --base <ref>`:
+Stage 4 PR-42 separates all human-audited specifications into top-level `specs/` (`specs/targets/`, `specs/bridges/`, `specs/policy/`, `specs/contracts/`) so `archive/` stays 100% untrusted with zero exceptions. PR-43 enforces disjoint write-zone isolation mechanically in CI via `scripts/check-scope-isolation.sh` and `scripts/check-core-gate.sh --base <ref>`, and PR-46c locks repository governance paths (`AGENTS.md`, `.agents/`, `.githooks/`, and gate/merge scripts) into the `kernel` zone under one unified gate (`scripts/check-arch-gate.sh`):
 
 | Write zone | Allowed paths | Blocked paths | Purpose |
 | --- | --- | --- | --- |
-| `kernel` | `core/`, `docs/tcb.md`, `docs/tcb.lock`, `scripts/check-core-gate.sh`, `scripts/check-scope-isolation.sh`, `scripts/test-scope-isolation.sh`, `scripts/verify-kseed-release.sh`, `.github/CODEOWNERS`, `.github/workflows/`, `verification/` | `specs/`, `archive/`, `tools/` | Isolate immutable kernel, TCB gates, CI, and offline verification proofs |
-| `specs` | `specs/` | `core/`, `docs/tcb.lock`, `archive/`, `tools/`, `verification/` | Isolate human-audited ISA tables, pinned reflection bridges, Layer-2 policy gates, and `.wrela` contracts |
-| `archive-proofs` | `archive/` (excluding `archive/catalog/curated/`), `tools/`, `tests/`, non-kernel `scripts/` | `core/`, `docs/tcb.lock`, `specs/`, `archive/catalog/curated/`, `verification/` | Isolate untrusted provers, optimizers, discovery, checkers, and mechanical catalog rows |
-| `catalog-curation` | `archive/catalog/curated/` | `core/`, `docs/tcb.lock`, `specs/`, `verification/`, `Cargo.toml`, `Cargo.lock`, all non-curated `archive/` and `tools/` paths | Enforce blind semantic naming strictly over pre-existing `thm_hash` rows from `<base-ref>:archive/catalog/mechanical.jsonl` with unique active `canonical_name` |
+| `kernel` | `core/`, `docs/tcb.md`, `docs/tcb.lock`, `rust-toolchain.toml`, `AGENTS.md`, `.agents/`, `.githooks/`, `.github/CODEOWNERS`, `.github/workflows/`, `scripts/check-core-gate.sh`, `scripts/check-scope-isolation.sh`, `scripts/test-scope-isolation.sh`, `scripts/check-arch-gate.sh`, `scripts/test-arch-gate.sh`, `scripts/merge-to-main.sh`, `scripts/verify-kseed-release.sh`, `verification/` | `specs/`, `archive/`, `tools/` | Isolate immutable kernel, architectural enforcement hooks/CI gates, agent governance rules, and offline verification proofs |
+| `specs` | `specs/` | `core/`, `docs/tcb.lock`, `archive/`, `tools/`, `verification/`, `AGENTS.md`, `.agents/`, `.githooks/` | Isolate human-audited ISA tables, pinned reflection bridges, Layer-2 policy gates, and `.wrela` contracts |
+| `archive-proofs` | `archive/` (excluding `archive/catalog/curated/`), `tools/`, `tests/`, non-kernel `scripts/` | `core/`, `docs/tcb.lock`, `specs/`, `archive/catalog/curated/`, `verification/`, `AGENTS.md`, `.agents/`, `.githooks/` | Isolate untrusted provers, optimizers, discovery, checkers, and mechanical catalog rows |
+| `catalog-curation` | `archive/catalog/curated/` | `core/`, `docs/tcb.lock`, `specs/`, `verification/`, `Cargo.toml`, `Cargo.lock`, `AGENTS.md`, `.agents/`, `.githooks/`, all non-curated `archive/` and `tools/` paths | Enforce blind semantic naming strictly over pre-existing `thm_hash` rows from `<base-ref>:archive/catalog/mechanical.jsonl` with unique active `canonical_name` |
 
-- **Neutral paths.** Non-TCB documentation under `docs/` (excluding `docs/tcb.md` and `docs/tcb.lock`), `LICENSE`, `.gitignore`, `README.md`, `AGENTS.md`, `.agents/`, and workspace manifests (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` — explicitly forbidden in `catalog-curation`) may appear alone or alongside one active zone without unlocking a second zone. Unclassified paths fail closed.
+- **Neutral paths.** Non-TCB documentation under `docs/` (excluding `docs/tcb.md` and `docs/tcb.lock`), `LICENSE`, `.gitignore`, `README.md`, and workspace manifests (`Cargo.toml`, `Cargo.lock` — explicitly forbidden in `catalog-curation`) may appear alone or alongside one active zone without unlocking a second zone. `AGENTS.md`, `.agents/`, `.githooks/`, and `rust-toolchain.toml` are strictly `kernel` (never `neutral`). Unclassified paths fail closed.
 - **Additive-first cross-zone API migration.** Whenever a `kernel` or `specs` PR changes a public Rust signature called by `archive/` or `tools/`, it lands in three single-zone steps: (1) add the new API alongside the legacy signature in `kernel` or `specs`, (2) migrate callers in `archive-proofs`, and (3) remove the deprecated signature in a follow-up `kernel` or `specs` PR.
 - **PR-42 verification record.** Post-PR-42 Lean-free `--release` workspace tests passed 100%, `cargo clippy --all-targets -- -D warnings` passed with 0 warnings, `specs_contracts_sanity` verified non-vacuity witnesses and counterexamples across all 8 `specs/contracts/*.wrela` files, `holw-core replay` on the 368-entry `K_1`/`K_2` genesis CAS measured median `1354.651 ms` vs `1357.514 ms` baseline (`-0.21%`, well under `+1%`), and `core/src/*.rs` + `docs/tcb.lock` had zero diffs.
+
+## Stage 4 PR-46c: Unified Architecture Gate, Local Git Hooks & Remote Ruleset Runbook
+
+PR-46c enforces Wrela's repository architecture invariants identically across local development, local `main` merges, and GitHub CI (`push` and `pull_request`):
+
+1. **Unified architecture gate (`scripts/check-arch-gate.sh [--base <ref>] [--head <ref>] [--fast | --full] [--stamp-tree]`):**
+   - **(a) Core gate:** runs `./scripts/check-core-gate.sh` (Layer-1 SHA-256 `docs/tcb.lock`, zero deps, `#![forbid(unsafe_code)]`, 0 panic paths, 0 escape hatches, exact axioms/`ProofOp`, and full `.github/CODEOWNERS` coverage).
+   - **(b) Per-commit write-zone isolation:** audits every non-merge commit `c` in `<base>..<head>` individually against its parent (`./scripts/check-scope-isolation.sh --base c^1 --head c`) in pure read-only Git (plus combined-diff single-zone checks on merge commits to block evil merges, and staged/working-tree checks when `<base>..<head>` is empty).
+   - **(c) `cargo metadata` zone dependency DAG:** parses `cargo metadata --offline --locked --no-deps --format-version 1` to enforce `0` dependencies on `core/` (`holw-core`) and `0` dependencies from `specs/` onto `archive/` or `tools/`, except the explicit temporary legacy `specs-policy` allowlist (3 normal edges `{holw_sdk, archive-theories, mini_rust_to_wasm}` plus 1 existing dev edge `archive-prelude`) deleted in Stage 4 `PR-50b`.
+   - **(d) Zero committed Category-3b scratch & proof-assistant subprocess ban:** inspects `git ls-tree -r -z <head>` to reject `conjectures.jsonl`, unverified `.holb`/`.wchk` blobs outside `tests/fixtures/` or `archive/fixtures/`, temporary `cas/` (outside `archive/cas/manifest.json`), `target/`, `decision.tsv`, `ledger.jsonl`/`scores.jsonl` outside fixtures, and `*.tmp`/`*.swp`/`*.bak`, and rejects `Command::new("(lean|lake|elan|coqc|ccomp|clightgen|charon|aeneas)")` across `core/`, `specs/`, `archive/`, and `tools/`.
+   - **(e) `--full` mode:** constructs a scrubbed clean `PATH` hiding `lean`, `lake`, `elan`, `coqc`, `ccomp`, `clightgen`, `charon`, and `aeneas` (shadowing mixed system bin directories via symlinks so `cargo`, `rustc`, `cc`, and `node` stay reachable while every proof assistant returns `NotFound`), then runs `wrela catalog validate --catalog archive/catalog`, `cargo clippy --offline --locked --workspace --all-targets -- -D warnings`, and `cargo test --offline --locked --release --workspace`.
+   - **(f) `--stamp-tree`:** requires `--full` and a clean working tree/index matching `<head>^{tree}` 1-to-1; atomically writes `<git-common-dir>/wrela-gate-pass/<tree-oid>` (shared across the main repo and all linked worktrees) containing `mode=full`, `tree=<tree-oid>`, `commit=<head-oid>`, `base=<base-ref>`, and UTC timestamp.
+
+2. **Versioned local Git hooks (`.githooks/`) & `scripts/merge-to-main.sh`:**
+   Activate once per local clone with:
+   ```sh
+   git config core.hooksPath .githooks
+   ```
+   - `.githooks/pre-commit`: fast staged check (`< 2 s`) running `scripts/check-scope-isolation.sh --staged`, rejecting staged 3b scratch files, and rejecting unlocked staged `core/` changes whose SHA-256 digests do not match staged `docs/tcb.lock`.
+   - `.githooks/pre-merge-commit`: on `main`, reuses a verified `<git-common-dir>/wrela-gate-pass/<MERGE_HEAD^{tree}>` receipt when the staged merge index matches `MERGE_HEAD^{tree}` bit-for-bit and per-commit isolation passes, or runs `scripts/check-arch-gate.sh --base main --head MERGE_HEAD --full --stamp-tree` on bare `git merge --no-ff`.
+   - `.githooks/reference-transaction`: pure POSIX `/bin/sh` fast path (`<= 20 ms`, zero subprocesses) immediately exiting `0` when `$1 != "prepared"` or no ref targets `refs/heads/main`. When advancing `refs/heads/main` to a non-zero commit OID, enforces in pure read-only Git that `<git-common-dir>/wrela-gate-pass/<new-tree-oid>` exists with `tree=<new-tree-oid>` and `mode=full` and that every commit in `<old-oid>..<new-oid>` passes per-commit write-zone isolation. Blocks unverified `git merge --ff-only`, direct `git commit` on `main`, and unverified `git reset` on `main`.
+   - `.githooks/pre-push`: when pushing `refs/heads/main`, verifies the local `<git-common-dir>/wrela-gate-pass/<tree-oid>` receipt (plus per-commit isolation) or falls back to `scripts/check-arch-gate.sh --fast` before `main` leaves the machine.
+   - `scripts/merge-to-main.sh <branch>`: requires a clean tree and `main` as an ancestor of `<branch>` (so the `--no-ff` merge commit tree is bit-identical to `<branch>^{tree}`), runs `scripts/check-arch-gate.sh --base main --full --stamp-tree` on `<branch>`, checks out `main`, and runs `git merge --no-ff <branch>`.
+
+3. **CI & `CODEOWNERS` governance:**
+   - `.github/CODEOWNERS` assigns `@rywible` (matching `github.com/rywible/wrela-next-next-next`) to `/core/`, `/specs/`, `/AGENTS.md`, `/.agents/`, `/.githooks/`, `/scripts/check-core-gate.sh`, `/scripts/check-scope-isolation.sh`, `/scripts/test-scope-isolation.sh`, `/scripts/check-arch-gate.sh`, `/scripts/test-arch-gate.sh`, `/scripts/merge-to-main.sh`, `/docs/tcb.lock`, `/docs/tcb.md`, `/.github/workflows/`, and `/.github/CODEOWNERS`.
+   - `.github/workflows/ci.yml` runs `test-scope-isolation.sh`, `test-arch-gate.sh`, and `scripts/check-arch-gate.sh --base ... --full` on **both** `pull_request` (`origin/${GITHUB_BASE_REF}`) and `push` (`${{ github.event.before }}` when non-zero, else `HEAD~1`), closing the `GITHUB_BASE_REF` push-skip gap.
+
+### GitHub Repository Ruleset activation script (`refs/heads/main`)
+
+Local Git hooks guide compliant agents and catch mistakes early, but remote GitHub Rulesets enforce an unbypassable server-side boundary. Activation is deferred during autonomous Milestone 2/3 bootstrap so local agent execution is not blocked; when ready to lock `refs/heads/main` remotely, run this single `gh api` command as `@rywible`:
+
+```sh
+gh api \
+  --method POST \
+  -H "Accept: application/vnd.github+json" \
+  -H "X-GitHub-Api-Version: 2022-11-28" \
+  /repos/rywible/wrela-next-next-next/rulesets \
+  --input - <<'JSON'
+{
+  "name": "Protect main (TCB & architecture gate)",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "include": ["refs/heads/main"],
+      "exclude": []
+    }
+  },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": 0,
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": true,
+        "require_last_push_approval": true,
+        "required_review_thread_resolution": false
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": true,
+        "required_status_checks": [
+          { "context": "CI / check-and-test" }
+        ]
+      }
+    }
+  ]
+}
+JSON
+```
+
+*(Note: verify the exact status check context string reported on the first PR after PR-46c lands — GitHub Actions reports either `check-and-test` or `CI / check-and-test` depending on repo UI/API check-run naming — and update `context` if needed before switching `enforcement` from `evaluate` to `active`.)*
+
+### Post-bootstrap operator bot-account identity-isolation runbook
+
+An agent running with the repository owner's personal GitHub token or OS account can bypass local hooks or alter repository settings. Once Stage 4 / Stage 5 lock the TCB and unattended RSI runs begin, separate identities using this runbook:
+
+1. **Create a non-admin bot account:** create a dedicated GitHub account (for example, `rywible-agent`) and add it to `rywible/wrela-next-next-next` with **Write** permission only (never Admin or Maintain).
+2. **Isolate the coding environment:** run autonomous coding agents in a dedicated Linux user, Docker container, or dev VM that holds **zero** personal `@rywible` SSH keys, Git credential helpers, or `gh` OAuth tokens.
+3. **Switch agent credentials to the bot token:** authenticate `gh auth login` and Git inside the coding environment strictly with `rywible-agent`'s fine-grained PAT or SSH key (scoped to repository contents and pull requests only, zero administration/ruleset scope).
+4. **Keep `@rywible` browser-only:** retain `@rywible` behind hardware passkey / 2FA strictly in a browser session for reviewing and approving `CODEOWNERS`-guarded PRs.
+5. **Enable the `refs/heads/main` Ruleset above:** with `bypass_actors: []`, `required_approving_review_count: 0`, and `require_code_owner_review: true`:
+   - `archive/`-only PRs opened by `rywible-agent` auto-merge as soon as `CI / check-and-test` (`scripts/check-arch-gate.sh --full`) turns green, with zero human bottleneck.
+   - Any PR touching `/core/`, `/specs/`, `/AGENTS.md`, `/.agents/`, `/.githooks/`, `/docs/tcb.*`, gate/merge scripts, or `/.github/` hard-blocks server-side until `@rywible` explicitly reviews and approves the final push.

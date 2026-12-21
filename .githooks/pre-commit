@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Stage 4 (PR-46c): Fast pre-commit guardrail (< 2s).
+# Blocks:
+#   1. Mixed write zones across staged changes
+#   2. Staged Category-3b scratch artifacts (conjectures.jsonl, stray .holb/.wchk, cas/, target/, *.tmp, etc.)
+#   3. Unlocked core/ edits whose staged blobs do not match staged docs/tcb.lock (plus core gate check)
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+# 1. Enforce single write zone across staged changes.
+"$ROOT_DIR/scripts/check-scope-isolation.sh" --staged
+
+# 2. Block staged Category-3b scratch files and check if core/ or docs/tcb.lock is staged.
+python3 - "$ROOT_DIR" <<'PY'
+import hashlib
+import posixpath
+import re
+import subprocess
+import sys
+
+root_dir = sys.argv[1]
+
+p_all = subprocess.run(
+    ["git", "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z"],
+    cwd=root_dir,
+    capture_output=True,
+)
+if p_all.returncode != 0:
+    print(f"FAIL [.githooks/pre-commit]: git diff --cached failed: {p_all.stderr.decode('utf-8', errors='replace')}", file=sys.stderr)
+    sys.exit(1)
+
+all_staged = [tok.decode("utf-8", errors="replace") for tok in p_all.stdout.split(b"\x00") if tok]
+core_touched = any(rel.startswith("core/") or rel == "docs/tcb.lock" for rel in all_staged)
+
+p = subprocess.run(
+    ["git", "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
+    cwd=root_dir,
+    capture_output=True,
+)
+if p.returncode != 0:
+    print(f"FAIL [.githooks/pre-commit]: git diff --cached failed: {p.stderr.decode('utf-8', errors='replace')}", file=sys.stderr)
+    sys.exit(1)
+
+staged = [tok.decode("utf-8", errors="replace") for tok in p.stdout.split(b"\x00") if tok]
+if not staged and not core_touched:
+    sys.exit(0)
+
+scratch_violations = []
+
+for rel in staged:
+    base = posixpath.basename(rel)
+    in_fixtures = rel.startswith("tests/fixtures/") or rel.startswith("archive/fixtures/")
+
+    if base == "conjectures.jsonl":
+        scratch_violations.append(f"staged 3b conjecture scratch: {rel}")
+    elif (rel.endswith(".holb") or rel.endswith(".wchk")) and not in_fixtures:
+        scratch_violations.append(f"staged unverified .holb/.wchk blob outside fixtures: {rel}")
+    elif rel == "cas" or rel.startswith("cas/") or ("/cas/" in rel and rel != "archive/cas/manifest.json"):
+        scratch_violations.append(f"staged temporary CAS artifact: {rel}")
+    elif rel == "target" or rel.startswith("target/") or "/target/" in rel:
+        scratch_violations.append(f"staged Cargo target artifact: {rel}")
+    elif base in (".DS_Store", "decision.tsv"):
+        scratch_violations.append(f"staged ephemeral scratch file: {rel}")
+    elif base in ("ledger.jsonl", "scores.jsonl") and not in_fixtures:
+        scratch_violations.append(f"staged runtime ledger/score scratch outside fixtures: {rel}")
+    elif rel.endswith((".tmp", ".swp", ".bak", ".orig", "~")):
+        scratch_violations.append(f"staged temporary backup/swap file: {rel}")
+
+if scratch_violations:
+    for sv in scratch_violations:
+        print(f"FAIL [.githooks/pre-commit]: {sv}", file=sys.stderr)
+    sys.exit(1)
+
+# 3. If core/ or docs/tcb.lock is staged, verify staged core/ blobs against staged docs/tcb.lock.
+if core_touched:
+    ls_stage = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-files", "--stage", "-z", "--", "core/Cargo.toml", "core/src", "docs/tcb.lock"],
+        cwd=root_dir,
+        capture_output=True,
+    )
+    if ls_stage.returncode != 0:
+        print("FAIL [.githooks/pre-commit]: git ls-files --stage failed", file=sys.stderr)
+        sys.exit(1)
+    staged_blobs = {}
+    for entry_b in ls_stage.stdout.split(b"\x00"):
+        if not entry_b:
+            continue
+        tab = entry_b.find(b"\t")
+        if tab == -1:
+            continue
+        meta = entry_b[:tab].decode("ascii").split(" ")
+        if len(meta) != 3 or meta[2] != "0":
+            continue
+        rel = entry_b[tab + 1 :].decode("utf-8", errors="replace")
+        if rel == "core/Cargo.toml" or rel == "docs/tcb.lock" or (rel.startswith("core/src/") and rel.endswith(".rs")):
+            staged_blobs[rel] = meta[1]
+
+    if "docs/tcb.lock" not in staged_blobs:
+        print("FAIL [.githooks/pre-commit]: missing staged docs/tcb.lock while modifying core/", file=sys.stderr)
+        sys.exit(1)
+
+    def cat_blob(sha: str) -> bytes:
+        r = subprocess.run(["git", "cat-file", "blob", sha], cwd=root_dir, capture_output=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"git cat-file blob {sha} failed")
+        return r.stdout
+
+    lock_text = cat_blob(staged_blobs["docs/tcb.lock"]).decode("utf-8")
+    lock_entries = {}
+    for lineno, raw_line in enumerate(lock_text.splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([0-9a-f]{64})  (\S+)$", line)
+        if not m:
+            print(f"FAIL [.githooks/pre-commit]: malformed staged docs/tcb.lock line {lineno}", file=sys.stderr)
+            sys.exit(1)
+        lock_entries[m.group(2)] = m.group(1)
+
+    expected_files = sorted(k for k in staged_blobs if k != "docs/tcb.lock")
+    if sorted(lock_entries.keys()) != expected_files:
+        print("FAIL [.githooks/pre-commit]: staged core/ file inventory does not match staged docs/tcb.lock", file=sys.stderr)
+        sys.exit(1)
+
+    for rel in expected_files:
+        actual = hashlib.sha256(cat_blob(staged_blobs[rel])).hexdigest()
+        if actual != lock_entries[rel]:
+            print(
+                f"FAIL [.githooks/pre-commit]: unlocked core/ edit in {rel} (staged SHA-256 {actual} != docs/tcb.lock {lock_entries[rel]}).",
+                file=sys.stderr,
+            )
+            print("Update docs/tcb.lock alongside audited core/ changes and re-run ./scripts/check-core-gate.sh.", file=sys.stderr)
+            sys.exit(1)
+
+    # Also run full fast core gate when core/ is staged.
+    gate = subprocess.run([posixpath.join(root_dir, "scripts", "check-core-gate.sh")], cwd=root_dir)
+    if gate.returncode != 0:
+        sys.exit(gate.returncode)
+PY
