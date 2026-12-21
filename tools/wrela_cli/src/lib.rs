@@ -4,6 +4,7 @@ pub mod cas_admit;
 pub mod catalog_cli;
 pub mod effects_host;
 pub mod explain_json;
+pub mod rsi_cli;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -242,6 +243,7 @@ pub enum CliCommand {
     },
     Theory(TheoryAction),
     Catalog(catalog_cli::CatalogAction),
+    Rsi(rsi_cli::RsiCommand),
     Evolve {
         cas_dir: PathBuf,
         generations: u32,
@@ -251,7 +253,7 @@ pub enum CliCommand {
 
 pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let sub = args.get(1).map(String::as_str).ok_or_else(|| {
-        "usage: wrela <check|compile|mine|search|explain|deploy|replay|run-effects|calibrate|calibrate-band|theory|catalog|evolve> [options]"
+        "usage: wrela <check|compile|mine|search|explain|deploy|replay|run-effects|calibrate|calibrate-band|theory|catalog|evolve|submit|profile-archive|diagnose-proof|checker-bench> [options]"
             .to_owned()
     })?;
 
@@ -880,6 +882,16 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         "catalog" => Ok(CliCommand::Catalog(catalog_cli::parse_catalog_args(
             &args[2..],
         )?)),
+        "submit" => Ok(CliCommand::Rsi(rsi_cli::parse_submit_args(&args[2..])?)),
+        "profile-archive" => Ok(CliCommand::Rsi(rsi_cli::parse_profile_archive_args(
+            &args[2..],
+        )?)),
+        "diagnose-proof" => Ok(CliCommand::Rsi(rsi_cli::parse_diagnose_proof_args(
+            &args[2..],
+        )?)),
+        "checker-bench" => Ok(CliCommand::Rsi(rsi_cli::parse_checker_bench_args(
+            &args[2..],
+        )?)),
         "evolve" => {
             let mut cas_dir = None;
             let mut generations = 2u32;
@@ -1014,6 +1026,9 @@ fn repo_eq_checker_spec_path() -> PathBuf {
 }
 
 pub fn execute_command_with_status(cmd: &CliCommand) -> Result<(String, i32), String> {
+    if let CliCommand::Rsi(rsi_cmd) = cmd {
+        return rsi_cli::execute_rsi_command_with_status(rsi_cmd);
+    }
     if let CliCommand::Check {
         machine_path,
         json,
@@ -1252,6 +1267,7 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
         ),
         CliCommand::Theory(action) => cmd_theory(action),
         CliCommand::Catalog(action) => catalog_cli::execute_catalog_action(action),
+        CliCommand::Rsi(rsi_cmd) => rsi_cli::execute_rsi_command_with_status(rsi_cmd).map(|(out, _)| out),
         CliCommand::Evolve {
             cas_dir,
             generations,

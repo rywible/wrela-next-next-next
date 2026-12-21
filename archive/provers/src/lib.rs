@@ -6,10 +6,12 @@
 //! never mutate `Core`'s CAS store or admission ledger.
 
 pub mod catalog_loader;
+pub mod checker_bench;
 pub mod composite;
 pub mod constraint_relax;
 pub mod deciders;
 pub mod def_compress;
+pub mod diagnose;
 pub mod las_vegas;
 pub mod probability;
 pub mod proof_compress;
@@ -24,9 +26,24 @@ use holw_core::holb::hash_thm_concl;
 use holw_core::sha256::Hash;
 use holw_sdk::ProofBuilder;
 
+pub use archive_policy::{
+    registered_wasm_checkers, resolve_checker_by_hash, resolve_checker_hash_by_id,
+    resolve_checker_id_by_hash,
+};
+pub use archive_theories::prov_holw::admit_prov_holw;
 pub use catalog_loader::{
     CatalogPreloadFilter, CatalogPreloadProofScope, CatalogPreloadReport,
     CatalogPreloadStatusFilter,
+};
+pub use checker_bench::{
+    bench_checker_bytes, bench_checker_file, decode_hex_bytes, infer_cert_bytes,
+    load_checker_corpus, BaselineCheckerRef, CheckerBenchCase, CheckerBenchCaseResult,
+    CheckerBenchReport, CHECKER_BENCH_SCHEMA_VERSION, DEFAULT_CHECKER_BENCH_FUEL,
+};
+pub use diagnose::{
+    default_diag_mem_config, detect_proof_format, diagnose_proof_bytes, diagnose_proof_file,
+    DiagnoseReport, HolbDiagnoseReport, MemoryDiffRange, ProofFormat, WchkDiagnoseReport,
+    DIAGNOSE_SCHEMA_VERSION,
 };
 pub use composite::{
     admit_poly34_with_fallback, admit_with_prover_fallback, build_checker_vm_input,

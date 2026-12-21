@@ -22,6 +22,7 @@ pub mod machine_check;
 pub mod mining;
 pub mod policy;
 pub mod probes;
+pub mod rsi_submit;
 pub mod separating;
 pub mod store;
 
@@ -104,6 +105,10 @@ pub use probes::{
     check_equivalence_probes, compare_output_vectors, eval_expr_outputs, eval_expr_probe,
     falling_product_expr, fingerprint_outputs, Counterexample, ProbeCheck, ProbeSuite, SplitMix64,
     BOUNDARY_WORDS,
+};
+pub use rsi_submit::{
+    parse_hex_hash_arg, run_rsi_submit, run_rsi_submit_on_core, RsiSubmitConfig, RsiSuiteSpec,
+    DEFAULT_RSI_SUITE_NAME,
 };
 pub use separating::{
     discover_minimal_separating_set, discover_small_domain_separating_sets,
