@@ -81,6 +81,7 @@ pub mod las_vegas;
 pub mod linmem;
 pub mod logic;
 pub mod nat_list;
+pub mod posix_disk;
 pub mod probability;
 pub mod proof_combinators;
 pub mod prov_holw;
