@@ -8,6 +8,8 @@ members = [
     "tools/wrela_ir",
     "tools/wrela_lower",
     "tools/wrela_cli",
+    "tools/wrela_shell",
+    "tools/wrela_cas_fetch",
     "archive/sdk/holw_sdk",
     "archive/prelude",
     "archive/theories",
