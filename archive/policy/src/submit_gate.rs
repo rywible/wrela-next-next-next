@@ -20,6 +20,12 @@ use crate::profile_archive::{
 
 pub const SUBMIT_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_SUBMIT_HORIZON_FUEL: u64 = 10_000_000;
+pub const FROZEN_SUBMIT_FAMILIES: [&str; 4] = [
+    "arith_simplify",
+    "wasm_rewrite",
+    "checker_verify",
+    "proof_reuse",
+];
 
 const C_FORALL: u32 = 0x3000_0001;
 const C_EXISTS: u32 = 0x3000_0005;
@@ -176,6 +182,49 @@ pub struct SubmitBaselineSnapshot {
     pub checker_hashes: Vec<Hash>,
     pub niches: BTreeSet<String>,
     pub active_worker_hash: Option<Hash>,
+    pub known_worker_hashes: Vec<Hash>,
+}
+
+impl SubmitBaselineSnapshot {
+    pub fn validate_for_suite(
+        &self,
+        expected_suite: &str,
+        expected_families: &[&str],
+    ) -> Result<(), String> {
+        if self.suite != expected_suite {
+            return Err(format!(
+                "baseline suite mismatch: expected `{expected_suite}`, got `{}`",
+                self.suite
+            ));
+        }
+        if self.per_family.is_empty() {
+            return Err("baseline `per_family` must be non-empty".to_owned());
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for fam in &self.per_family {
+            if fam.family.trim().is_empty() {
+                return Err("baseline contains empty family name".to_owned());
+            }
+            if !seen.insert(fam.family.as_str()) {
+                return Err(format!("baseline contains duplicate family `{}`", fam.family));
+            }
+            if !fam.score.is_finite() || fam.score < 0.0 || fam.score > 1.0 + 1e-9 {
+                return Err(format!(
+                    "baseline family `{}` has invalid score {}",
+                    fam.family, fam.score
+                ));
+            }
+        }
+        let expected_set: BTreeSet<&str> = expected_families.iter().copied().collect();
+        if seen != expected_set {
+            let missing: Vec<&str> = expected_set.difference(&seen).copied().collect();
+            let extra: Vec<&str> = seen.difference(&expected_set).copied().collect();
+            return Err(format!(
+                "baseline families mismatch (missing={missing:?}, extra={extra:?})"
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,7 +342,15 @@ pub fn collect_deductive_niches(
         if entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS != 0 {
             continue;
         }
-        if probabilistic_thms.contains(&entry.thm_hash) || !seen_thms.insert(entry.thm_hash) {
+        if probabilistic_thms.contains(&entry.thm_hash)
+            || crate::risk_ledger::verify_deductive_thm_isolation(
+                core,
+                entry.thm_hash,
+                probabilistic_thms,
+            )
+            .is_err()
+            || !seen_thms.insert(entry.thm_hash)
+        {
             continue;
         }
         if let Some(thm) = core.kernel().get_thm(&entry.thm_hash) {
@@ -637,6 +694,8 @@ pub struct SubmitEvaluationInput {
     pub cas_dir: PathBuf,
     pub requested_mode: SubmitMode,
     pub effective_mode: SubmitMode,
+    pub has_upgrade_artifact: bool,
+    pub baseline_error: Option<String>,
     pub genesis_replay: GenesisReplayStatus,
     pub before_families: Vec<FamilyMeasurement>,
     pub after_families: Vec<FamilyMeasurement>,
@@ -658,14 +717,31 @@ pub fn evaluate_submit_verdict(input: SubmitEvaluationInput) -> SubmitVerdictRep
     let proof_ops = MetricDelta::from_pair(input.before_metrics.proof_ops, input.after_metrics.proof_ops);
     let code_size = MetricDelta::from_pair(input.before_metrics.code_size, input.after_metrics.code_size);
 
+    let before_fam_names: BTreeSet<&str> = input
+        .before_families
+        .iter()
+        .map(|f| f.family.as_str())
+        .collect();
+    let after_fam_names: BTreeSet<&str> = input
+        .after_families
+        .iter()
+        .map(|f| f.family.as_str())
+        .collect();
+    let families_valid = !input.before_families.is_empty()
+        && !input.after_families.is_empty()
+        && before_fam_names.len() == input.before_families.len()
+        && after_fam_names.len() == input.after_families.len()
+        && before_fam_names == after_fam_names;
+
     let collapsed_families: Vec<&str> = per_family
         .iter()
         .filter(|f| f.collapsed)
         .map(|f| f.family.as_str())
         .collect();
-    let no_family_regresses = per_family
-        .iter()
-        .all(|f| !f.collapsed && f.after_solved >= f.before_solved && f.after + 1e-9 >= f.before);
+    let no_family_regresses = families_valid
+        && per_family
+            .iter()
+            .all(|f| !f.collapsed && f.after_solved >= f.before_solved && f.after + 1e-9 >= f.before);
     let no_objective_worsens = input.after_metrics.exec_fuel <= input.before_metrics.exec_fuel
         && input.after_metrics.check_fuel <= input.before_metrics.check_fuel
         && input.after_metrics.proof_ops <= input.before_metrics.proof_ops
@@ -675,10 +751,13 @@ pub fn evaluate_submit_verdict(input: SubmitEvaluationInput) -> SubmitVerdictRep
         || input.after_metrics.proof_ops < input.before_metrics.proof_ops
         || input.after_metrics.code_size < input.before_metrics.code_size
         || per_family.iter().any(|f| f.after > f.before + 1e-9);
-    let pareto_dominates = no_objective_worsens && no_family_regresses && any_strict_improvement;
+    let pareto_dominates =
+        families_valid && no_objective_worsens && no_family_regresses && any_strict_improvement;
     let has_novel_niche = input.map_elites_niche.as_ref().is_some_and(|n| n.novel);
 
-    let (accepted, reason) = if !input.genesis_replay.ok {
+    let (accepted, reason) = if let Some(err) = input.baseline_error {
+        (false, format!("invalid_baseline: {err}"))
+    } else if !input.genesis_replay.ok {
         (
             false,
             format!(
@@ -698,6 +777,13 @@ pub fn evaluate_submit_verdict(input: SubmitEvaluationInput) -> SubmitVerdictRep
                 input.genesis_replay.conditional_bridges
             ),
         )
+    } else if !families_valid {
+        (
+            false,
+            "invalid_baseline: empty or mismatched family set".to_owned(),
+        )
+    } else if input.requested_mode == SubmitMode::Lemma && input.has_upgrade_artifact {
+        (false, "lemma_mode_with_upgrade_artifact".to_owned())
     } else if !collapsed_families.is_empty() {
         (
             false,
@@ -845,7 +931,14 @@ impl SubmitBaselineSnapshot {
             }
             None => out.push_str("null"),
         }
-        out.push('}');
+        out.push_str(r#","known_worker_hashes":["#);
+        for (i, h) in self.known_worker_hashes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, r#""{}""#, to_hex(h));
+        }
+        out.push_str("]}");
         out
     }
 
@@ -863,41 +956,53 @@ impl SubmitBaselineSnapshot {
             .get("suite")
             .or_else(|| root.get("suite"))
             .and_then(JsonVal::as_str)
-            .unwrap_or("default")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "baseline JSON missing non-empty `suite`".to_owned())?
             .to_owned();
 
-        let extract_metric = |key: &str| -> u64 {
-            if let Some(v) = root.get(key) {
+        let extract_metric = |key: &str| -> Result<u64, String> {
+            let read_from = |obj: &BTreeMap<String, JsonVal>,
+                             allow_before: bool|
+             -> Result<Option<u64>, String> {
+                let Some(v) = obj.get(key) else {
+                    return Ok(None);
+                };
                 if let Some(n) = v.as_u64() {
-                    return n;
+                    return Ok(Some(n));
                 }
                 if let Some(o) = v.as_obj() {
-                    if let Some(n) = o.get("after").and_then(JsonVal::as_u64) {
-                        return n;
+                    if let Some(after_v) = o.get("after") {
+                        return after_v
+                            .as_u64()
+                            .map(Some)
+                            .ok_or_else(|| format!("baseline `{key}.after` must be an exact u64"));
                     }
-                    if let Some(n) = o.get("before").and_then(JsonVal::as_u64) {
-                        return n;
+                    if allow_before {
+                        if let Some(before_v) = o.get("before") {
+                            return before_v.as_u64().map(Some).ok_or_else(|| {
+                                format!("baseline `{key}.before` must be an exact u64")
+                            });
+                        }
                     }
                 }
+                Err(format!(
+                    "baseline `{key}` must be an exact u64 or object with `after`"
+                ))
+            };
+            if let Some(n) = read_from(root, true)? {
+                return Ok(n);
             }
-            if let Some(v) = source.get(key) {
-                if let Some(n) = v.as_u64() {
-                    return n;
-                }
-                if let Some(o) = v.as_obj() {
-                    if let Some(n) = o.get("after").and_then(JsonVal::as_u64) {
-                        return n;
-                    }
-                }
+            if let Some(n) = read_from(source, false)? {
+                return Ok(n);
             }
-            0
+            Ok(0)
         };
 
         let metrics = SubmitMetrics {
-            exec_fuel: extract_metric("exec_fuel"),
-            check_fuel: extract_metric("check_fuel"),
-            proof_ops: extract_metric("proof_ops"),
-            code_size: extract_metric("code_size"),
+            exec_fuel: extract_metric("exec_fuel")?,
+            check_fuel: extract_metric("check_fuel")?,
+            proof_ops: extract_metric("proof_ops")?,
+            code_size: extract_metric("code_size")?,
         };
 
         let fam_arr = root
@@ -905,7 +1010,11 @@ impl SubmitBaselineSnapshot {
             .or_else(|| source.get("per_family"))
             .and_then(JsonVal::as_array)
             .ok_or_else(|| "baseline JSON missing `per_family` array".to_owned())?;
+        if fam_arr.is_empty() {
+            return Err("baseline JSON `per_family` must be non-empty".to_owned());
+        }
         let mut per_family = Vec::with_capacity(fam_arr.len());
+        let mut seen_families: BTreeSet<String> = BTreeSet::new();
         for item in fam_arr {
             let obj = item
                 .as_obj()
@@ -913,19 +1022,39 @@ impl SubmitBaselineSnapshot {
             let family = obj
                 .get("family")
                 .and_then(JsonVal::as_str)
-                .ok_or_else(|| "per_family element missing `family`".to_owned())?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "per_family element missing non-empty `family`".to_owned())?
                 .to_owned();
-            let score = obj
-                .get("after")
-                .or_else(|| obj.get("score"))
-                .and_then(JsonVal::as_f64)
-                .unwrap_or(0.0);
-            let total = obj.get("total").and_then(JsonVal::as_u64).unwrap_or(1) as usize;
-            let solved = obj
-                .get("after_solved")
-                .or_else(|| obj.get("solved"))
-                .and_then(JsonVal::as_u64)
-                .map_or_else(|| (score * total as f64).round() as usize, |v| v as usize);
+            if !seen_families.insert(family.clone()) {
+                return Err(format!("baseline JSON contains duplicate family `{family}`"));
+            }
+            let score = match obj.get("after").or_else(|| obj.get("score")) {
+                Some(v) => v
+                    .as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0 && *f <= 1.0 + 1e-9)
+                    .ok_or_else(|| format!("baseline family `{family}` has invalid score"))?,
+                None => 0.0,
+            };
+            let total = match obj.get("total") {
+                Some(v) => {
+                    let n = v
+                        .as_u64()
+                        .ok_or_else(|| format!("baseline family `{family}` total must be u64"))?;
+                    usize::try_from(n)
+                        .map_err(|_| format!("baseline family `{family}` total overflow"))?
+                }
+                None => 1,
+            };
+            let solved = match obj.get("after_solved").or_else(|| obj.get("solved")) {
+                Some(v) => {
+                    let n = v
+                        .as_u64()
+                        .ok_or_else(|| format!("baseline family `{family}` solved must be u64"))?;
+                    usize::try_from(n)
+                        .map_err(|_| format!("baseline family `{family}` solved overflow"))?
+                }
+                None => (score * total as f64).round() as usize,
+            };
             let sound = !obj
                 .get("collapsed")
                 .and_then(JsonVal::as_bool)
@@ -960,6 +1089,7 @@ impl SubmitBaselineSnapshot {
 
         let thm_hashes = parse_hashes("thm_hashes")?;
         let checker_hashes = parse_hashes("checker_hashes")?;
+        let known_worker_hashes = parse_hashes("known_worker_hashes")?;
         let mut niches = BTreeSet::new();
         if let Some(arr) = source.get("niches").and_then(JsonVal::as_array) {
             for item in arr {
@@ -987,6 +1117,7 @@ impl SubmitBaselineSnapshot {
             checker_hashes,
             niches,
             active_worker_hash,
+            known_worker_hashes,
         })
     }
 }
@@ -1192,7 +1323,9 @@ impl SubmitVerdictReport {
 pub enum JsonVal {
     Null,
     Bool(bool),
-    Num(f64, Option<u64>),
+    U64(u64),
+    I64(i64),
+    F64(f64),
     Str(String),
     Arr(Vec<JsonVal>),
     Obj(BTreeMap<String, JsonVal>),
@@ -1229,15 +1362,25 @@ impl JsonVal {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Num(_, Some(u)) => Some(*u),
-            Self::Num(f, None) if *f >= 0.0 && f.fract() == 0.0 => Some(*f as u64),
+            Self::U64(u) => Some(*u),
+            Self::I64(i) => u64::try_from(*i).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::I64(i) => Some(*i),
+            Self::U64(u) => i64::try_from(*u).ok(),
             _ => None,
         }
     }
 
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Self::Num(f, _) => Some(*f),
+            Self::F64(f) => Some(*f),
+            Self::U64(u) => Some(*u as f64),
+            Self::I64(i) => Some(*i as f64),
             _ => None,
         }
     }
@@ -1337,36 +1480,75 @@ impl<'a> JsonParser<'a> {
     fn parse_num(&mut self) -> Result<JsonVal, String> {
         self.skip_ws();
         let start = self.pos;
-        if self.bytes.get(self.pos) == Some(&b'-') {
+        let negative = self.bytes.get(self.pos) == Some(&b'-');
+        if negative {
             self.pos += 1;
         }
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-            self.pos += 1;
+        match self.bytes.get(self.pos) {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    return Err(format!("leading zero in JSON number at offset {start}"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("invalid JSON number at offset {start}")),
         }
+        let mut is_float = false;
         if self.bytes.get(self.pos) == Some(&b'.') {
+            is_float = true;
             self.pos += 1;
+            let frac_start = self.pos;
             while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
                 self.pos += 1;
             }
+            if self.pos == frac_start {
+                return Err(format!(
+                    "trailing decimal point in JSON number at offset {start}"
+                ));
+            }
         }
         if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            is_float = true;
             self.pos += 1;
             if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
+            let exp_start = self.pos;
             while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
                 self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(format!("empty exponent in JSON number at offset {start}"));
             }
         }
         let s = self
             .raw
             .get(start..self.pos)
             .ok_or_else(|| "invalid UTF-8 in number".to_owned())?;
+        if !is_float {
+            if !negative {
+                if let Ok(u) = s.parse::<u64>() {
+                    return Ok(JsonVal::U64(u));
+                }
+            } else if s == "-0" {
+                return Ok(JsonVal::F64(-0.0));
+            } else if let Ok(i) = s.parse::<i64>() {
+                return Ok(JsonVal::I64(i));
+            }
+        }
         let f = s
             .parse::<f64>()
             .map_err(|_| format!("invalid JSON number `{s}`"))?;
-        let u = s.parse::<u64>().ok();
-        Ok(JsonVal::Num(f, u))
+        if !f.is_finite() {
+            return Err(format!("non-finite JSON number `{s}`"));
+        }
+        Ok(JsonVal::F64(f))
     }
 
     fn parse_str(&mut self) -> Result<String, String> {

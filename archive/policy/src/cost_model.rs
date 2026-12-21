@@ -3305,9 +3305,12 @@ impl JsonValue {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -3315,6 +3318,7 @@ impl<'a> JsonParser<'a> {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -3342,6 +3346,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_owned());
+        }
         self.skip_ws();
         match self.peek() {
             Some(b'{') => self.parse_object(),
@@ -3468,6 +3475,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_owned());
+        }
+        self.depth += 1;
+        let res = self.parse_array_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_array_inner(&mut self) -> Result<JsonValue, String> {
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -3497,6 +3514,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_owned());
+        }
+        self.depth += 1;
+        let res = self.parse_object_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_object_inner(&mut self) -> Result<JsonValue, String> {
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
@@ -4208,6 +4235,36 @@ impl CalibrationBandManifest {
                 self.total_cells,
                 self.cells.len()
             ));
+        }
+        let sum_pairs_evaluated = self
+            .cells
+            .iter()
+            .try_fold(0usize, |acc, c| acc.checked_add(c.pairs_evaluated))
+            .ok_or_else(|| "calibration manifest pairs_evaluated sum overflow".to_owned())?;
+        if self.total_pairs_evaluated != sum_pairs_evaluated {
+            return Err(format!(
+                "calibration manifest total_pairs_evaluated ({}) != sum(cells.pairs_evaluated) ({sum_pairs_evaluated})",
+                self.total_pairs_evaluated
+            ));
+        }
+        let sum_discarded_noisy_pairs = self
+            .cells
+            .iter()
+            .try_fold(0usize, |acc, c| acc.checked_add(c.pairs_discarded_iqr))
+            .ok_or_else(|| "calibration manifest pairs_discarded_iqr sum overflow".to_owned())?;
+        if self.discarded_noisy_pairs != sum_discarded_noisy_pairs {
+            return Err(format!(
+                "calibration manifest discarded_noisy_pairs ({}) != sum(cells.pairs_discarded_iqr) ({sum_discarded_noisy_pairs})",
+                self.discarded_noisy_pairs
+            ));
+        }
+        if let Some(max_cell_alpha_bps) = self.cells.iter().map(|c| c.cell_p99_alpha_bps).max() {
+            if self.alpha_bps < max_cell_alpha_bps {
+                return Err(format!(
+                    "calibration manifest alpha_bps ({}) < max(cells.cell_p99_alpha_bps) ({max_cell_alpha_bps})",
+                    self.alpha_bps
+                ));
+            }
         }
         let expected = self.compute_snapshot_hash();
         if self.snapshot_hash != expected {

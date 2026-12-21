@@ -80,16 +80,38 @@ fn dummy_wasm(val: i32) -> Vec<u8> {
     wb.finish_narrow_verified().expect("valid narrow wasm")
 }
 
-fn admit_candidate_module_binding(core: &mut Core, cand_hash: Hash, fuel: u64) -> Hash {
+fn admit_candidate_module_binding(
+    core: &mut Core,
+    cand_hash: Hash,
+    fuel: u64,
+    target_bound_thm_hash: Hash,
+) -> Hash {
+    let prelude = admit_prelude(core).expect("admit prelude");
+    let wasm = core.get_wasm(&cand_hash).expect("get cand wasm");
+    let parsed = parse_det_wasm(&wasm).expect("parse cand wasm");
+    let outcome = eval_module_bytes(&parsed, &[0u8; 4], fuel).outcome;
     let bind_holb = {
         let mut arena = HolArena::new();
+        let ty_h = arena.ty_hash();
+        let m_lit = arena.intern_term(TermKind::HashLit(cand_hash));
+        let inp = arena.intern_bytes(&[0u8; 4]);
+        let f_lit = arena.intern_term(TermKind::U64Lit(fuel));
+        let ev_tm = mk_eval_eq_term(&mut arena, m_lit, inp, f_lit, outcome);
+        let tgt_lit = arena.intern_term(TermKind::HashLit(target_bound_thm_hash));
+        let tag_tm = arena.mk_eq_typed(ty_h, tgt_lit, tgt_lit);
         let mut pb = ProofBuilder::new(&mut arena);
-        let _ = pb.wasm_eval(cand_hash, vec![0u8; 4], fuel);
+        let truth_step = pb.ref_thm(prelude.refs.truth);
+        let and_def_step = pb.ref_thm(prelude.refs.and_def);
+        let ev_step = pb.wasm_eval(cand_hash, vec![0u8; 4], fuel);
+        let tag_step = pb.refl(tgt_lit);
+        let _ = pb.conj(ev_step, ev_tm, tag_step, tag_tm, truth_step, and_def_step);
         pb.encode_holb().expect("encode candidate binding holb")
     };
-    core.admit(&bind_holb, Relationship::Theorem)
-        .expect("admit candidate binding theorem")
-        .thm_hash
+    match core.admit(&bind_holb, Relationship::Theorem) {
+        Ok(e) => e.thm_hash,
+        Err(holw_core::core::CoreError::DuplicateEntry(h)) => h,
+        Err(e) => panic!("admit candidate binding theorem: {e}"),
+    }
 }
 
 /// Minimal DetWasm custom checker that always returns `1` for any input (used ONLY for
@@ -997,7 +1019,6 @@ fn pr36_negative_control_1_rejects_precommitted_predictable_and_replayed_challen
     let (inc_hash, _inc_impl) =
         admit_io_table_implements(&mut core, TEST_SPEC_CONST_ID, spec_hash, &inc_wasm, &cases, 64);
     let cand_hash = core.put_wasm(&cand_wasm).expect("put cand");
-    admit_candidate_module_binding(&mut core, cand_hash, 64);
     let pol_hash = core.put_wasm(&dummy_wasm(99)).expect("put policy");
 
     let snap0 = ActivationSnapshot::from_core(&core, inc_hash, pol_hash, 0, 10_000_000);
@@ -1146,6 +1167,7 @@ fn pr36_negative_control_1_rejects_precommitted_predictable_and_replayed_challen
     //     32-byte host entropy nonce on a second candidate!
     let (snd2, bnd2, good_eval, chk_wasm2) =
         prove_real_pr35_sz_bound_to_challenge(&mut core, &th, &receipt.challenge_digest, 129);
+    admit_candidate_module_binding(&mut core, cand_hash, 64, bnd2);
     let good_ev = ProbabilisticPromotionEvidence {
         checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
         max_eps_neg_log2: 129,
@@ -1212,16 +1234,13 @@ fn pr36_negative_control_2_enforces_exact_union_bound_with_zero_mutation_on_over
         &mut core,
         TEST_SPEC_CONST_ID,
         spec_hash,
-        &emit_inc_worker_wasm(5),
+        &emit_inc_worker_wasm(38),
         &cases,
-        64,
+        128,
     );
-    let c1_hash = core.put_wasm(&emit_inc_worker_wasm(2)).unwrap();
-    let c2_hash = core.put_wasm(&emit_inc_worker_wasm(1)).unwrap();
+    let c1_hash = core.put_wasm(&emit_inc_worker_wasm(14)).unwrap();
+    let c2_hash = core.put_wasm(&emit_inc_worker_wasm(4)).unwrap();
     let c3_hash = core.put_wasm(&emit_inc_worker_wasm(0)).unwrap();
-    admit_candidate_module_binding(&mut core, c1_hash, 64);
-    admit_candidate_module_binding(&mut core, c2_hash, 64);
-    admit_candidate_module_binding(&mut core, c3_hash, 64);
     let pol_hash = core.put_wasm(&dummy_wasm(77)).unwrap();
 
     // Pin exact budget = 2^-128!
@@ -1240,8 +1259,8 @@ fn pr36_negative_control_2_enforces_exact_union_bound_with_zero_mutation_on_over
         None,
         None,
         inc_hash,
-        64,
-        64,
+        128,
+        128,
     )
     .unwrap();
     act.cold_install(
@@ -1254,7 +1273,7 @@ fn pr36_negative_control_2_enforces_exact_union_bound_with_zero_mutation_on_over
     .expect("cold install");
 
     let deploy = default_deploy();
-    let rollout = ContinuationRollout::for_worker_upgrade(1_000, 400, 64, 100, 50, 100);
+    let rollout = ContinuationRollout::for_worker_upgrade(1_000, 500, 64, 100, 50, 100);
     let mut entropy = ScriptedHostEntropy::from_host_salt(b"union_bound_salt", 8);
 
     let mut try_promote = |core: &mut Core,
@@ -1267,6 +1286,7 @@ fn pr36_negative_control_2_enforces_exact_union_bound_with_zero_mutation_on_over
         let receipt = act.draw_host_challenge(&commit, &mut entropy)?;
         let (snd, bnd, eval, chk_wasm) =
             prove_real_pr35_sz_bound_to_challenge(core, &th, &receipt.challenge_digest, neg_log2);
+        admit_candidate_module_binding(core, cand, 128, bnd);
         let ev = ProbabilisticPromotionEvidence {
             checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
             max_eps_neg_log2: neg_log2,
@@ -1282,8 +1302,8 @@ fn pr36_negative_control_2_enforces_exact_union_bound_with_zero_mutation_on_over
             neg_log2,
             WasmAbi::Narrow,
             cand,
-            64,
-            64,
+            128,
+            128,
             snd,
             bnd,
             eval,
@@ -1566,7 +1586,6 @@ fn pr36_negative_control_4_expected_utility_rejection_and_automatic_fallback_esc
         64,
     );
     let cand_hash = core.put_wasm(&emit_inc_worker_wasm(0)).unwrap();
-    admit_candidate_module_binding(&mut core, cand_hash, 64);
     let pol_hash = core.put_wasm(&dummy_wasm(33)).unwrap();
 
     // 4a. High catastrophic loss L_bug with weak eps=2^-10 rejects a faster candidate!
@@ -1610,6 +1629,7 @@ fn pr36_negative_control_4_expected_utility_rejection_and_automatic_fallback_esc
     let receipt = act.draw_host_challenge(&commit, &mut entropy).unwrap();
     let (snd, bnd, eval, chk_wasm) =
         prove_real_pr35_sz_bound_to_challenge(&mut core, &th, &receipt.challenge_digest, 128);
+    admit_candidate_module_binding(&mut core, cand_hash, 64, bnd);
 
     let deploy = default_deploy();
     let rollout = ContinuationRollout::for_worker_upgrade(1_000, 400, 64, 100, 50, 100);
@@ -1769,7 +1789,6 @@ fn pr36_negative_control_5_rejects_forged_true_weaker_eps_and_param_mismatch() {
     let (inc_hash, _) =
         admit_io_table_implements(&mut core, TEST_SPEC_CONST_ID, spec_hash, &inc_wasm, &cases, 64);
     let cand_hash = core.put_wasm(&cand_wasm).expect("put cand");
-    admit_candidate_module_binding(&mut core, cand_hash, 64);
     let pol_hash = core.put_wasm(&dummy_wasm(91)).expect("put pol");
 
     let budget = DyadicRisk::from_neg_log2(128);
@@ -1830,6 +1849,8 @@ fn pr36_negative_control_5_rejects_forged_true_weaker_eps_and_param_mismatch() {
         9,
         128,
     );
+    admit_candidate_module_binding(&mut core, cand_hash, 64, sz_bnd_128_t9);
+    admit_candidate_module_binding(&mut core, cand_hash, 64, fv_bnd_128_t9);
 
     let deploy = default_deploy();
     let rollout = ContinuationRollout::for_worker_upgrade(1_000, 400, 64, 100, 50, 100);
@@ -2188,7 +2209,6 @@ fn pr36_live_e2e_promotion_fallback_escalation_repromote_and_cli_replay() {
     let (inc_hash, inc_impl) =
         admit_io_table_implements(&mut core, TEST_SPEC_CONST_ID, spec_hash, &inc_wasm, &cases, 64);
     let cand_hash = core.put_wasm(&cand_wasm).expect("put candidate wasm");
-    admit_candidate_module_binding(&mut core, cand_hash, 64);
     let pol_hash = core.put_wasm(&dummy_wasm(7)).expect("put policy wasm");
 
     let budget = DyadicRisk::from_neg_log2(128);
@@ -2234,6 +2254,7 @@ fn pr36_live_e2e_promotion_fallback_escalation_repromote_and_cli_replay() {
         .expect("draw OS /dev/urandom host challenge");
     let (snd_thm, bnd_thm, eval_thm, chk_wasm) =
         prove_real_pr35_sz_bound_to_challenge(&mut core, &prob_th, &receipt.challenge_digest, 128);
+    admit_candidate_module_binding(&mut core, cand_hash, 64, bnd_thm);
 
     let prob_ob = Obligation::for_probabilistic_bound(
         "inc_worker".to_owned(),
@@ -2596,7 +2617,6 @@ fn pr36_release_activation_and_audit_perf_gate() {
             let th = admit_probability_theories(&mut core).unwrap();
             let h0 = core.put_wasm(&w0).unwrap();
             let h1 = core.put_wasm(&w1).unwrap();
-            admit_candidate_module_binding(&mut core, h1, 64);
             let hp = core.put_wasm(&p0).unwrap();
             let snap0 = ActivationSnapshot::from_core(&core, h0, hp, 0, 10_000_000);
             let mut act = Activator::new(snap0, vec![1])
@@ -2611,6 +2631,7 @@ fn pr36_release_activation_and_audit_perf_gate() {
                 &receipt.challenge_digest,
                 128,
             );
+            admit_candidate_module_binding(&mut core, h1, 64, bnd);
             let ev = ProbabilisticPromotionEvidence {
                 checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
                 max_eps_neg_log2: 128,

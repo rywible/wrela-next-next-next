@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use archive_policy::parse_json_value;
+use archive_prelude::admit_prelude;
 use archive_provers::{
     bench_checker_bytes, bench_checker_file, build_checker_vm_input, build_poly34_wchk,
     diagnose_proof_bytes, emit_k1_poly34_checker_wasm, encode_poly34_cert,
@@ -18,9 +19,11 @@ use archive_theories::prov_holw::{
     admit_checker_eval_rollout_switch_dominance, admit_prov_holw,
 };
 use holw_core::core::Core;
-use holw_core::hol::{HolArena, ProofOp, TermKind};
+use holw_core::hol::{HolArena, ProofOp, TermKind, MAX_AST_DEPTH};
 use holw_core::holb::{encode_holb, encode_wchk};
+use holw_core::relation::Relationship;
 use holw_core::sha256::{sha256, to_hex};
+use holw_sdk::{C_AND, C_TRUE};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -560,4 +563,145 @@ fn perf_gate_checker_bench_100_claims_under_1000ms() {
         );
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diagnose_proof_catches_deftype_core_ctx_const_collision_and_beta_depth_cap() {
+    // 1. RefThm(truth) sets `used_external_ctx = true`, then DefType tries to reuse C_AND from core_ctx!
+    let mut core = Core::in_memory();
+    let prelude = admit_prelude(&mut core).expect("admit prelude");
+
+    let mut arena = HolArena::new();
+    let ty_b = arena.ty_bool();
+    let c_true = arena.mk_const0(C_TRUE);
+    let pred = arena.mk_abs(ty_b, c_true); // \x:bool. TRUE
+    let b_step_0 = ProofOp::RefThm(prelude.refs.truth); // 0: |- TRUE
+    let b_step_1 = ProofOp::Beta {
+        abs: pred,
+        arg: c_true,
+    }; // 1: |- (\x. TRUE) TRUE = TRUE
+    let b_step_2 = ProofOp::Refl(pred); // unused helper? Better: Sym(1) via EqMp directly:
+    let _ = b_step_2;
+    let pred_app = arena.mk_app(pred, c_true);
+    let eq_c = arena.mk_eq_const(ty_b);
+    let r_eq = ProofOp::Refl(eq_c); // 2: |- (=) = (=)
+    let mk1 = ProofOp::MkComb(2, 1); // 3: |- (=) ((\x. TRUE) TRUE) = (=) TRUE
+    let r_app = ProofOp::Refl(pred_app); // 4: |- (\x. TRUE) TRUE = (\x. TRUE) TRUE
+    let mk2 = ProofOp::MkComb(3, 4); // 5: |- ((\x. TRUE) TRUE = (\x. TRUE) TRUE) = (TRUE = (\x. TRUE) TRUE)
+    let sym = ProofOp::EqMp {
+        eq_thm: 5,
+        p_thm: 4,
+    }; // 6: |- TRUE = (\x. TRUE) TRUE
+    let wit = ProofOp::EqMp {
+        eq_thm: 6,
+        p_thm: 0,
+    }; // 7: |- (\x. TRUE) TRUE (witness `P x`!)
+    let base_ops = vec![b_step_0, b_step_1, r_eq, mk1, r_app, mk2, sym, wit];
+    let mut abs_ops = base_ops.clone();
+    abs_ops.push(ProofOp::DefType {
+        ty_id: 0x5555_0001,
+        ty_arity: 0,
+        abs_id: C_AND, // Collides with C_AND already defined in core_ctx!
+        rep_id: 0x5555_0002,
+        witness_thm: 7,
+    });
+    let holb_abs_collision =
+        encode_holb(&arena, &abs_ops).expect("encode DefType abs collision holb");
+
+    assert!(
+        core.admit(&holb_abs_collision, Relationship::Theorem).is_err(),
+        "Core::admit must reject DefType abs_id collision with C_AND"
+    );
+    let rep_abs = diagnose_proof_bytes(
+        &holb_abs_collision,
+        Some(ProofFormat::Holb),
+        Some(&core),
+        None,
+    );
+    assert!(!rep_abs.is_ok(), "diagnose-proof must reject DefType abs_id collision");
+    let DiagnoseReport::Holb(h_abs) = rep_abs else {
+        panic!("expected holb report");
+    };
+    assert_eq!(h_abs.failing_op_index, Some(8));
+    assert_eq!(h_abs.failing_op_name.as_deref(), Some("DefType"));
+    assert!(
+        h_abs
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("DuplicateConst")),
+        "expected DuplicateConst error, got {:?}",
+        h_abs.error
+    );
+
+    // Also test rep_id colliding with C_AND
+    let mut rep_ops = base_ops;
+    rep_ops.push(ProofOp::DefType {
+        ty_id: 0x5555_0003,
+        ty_arity: 0,
+        abs_id: 0x5555_0004,
+        rep_id: C_AND,
+        witness_thm: 7,
+    });
+    let holb_rep_collision =
+        encode_holb(&arena, &rep_ops).expect("encode DefType rep collision holb");
+    let rep_rep = diagnose_proof_bytes(
+        &holb_rep_collision,
+        Some(ProofFormat::Holb),
+        Some(&core),
+        None,
+    );
+    assert!(!rep_rep.is_ok(), "diagnose-proof must reject DefType rep_id collision");
+
+    // 2. Beta depth cap: both `abs` (depth ~600) and `arg` (depth ~600) are <= MAX_AST_DEPTH (1024),
+    //    but beta-substituting `arg` into `body` yields depth ~1200 > MAX_AST_DEPTH!
+    let mut b_arena = HolArena::new();
+    let tu32 = b_arena.ty_u32();
+    let f_ty = b_arena.ty_fun(tu32, tu32);
+    let id_fn = {
+        let bv = b_arena.mk_bvar(0, tu32);
+        b_arena.mk_abs(tu32, bv)
+    };
+    let mut deep_body = b_arena.mk_bvar(0, tu32);
+    let mut deep_arg = b_arena.intern_term(TermKind::U32Lit(1));
+    let half_depth = (MAX_AST_DEPTH as usize / 2) + 40;
+    for _ in 0..half_depth {
+        deep_body = b_arena.mk_app(id_fn, deep_body);
+        deep_arg = b_arena.mk_app(id_fn, deep_arg);
+    }
+    let _ = f_ty;
+    let abs_deep = b_arena.mk_abs(tu32, deep_body);
+    let beta_overflow_holb = encode_holb(
+        &b_arena,
+        &[ProofOp::Beta {
+            abs: abs_deep,
+            arg: deep_arg,
+        }],
+    )
+    .expect("encode Beta depth overflow holb");
+
+    let mut fresh_core = Core::in_memory();
+    assert!(
+        fresh_core
+            .admit(&beta_overflow_holb, Relationship::Theorem)
+            .is_err(),
+        "Core::admit must reject Beta exceeding MAX_AST_DEPTH"
+    );
+    let rep_beta = diagnose_proof_bytes(&beta_overflow_holb, Some(ProofFormat::Holb), None, None);
+    assert!(
+        !rep_beta.is_ok(),
+        "diagnose-proof must reject Beta exceeding MAX_AST_DEPTH"
+    );
+    let DiagnoseReport::Holb(h_beta) = rep_beta else {
+        panic!("expected holb report");
+    };
+    assert_eq!(h_beta.failing_op_index, Some(0));
+    assert_eq!(h_beta.failing_op_name.as_deref(), Some("Beta"));
+    assert!(
+        h_beta
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("ast depth limit exceeded")),
+        "expected ast depth limit exceeded error, got {:?}",
+        h_beta.error
+    );
 }

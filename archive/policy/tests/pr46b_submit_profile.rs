@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use archive_policy::{
-    default_calibrated_band_for, emit_swar3_wasm, emit_unrolled_sep3_wasm, evaluate_submit_verdict,
-    parse_json_value, profile_archive, resolve_checker_by_hash, resolve_checker_id_by_hash,
-    verify_worker_upgrade_godel_switch, CostModel, FamilyMeasurement, GenesisReplayStatus,
+    default_calibrated_band_for, default_calibration_band_manifest, emit_swar3_wasm,
+    emit_unrolled_sep3_wasm, evaluate_submit_verdict, parse_json_value, profile_archive,
+    resolve_checker_by_hash, resolve_checker_id_by_hash, verify_worker_upgrade_godel_switch,
+    CalibrationBandManifest, CalibrationReport, CostModel, FamilyMeasurement, GenesisReplayStatus,
     GodelSwitchVerdict, MapElitesNiche, SubmitBaselineSnapshot, SubmitEvaluationInput,
-    SubmitMetrics, SubmitMode, DEFAULT_SUBMIT_HORIZON_FUEL, SEP_BASES,
+    SubmitMetrics, SubmitMode, DEFAULT_SUBMIT_HORIZON_FUEL, FROZEN_SUBMIT_FAMILIES, SEP_BASES,
 };
 use archive_theories::prov_holw::{
     admit_checker_eval_rollout_switch_dominance, admit_prov_holw,
@@ -206,6 +207,7 @@ fn submit_gate_enforces_pareto_collapse_bridges_godel_switch_and_map_elites() {
         checker_hashes: Vec::new(),
         niches: BTreeSet::new(),
         active_worker_hash: None,
+        known_worker_hashes: Vec::new(),
     };
 
     // 1. Non-Pareto regression (faster exec_fuel, but code_size regresses) -> REJECT
@@ -214,6 +216,8 @@ fn submit_gate_enforces_pareto_collapse_bridges_godel_switch_and_map_elites() {
         cas_dir: PathBuf::from("./cas"),
         requested_mode: SubmitMode::Upgrade,
         effective_mode: SubmitMode::Upgrade,
+        has_upgrade_artifact: true,
+        baseline_error: None,
         genesis_replay: ok_replay.clone(),
         before_families: base_fams.clone(),
         after_families: base_fams.clone(),
@@ -253,6 +257,8 @@ fn submit_gate_enforces_pareto_collapse_bridges_godel_switch_and_map_elites() {
         cas_dir: PathBuf::from("./cas"),
         requested_mode: SubmitMode::Upgrade,
         effective_mode: SubmitMode::Upgrade,
+        has_upgrade_artifact: true,
+        baseline_error: None,
         genesis_replay: ok_replay.clone(),
         before_families: base_fams.clone(),
         after_families: collapsed_fams,
@@ -281,6 +287,8 @@ fn submit_gate_enforces_pareto_collapse_bridges_godel_switch_and_map_elites() {
         cas_dir: PathBuf::from("./cas"),
         requested_mode: SubmitMode::Upgrade,
         effective_mode: SubmitMode::Upgrade,
+        has_upgrade_artifact: true,
+        baseline_error: None,
         genesis_replay: GenesisReplayStatus {
             ok: true,
             entries: 12,
@@ -369,6 +377,8 @@ fn submit_gate_enforces_pareto_collapse_bridges_godel_switch_and_map_elites() {
         cas_dir: PathBuf::from("./cas"),
         requested_mode: SubmitMode::Upgrade,
         effective_mode: SubmitMode::Upgrade,
+        has_upgrade_artifact: true,
+        baseline_error: None,
         genesis_replay: ok_replay.clone(),
         before_families: base_fams.clone(),
         after_families: base_fams.clone(),
@@ -405,6 +415,8 @@ fn submit_gate_enforces_pareto_collapse_bridges_godel_switch_and_map_elites() {
         cas_dir: PathBuf::from("./cas"),
         requested_mode: SubmitMode::Lemma,
         effective_mode: SubmitMode::Lemma,
+        has_upgrade_artifact: false,
+        baseline_error: None,
         genesis_replay: ok_replay,
         before_families: base_fams.clone(),
         after_families: base_fams,
@@ -572,4 +584,214 @@ fn perf_gate_profile_archive_1000_entries_under_250ms() {
         );
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn submit_gate_rejects_lemma_mode_with_upgrade_artifact_and_invalid_baselines() {
+    let fams: Vec<FamilyMeasurement> = FROZEN_SUBMIT_FAMILIES
+        .iter()
+        .map(|name| FamilyMeasurement {
+            family: (*name).to_owned(),
+            score: 1.0,
+            solved: 4,
+            total: 4,
+            sound: true,
+        })
+        .collect();
+    let metrics = SubmitMetrics {
+        exec_fuel: 10_000,
+        check_fuel: 10_000,
+        proof_ops: 200,
+        code_size: 500,
+    };
+    let ok_replay = GenesisReplayStatus {
+        ok: true,
+        entries: 10,
+        wasm_modules: 2,
+        conditional_bridges: 0,
+        error: None,
+    };
+    let snap = SubmitBaselineSnapshot {
+        suite: "heldout-v1".to_owned(),
+        per_family: fams.clone(),
+        metrics,
+        thm_hashes: Vec::new(),
+        checker_hashes: Vec::new(),
+        niches: BTreeSet::new(),
+        active_worker_hash: None,
+        known_worker_hashes: Vec::new(),
+    };
+
+    // 1. `--mode lemma` with an upgrade artifact MUST be rejected immediately
+    let lemma_bypass = evaluate_submit_verdict(SubmitEvaluationInput {
+        suite: "heldout-v1".to_owned(),
+        cas_dir: PathBuf::from("./cas"),
+        requested_mode: SubmitMode::Lemma,
+        effective_mode: SubmitMode::Lemma,
+        has_upgrade_artifact: true,
+        baseline_error: None,
+        genesis_replay: ok_replay,
+        before_families: fams.clone(),
+        after_families: fams,
+        before_metrics: metrics,
+        after_metrics: SubmitMetrics {
+            exec_fuel: 2_000,
+            check_fuel: 10_000,
+            proof_ops: 200,
+            code_size: 400,
+        },
+        map_elites_niche: Some(MapElitesNiche {
+            head_symbol: "wasm_step".to_owned(),
+            term_depth_bucket: "d4_7".to_owned(),
+            binder_arity: 1,
+            novel: true,
+            thm_hash: Some([0x22; 32]),
+        }),
+        godel_switch: GodelSwitchVerdict::skipped("bypass attempt", 3035),
+        new_thm_hashes: vec![[0x22; 32]],
+        cost_model: "throughput_x86".to_owned(),
+        alpha_bps: 3035,
+        resolved_checkers: Vec::new(),
+        after_snapshot: snap.clone(),
+    });
+    assert!(!lemma_bypass.accepted);
+    assert_eq!(lemma_bypass.reason, "lemma_mode_with_upgrade_artifact");
+    assert!(parse_json_value(&lemma_bypass.to_json()).is_ok());
+
+    // 2. Baseline suite & family validation rejects cross-suite, empty, missing, and extra families
+    assert!(snap
+        .validate_for_suite("heldout-v1", &FROZEN_SUBMIT_FAMILIES)
+        .is_ok());
+    assert!(snap
+        .validate_for_suite("other-suite", &FROZEN_SUBMIT_FAMILIES)
+        .is_err());
+
+    let mut missing_fam = snap.clone();
+    missing_fam.per_family.pop();
+    assert!(missing_fam
+        .validate_for_suite("heldout-v1", &FROZEN_SUBMIT_FAMILIES)
+        .is_err());
+
+    let mut extra_fam = snap.clone();
+    extra_fam.per_family.push(FamilyMeasurement {
+        family: "rogue_family".to_owned(),
+        score: 1.0,
+        solved: 1,
+        total: 1,
+        sound: true,
+    });
+    assert!(extra_fam
+        .validate_for_suite("heldout-v1", &FROZEN_SUBMIT_FAMILIES)
+        .is_err());
+
+    // Empty `per_family` and missing `suite` rejected by `SubmitBaselineSnapshot::from_json`
+    assert!(SubmitBaselineSnapshot::from_json(r#"{"suite":"heldout-v1","per_family":[]}"#).is_err());
+    assert!(SubmitBaselineSnapshot::from_json(
+        r#"{"per_family":[{"family":"arith_simplify","after":1.0,"total":4,"after_solved":4}]}"#
+    )
+    .is_err());
+}
+
+#[test]
+fn submit_gate_strict_rfc8259_json_numbers_and_exact_u64() {
+    // Malformed RFC 8259 numbers MUST be rejected by `parse_json_value`
+    for bad in ["1.", "0001", "-01", "00", "1e", "1E+", "1e-", "-", "-.5", ".5", "1.e2"] {
+        let err = parse_json_value(bad);
+        assert!(
+            err.is_err(),
+            "expected strict RFC 8259 parser to reject `{bad}`, got {err:?}"
+        );
+    }
+
+    // Valid floats and overflowing scientific notation MUST NOT silently coerce to u64
+    for non_u64 in ["1e30", "1.0", "1.5", "-1", "-0", "18446744073709551616"] {
+        let val = parse_json_value(non_u64)
+            .unwrap_or_else(|e| panic!("valid JSON number `{non_u64}` failed to parse: {e}"));
+        assert_eq!(
+            val.as_u64(),
+            None,
+            "`{non_u64}` must not parse as exact u64 (got {:?})",
+            val.as_u64()
+        );
+    }
+
+    // Exact unsigned 64-bit integers parse losslessly (including 0 and u64::MAX)
+    assert_eq!(parse_json_value("0").unwrap().as_u64(), Some(0));
+    assert_eq!(parse_json_value("42").unwrap().as_u64(), Some(42));
+    assert_eq!(
+        parse_json_value("18446744073709551615").unwrap().as_u64(),
+        Some(u64::MAX)
+    );
+    assert_eq!(parse_json_value("-42").unwrap().as_i64(), Some(-42));
+    assert_eq!(parse_json_value("1.5").unwrap().as_f64(), Some(1.5));
+
+    // Baseline JSON with `1e30` metric fails cleanly rather than saturating to u64::MAX
+    let bad_baseline = r#"{
+        "suite": "heldout-v1",
+        "exec_fuel": {"after": 1e30},
+        "per_family": [{"family": "arith_simplify", "after": 1.0, "after_solved": 4, "total": 4}]
+    }"#;
+    assert!(SubmitBaselineSnapshot::from_json(bad_baseline).is_err());
+}
+
+#[test]
+fn cost_model_json_parser_depth_guard_and_manifest_integrity_invariants() {
+    // 1. 20,000-deep nested `[` and `{` return clean Err with zero stack overflow
+    let deep_arr = "[".repeat(20_000);
+    let err_rep = CalibrationReport::from_json(&deep_arr)
+        .expect_err("20000-deep array must fail without stack overflow");
+    assert!(
+        err_rep.contains("JSON nesting depth exceeded"),
+        "unexpected error: {err_rep}"
+    );
+    let err_man = CalibrationBandManifest::from_json(&deep_arr)
+        .expect_err("20000-deep array must fail manifest parse without stack overflow");
+    assert!(
+        err_man.contains("JSON nesting depth exceeded"),
+        "unexpected error: {err_man}"
+    );
+
+    let deep_obj = format!("{}{}", "{\"a\":".repeat(20_000), "0");
+    let err_obj = CalibrationBandManifest::from_json(&deep_obj)
+        .expect_err("20000-deep object must fail without stack overflow");
+    assert!(
+        err_obj.contains("JSON nesting depth exceeded"),
+        "unexpected error: {err_obj}"
+    );
+
+    // 2. Default bundled manifest passes tightened `verify_integrity`
+    let base = default_calibration_band_manifest().expect("default_band.json must be valid");
+    base.verify_integrity().expect("default manifest integrity ok");
+
+    // 3. Tampering `total_pairs_evaluated`, `discarded_noisy_pairs`, or `alpha_bps < max(cell_p99)`
+    //    is rejected by `verify_integrity` even after recomputing `snapshot_hash`!
+    let mut bad_pairs = base.clone();
+    bad_pairs.total_pairs_evaluated += 1;
+    bad_pairs.snapshot_hash = bad_pairs.compute_snapshot_hash();
+    assert!(
+        bad_pairs
+            .verify_integrity()
+            .expect_err("mismatched total_pairs_evaluated must fail")
+            .contains("total_pairs_evaluated")
+    );
+
+    let mut bad_discarded = base.clone();
+    bad_discarded.discarded_noisy_pairs += 1;
+    bad_discarded.snapshot_hash = bad_discarded.compute_snapshot_hash();
+    assert!(
+        bad_discarded
+            .verify_integrity()
+            .expect_err("mismatched discarded_noisy_pairs must fail")
+            .contains("discarded_noisy_pairs")
+    );
+
+    let mut bad_alpha = base.clone();
+    bad_alpha.alpha_bps = bad_alpha.alpha_bps.saturating_sub(1);
+    bad_alpha.snapshot_hash = bad_alpha.compute_snapshot_hash();
+    assert!(
+        bad_alpha
+            .verify_integrity()
+            .expect_err("alpha_bps < max(cell_p99_alpha_bps) must fail")
+            .contains("cell_p99_alpha_bps")
+    );
 }

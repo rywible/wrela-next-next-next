@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use archive_policy::obligation::collect_probabilistic_thm_hashes_from_core;
+use archive_policy::verify_deductive_thm_isolation;
 use holw_core::core::Core;
 use holw_core::hol::{HolArena, TermId, TermKind, CONST_WASM_STEP};
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
@@ -131,7 +132,7 @@ impl LemmaLibrary {
                 report.skipped_missing_in_core += 1;
                 continue;
             }
-            if prob_hashes.contains(hash) {
+            if verify_deductive_thm_isolation(core, *hash, &prob_hashes).is_err() {
                 report.skipped_probabilistic += 1;
                 continue;
             }

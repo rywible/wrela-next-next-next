@@ -156,7 +156,7 @@ pub use submit_gate::{
     FamilyMeasurement, GenesisReplayStatus, GodelSwitchVerdict, JsonVal, MapElitesNiche,
     MetricDelta, ResolvedCheckerSummary, SubmitBaselineSnapshot, SubmitEvaluationInput,
     SubmitMetrics, SubmitMode, SubmitVerdictReport, DEFAULT_SUBMIT_HORIZON_FUEL,
-    SUBMIT_SCHEMA_VERSION,
+    FROZEN_SUBMIT_FAMILIES, SUBMIT_SCHEMA_VERSION,
 };
 pub use search::{
     evaluate_checker_on_corpus, render_candidate_source, render_reject_all_source,

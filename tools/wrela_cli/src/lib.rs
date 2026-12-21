@@ -6512,20 +6512,116 @@ deploy DurableStore on wasm.mem {
         let inc_hash = cold.new_module_hash;
         let pol_hash = cold.new_policy_hash;
 
+        let seats_prog = wrela_ir::compile_wrela_file(&seats_path).expect("compile seats.wrela");
+        let seats_ir = seats_prog.machines.values().next().expect("seats machine");
+        let booked_tag = seats_ir.reply_tag("Booked").expect("Booked tag") as i32;
+        let busy_tag = seats_ir.reply_tag("Busy").expect("Busy tag") as i32;
+        let released_tag = seats_ir.reply_tag("Released").expect("Released tag") as i32;
+        let step_fuel = wrela_lower::DEFAULT_STEP_FUEL;
+        // O(1) unrolled version of `seats_reference` with identical 4-nibble ABI across all inputs!
         let cand_wasm = {
             let mut wb = WasmBuilder::with_export("check");
-            wb.local_get(0).i32_const(1).i32_add();
+            wb.local_i32s(5);
+            wb.local_get(0).i32_const(0xFFFF).i32_and().local_set(1);
+            wb.local_get(0)
+                .i32_const(17)
+                .i32_shr_u()
+                .i32_const(3)
+                .i32_and()
+                .i32_const(2)
+                .i32_shl()
+                .local_set(2);
+            wb.local_get(0)
+                .i32_const(16)
+                .i32_shr_u()
+                .i32_const(1)
+                .i32_and()
+                .i32_eqz()
+                .if_void();
+            {
+                wb.local_get(1)
+                    .local_get(2)
+                    .i32_shr_u()
+                    .i32_const(1)
+                    .i32_and()
+                    .if_void();
+                {
+                    wb.local_get(1).local_set(3);
+                    wb.i32_const(busy_tag).local_set(4);
+                }
+                wb.else_();
+                {
+                    wb.local_get(1)
+                        .i32_const(0x1111)
+                        .i32_and()
+                        .i32_const(1)
+                        .local_get(2)
+                        .i32_shl()
+                        .i32_or()
+                        .local_set(3);
+                    wb.i32_const(booked_tag).local_set(4);
+                }
+                wb.end();
+            }
+            wb.else_();
+            {
+                wb.local_get(1)
+                    .i32_const(0x1111)
+                    .i32_and()
+                    .i32_const(1)
+                    .local_get(2)
+                    .i32_shl()
+                    .i32_const(-1)
+                    .i32_xor()
+                    .i32_and()
+                    .local_set(3);
+                wb.i32_const(released_tag).local_set(4);
+            }
+            wb.end();
+            wb.local_get(3).i32_const(1).i32_and().i32_const(1).i32_xor();
+            wb.local_get(3)
+                .i32_const(4)
+                .i32_shr_u()
+                .i32_const(1)
+                .i32_and()
+                .i32_const(1)
+                .i32_xor()
+                .i32_const(1)
+                .i32_shl()
+                .i32_or();
+            wb.local_get(3)
+                .i32_const(8)
+                .i32_shr_u()
+                .i32_const(1)
+                .i32_and()
+                .i32_const(1)
+                .i32_xor()
+                .i32_const(2)
+                .i32_shl()
+                .i32_or();
+            wb.local_get(3)
+                .i32_const(12)
+                .i32_shr_u()
+                .i32_const(1)
+                .i32_and()
+                .i32_const(1)
+                .i32_xor()
+                .i32_const(3)
+                .i32_shl()
+                .i32_or()
+                .local_set(5);
+            wb.local_get(3)
+                .local_get(4)
+                .i32_const(16)
+                .i32_shl()
+                .i32_or()
+                .local_get(5)
+                .i32_const(20)
+                .i32_shl()
+                .i32_or();
             wb.finish_narrow_verified().expect("cand wasm")
         };
         let cand_hash = core.put_wasm(&cand_wasm).expect("put cand wasm");
-        let bind_holb = {
-            let mut arena = HolArena::new();
-            let mut pb = ProofBuilder::new(&mut arena);
-            let _ = pb.wasm_eval(cand_hash, vec![0u8; 4], 64);
-            pb.encode_holb().expect("encode cand binding holb")
-        };
-        core.admit(&bind_holb, Relationship::Theorem)
-            .expect("admit cand binding theorem");
         let budget = DyadicRisk::from_neg_log2(128);
         let policy = RiskPolicySpec::new(1_000_000, budget.clone(), 5_000, 128).unwrap();
         let snap0 = ActivationSnapshot::from_core(&core, inc_hash, pol_hash, 0, 20_000_000);
@@ -6561,14 +6657,37 @@ deploy DurableStore on wasm.mem {
         let bnd_thm = sz_cert.target_bound_thm_hash;
         let eval_thm = sz_cert.wasm_eval_thm_hash;
         let chk_hash = sz_cert.wasm_hash;
+        let prelude = archive_prelude::admit_prelude(&mut core).expect("admit prelude");
+        let parsed_cand = holw_core::wasm::parse_det_wasm(&cand_wasm).expect("parse cand wasm");
+        let cand_outcome =
+            holw_core::wasm::eval_module_bytes(&parsed_cand, &[0u8; 4], step_fuel).outcome;
+        let bind_holb = {
+            let mut arena = HolArena::new();
+            let ty_h = arena.ty_hash();
+            let m_lit = arena.intern_term(holw_core::hol::TermKind::HashLit(cand_hash));
+            let inp = arena.intern_bytes(&[0u8; 4]);
+            let f_lit = arena.intern_term(holw_core::hol::TermKind::U64Lit(step_fuel));
+            let ev_tm = holw_sdk::mk_eval_eq_term(&mut arena, m_lit, inp, f_lit, cand_outcome);
+            let tgt_lit = arena.intern_term(holw_core::hol::TermKind::HashLit(bnd_thm));
+            let tag_tm = arena.mk_eq_typed(ty_h, tgt_lit, tgt_lit);
+            let mut pb = ProofBuilder::new(&mut arena);
+            let truth_step = pb.ref_thm(prelude.refs.truth);
+            let and_def_step = pb.ref_thm(prelude.refs.and_def);
+            let ev_step = pb.wasm_eval(cand_hash, vec![0u8; 4], step_fuel);
+            let tag_step = pb.refl(tgt_lit);
+            let _ = pb.conj(ev_step, ev_tm, tag_step, tag_tm, truth_step, and_def_step);
+            pb.encode_holb().expect("encode cand binding holb")
+        };
+        core.admit(&bind_holb, Relationship::Theorem)
+            .expect("admit cand binding theorem");
 
         let prob_ob = Obligation::for_probabilistic_bound(
             "seats".to_owned(),
             128,
             WasmAbi::Narrow,
             cand_hash,
-            64,
-            64,
+            step_fuel,
+            step_fuel,
             snd_thm,
             bnd_thm,
             eval_thm,

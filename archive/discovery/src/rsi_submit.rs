@@ -7,10 +7,11 @@ use archive_policy::{
     collect_deductive_niches, default_calibrated_band_for, emit_unrolled_sep3_wasm,
     evaluate_checker_on_corpus, evaluate_submit_verdict, held_out_pairs, parse_json_value,
     registered_wasm_checkers, resolve_checker_by_hash, resolve_checker_hash_by_id,
-    score_module_bytes, verify_upgrade_godel_switch_opt, CalibratedErrorBand, CostModel,
-    FamilyMeasurement, GenesisReplayStatus, GodelSwitchVerdict, JsonVal, MapElitesNiche,
-    ResolvedCheckerSummary, SubmitBaselineSnapshot, SubmitEvaluationInput, SubmitMetrics,
-    SubmitMode, SubmitVerdictReport, CHECKER_FUEL, DEFAULT_SUBMIT_HORIZON_FUEL, SEP_BASES,
+    score_module_bytes, verify_deductive_thm_isolation, verify_upgrade_godel_switch_opt,
+    CalibratedErrorBand, CostModel, FamilyMeasurement, GenesisReplayStatus, GodelSwitchVerdict,
+    JsonVal, MapElitesNiche, ResolvedCheckerSummary, SubmitBaselineSnapshot,
+    SubmitEvaluationInput, SubmitMetrics, SubmitMode, SubmitVerdictReport, CHECKER_FUEL,
+    DEFAULT_SUBMIT_HORIZON_FUEL, FROZEN_SUBMIT_FAMILIES, SEP_BASES,
 };
 use archive_provers::{
     build_checker_vm_input, build_poly34_wchk, discover_admitted_theory_library,
@@ -121,6 +122,9 @@ struct SuiteEvalOutcome {
     active_worker: Option<(Option<Hash>, Hash, Vec<u8>, u64)>,
     thm_hashes: Vec<Hash>,
     checker_hashes: Vec<Hash>,
+    known_worker_hashes: Vec<Hash>,
+    has_new_worker: bool,
+    has_new_checker: bool,
     niches: Vec<MapElitesNiche>,
 }
 
@@ -211,6 +215,7 @@ fn preload_lemma_library(core: &Core, prob_thms: &BTreeSet<Hash>) -> LemmaLibrar
             matches!(e.relationship, Relationship::Theorem)
                 && (e.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS) == 0
                 && !prob_thms.contains(&e.thm_hash)
+                && verify_deductive_thm_isolation(core, e.thm_hash, prob_thms).is_ok()
         })
         .map(|e| e.thm_hash)
         .collect();
@@ -237,7 +242,43 @@ fn cold_baseline_prog2_wasm() -> Result<Vec<u8>, String> {
     emit_unrolled_sep3_wasm(SEP_BASES[0], false)
 }
 
-fn evaluate_suite_on_core(core: &Core, suite: &RsiSuiteSpec) -> Result<SuiteEvalOutcome, String> {
+fn measure_k0_poly34_baseline(poly_pos: &[Poly34Pair]) -> Result<(usize, u64, u64, u64), String> {
+    let mut k0_core = Core::in_memory();
+    let h = admit_prov_holw(&mut k0_core)
+        .map_err(|e| format!("admit_prov_holw baseline: {e}"))?;
+    let mut k0_ops = 0u64;
+    let mut k0_bytes = 0u64;
+    let mut solved = 0usize;
+    for (p, q) in poly_pos {
+        let (holb, _, ops) = prove_poly34_agrees_k0_holb(&h, p, q)?;
+        k0_ops = k0_ops.saturating_add(ops as u64);
+        k0_bytes = k0_bytes.saturating_add(holb.len() as u64);
+        solved += 1;
+    }
+    Ok((solved, k0_ops.saturating_mul(64), k0_ops, k0_bytes))
+}
+
+fn measure_checker_wasm_fuel_on_poly34(wasm: &[u8], poly_pos: &[Poly34Pair]) -> Option<u64> {
+    let mut f_sum = 0u64;
+    for (p, q) in poly_pos {
+        let (cb, ch) = poly34_claim_bytes_and_hash(p, q).ok()?;
+        let inp = build_checker_vm_input(&ch, &cb, &encode_poly34_cert(&p.eval_34_probes()));
+        match run_checker_wasm(wasm, &inp, K1_POLY34_DEFAULT_FUEL) {
+            Ok((VmOutcome::Ok(Some(Val::I32(1))), used)) => {
+                f_sum = f_sum.saturating_add(used);
+            }
+            _ => return None,
+        }
+    }
+    Some(f_sum.max(1))
+}
+
+fn evaluate_suite_on_core(
+    core: &Core,
+    suite: &RsiSuiteSpec,
+    baseline_workers: &BTreeSet<Hash>,
+    baseline_checkers: &BTreeSet<Hash>,
+) -> Result<SuiteEvalOutcome, String> {
     let prob_thms = collect_probabilistic_thm_hashes_from_core(core);
     let lib = preload_lemma_library(core, &prob_thms);
     let budget = LevinSearchBudget::default();
@@ -288,52 +329,134 @@ fn evaluate_suite_on_core(core: &Core, suite: &RsiSuiteSpec) -> Result<SuiteEval
         }
     }
 
+    let mut known_worker_hashes = candidate_prog2_hashes.clone();
+    known_worker_hashes.sort_unstable();
+    known_worker_hashes.dedup();
+
+    let new_worker_hashes: BTreeSet<Hash> = candidate_prog2_hashes
+        .iter()
+        .copied()
+        .filter(|h| !baseline_workers.contains(h))
+        .collect();
+    let has_new_worker = !new_worker_hashes.is_empty();
+    let superseded_new_workers: BTreeSet<Hash> = refines_parent_by_cand
+        .iter()
+        .filter_map(|(old_h, new_h)| {
+            if *old_h != *new_h
+                && new_worker_hashes.contains(old_h)
+                && new_worker_hashes.contains(new_h)
+            {
+                Some(*old_h)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let heldout_len = held_out_pairs().len();
     let mut wasm_sound = true;
-    let mut best_worker: Option<WorkerCandidateScore> = None;
+    let mut failed_worker: Option<WorkerCandidateScore> = None;
+    let mut sound_new_workers: Vec<WorkerCandidateScore> = Vec::new();
+    let mut best_baseline_worker: Option<WorkerCandidateScore> = None;
+
     for cand_hash in candidate_prog2_hashes {
+        let is_new = new_worker_hashes.contains(&cand_hash);
+        let parent = refines_parent_by_cand
+            .iter()
+            .rev()
+            .find(|(_, n)| *n == cand_hash)
+            .map(|(o, _)| *o);
         let Ok(wasm) = core.get_wasm(&cand_hash) else {
+            if is_new {
+                wasm_sound = false;
+                if failed_worker.is_none() {
+                    failed_worker = Some(WorkerCandidateScore {
+                        parent,
+                        hash: cand_hash,
+                        wasm: Vec::new(),
+                        cost: u64::MAX,
+                        correct: 0,
+                        total: heldout_len,
+                    });
+                }
+            }
             continue;
         };
-        if let Ok((correct, total, cost, sound)) =
-            score_prog2_wasm_on_heldout(&wasm, &suite.cost_model)
-        {
-            if !sound {
-                wasm_sound = false;
-                let parent = refines_parent_by_cand
-                    .iter()
-                    .rev()
-                    .find(|(_, n)| *n == cand_hash)
-                    .map(|(o, _)| *o);
-                best_worker = Some(WorkerCandidateScore {
+        match score_prog2_wasm_on_heldout(&wasm, &suite.cost_model) {
+            Ok((correct, total, cost, sound)) => {
+                if !sound {
+                    wasm_sound = false;
+                    if failed_worker.is_none() || is_new {
+                        failed_worker = Some(WorkerCandidateScore {
+                            parent,
+                            hash: cand_hash,
+                            wasm,
+                            cost,
+                            correct,
+                            total,
+                        });
+                    }
+                    continue;
+                }
+                let scored = WorkerCandidateScore {
                     parent,
                     hash: cand_hash,
                     wasm,
                     cost,
                     correct,
                     total,
-                });
-                break;
+                };
+                if is_new {
+                    sound_new_workers.push(scored);
+                } else if best_baseline_worker.as_ref().is_none_or(|b| scored.cost < b.cost) {
+                    best_baseline_worker = Some(scored);
+                }
             }
-            let parent = refines_parent_by_cand
-                .iter()
-                .rev()
-                .find(|(_, n)| *n == cand_hash)
-                .map(|(o, _)| *o);
-            if best_worker.as_ref().is_none_or(|b| cost < b.cost) {
-                best_worker = Some(WorkerCandidateScore {
-                    parent,
-                    hash: cand_hash,
-                    wasm,
-                    cost,
-                    correct,
-                    total,
-                });
+            Err(_) => {
+                if is_new {
+                    wasm_sound = false;
+                    failed_worker = Some(WorkerCandidateScore {
+                        parent,
+                        hash: cand_hash,
+                        wasm,
+                        cost: u64::MAX,
+                        correct: 0,
+                        total: heldout_len,
+                    });
+                }
             }
         }
     }
 
+    let selected_worker = if let Some(failed) = failed_worker {
+        Some(failed)
+    } else if has_new_worker {
+        let mut tip_new: Vec<WorkerCandidateScore> = sound_new_workers
+            .iter()
+            .filter(|w| !superseded_new_workers.contains(&w.hash))
+            .map(|w| WorkerCandidateScore {
+                parent: w.parent,
+                hash: w.hash,
+                wasm: w.wasm.clone(),
+                cost: w.cost,
+                correct: w.correct,
+                total: w.total,
+            })
+            .collect();
+        if tip_new.is_empty() {
+            tip_new = sound_new_workers;
+        }
+        // Pick the worst-cost newly added tip worker so a slower new worker is never masked
+        // behind older fast entries or faster siblings.
+        tip_new
+            .into_iter()
+            .max_by(|a, b| a.cost.cmp(&b.cost).then_with(|| a.wasm.len().cmp(&b.wasm.len())))
+    } else {
+        best_baseline_worker
+    };
+
     let (wasm_correct, wasm_total, wasm_exec_fuel, wasm_code_size, active_worker) =
-        if let Some(best) = best_worker {
+        if let Some(best) = selected_worker {
             let sz = best.wasm.len() as u64;
             (
                 best.correct,
@@ -359,12 +482,14 @@ fn evaluate_suite_on_core(core: &Core, suite: &RsiSuiteSpec) -> Result<SuiteEval
         };
     let fam_wasm = FamilyMeasurement {
         family: "wasm_rewrite".to_owned(),
-        score: if wasm_total > 0 {
+        score: if !wasm_sound {
+            0.0
+        } else if wasm_total > 0 {
             wasm_correct as f64 / wasm_total as f64
         } else {
             1.0
         },
-        solved: wasm_correct,
+        solved: if wasm_sound { wasm_correct } else { 0 },
         total: wasm_total,
         sound: wasm_sound,
     };
@@ -390,9 +515,7 @@ fn evaluate_suite_on_core(core: &Core, suite: &RsiSuiteSpec) -> Result<SuiteEval
 
     let mut resolved_checkers = Vec::new();
     let mut checker_hashes = Vec::new();
-    let mut checker_sound = true;
-    let mut best_checker: Option<(u32, Hash, u64, u64)> = None;
-
+    let mut resolved_records = Vec::new();
     for reg in registered_wasm_checkers(core) {
         if let Some(resolved) = resolve_checker_by_hash(core, &reg.checker_hash) {
             resolved_checkers.push(ResolvedCheckerSummary {
@@ -401,74 +524,122 @@ fn evaluate_suite_on_core(core: &Core, suite: &RsiSuiteSpec) -> Result<SuiteEval
                 conditional_bridge: resolved.conditional_bridge,
             });
             checker_hashes.push(resolved.checker_hash);
+            resolved_records.push(resolved);
+        }
+    }
 
-            let Ok(wasm) = core.get_wasm(&resolved.checker_hash) else {
-                continue;
-            };
-            let mut neg_fp = false;
-            for neg_inp in &neg_inputs {
-                if let Ok((VmOutcome::Ok(Some(Val::I32(1))), _)) =
-                    run_checker_wasm(&wasm, neg_inp, K1_POLY34_DEFAULT_FUEL)
-                {
-                    neg_fp = true;
+    let new_checker_hashes: BTreeSet<Hash> = checker_hashes
+        .iter()
+        .copied()
+        .filter(|h| !baseline_checkers.contains(h))
+        .collect();
+    let has_new_checker = !new_checker_hashes.is_empty();
+    let superseded_new_checker_ids: BTreeSet<u32> = resolved_records
+        .iter()
+        .filter(|r| {
+            r.parent_checker_id != 0
+                && new_checker_hashes.contains(&r.checker_hash)
+                && resolve_checker_hash_by_id(core, r.parent_checker_id)
+                    .is_some_and(|ph| new_checker_hashes.contains(&ph))
+        })
+        .map(|r| r.parent_checker_id)
+        .collect();
+
+    let mut checker_sound = true;
+    let mut best_baseline_checker: Option<(u32, Hash, u64, u64)> = None;
+    let mut sound_new_checkers: Vec<(u32, Hash, u64, u64)> = Vec::new();
+
+    for resolved in &resolved_records {
+        let is_new = new_checker_hashes.contains(&resolved.checker_hash);
+        let Ok(wasm) = core.get_wasm(&resolved.checker_hash) else {
+            if is_new {
+                checker_sound = false;
+            }
+            continue;
+        };
+        let mut neg_failed = false;
+        for neg_inp in &neg_inputs {
+            match run_checker_wasm(&wasm, neg_inp, K1_POLY34_DEFAULT_FUEL) {
+                Ok((VmOutcome::Ok(Some(Val::I32(1))), _)) => {
+                    neg_failed = true;
+                    break;
+                }
+                Ok((VmOutcome::Trap(_), _)) | Err(_) if is_new => {
+                    neg_failed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if neg_failed {
+            checker_sound = false;
+            continue;
+        }
+        let mut all_accept = true;
+        let mut total_fuel = 0u64;
+        for pos_inp in &pos_inputs {
+            match run_checker_wasm(&wasm, pos_inp, K1_POLY34_DEFAULT_FUEL) {
+                Ok((VmOutcome::Ok(Some(Val::I32(1))), used)) => {
+                    total_fuel = total_fuel.saturating_add(used);
+                }
+                _ => {
+                    all_accept = false;
                     break;
                 }
             }
-            if neg_fp {
+        }
+        if !all_accept {
+            // Any newly registered checker that traps/rejects valid positive held-out claims
+            // must fail `checker_verify` instead of silently falling back to `K_0`.
+            if is_new {
                 checker_sound = false;
-                continue;
             }
-            let mut all_accept = true;
-            let mut total_fuel = 0u64;
-            for pos_inp in &pos_inputs {
-                match run_checker_wasm(&wasm, pos_inp, K1_POLY34_DEFAULT_FUEL) {
-                    Ok((VmOutcome::Ok(Some(Val::I32(1))), used)) => {
-                        total_fuel = total_fuel.saturating_add(used);
-                    }
-                    _ => {
-                        all_accept = false;
-                        break;
-                    }
-                }
-            }
-            if all_accept {
-                let mut wchk_total_bytes = wasm.len() as u64;
-                for (p, q) in &poly_pos {
-                    if let Ok((wchk, _)) =
-                        build_poly34_wchk(resolved.checker_id, K1_POLY34_DEFAULT_FUEL, p, q)
-                    {
-                        wchk_total_bytes = wchk_total_bytes.saturating_add(wchk.len() as u64);
-                    }
-                }
-                if best_checker.as_ref().is_none_or(|b| total_fuel < b.2) {
-                    best_checker = Some((
-                        resolved.checker_id,
-                        resolved.checker_hash,
-                        total_fuel,
-                        wchk_total_bytes,
-                    ));
-                }
+            continue;
+        }
+        let mut wchk_total_bytes = wasm.len() as u64;
+        for (p, q) in &poly_pos {
+            if let Ok((wchk, _)) =
+                build_poly34_wchk(resolved.checker_id, K1_POLY34_DEFAULT_FUEL, p, q)
+            {
+                wchk_total_bytes = wchk_total_bytes.saturating_add(wchk.len() as u64);
             }
         }
+        let candidate = (
+            resolved.checker_id,
+            resolved.checker_hash,
+            total_fuel,
+            wchk_total_bytes,
+        );
+        if is_new {
+            sound_new_checkers.push(candidate);
+        } else if best_baseline_checker.as_ref().is_none_or(|b| total_fuel < b.2) {
+            best_baseline_checker = Some(candidate);
+        }
     }
+
+    let best_checker = if !checker_sound {
+        None
+    } else if has_new_checker {
+        let mut tip_new: Vec<(u32, Hash, u64, u64)> = sound_new_checkers
+            .iter()
+            .copied()
+            .filter(|c| !superseded_new_checker_ids.contains(&c.0))
+            .collect();
+        if tip_new.is_empty() {
+            tip_new = sound_new_checkers;
+        }
+        tip_new
+            .into_iter()
+            .max_by(|a, b| a.2.cmp(&b.2).then_with(|| a.3.cmp(&b.3)))
+    } else {
+        best_baseline_checker
+    };
 
     let (checker_solved, checker_check_fuel, checker_proof_ops, checker_code_bytes) =
         if let Some((_, _, total_fuel, total_bytes)) = best_checker {
             (poly_pos.len(), total_fuel, poly_pos.len() as u64, total_bytes)
         } else {
-            let mut k0_core = Core::in_memory();
-            let h = admit_prov_holw(&mut k0_core)
-                .map_err(|e| format!("admit_prov_holw baseline: {e}"))?;
-            let mut k0_ops = 0u64;
-            let mut k0_bytes = 0u64;
-            let mut solved = 0usize;
-            for (p, q) in &poly_pos {
-                let (holb, _, ops) = prove_poly34_agrees_k0_holb(&h, p, q)?;
-                k0_ops = k0_ops.saturating_add(ops as u64);
-                k0_bytes = k0_bytes.saturating_add(holb.len() as u64);
-                solved += 1;
-            }
-            (solved, k0_ops.saturating_mul(64), k0_ops, k0_bytes)
+            measure_k0_poly34_baseline(&poly_pos)?
         };
 
     let fam_checker = FamilyMeasurement {
@@ -554,7 +725,59 @@ fn evaluate_suite_on_core(core: &Core, suite: &RsiSuiteSpec) -> Result<SuiteEval
         active_worker,
         thm_hashes,
         checker_hashes,
+        known_worker_hashes,
+        has_new_worker,
+        has_new_checker,
         niches,
+    })
+}
+
+fn make_invalid_baseline_report(
+    suite: &RsiSuiteSpec,
+    cas_dir: PathBuf,
+    requested_mode: SubmitMode,
+    band: &CalibratedErrorBand,
+    err: String,
+    genesis_replay: Option<GenesisReplayStatus>,
+) -> SubmitVerdictReport {
+    let empty_snap = SubmitBaselineSnapshot {
+        suite: suite.name.clone(),
+        per_family: Vec::new(),
+        metrics: SubmitMetrics::default(),
+        thm_hashes: Vec::new(),
+        checker_hashes: Vec::new(),
+        niches: BTreeSet::new(),
+        active_worker_hash: None,
+        known_worker_hashes: Vec::new(),
+    };
+    evaluate_submit_verdict(SubmitEvaluationInput {
+        suite: suite.name.clone(),
+        cas_dir,
+        requested_mode,
+        effective_mode: requested_mode,
+        has_upgrade_artifact: false,
+        baseline_error: Some(err),
+        genesis_replay: genesis_replay.unwrap_or(GenesisReplayStatus {
+            ok: true,
+            entries: 0,
+            wasm_modules: 0,
+            conditional_bridges: 0,
+            error: None,
+        }),
+        before_families: Vec::new(),
+        after_families: Vec::new(),
+        before_metrics: SubmitMetrics::default(),
+        after_metrics: SubmitMetrics::default(),
+        map_elites_niche: None,
+        godel_switch: GodelSwitchVerdict::skipped(
+            "skipped: invalid baseline snapshot",
+            band.alpha_bps,
+        ),
+        new_thm_hashes: Vec::new(),
+        cost_model: suite.cost_model.name.clone(),
+        alpha_bps: band.alpha_bps,
+        resolved_checkers: Vec::new(),
+        after_snapshot: empty_snap,
     })
 }
 
@@ -595,7 +818,30 @@ pub fn run_rsi_submit(cfg: &RsiSubmitConfig) -> Result<SubmitVerdictReport, Stri
         Some(path) => {
             let raw = fs::read_to_string(path)
                 .map_err(|e| format!("failed to read baseline {}: {e}", path.display()))?;
-            Some(SubmitBaselineSnapshot::from_json(&raw)?)
+            let parsed = match SubmitBaselineSnapshot::from_json(&raw) {
+                Ok(b) => b,
+                Err(err) => {
+                    return Ok(make_invalid_baseline_report(
+                        &suite,
+                        cfg.cas_dir.clone(),
+                        cfg.mode,
+                        &band,
+                        err,
+                        None,
+                    ));
+                }
+            };
+            if let Err(err) = parsed.validate_for_suite(&suite.name, &FROZEN_SUBMIT_FAMILIES) {
+                return Ok(make_invalid_baseline_report(
+                    &suite,
+                    cfg.cas_dir.clone(),
+                    cfg.mode,
+                    &band,
+                    err,
+                    None,
+                ));
+            }
+            Some(parsed)
         }
         None => None,
     };
@@ -604,7 +850,8 @@ pub fn run_rsi_submit(cfg: &RsiSubmitConfig) -> Result<SubmitVerdictReport, Stri
         Ok(c) => c,
         Err(e) => {
             let empty_core = Core::in_memory();
-            let cold = evaluate_suite_on_core(&empty_core, &suite)?;
+            let empty_set = BTreeSet::new();
+            let cold = evaluate_suite_on_core(&empty_core, &suite, &empty_set, &empty_set)?;
             let before = baseline.unwrap_or_else(|| SubmitBaselineSnapshot {
                 suite: suite.name.clone(),
                 per_family: cold.families.clone(),
@@ -613,6 +860,7 @@ pub fn run_rsi_submit(cfg: &RsiSubmitConfig) -> Result<SubmitVerdictReport, Stri
                 checker_hashes: Vec::new(),
                 niches: BTreeSet::new(),
                 active_worker_hash: None,
+                known_worker_hashes: Vec::new(),
             });
             let after_snap = SubmitBaselineSnapshot {
                 suite: suite.name.clone(),
@@ -622,12 +870,15 @@ pub fn run_rsi_submit(cfg: &RsiSubmitConfig) -> Result<SubmitVerdictReport, Stri
                 checker_hashes: Vec::new(),
                 niches: BTreeSet::new(),
                 active_worker_hash: None,
+                known_worker_hashes: Vec::new(),
             };
             return Ok(evaluate_submit_verdict(SubmitEvaluationInput {
                 suite: suite.name,
                 cas_dir: cfg.cas_dir.clone(),
                 requested_mode: cfg.mode,
                 effective_mode: cfg.mode,
+                has_upgrade_artifact: false,
+                baseline_error: None,
                 genesis_replay: GenesisReplayStatus {
                     ok: false,
                     entries: 0,
@@ -681,10 +932,23 @@ pub fn run_rsi_submit_on_core(
     };
 
     let before = match baseline_opt {
-        Some(b) => b,
+        Some(b) => {
+            if let Err(err) = b.validate_for_suite(&suite.name, &FROZEN_SUBMIT_FAMILIES) {
+                return Ok(make_invalid_baseline_report(
+                    suite,
+                    cas_dir,
+                    requested_mode,
+                    band,
+                    err,
+                    Some(genesis_replay),
+                ));
+            }
+            b
+        }
         None => {
             let cold_core = Core::in_memory();
-            let cold = evaluate_suite_on_core(&cold_core, suite)?;
+            let empty_set = BTreeSet::new();
+            let cold = evaluate_suite_on_core(&cold_core, suite, &empty_set, &empty_set)?;
             SubmitBaselineSnapshot {
                 suite: suite.name.clone(),
                 per_family: cold.families,
@@ -693,11 +957,18 @@ pub fn run_rsi_submit_on_core(
                 checker_hashes: cold.checker_hashes,
                 niches: cold.niches.iter().map(MapElitesNiche::key_string).collect(),
                 active_worker_hash: cold.active_worker.as_ref().map(|w| w.1),
+                known_worker_hashes: cold.known_worker_hashes,
             }
         }
     };
 
-    let after = evaluate_suite_on_core(core, suite)?;
+    let mut baseline_workers: BTreeSet<Hash> = before.known_worker_hashes.iter().copied().collect();
+    if let Some(h) = before.active_worker_hash {
+        baseline_workers.insert(h);
+    }
+    let baseline_checkers: BTreeSet<Hash> = before.checker_hashes.iter().copied().collect();
+
+    let after = evaluate_suite_on_core(core, suite, &baseline_workers, &baseline_checkers)?;
 
     let before_thms: BTreeSet<Hash> = before.thm_hashes.iter().copied().collect();
     let mut new_thm_hashes: Vec<Hash> = after
@@ -709,20 +980,12 @@ pub fn run_rsi_submit_on_core(
     new_thm_hashes.sort_unstable();
     let new_thm_set: BTreeSet<Hash> = new_thm_hashes.iter().copied().collect();
 
-    let before_checkers: BTreeSet<Hash> = before.checker_hashes.iter().copied().collect();
-    let has_new_checker = after
-        .checker_hashes
-        .iter()
-        .any(|h| !before_checkers.contains(h));
-    let has_worker_upgrade = after
-        .active_worker
-        .as_ref()
-        .is_some_and(|(parent, chash, _, _)| {
-            parent.is_some()
-                || before
-                    .active_worker_hash
-                    .is_some_and(|bh| bh != *chash)
-        });
+    let has_new_checker = after.has_new_checker;
+    let has_worker_upgrade = after.has_new_worker
+        || after
+            .active_worker
+            .as_ref()
+            .is_some_and(|(_, chash, _, _)| before.active_worker_hash.is_some_and(|bh| bh != *chash));
     let has_upgrade_artifact = has_new_checker || has_worker_upgrade;
 
     let effective_mode = match requested_mode {
@@ -738,8 +1001,21 @@ pub fn run_rsi_submit_on_core(
 
     let map_elites_niche = find_novel_niche(&after.niches, &before.niches, &new_thm_set);
 
-    let godel_switch = if effective_mode == SubmitMode::Upgrade {
-        run_real_godel_switch_check(core, suite, band, &before, &after, has_new_checker)
+    let godel_switch = if requested_mode == SubmitMode::Lemma && has_upgrade_artifact {
+        GodelSwitchVerdict::skipped(
+            "rejected: upgrade artifact cannot bypass GodelSwitch in lemma mode",
+            band.alpha_bps,
+        )
+    } else if effective_mode == SubmitMode::Upgrade {
+        run_real_godel_switch_check(
+            core,
+            suite,
+            band,
+            &before,
+            &after,
+            has_new_checker,
+            has_worker_upgrade,
+        )
     } else {
         GodelSwitchVerdict::skipped(
             "not required for pure lemma/DefConst submission",
@@ -755,6 +1031,7 @@ pub fn run_rsi_submit_on_core(
         checker_hashes: after.checker_hashes,
         niches: after.niches.iter().map(MapElitesNiche::key_string).collect(),
         active_worker_hash: after.active_worker.as_ref().map(|w| w.1),
+        known_worker_hashes: after.known_worker_hashes,
     };
 
     Ok(evaluate_submit_verdict(SubmitEvaluationInput {
@@ -762,6 +1039,8 @@ pub fn run_rsi_submit_on_core(
         cas_dir,
         requested_mode,
         effective_mode,
+        has_upgrade_artifact,
+        baseline_error: None,
         genesis_replay,
         before_families: before.per_family,
         after_families: after.families,
@@ -777,18 +1056,49 @@ pub fn run_rsi_submit_on_core(
     }))
 }
 
-fn run_real_godel_switch_check(
+fn verify_checker_godel_switch(
     core: &Core,
     suite: &RsiSuiteSpec,
     band: &CalibratedErrorBand,
     before: &SubmitBaselineSnapshot,
     after: &SuiteEvalOutcome,
-    has_new_checker: bool,
 ) -> GodelSwitchVerdict {
-    if has_new_checker {
-        if let Some((cid, chash, cand_fuel, _)) = after.active_checker {
-            let reg = resolve_checker_by_hash(core, &chash);
-            let Ok(cand_wasm) = core.get_wasm(&chash) else {
+    let Some((cid, chash, cand_fuel, _)) = after.active_checker else {
+        return GodelSwitchVerdict {
+            checked: true,
+            verified: false,
+            activated: false,
+            install_lower_bound: 0,
+            continue_upper_bound: 0,
+            alpha_bps: band.alpha_bps,
+            detail: "new checker failed held-out verification or missing from CAS".to_owned(),
+        };
+    };
+    let reg = resolve_checker_by_hash(core, &chash);
+    let Ok(cand_wasm) = core.get_wasm(&chash) else {
+        return GodelSwitchVerdict {
+            checked: true,
+            verified: false,
+            activated: false,
+            install_lower_bound: 0,
+            continue_upper_bound: 0,
+            alpha_bps: band.alpha_bps,
+            detail: "active checker wasm missing from CAS".to_owned(),
+        };
+    };
+    let incumbent_wasm = reg
+        .filter(|r| r.parent_checker_id != 0)
+        .and_then(|r| resolve_checker_hash_by_id(core, r.parent_checker_id))
+        .and_then(|ph| core.get_wasm(&ph).ok());
+
+    let (poly_pos, _) = generate_heldout_poly34_cases(suite.poly_seed, suite.poly_claim_count);
+
+    // Measure incumbent fuel strictly from Core/CAS or deterministic cold K_0 evaluation;
+    // NEVER trust `before.metrics.check_fuel` from the untrusted `--baseline` JSON snapshot.
+    let inc_fuel = if let Some(ref inc_bytes) = incumbent_wasm {
+        match measure_checker_wasm_fuel_on_poly34(inc_bytes, &poly_pos) {
+            Some(f_sum) => f_sum,
+            None => {
                 return GodelSwitchVerdict {
                     checked: true,
                     verified: false,
@@ -796,78 +1106,165 @@ fn run_real_godel_switch_check(
                     install_lower_bound: 0,
                     continue_upper_bound: 0,
                     alpha_bps: band.alpha_bps,
-                    detail: "active checker wasm missing from CAS".to_owned(),
+                    detail: "incumbent parent checker failed held-out measurement".to_owned(),
                 };
-            };
-            let incumbent_wasm = reg
-                .filter(|r| r.parent_checker_id != 0)
-                .and_then(|r| resolve_checker_hash_by_id(core, r.parent_checker_id))
-                .and_then(|ph| core.get_wasm(&ph).ok());
-
-            let inc_fuel = if let Some(ref inc_bytes) = incumbent_wasm {
-                let (poly_pos, _) =
-                    generate_heldout_poly34_cases(suite.poly_seed, suite.poly_claim_count);
-                let mut f_sum = 0u64;
-                for (p, q) in &poly_pos {
-                    if let Ok((cb, ch)) = poly34_claim_bytes_and_hash(p, q) {
-                        let inp =
-                            build_checker_vm_input(&ch, &cb, &encode_poly34_cert(&p.eval_34_probes()));
-                        if let Ok((_, used)) =
-                            run_checker_wasm(inc_bytes, &inp, K1_POLY34_DEFAULT_FUEL)
-                        {
-                            f_sum = f_sum.saturating_add(used);
-                        }
-                    }
+            }
+        }
+    } else {
+        let mut min_baseline_fuel: Option<u64> = None;
+        for bh in &before.checker_hashes {
+            if *bh == chash {
+                continue;
+            }
+            if let Ok(base_bytes) = core.get_wasm(bh) {
+                if let Some(f_sum) = measure_checker_wasm_fuel_on_poly34(&base_bytes, &poly_pos) {
+                    min_baseline_fuel =
+                        Some(min_baseline_fuel.map_or(f_sum, |cur| cur.min(f_sum)));
                 }
-                f_sum.max(before.metrics.check_fuel).max(1)
-            } else {
-                before.metrics.check_fuel.max(1)
-            };
+            }
+        }
+        if let Some(f_sum) = min_baseline_fuel {
+            f_sum
+        } else {
+            match measure_k0_poly34_baseline(&poly_pos) {
+                Ok((_, k0_fuel, _, _)) => k0_fuel.max(1),
+                Err(e) => {
+                    return GodelSwitchVerdict {
+                        checked: true,
+                        verified: false,
+                        activated: false,
+                        install_lower_bound: 0,
+                        continue_upper_bound: 0,
+                        alpha_bps: band.alpha_bps,
+                        detail: format!("cold K_0 baseline measurement failed: {e}"),
+                    };
+                }
+            }
+        }
+    };
 
-            return verify_upgrade_godel_switch_opt(
-                incumbent_wasm.as_deref(),
-                &cand_wasm,
-                inc_fuel,
-                cand_fuel.max(1),
-                suite.poly_claim_count as u64,
-                1_000,
-                500,
-                suite.horizon_fuel.max(inc_fuel.saturating_mul(64)),
-                &suite.cost_model,
-                band,
-                &format!("checker_k{cid}"),
-            );
+    verify_upgrade_godel_switch_opt(
+        incumbent_wasm.as_deref(),
+        &cand_wasm,
+        inc_fuel.max(1),
+        cand_fuel.max(1),
+        suite.poly_claim_count as u64,
+        1_000,
+        500,
+        suite.horizon_fuel.max(inc_fuel.saturating_mul(64)),
+        &suite.cost_model,
+        band,
+        &format!("checker_k{cid}"),
+    )
+}
+
+fn verify_worker_godel_switch(
+    core: &Core,
+    suite: &RsiSuiteSpec,
+    band: &CalibratedErrorBand,
+    before: &SubmitBaselineSnapshot,
+    after: &SuiteEvalOutcome,
+) -> GodelSwitchVerdict {
+    let Some((parent_hash, cand_hash, cand_wasm, cand_cost)) = &after.active_worker else {
+        return GodelSwitchVerdict {
+            checked: true,
+            verified: false,
+            activated: false,
+            install_lower_bound: 0,
+            continue_upper_bound: 0,
+            alpha_bps: band.alpha_bps,
+            detail: "no worker module found in CAS for GodelSwitch verification".to_owned(),
+        };
+    };
+    if cand_wasm.is_empty() {
+        return GodelSwitchVerdict {
+            checked: true,
+            verified: false,
+            activated: false,
+            install_lower_bound: 0,
+            continue_upper_bound: 0,
+            alpha_bps: band.alpha_bps,
+            detail: "candidate worker wasm missing from CAS".to_owned(),
+        };
+    }
+
+    let mut inc_candidates: Vec<Vec<u8>> = Vec::new();
+    if let Some(bh) = before.active_worker_hash {
+        if bh != *cand_hash {
+            if let Ok(bytes) = core.get_wasm(&bh) {
+                inc_candidates.push(bytes);
+            }
+        }
+    }
+    if let Some(ph) = parent_hash {
+        if *ph != *cand_hash && before.active_worker_hash != Some(*ph) {
+            if let Ok(bytes) = core.get_wasm(ph) {
+                inc_candidates.push(bytes);
+            }
+        }
+    }
+    if inc_candidates.is_empty() {
+        if let Ok(cold) = cold_baseline_prog2_wasm() {
+            inc_candidates.push(cold);
         }
     }
 
-    if let Some((parent_hash, _cand_hash, cand_wasm, cand_cost)) = &after.active_worker {
-        let inc_wasm = parent_hash
-            .and_then(|ph| core.get_wasm(&ph).ok())
-            .or_else(|| {
-                before
-                    .active_worker_hash
-                    .and_then(|bh| core.get_wasm(&bh).ok())
-            })
-            .or_else(|| cold_baseline_prog2_wasm().ok());
-
-        if let Some(ref inc_bytes) = inc_wasm {
-            if let Ok((_, _, inc_cost, _)) = score_prog2_wasm_on_heldout(inc_bytes, &suite.cost_model)
-            {
-                return verify_upgrade_godel_switch_opt(
-                    Some(inc_bytes),
-                    cand_wasm,
-                    inc_cost.max(1),
-                    (*cand_cost).max(1),
-                    held_out_pairs().len() as u64,
-                    500,
-                    250,
-                    suite.horizon_fuel.max(inc_cost.saturating_mul(64)),
-                    &suite.cost_model,
-                    band,
-                    "worker_upgrade",
-                );
+    let mut best_inc: Option<(Vec<u8>, u64)> = None;
+    for inc_bytes in inc_candidates {
+        if let Ok((_, _, inc_cost, sound)) =
+            score_prog2_wasm_on_heldout(&inc_bytes, &suite.cost_model)
+        {
+            if sound && best_inc.as_ref().is_none_or(|(_, c)| inc_cost < *c) {
+                best_inc = Some((inc_bytes, inc_cost));
             }
         }
+    }
+
+    if let Some((inc_bytes, inc_cost)) = best_inc {
+        return verify_upgrade_godel_switch_opt(
+            Some(&inc_bytes),
+            cand_wasm,
+            inc_cost.max(1),
+            (*cand_cost).max(1),
+            held_out_pairs().len() as u64,
+            500,
+            250,
+            suite.horizon_fuel.max(inc_cost.saturating_mul(64)),
+            &suite.cost_model,
+            band,
+            "worker_upgrade",
+        );
+    }
+
+    GodelSwitchVerdict {
+        checked: true,
+        verified: false,
+        activated: false,
+        install_lower_bound: 0,
+        continue_upper_bound: 0,
+        alpha_bps: band.alpha_bps,
+        detail: "no sound incumbent worker module found for GodelSwitch verification".to_owned(),
+    }
+}
+
+fn run_real_godel_switch_check(
+    core: &Core,
+    suite: &RsiSuiteSpec,
+    band: &CalibratedErrorBand,
+    before: &SubmitBaselineSnapshot,
+    after: &SuiteEvalOutcome,
+    has_new_checker: bool,
+    has_worker_upgrade: bool,
+) -> GodelSwitchVerdict {
+    if has_new_checker {
+        let checker_verdict = verify_checker_godel_switch(core, suite, band, before, after);
+        if !checker_verdict.verified || !checker_verdict.activated || !has_worker_upgrade {
+            return checker_verdict;
+        }
+    }
+
+    if has_worker_upgrade || !has_new_checker {
+        return verify_worker_godel_switch(core, suite, band, before, after);
     }
 
     GodelSwitchVerdict {
@@ -884,4 +1281,105 @@ fn run_real_godel_switch_check(
 
 pub fn parse_hex_hash_arg(hex: &str, flag: &str) -> Result<Hash, String> {
     from_hex(hex.trim()).ok_or_else(|| format!("invalid 64-hex SHA-256 for {flag}: `{hex}`"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archive_theories::prov_holw::{
+        admit_checker_eval_rollout_switch_dominance, build_k1_relative_soundness_holb,
+    };
+
+    #[test]
+    fn newly_registered_checker_failing_positive_heldout_flags_checker_verify_collapse() {
+        let suite = RsiSuiteSpec::default_heldout();
+        let band = default_calibrated_band_for(&suite.cost_model);
+        let empty_core = Core::in_memory();
+        let base_rep = run_rsi_submit_on_core(
+            &empty_core,
+            PathBuf::from("./cas_empty"),
+            &suite,
+            None,
+            SubmitMode::Auto,
+            &band,
+        )
+        .expect("cold baseline");
+
+        let mut broken_core = Core::in_memory();
+        let h = admit_prov_holw(&mut broken_core).expect("admit prov_holw");
+        let broken_chk_wasm = {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\0asm\x01\0\0\0");
+            out.extend_from_slice(&[1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f]);
+            out.extend_from_slice(&[3, 2, 1, 0]);
+            out.extend_from_slice(&[5, 4, 1, 0x01, 1, 1]);
+            out.extend_from_slice(&[7, 9, 1, 5, b'c', b'h', b'e', b'c', b'k', 0x00, 0]);
+            let body: Vec<u8> = vec![
+                0,
+                0x20, 0, 0x41, 40, 0x46, 0x04, 0x40, 0x41, 1, 0x0f, 0x0b,
+                0x20, 0, 0x41, 41, 0x46, 0x04, 0x40, 0x41, 0, 0x0f, 0x0b,
+                0x41, 2, 0x0b,
+            ];
+            out.push(10);
+            out.push((body.len() + 2) as u8);
+            out.push(1);
+            out.push(body.len() as u8);
+            out.extend_from_slice(&body);
+            out
+        };
+        let brk_hash = broken_core
+            .put_wasm(&broken_chk_wasm)
+            .expect("put broken checker");
+        broken_core.allow_checker_bridge(brk_hash);
+        let brk_sound_holb = build_k1_relative_soundness_holb(
+            &h,
+            brk_hash,
+            &[0u8; 40],
+            10_000,
+            &[0u8; 41],
+            &[0u8; 42],
+        )
+        .expect("build broken checker soundness");
+        let brk_sound = broken_core
+            .admit(&brk_sound_holb, Relationship::Theorem)
+            .expect("admit broken checker soundness")
+            .thm_hash;
+        let (brk_sw, _) = admit_checker_eval_rollout_switch_dominance(
+            &mut broken_core,
+            brk_hash,
+            [0u8; 32],
+            10_000,
+            10,
+            25,
+            4,
+            2,
+            4,
+            100,
+            1,
+        )
+        .expect("admit broken checker switch");
+        broken_core
+            .register_checker(brk_hash, brk_sound, brk_sw, 0)
+            .expect("register broken checker");
+
+        let rep_brk = run_rsi_submit_on_core(
+            &broken_core,
+            PathBuf::from("./cas_broken_chk"),
+            &suite,
+            Some(base_rep.after_snapshot),
+            SubmitMode::Auto,
+            &band,
+        )
+        .expect("evaluate broken checker");
+        assert!(!rep_brk.accepted);
+        let chk_fam = rep_brk
+            .per_family
+            .iter()
+            .find(|f| f.family == "checker_verify")
+            .expect("checker_verify family present");
+        assert!(
+            chk_fam.collapsed && chk_fam.after_solved == 0,
+            "newly registered checker failing positive held-out claims must flag checker_verify collapse (not silently fall back to K_0): {chk_fam:?}"
+        );
+    }
 }
