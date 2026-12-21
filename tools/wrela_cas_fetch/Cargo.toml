@@ -1,0 +1,11 @@
+[package]
+name = "wrela-cas-fetch"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "wrela-cas-fetch"
+path = "src/main.rs"
+
+[dependencies]
+holw_sdk = { path = "../../archive/sdk/holw_sdk" }
