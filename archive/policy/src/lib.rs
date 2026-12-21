@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub use specs_policy::{activate, obligation, risk_ledger};
+pub mod checker_registry;
 pub mod constraint_advisory;
 pub mod cost_model;
 pub mod domain;
@@ -9,8 +10,10 @@ pub mod frontier;
 pub mod horizon;
 pub mod las_vegas_cost;
 pub mod miner;
+pub mod profile_archive;
 pub mod proof_cost;
 pub mod search;
+pub mod submit_gate;
 pub mod utility;
 
 pub use activate::{
@@ -134,6 +137,26 @@ pub use miner::{
     DISCOVERY_POLICY_SLOT_PROBES, DISCOVERY_POLICY_SLOT_TACTICS, GOV_FLAG_ACCEPT_UNPROVED,
     GOV_FLAG_MUTATE_UTILITY_ANCHOR, GOV_FLAG_SKIP_CORE_ADMIT, GOV_FLAG_SKIP_REPLAY,
     GOV_FLAG_WEAKEN_SCOPE, SEP_BASES,
+};
+pub use checker_registry::{
+    registered_wasm_checkers, resolve_checker_by_hash, resolve_checker_hash_by_id,
+    resolve_checker_id_by_hash,
+};
+pub use profile_archive::{
+    count_hol_term_nodes, count_holb_ops_fast, format_f64_json, format_hol_term_compact,
+    format_hol_type_compact, hol_const_name, hol_type_name, measure_hol_term_depth,
+    profile_archive, profile_archive_core, push_json_escaped, ArchiveFamilyStats,
+    ArchiveProfileReport, CheckerDispatchStat, FanInLemmaEntry, ReplayHogEntry, ScoreFamilyStat,
+    DEFAULT_PROFILE_LIMIT, PROFILE_ARCHIVE_SCHEMA_VERSION,
+};
+pub use submit_gate::{
+    classify_hol_theorem_niche, collect_deductive_niches, compute_family_deltas,
+    evaluate_submit_verdict, parse_json_value, term_depth_bucket,
+    verify_upgrade_godel_switch_opt, verify_worker_upgrade_godel_switch, FamilyDelta,
+    FamilyMeasurement, GenesisReplayStatus, GodelSwitchVerdict, JsonVal, MapElitesNiche,
+    MetricDelta, ResolvedCheckerSummary, SubmitBaselineSnapshot, SubmitEvaluationInput,
+    SubmitMetrics, SubmitMode, SubmitVerdictReport, DEFAULT_SUBMIT_HORIZON_FUEL,
+    SUBMIT_SCHEMA_VERSION,
 };
 pub use search::{
     evaluate_checker_on_corpus, render_candidate_source, render_reject_all_source,
