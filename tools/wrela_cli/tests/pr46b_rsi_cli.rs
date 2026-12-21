@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use archive_discovery::seed_fresh_store_with_theories;
+use archive_discovery::{run_rsi_submit_on_core, seed_fresh_store_with_theories, RsiSuiteSpec};
 use archive_policy::{
-    certify_and_admit_checker, emit_swar3_wasm, parse_json_value, prepare_verification_domain,
-    training_pairs, CertContext, CheckerStack, SubmitMode, SEP_BASES,
+    certify_and_admit_checker, default_calibrated_band_for, emit_swar3_wasm, parse_json_value,
+    prepare_verification_domain, training_pairs, CertContext, CheckerStack, SubmitMode, SEP_BASES,
 };
 use archive_prelude::admit_prelude;
 use archive_provers::{
@@ -18,6 +18,8 @@ use holw_core::core::Core;
 use holw_core::hol::{HolArena, ProofOp, TermKind};
 use holw_core::holb::encode_holb;
 use holw_core::relation::Relationship;
+use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::{mk_eval_eq_term, mk_le32_input, ProofBuilder, WasmBuilder};
 use mini_rust_to_wasm::{admit_eq_checker_spec, compile_file_to_wasm, load_eq_checker_spec};
 use wrela_cli::rsi_cli::{RsiCommand, DEFAULT_WORKTREE_CAS_DIR};
 use wrela_cli::{parse_cli_args, CliCommand};
@@ -501,5 +503,401 @@ fn cli_profile_diagnose_and_checker_bench_live_json_determinism_and_replay() {
     // Verify CAS was never mutated by read-only CLI tools and replays cleanly from genesis
     let replayed = Core::replay(Path::new(&cas_dir)).expect("genesis replay");
     assert_eq!(replayed.conditional_checker_bridges().len(), 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_submit_hardening_rejects_lemma_bypass_bad_baselines_inflated_fuel_trapping_and_slower_workers() {
+    let root = temp_dir("submit_hardening");
+    let spec_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/contracts/eq_checker.rs");
+    let v0_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/checkers/eq_checker_v0.rs");
+    let spec = load_eq_checker_spec(&spec_path).expect("load spec");
+    let v0_wasm = compile_file_to_wasm(&v0_path).expect("compile v0");
+    let fast_wasm = emit_swar3_wasm(SEP_BASES[0], true, true).expect("emit swar3");
+    let train = training_pairs();
+
+    // --- 1. `--mode lemma` with upgrade artifact MUST be rejected (`lemma_mode_with_upgrade_artifact`) ---
+    let cas_lemma_bypass = root.join("cas_lemma_bypass");
+    {
+        let mut core = Core::open(&cas_lemma_bypass).expect("open cas");
+        seed_fresh_store_with_theories(&mut core).expect("seed theories");
+        let prelude = admit_prelude(&mut core).expect("admit prelude");
+        admit_eq_checker_spec(&mut core, &spec).expect("admit spec");
+        let prepared = prepare_verification_domain(&mut core, &train).expect("prepare domain");
+        let ctx = CertContext {
+            prelude: &prelude,
+            spec: &spec,
+            prepared: &prepared,
+        };
+        let _v0 = certify_and_admit_checker(&mut core, &ctx, "v0".into(), v0_wasm.clone(), None)
+            .expect("certify v0");
+    }
+    let cas_lb_s = cas_lemma_bypass.to_string_lossy().into_owned();
+    let (c0, base_v0_json, _) = run_wrela(&["submit", "--cas", &cas_lb_s, "--suite", "default", "--json"]);
+    assert!(c0 == 0 || c0 == 1);
+    let base_v0_path = root.join("base_v0.json");
+    fs::write(&base_v0_path, &base_v0_json).expect("write base_v0");
+    let base_v0_s = base_v0_path.to_string_lossy().into_owned();
+
+    // Promote swar3 upgrade artifact into CAS
+    {
+        let mut core = Core::open(&cas_lemma_bypass).expect("reopen cas");
+        let prelude = admit_prelude(&mut core).expect("admit prelude");
+        let prepared = prepare_verification_domain(&mut core, &train).expect("prepare domain");
+        let ctx = CertContext {
+            prelude: &prelude,
+            spec: &spec,
+            prepared: &prepared,
+        };
+        let v0 = certify_and_admit_checker(&mut core, &ctx, "v0".into(), v0_wasm.clone(), None)
+            .expect("v0");
+        let mut stack = CheckerStack::new(v0);
+        stack
+            .try_promote(&mut core, &ctx, "swar3".into(), fast_wasm.clone(), None)
+            .expect("promote swar3");
+    }
+
+    let (code_lb, out_lb, _) = run_wrela(&[
+        "submit",
+        "--cas",
+        &cas_lb_s,
+        "--suite",
+        "default",
+        "--baseline",
+        &base_v0_s,
+        "--mode",
+        "lemma",
+        "--json",
+    ]);
+    assert_eq!(code_lb, 1, "lemma mode with upgrade artifact must exit 1");
+    let p_lb = parse_json_value(&out_lb).expect("valid JSON on lemma bypass rejection");
+    assert_eq!(
+        p_lb.as_obj().and_then(|o| o.get("accepted")).and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        p_lb.as_obj().and_then(|o| o.get("reason")).and_then(|v| v.as_str()),
+        Some("lemma_mode_with_upgrade_artifact")
+    );
+
+    // --- 2. Cross-suite and empty-family `--baseline` MUST be rejected cleanly ---
+    let cross_suite_path = root.join("bad_cross_suite.json");
+    let cross_suite_json = base_v0_json.replace("\"heldout-v1\"", "\"other-suite-v9\"");
+    fs::write(&cross_suite_path, &cross_suite_json).expect("write cross suite");
+    let (code_cs, out_cs, _) = run_wrela(&[
+        "submit",
+        "--cas",
+        &cas_lb_s,
+        "--suite",
+        "default",
+        "--baseline",
+        &cross_suite_path.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(code_cs, 1, "cross-suite baseline must be rejected");
+    let p_cs = parse_json_value(&out_cs).expect("valid JSON on cross-suite rejection");
+    assert_eq!(
+        p_cs.as_obj().and_then(|o| o.get("accepted")).and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(
+        p_cs.as_obj()
+            .and_then(|o| o.get("reason"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.starts_with("invalid_baseline:")),
+        "unexpected reason: {out_cs}"
+    );
+
+    let empty_fam_path = root.join("bad_empty_fam.json");
+    fs::write(
+        &empty_fam_path,
+        r#"{"suite":"heldout-v1","per_family":[],"exec_fuel":{"after":999999}}"#,
+    )
+    .expect("write empty fam");
+    let (code_ef, out_ef, _) = run_wrela(&[
+        "submit",
+        "--cas",
+        &cas_lb_s,
+        "--suite",
+        "default",
+        "--baseline",
+        &empty_fam_path.to_string_lossy(),
+        "--json",
+    ]);
+    assert_eq!(code_ef, 1, "empty-family baseline must be rejected");
+    let p_ef = parse_json_value(&out_ef).expect("valid JSON on empty-family rejection");
+    assert_eq!(
+        p_ef.as_obj().and_then(|o| o.get("accepted")).and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(
+        p_ef.as_obj()
+            .and_then(|o| o.get("reason"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.starts_with("invalid_baseline:")),
+        "unexpected reason: {out_ef}"
+    );
+
+    // --- 3. Newly added SLOWER worker on top of fast baseline MUST NOT be masked by min(cost) ---
+    let cas_slower = root.join("cas_slower_worker");
+    {
+        let mut core = Core::open(&cas_slower).expect("open slower cas");
+        seed_fresh_store_with_theories(&mut core).expect("seed theories");
+        let prelude = admit_prelude(&mut core).expect("admit prelude");
+        admit_eq_checker_spec(&mut core, &spec).expect("admit spec");
+        let prepared = prepare_verification_domain(&mut core, &train).expect("prepare domain");
+        let ctx = CertContext {
+            prelude: &prelude,
+            spec: &spec,
+            prepared: &prepared,
+        };
+        let _fast =
+            certify_and_admit_checker(&mut core, &ctx, "swar3".into(), fast_wasm.clone(), None)
+                .expect("certify swar3 baseline");
+    }
+    let cas_sl_s = cas_slower.to_string_lossy().into_owned();
+    let (_, base_fast_json, _) =
+        run_wrela(&["submit", "--cas", &cas_sl_s, "--suite", "default", "--json"]);
+    let base_fast_path = root.join("base_fast.json");
+    fs::write(&base_fast_path, &base_fast_json).expect("write base_fast");
+    let base_fast_s = base_fast_path.to_string_lossy().into_owned();
+
+    // Now add slower `v0_wasm` as a new SoundChecker on top of fast `swar3`
+    {
+        let mut core = Core::open(&cas_slower).expect("reopen slower cas");
+        let prelude = admit_prelude(&mut core).expect("admit prelude");
+        let prepared = prepare_verification_domain(&mut core, &train).expect("prepare domain");
+        let ctx = CertContext {
+            prelude: &prelude,
+            spec: &spec,
+            prepared: &prepared,
+        };
+        let _slow = certify_and_admit_checker(&mut core, &ctx, "v0".into(), v0_wasm, None)
+            .expect("certify slower v0");
+    }
+    let (code_sl, out_sl, _) = run_wrela(&[
+        "submit",
+        "--cas",
+        &cas_sl_s,
+        "--suite",
+        "default",
+        "--baseline",
+        &base_fast_s,
+        "--mode",
+        "auto",
+        "--json",
+    ]);
+    assert_eq!(code_sl, 1, "slower newly-added worker must be rejected in auto mode");
+    let p_sl = parse_json_value(&out_sl).expect("valid JSON on slower worker");
+    let sl_obj = p_sl.as_obj().expect("obj");
+    assert_eq!(sl_obj.get("accepted").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(
+        sl_obj.get("effective_mode").and_then(|v| v.as_str()),
+        Some("upgrade"),
+        "slower newly-added worker must trigger upgrade mode, not be masked as lemma"
+    );
+    assert_eq!(
+        sl_obj
+            .get("godel_switch")
+            .and_then(|g| g.as_obj())
+            .and_then(|g| g.get("checked"))
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        sl_obj
+            .get("godel_switch")
+            .and_then(|g| g.as_obj())
+            .and_then(|g| g.get("verified"))
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+
+    // --- 4. Newly added TRAPPING worker MUST trigger `family_collapse: wasm_rewrite` ---
+    let cas_trap = root.join("cas_trap_worker");
+    {
+        let mut core = Core::open(&cas_trap).expect("open trap cas");
+        seed_fresh_store_with_theories(&mut core).expect("seed theories");
+        let prelude = admit_prelude(&mut core).expect("admit prelude");
+        admit_eq_checker_spec(&mut core, &spec).expect("admit spec");
+        let prepared = prepare_verification_domain(&mut core, &train).expect("prepare domain");
+        let ctx = CertContext {
+            prelude: &prelude,
+            spec: &spec,
+            prepared: &prepared,
+        };
+        let _fast =
+            certify_and_admit_checker(&mut core, &ctx, "swar3".into(), fast_wasm, None)
+                .expect("certify swar3");
+    }
+    let cas_tr_s = cas_trap.to_string_lossy().into_owned();
+    let (_, base_tr_json, _) =
+        run_wrela(&["submit", "--cas", &cas_tr_s, "--suite", "default", "--json"]);
+    let base_tr_path = root.join("base_tr.json");
+    fs::write(&base_tr_path, &base_tr_json).expect("write base_tr");
+    let base_tr_s = base_tr_path.to_string_lossy().into_owned();
+
+    // Admit a SoundChecker whose Wasm succeeds on input 0 (`spec`) but traps (`unreachable`) on held-out pairs!
+    {
+        let mut core = Core::open(&cas_trap).expect("reopen trap cas");
+        let mut wb = WasmBuilder::with_export("check");
+        // if local.get 0 == 0 { /* ok */ } else { unreachable }; return 1
+        wb.local_get(0).i32_eqz().if_void();
+        wb.else_();
+        wb.unreachable();
+        wb.end();
+        wb.i32_const(1);
+        let trap_wasm = wb.finish_narrow_verified().expect("valid trapping wasm");
+        let trap_hash = core.put_wasm(&trap_wasm).expect("put trap wasm");
+
+        // Define 1-case spec on input 0 and prove `SoundChecker` for `trap_hash`
+        let spec_id = 0x46B0_9901u32;
+        let spec_holb = {
+            let mut a = HolArena::new();
+            let ty_h = a.ty_hash();
+            let ty_u64 = a.ty_u64();
+            let m = a.mk_bvar(1, ty_h);
+            let f = a.mk_bvar(0, ty_u64);
+            let inp0 = mk_le32_input(&mut a, 0);
+            let eq0 = mk_eval_eq_term(&mut a, m, inp0, f, VmOutcome::Ok(Some(Val::I32(1))));
+            let abs_f = a.mk_abs(ty_u64, eq0);
+            let rhs = a.mk_abs(ty_h, abs_f);
+            let mut pb = ProofBuilder::new(&mut a);
+            pb.def_const(spec_id, 0, rhs);
+            pb.encode_holb().expect("encode trap spec")
+        };
+        let spec_thm = core
+            .admit(&spec_holb, Relationship::Theorem)
+            .expect("admit trap spec")
+            .thm_hash;
+        let sound_holb = {
+            let mut a = HolArena::new();
+            let ty_b = a.ty_bool();
+            let ty_h = a.ty_hash();
+            let ty_u64 = a.ty_u64();
+            let m_lit = a.intern_term(TermKind::HashLit(trap_hash));
+            let f_lit = a.intern_term(TermKind::U64Lit(64));
+            let m_bv = a.mk_bvar(1, ty_h);
+            let f_bv = a.mk_bvar(0, ty_u64);
+            let inp0 = mk_le32_input(&mut a, 0);
+            let spec_body =
+                mk_eval_eq_term(&mut a, m_bv, inp0, f_bv, VmOutcome::Ok(Some(Val::I32(1))));
+            let spec_abs_f = a.mk_abs(ty_u64, spec_body);
+            let spec_rhs = a.mk_abs(ty_h, spec_abs_f);
+            let mid_abs_body =
+                mk_eval_eq_term(&mut a, m_lit, inp0, f_bv, VmOutcome::Ok(Some(Val::I32(1))));
+            let mid_abs = a.mk_abs(ty_u64, mid_abs_body);
+            let c = a.mk_const0(spec_id);
+            let cm = a.mk_app(c, m_lit);
+            let spec_app = a.mk_app(cm, f_lit);
+            let mut pb = ProofBuilder::new(&mut a);
+            let sdef = pb.ref_thm(spec_thm);
+            let rm = pb.refl(m_lit);
+            let c1 = pb.mk_comb(sdef, rm);
+            let b1 = pb.beta_reduce(spec_rhs, m_lit);
+            let t1 = pb.trans(c1, b1);
+            let rf = pb.refl(f_lit);
+            let c2 = pb.mk_comb(t1, rf);
+            let b2 = pb.beta_reduce(mid_abs, f_lit);
+            let unfold = pb.trans(c2, b2);
+            let ev = pb.wasm_eval(trap_hash, 0u32.to_le_bytes().to_vec(), 64);
+            let fold = pb.sym(unfold, spec_app, ty_b);
+            let _ = pb.eq_mp(fold, ev);
+            pb.encode_holb().expect("encode trap sound holb")
+        };
+        core.admit(
+            &sound_holb,
+            Relationship::SoundChecker {
+                checker_hash: trap_hash,
+                spec_hash: spec_thm,
+            },
+        )
+        .expect("admit trap SoundChecker");
+    }
+
+    let (code_tr, out_tr, _) = run_wrela(&[
+        "submit",
+        "--cas",
+        &cas_tr_s,
+        "--suite",
+        "default",
+        "--baseline",
+        &base_tr_s,
+        "--mode",
+        "auto",
+        "--json",
+    ]);
+    assert_eq!(code_tr, 1, "newly added trapping worker must be rejected");
+    let p_tr = parse_json_value(&out_tr).expect("valid JSON on trapping worker");
+    assert_eq!(
+        p_tr.as_obj().and_then(|o| o.get("accepted")).and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(
+        p_tr.as_obj()
+            .and_then(|o| o.get("reason"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.contains("family_collapse") && r.contains("wasm_rewrite")),
+        "trapping worker must trigger family_collapse on wasm_rewrite, got: {out_tr}"
+    );
+
+    // --- 5. Inflated baseline `check_fuel` MUST NOT inflate GodelSwitch `inc_fuel` ---
+    let cas_chk = root.join("cas_checker_inc_fuel");
+    {
+        let mut core = Core::open(&cas_chk).expect("open checker cas");
+        let h = admit_prov_holw(&mut core).expect("admit prov_holw");
+        let _k1 = register_k1_poly34_checker(&mut core, &h).expect("register K_1");
+    }
+    let cas_chk_replayed = Core::replay(&cas_chk).expect("replay checker cas");
+    let suite = RsiSuiteSpec::default_heldout();
+    let band = default_calibrated_band_for(&suite.cost_model);
+
+    // Honest cold baseline report (empty CAS)
+    let empty_core = Core::in_memory();
+    let honest_base_rep = run_rsi_submit_on_core(
+        &empty_core,
+        cas_chk.clone(),
+        &suite,
+        None,
+        SubmitMode::Auto,
+        &band,
+    )
+    .expect("honest cold baseline");
+    let honest_base = honest_base_rep.after_snapshot.clone();
+    let mut inflated_base = honest_base.clone();
+    inflated_base.metrics.check_fuel = 999_999_999_999;
+
+    let rep_honest = run_rsi_submit_on_core(
+        &cas_chk_replayed,
+        cas_chk.clone(),
+        &suite,
+        Some(honest_base),
+        SubmitMode::Upgrade,
+        &band,
+    )
+    .expect("submit K_1 with honest baseline");
+    let rep_inflated = run_rsi_submit_on_core(
+        &cas_chk_replayed,
+        cas_chk.clone(),
+        &suite,
+        Some(inflated_base),
+        SubmitMode::Upgrade,
+        &band,
+    )
+    .expect("submit K_1 with inflated baseline");
+    assert!(rep_honest.godel_switch.checked);
+    assert_eq!(
+        rep_inflated.godel_switch.continue_upper_bound,
+        rep_honest.godel_switch.continue_upper_bound,
+        "inflating baseline check_fuel must not alter GodelSwitch continue_upper_bound"
+    );
+    assert_eq!(
+        rep_inflated.godel_switch.install_lower_bound,
+        rep_honest.godel_switch.install_lower_bound,
+        "inflating baseline check_fuel must not alter GodelSwitch install_lower_bound"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

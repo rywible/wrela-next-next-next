@@ -432,6 +432,8 @@ struct ShadowHolStepper<'a> {
     thms: HashMap<Hash, ShadowThm>,
     steps: Vec<ShadowThm>,
     type_cache: HashMap<TermId, TypeId>,
+    term_depth_cache: HashMap<TermId, u16>,
+    type_depth_cache: HashMap<TypeId, u16>,
     core_ty_map: HashMap<TypeId, TypeId>,
     core_tm_map: HashMap<TermId, TermId>,
     aux_kernel: Kernel,
@@ -466,6 +468,8 @@ impl<'a> ShadowHolStepper<'a> {
             thms: HashMap::new(),
             steps: Vec::new(),
             type_cache: HashMap::new(),
+            term_depth_cache: HashMap::new(),
+            type_depth_cache: HashMap::new(),
             core_ty_map: HashMap::new(),
             core_tm_map: HashMap::new(),
             aux_kernel: Kernel::with_mem_config(vm_cfg),
@@ -583,7 +587,104 @@ impl<'a> ShadowHolStepper<'a> {
         Err(StepDiagError::msg(format!("UnknownConst({id:#x})")))
     }
 
+    fn type_depth(&mut self, root: TypeId) -> Result<u16, HolError> {
+        if let Some(&d) = self.type_depth_cache.get(&root) {
+            return Ok(d);
+        }
+        let mut stack: Vec<(TypeId, bool)> = vec![(root, false)];
+        let mut in_progress: HashSet<TypeId> = HashSet::new();
+        while let Some((cur, expanded)) = stack.pop() {
+            if self.type_depth_cache.contains_key(&cur) {
+                continue;
+            }
+            if expanded {
+                let d = match self.arena.types.get(cur)? {
+                    TypeKind::Var(_) => 1u16,
+                    TypeKind::App(_, args) => args
+                        .iter()
+                        .map(|a| self.type_depth_cache.get(a).copied().unwrap_or(u16::MAX))
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1),
+                };
+                in_progress.remove(&cur);
+                self.type_depth_cache.insert(cur, d);
+            } else {
+                if !in_progress.insert(cur) {
+                    return Err(HolError::InvalidHolb("ast depth limit exceeded"));
+                }
+                stack.push((cur, true));
+                if let TypeKind::App(_, args) = self.arena.types.get(cur)?.clone() {
+                    for a in args {
+                        if !self.type_depth_cache.contains_key(&a) {
+                            stack.push((a, false));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(self.type_depth_cache.get(&root).copied().unwrap_or(u16::MAX))
+    }
+
+    fn term_depth(&mut self, root: TermId) -> Result<u16, HolError> {
+        if let Some(&d) = self.term_depth_cache.get(&root) {
+            return Ok(d);
+        }
+        let mut stack: Vec<(TermId, bool)> = vec![(root, false)];
+        let mut in_progress: HashSet<TermId> = HashSet::new();
+        while let Some((cur, expanded)) = stack.pop() {
+            if self.term_depth_cache.contains_key(&cur) {
+                continue;
+            }
+            if expanded {
+                let d = match self.arena.terms.get(cur)? {
+                    TermKind::App(f, a) => {
+                        let df = self.term_depth_cache.get(f).copied().unwrap_or(u16::MAX);
+                        let da = self.term_depth_cache.get(a).copied().unwrap_or(u16::MAX);
+                        df.max(da).saturating_add(1)
+                    }
+                    TermKind::Abs(_, b) => self
+                        .term_depth_cache
+                        .get(b)
+                        .copied()
+                        .unwrap_or(u16::MAX)
+                        .saturating_add(1),
+                    _ => 1u16,
+                };
+                in_progress.remove(&cur);
+                self.term_depth_cache.insert(cur, d);
+            } else {
+                if !in_progress.insert(cur) {
+                    return Err(HolError::InvalidHolb("ast depth limit exceeded"));
+                }
+                stack.push((cur, true));
+                match *self.arena.terms.get(cur)? {
+                    TermKind::App(f, a) => {
+                        if !self.term_depth_cache.contains_key(&a) {
+                            stack.push((a, false));
+                        }
+                        if !self.term_depth_cache.contains_key(&f) {
+                            stack.push((f, false));
+                        }
+                    }
+                    TermKind::Abs(_, b) if !self.term_depth_cache.contains_key(&b) => {
+                        stack.push((b, false));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(self.term_depth_cache.get(&root).copied().unwrap_or(u16::MAX))
+    }
+
     fn validate_type(&mut self, ty: TypeId) -> Result<(), StepDiagError> {
+        if self
+            .type_depth(ty)
+            .map_err(|e| StepDiagError::msg(format!("{e:?}")))?
+            > MAX_AST_DEPTH
+        {
+            return Err(StepDiagError::msg("InvalidHolb(\"ast depth limit exceeded\")"));
+        }
         let mut stack = vec![ty];
         let mut seen = HashSet::new();
         while let Some(cur) = stack.pop() {
@@ -628,7 +729,12 @@ impl<'a> ShadowHolStepper<'a> {
         bvars: &mut Vec<TypeId>,
         depth: u16,
     ) -> Result<TypeId, StepDiagError> {
-        if depth > MAX_AST_DEPTH {
+        if depth > MAX_AST_DEPTH
+            || self
+                .term_depth(t)
+                .map_err(|e| StepDiagError::msg(format!("{e:?}")))?
+                > MAX_AST_DEPTH
+        {
             return Err(StepDiagError::msg("ast depth limit exceeded"));
         }
         let closed = bvars.is_empty() || self.arena.terms.bvar_depth(t) == 0;
@@ -749,7 +855,7 @@ impl<'a> ShadowHolStepper<'a> {
         if subst.is_empty() || self.arena.terms.max_tyvar(t) < 0 {
             return Ok(t);
         }
-        if depth > MAX_AST_DEPTH {
+        if depth > MAX_AST_DEPTH || self.term_depth(t)? > MAX_AST_DEPTH {
             return Err(HolError::InvalidHolb("ast depth limit exceeded"));
         }
         if let Some(&r) = memo.get(&t) {
@@ -786,6 +892,9 @@ impl<'a> ShadowHolStepper<'a> {
             }
             _ => t,
         };
+        if self.term_depth(res)? > MAX_AST_DEPTH {
+            return Err(HolError::InvalidHolb("ast depth limit exceeded"));
+        }
         memo.insert(t, res);
         Ok(res)
     }
@@ -812,7 +921,7 @@ impl<'a> ShadowHolStepper<'a> {
         if subst.is_empty() || !self.arena.terms.has_fvar(t) {
             return Ok(t);
         }
-        if depth > MAX_AST_DEPTH {
+        if depth > MAX_AST_DEPTH || self.term_depth(t)? > MAX_AST_DEPTH {
             return Err(HolError::InvalidHolb("ast depth limit exceeded"));
         }
         if let Some(&r) = memo.get(&t) {
@@ -834,6 +943,9 @@ impl<'a> ShadowHolStepper<'a> {
             }
             _ => t,
         };
+        if self.term_depth(res)? > MAX_AST_DEPTH {
+            return Err(HolError::InvalidHolb("ast depth limit exceeded"));
+        }
         memo.insert(t, res);
         Ok(res)
     }
@@ -854,7 +966,7 @@ impl<'a> ShadowHolStepper<'a> {
         if self.arena.terms.bvar_depth(t) <= target {
             return Ok(t);
         }
-        if depth > MAX_AST_DEPTH {
+        if depth > MAX_AST_DEPTH || self.term_depth(t)? > MAX_AST_DEPTH {
             return Err(HolError::InvalidHolb("ast depth limit exceeded"));
         }
         if let Some(&r) = memo.get(&(t, target)) {
@@ -879,6 +991,9 @@ impl<'a> ShadowHolStepper<'a> {
             }
             _ => t,
         };
+        if self.term_depth(res)? > MAX_AST_DEPTH {
+            return Err(HolError::InvalidHolb("ast depth limit exceeded"));
+        }
         memo.insert((t, target), res);
         Ok(res)
     }
@@ -1002,6 +1117,17 @@ impl<'a> ShadowHolStepper<'a> {
                 }
                 let fx = self.arena.mk_app(f, x);
                 let gy = self.arena.mk_app(g, y);
+                if self
+                    .term_depth(fx)
+                    .map_err(|e| StepDiagError::msg(format!("{e:?}")))?
+                    > MAX_AST_DEPTH
+                    || self
+                        .term_depth(gy)
+                        .map_err(|e| StepDiagError::msg(format!("{e:?}")))?
+                        > MAX_AST_DEPTH
+                {
+                    return Err(StepDiagError::msg("InvalidHolb(\"ast depth limit exceeded\")"));
+                }
                 let hyps = Self::merge_hyps(&tf.hyps, &ta.hyps);
                 let concl = self.arena.mk_eq_typed(cod, fx, gy);
                 Ok(ShadowThm { hyps, concl })
@@ -1032,6 +1158,21 @@ impl<'a> ShadowHolStepper<'a> {
                 let al = self.arena.mk_abs(*ty, lb);
                 let ar = self.arena.mk_abs(*ty, rb);
                 let fty = self.arena.ty_fun(*ty, eq_ty);
+                if self
+                    .term_depth(al)
+                    .map_err(|e| StepDiagError::msg(format!("{e:?}")))?
+                    > MAX_AST_DEPTH
+                    || self
+                        .term_depth(ar)
+                        .map_err(|e| StepDiagError::msg(format!("{e:?}")))?
+                        > MAX_AST_DEPTH
+                    || self
+                        .type_depth(fty)
+                        .map_err(|e| StepDiagError::msg(format!("{e:?}")))?
+                        > MAX_AST_DEPTH
+                {
+                    return Err(StepDiagError::msg("InvalidHolb(\"ast depth limit exceeded\")"));
+                }
                 let concl = self.arena.mk_eq_typed(fty, al, ar);
                 Ok(ShadowThm { hyps: t.hyps, concl })
             }
@@ -1070,6 +1211,17 @@ impl<'a> ShadowHolStepper<'a> {
                 let rhs = self
                     .instantiate_bvar(body, 0, *arg)
                     .map_err(|e| StepDiagError::msg(format!("{e:?}")))?;
+                if self
+                    .term_depth(lhs)
+                    .map_err(|e| StepDiagError::msg(format!("{e:?}")))?
+                    > MAX_AST_DEPTH
+                    || self
+                        .term_depth(rhs)
+                        .map_err(|e| StepDiagError::msg(format!("{e:?}")))?
+                        > MAX_AST_DEPTH
+                {
+                    return Err(StepDiagError::msg("InvalidHolb(\"ast depth limit exceeded\")"));
+                }
                 let concl = self.arena.mk_eq_typed(cod_ty, lhs, rhs);
                 Ok(ShadowThm {
                     hyps: Vec::new(),
@@ -1259,8 +1411,24 @@ impl<'a> ShadowHolStepper<'a> {
                 if abs_id == rep_id
                     || self.consts.contains_key(abs_id)
                     || self.consts.contains_key(rep_id)
+                    || self.core_ctx.is_some_and(|c| {
+                        c.kernel().arena().has_const(*abs_id)
+                            || c.kernel().arena().has_const(*rep_id)
+                    })
                 {
-                    return Err(StepDiagError::msg("DuplicateConst in DefType"));
+                    let dup_id = if abs_id == rep_id
+                        || self.consts.contains_key(abs_id)
+                        || self
+                            .core_ctx
+                            .is_some_and(|c| c.kernel().arena().has_const(*abs_id))
+                    {
+                        *abs_id
+                    } else {
+                        *rep_id
+                    };
+                    return Err(StepDiagError::msg(format!(
+                        "DuplicateConst({dup_id:#x}) in DefType"
+                    )));
                 }
                 let wthm = self.get_step(*witness_thm)?.clone();
                 if !wthm.hyps.is_empty() {

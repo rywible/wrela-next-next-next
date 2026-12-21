@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use archive_policy::obligation::collect_probabilistic_thm_hashes_from_core;
+use archive_policy::verify_deductive_thm_isolation;
 use archive_prelude::admit_prelude;
 use archive_provers::admit_wrapping_i32_theory_library;
 use archive_theories::{admit_logic, admit_nat_list};
@@ -935,7 +936,7 @@ pub fn build_mechanical_catalog(
     core: &Core,
     admitted_commit: &str,
 ) -> Result<Vec<MechanicalCatalogRow>, String> {
-    let prob_hashes = collect_probabilistic_thm_hashes_from_core(core);
+    let mut contaminated_hashes = collect_probabilistic_thm_hashes_from_core(core);
     let kernel = core.kernel();
     let arena = kernel.arena();
 
@@ -964,11 +965,13 @@ pub fn build_mechanical_catalog(
         let (binder_arity, type_signature) =
             extract_binders_and_type_signature(arena, thm.concl, &mut type_cache)?;
         let (term_nodes, head_symbols) = analyze_term_dag(arena, thm.concl)?;
-        let proof_scope = if prob_hashes.contains(&entry.thm_hash) {
-            CatalogProofScope::Probabilistic
-        } else {
-            CatalogProofScope::Deductive
-        };
+        let proof_scope =
+            if verify_deductive_thm_isolation(core, entry.thm_hash, &contaminated_hashes).is_err() {
+                contaminated_hashes.insert(entry.thm_hash);
+                CatalogProofScope::Probabilistic
+            } else {
+                CatalogProofScope::Deductive
+            };
         let reuse_count = core.dependents_of(&entry.thm_hash).len();
 
         let mut used_thms = entry.used_thms.clone();
@@ -2313,7 +2316,7 @@ pub fn build_curation_queue(
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.entry_id.cmp(&b.1.entry_id)));
     candidates.truncate(limit);
 
-    let prob_hashes = collect_probabilistic_thm_hashes_from_core(core);
+    let mut contaminated_hashes = collect_probabilistic_thm_hashes_from_core(core);
     let kernel = core.kernel();
     let arena = kernel.arena();
 
@@ -2336,11 +2339,13 @@ pub fn build_curation_queue(
         let statement_digest = compute_statement_digest(&canonical_statement);
         let (_, type_signature) =
             extract_binders_and_type_signature(arena, thm.concl, &mut type_cache)?;
-        let proof_scope = if prob_hashes.contains(&entry.thm_hash) {
-            CatalogProofScope::Probabilistic
-        } else {
-            CatalogProofScope::Deductive
-        };
+        let proof_scope =
+            if verify_deductive_thm_isolation(core, entry.thm_hash, &contaminated_hashes).is_err() {
+                contaminated_hashes.insert(entry.thm_hash);
+                CatalogProofScope::Probabilistic
+            } else {
+                CatalogProofScope::Deductive
+            };
 
         let (_, const_ids) = collect_term_const_ids(arena, thm.concl)?;
         let mut const_defs = Vec::new();

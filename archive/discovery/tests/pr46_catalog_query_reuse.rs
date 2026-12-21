@@ -985,3 +985,140 @@ fn perf_1000_catalog_entries_query_json_under_50ms_release() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+fn splice_ref_thm_dependency(holb_bytes: &[u8], cite_thm: Hash) -> Vec<u8> {
+    let mut arena = HolArena::new();
+    let mut ops = holw_core::holb::decode_holb(&mut arena, holb_bytes).expect("decode holb");
+    let prev_idx = (ops.len() - 1) as u32;
+    let ref_idx = ops.len() as u32;
+    ops.push(ProofOp::RefThm(cite_thm));
+    let ded_idx = ops.len() as u32;
+    ops.push(ProofOp::DeductAntisym(ref_idx, prev_idx));
+    ops.push(ProofOp::EqMp {
+        eq_thm: ded_idx,
+        p_thm: ref_idx,
+    });
+    encode_holb(&arena, &ops).expect("re-encode holb with RefThm")
+}
+
+#[test]
+fn transitive_probabilistic_contamination_is_scoped_probabilistic_and_blocked_from_lemma_library() {
+    let mut core = Core::in_memory();
+    let theory_lib = admit_wrapping_i32_theory_library(&mut core).expect("admit theory lib");
+    let seed_lib = LemmaLibrary::from_theory_library(&core, &theory_lib).expect("seed lib");
+    let budget = LevinSearchBudget::default();
+
+    // 1. Admit a base theorem and tag ONLY it directly as ProbabilisticBound(128).
+    let prob_base = {
+        let mut a = HolArena::new();
+        let u = a.intern_term(TermKind::U32Lit(0xBEEF));
+        let holb = encode_holb(&a, &[ProofOp::Refl(u)]).expect("encode prob base");
+        core.admit(&holb, Relationship::Theorem)
+            .expect("admit prob base")
+            .thm_hash
+    };
+    tag_probabilistic_theorem_in_core(&mut core, prob_base, 128, "prob_base")
+        .expect("tag prob base");
+
+    // 2. Construct three genuine WrappingI32Expr rewrite theorems:
+    //    - `derived_mid`: 1-hop transitive citation of `prob_base`
+    //    - `derived_leaf`: 2-hop transitive citation via `derived_mid -> prob_base`
+    //    - `clean_rewrite`: pure deductive rewrite (control)
+    let x = WrappingI32Expr::var(0);
+    let zero = WrappingI32Expr::constant(0);
+    let one = WrappingI32Expr::constant(1);
+
+    let prove_rewrite = |name: &str, lhs: WrappingI32Expr| -> Vec<u8> {
+        let goal = ProofGoal::demand(name, "transitive_test", vec![0], lhs, x.clone());
+        match search_proof_levin(&goal, &seed_lib, budget) {
+            ProofSearchOutcome::Proved(succ) => succ.artifact.holb,
+            other => panic!("expected rewrite `{name}` to be proved, got {other:?}"),
+        }
+    };
+
+    let mid_raw = prove_rewrite(
+        "mid_rewrite",
+        WrappingI32Expr::i32_mul(
+            WrappingI32Expr::i32_add(
+                WrappingI32Expr::i32_add(x.clone(), zero.clone()),
+                zero.clone(),
+            ),
+            one.clone(),
+        ),
+    );
+    let mid_tainted_holb = splice_ref_thm_dependency(&mid_raw, prob_base);
+    let derived_mid = core
+        .admit(&mid_tainted_holb, Relationship::Theorem)
+        .expect("admit 1-hop tainted rewrite")
+        .thm_hash;
+
+    let leaf_raw = prove_rewrite(
+        "leaf_rewrite",
+        WrappingI32Expr::i32_add(
+            WrappingI32Expr::i32_shr_u(
+                WrappingI32Expr::i32_shl(x.clone(), zero.clone()),
+                zero.clone(),
+            ),
+            zero.clone(),
+        ),
+    );
+    let leaf_tainted_holb = splice_ref_thm_dependency(&leaf_raw, derived_mid);
+    let derived_leaf = core
+        .admit(&leaf_tainted_holb, Relationship::Theorem)
+        .expect("admit 2-hop tainted rewrite")
+        .thm_hash;
+
+    let clean_holb = prove_rewrite(
+        "clean_rewrite",
+        WrappingI32Expr::i32_add(
+            WrappingI32Expr::i32_add(
+                WrappingI32Expr::i32_or(x.clone(), x.clone()),
+                WrappingI32Expr::i32_sub(x.clone(), x.clone()),
+            ),
+            zero,
+        ),
+    );
+    let clean_rewrite = core
+        .admit(&clean_holb, Relationship::Theorem)
+        .expect("admit clean deductive rewrite")
+        .thm_hash;
+
+    // 3. `build_mechanical_catalog` MUST tag prob_base, 1-hop derived_mid, AND 2-hop derived_leaf
+    //    as `CatalogProofScope::Probabilistic`, while keeping `clean_rewrite` `Deductive`.
+    let rows = build_mechanical_catalog(&core, "test-commit").expect("build mechanical catalog");
+    let scope_of = |h: Hash| -> CatalogProofScope {
+        rows.iter()
+            .find(|r| r.thm_hash == h)
+            .expect("row present in mechanical catalog")
+            .proof_scope
+    };
+    assert_eq!(scope_of(prob_base), CatalogProofScope::Probabilistic);
+    assert_eq!(
+        scope_of(derived_mid),
+        CatalogProofScope::Probabilistic,
+        "1-hop transitively contaminated theorem must be scoped probabilistic"
+    );
+    assert_eq!(
+        scope_of(derived_leaf),
+        CatalogProofScope::Probabilistic,
+        "2-hop transitively contaminated theorem must be scoped probabilistic"
+    );
+    assert_eq!(
+        scope_of(clean_rewrite),
+        CatalogProofScope::Deductive,
+        "clean deductive rewrite control must remain deductive"
+    );
+
+    // 4. `LemmaLibrary::preload_from_thm_hashes` MUST skip BOTH transitively contaminated
+    //    rewrites (`skipped_probabilistic == 2`) and load ONLY the clean control!
+    let mut lib = LemmaLibrary::new();
+    let rep = lib.preload_from_thm_hashes(&core, &[derived_mid, derived_leaf, clean_rewrite]);
+    assert_eq!(
+        rep.skipped_probabilistic, 2,
+        "both 1-hop and 2-hop transitively contaminated theorems must increment skipped_probabilistic"
+    );
+    assert_eq!(rep.loaded_hashes, vec![clean_rewrite]);
+    assert!(!lib.contains_hash(&derived_mid));
+    assert!(!lib.contains_hash(&derived_leaf));
+    assert!(lib.contains_hash(&clean_rewrite));
+}

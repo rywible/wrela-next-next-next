@@ -52,16 +52,38 @@ fn dummy_policy_wasm(val: i32) -> Vec<u8> {
     wb.finish_narrow_verified().expect("valid narrow wasm")
 }
 
-fn admit_candidate_module_binding(core: &mut Core, cand_hash: Hash, fuel: u64) -> Hash {
+fn admit_candidate_module_binding(
+    core: &mut Core,
+    cand_hash: Hash,
+    fuel: u64,
+    target_bound_thm_hash: Hash,
+) -> Hash {
+    let prelude = admit_prelude(core).expect("admit prelude");
+    let wasm = core.get_wasm(&cand_hash).expect("get cand wasm");
+    let parsed = parse_det_wasm(&wasm).expect("parse cand wasm");
+    let outcome = eval_module_bytes(&parsed, &[0u8; 4], fuel).outcome;
     let bind_holb = {
         let mut arena = HolArena::new();
+        let ty_h = arena.ty_hash();
+        let m_lit = arena.intern_term(TermKind::HashLit(cand_hash));
+        let inp = arena.intern_bytes(&[0u8; 4]);
+        let f_lit = arena.intern_term(TermKind::U64Lit(fuel));
+        let ev_tm = mk_eval_eq_term(&mut arena, m_lit, inp, f_lit, outcome);
+        let tgt_lit = arena.intern_term(TermKind::HashLit(target_bound_thm_hash));
+        let tag_tm = arena.mk_eq_typed(ty_h, tgt_lit, tgt_lit);
         let mut pb = ProofBuilder::new(&mut arena);
-        let _ = pb.wasm_eval(cand_hash, vec![0u8; 4], fuel);
+        let truth_step = pb.ref_thm(prelude.refs.truth);
+        let and_def_step = pb.ref_thm(prelude.refs.and_def);
+        let ev_step = pb.wasm_eval(cand_hash, vec![0u8; 4], fuel);
+        let tag_step = pb.refl(tgt_lit);
+        let _ = pb.conj(ev_step, ev_tm, tag_step, tag_tm, truth_step, and_def_step);
         pb.encode_holb().expect("encode candidate binding holb")
     };
-    core.admit(&bind_holb, Relationship::Theorem)
-        .expect("admit candidate binding theorem")
-        .thm_hash
+    match core.admit(&bind_holb, Relationship::Theorem) {
+        Ok(e) => e.thm_hash,
+        Err(holw_core::core::CoreError::DuplicateEntry(h)) => h,
+        Err(e) => panic!("admit candidate binding theorem: {e}"),
+    }
 }
 
 fn admit_io_table_spec(core: &mut Core, spec_const_id: u32, cases: &[(u32, u32)]) -> Hash {
@@ -295,7 +317,6 @@ fn pr36_cli_live_e2e_promotion_fallback_escalation_and_replay() {
         64,
     );
     let cand_hash = core.put_wasm(&cand_wasm).expect("put cand wasm");
-    admit_candidate_module_binding(&mut core, cand_hash, 64);
     let pol_hash = core.put_wasm(&dummy_policy_wasm(7)).expect("put pol wasm");
 
     let budget = DyadicRisk::from_neg_log2(128);
@@ -357,6 +378,7 @@ fn pr36_cli_live_e2e_promotion_fallback_escalation_and_replay() {
     )
     .expect("prove real PR-35 Schwartz-Zippel at 2^-128");
     assert_eq!(sz_cert.eps_den_pow2, 128);
+    admit_candidate_module_binding(&mut core, cand_hash, 64, sz_cert.target_bound_thm_hash);
 
     let prob_ob = Obligation::for_probabilistic_bound(
         "inc_worker".to_owned(),
