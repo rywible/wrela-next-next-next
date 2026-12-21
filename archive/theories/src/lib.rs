@@ -75,6 +75,7 @@ pub mod detvm_sem;
 #[allow(clippy::too_many_arguments)]
 pub mod detvm_step;
 pub mod effects;
+pub mod effects_v2;
 pub mod godel_switch;
 pub mod inventions;
 pub mod las_vegas;
