@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use wrela_ir::MachineIr;
 
 use crate::abi::LowerError;

@@ -16,7 +16,7 @@ use holw_core::hol::{
 };
 use holw_core::relation::Relationship;
 use holw_core::sha256::Hash;
-use holw_core::wasm::{DetModule, VmBlockTerm, VmMemoryConfig};
+use holw_sdk::detwasm::{DetModule, VmBlockTerm, VmMemoryConfig};
 use holw_core::wasm_axioms::{BlockAluOp, WasmBridgeAxiomKind};
 
 use crate::detvm_k1::{
@@ -1807,7 +1807,7 @@ mod tests {
     use super::*;
     use crate::detvm_sem::admit_detvm_sem;
     use crate::prov_holw::admit_prov_holw;
-    use holw_core::wasm::parse_det_wasm;
+    use holw_sdk::detwasm::parse_det_wasm;
 
     #[test]
     fn k1_fwd_atoms_admit() {

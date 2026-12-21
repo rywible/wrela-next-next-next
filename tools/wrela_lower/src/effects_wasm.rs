@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use holw_core::wasm::{
+use holw_sdk::detwasm::{
     eval_module_bytes_with_config, parse_det_wasm, Val, VmMemoryConfig, VmOutcome,
 };
 use wrela_ir::{EffectEquivContract, MachineIr};
@@ -1633,7 +1633,7 @@ pub fn sparse_renderer_trace() -> (u8, Vec<RendererFrameCmd>) {
 mod tests {
     use std::path::PathBuf;
 
-    use holw_core::wasm::{eval_module_bytes_with_config, parse_det_wasm, Trap, VmMemoryConfig, VmOutcome};
+    use holw_sdk::detwasm::{eval_module_bytes_with_config, parse_det_wasm, Trap, VmMemoryConfig, VmOutcome};
     use wrela_ir::{compile_wrela_file, EffectEquivContract};
 
     use super::*;

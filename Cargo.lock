@@ -143,6 +143,7 @@ name = "spec-compiler"
 version = "0.1.0"
 dependencies = [
  "holw-core",
+ "holw_sdk",
  "syn",
 ]
 

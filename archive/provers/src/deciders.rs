@@ -48,7 +48,7 @@ use holw_core::hol::{HolArena, HolError, TermId, TermKind};
 use holw_core::holb::hash_thm_concl;
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{to_hex, Hash};
-use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_core::wasm_axioms::SymbolicAluOp;
 use holw_sdk::{mk_c_and, mk_c_imp, C_AND};
 

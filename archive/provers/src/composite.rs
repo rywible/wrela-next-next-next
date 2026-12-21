@@ -422,7 +422,7 @@ fn training_cost(wasm: &[u8]) -> Result<u64, String> {
         let (claim, hash) = poly34_claim_bytes_and_hash(&p, &q).map_err(|e| format!("claim: {e:?}"))?;
         let input = build_checker_vm_input(&hash, &claim, &encode_poly34_cert(&p.eval_34_probes()));
         let (out, used) = run_checker_wasm(wasm, &input, K2_POLY34_DEFAULT_FUEL).map_err(|e| format!("run: {e:?}"))?;
-        if out != holw_core::wasm::VmOutcome::Ok(Some(holw_core::wasm::Val::I32(1))) {
+        if out != holw_sdk::detwasm::VmOutcome::Ok(Some(holw_sdk::detwasm::Val::I32(1))) {
             return Err(format!("training verdict: {out:?}"));
         }
         fuel += used;
@@ -606,7 +606,7 @@ mod tests {
     use holw_core::hol::HolArena;
     use holw_core::holb::{encode_term_canonical, encode_wchk, hash_thm_concl};
     use holw_core::relation::Relationship;
-    use holw_core::wasm::{Val, VmOutcome};
+    use holw_sdk::detwasm::{Val, VmOutcome};
 
     use super::*;
 

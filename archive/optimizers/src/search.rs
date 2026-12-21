@@ -552,7 +552,7 @@ mod tests {
     };
     use holw_core::core::Core;
     use holw_core::sha256::sha256;
-    use holw_core::wasm::Trap;
+    use holw_sdk::detwasm::Trap;
     use holw_sdk::WasmBuilder;
     use wrela_ir::compile_wrela_file;
 
@@ -686,7 +686,7 @@ mod tests {
 
         // 2. Store (mem_min = 2 pages -> +2 * PAGE_ALLOC_FUEL = +2048 in unit_fuel under PR-37;
         //    warm throughput_x86 omits one-time page-allocation fuel while keeping unit_fuel exact)
-        let store_page_fuel = 2 * holw_core::wasm::PAGE_ALLOC_FUEL;
+        let store_page_fuel = 2 * holw_sdk::detwasm::PAGE_ALLOC_FUEL;
         let store_prog = compile_wrela_file(&machine_path("store")).expect("store");
         let store = &store_prog.machines["Store"];
         let store_rep = search_machine_plans(
@@ -724,7 +724,7 @@ mod tests {
         assert_eq!(st_ivm.code_size, 868);
 
         // 3. Universe (mem_min = 1 page -> +1 * PAGE_ALLOC_FUEL = +1024 in unit_fuel under PR-37)
-        let univ_page_fuel = holw_core::wasm::PAGE_ALLOC_FUEL;
+        let univ_page_fuel = holw_sdk::detwasm::PAGE_ALLOC_FUEL;
         let univ_prog = compile_wrela_file(&machine_path("universe")).expect("universe");
         let univ = &univ_prog.machines["Universe"];
         let univ_rep = search_machine_plans(

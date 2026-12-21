@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use mini_rust_to_wasm::compile_source_to_wasm;
 
 use crate::domain::{PairTask, CHECKER_FUEL};

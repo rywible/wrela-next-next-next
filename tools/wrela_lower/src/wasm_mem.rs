@@ -1,4 +1,4 @@
-use holw_core::wasm::{parse_det_wasm, ParseError};
+use holw_sdk::detwasm::{parse_det_wasm, ParseError};
 
 const SEC_TYPE: u8 = 1;
 const SEC_FUNCTION: u8 = 3;

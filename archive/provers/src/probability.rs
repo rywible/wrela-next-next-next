@@ -34,7 +34,7 @@ use holw_core::core::{Core, CoreError};
 use holw_core::hol::{HolArena, HolError, TermId, TermKind, TypeId};
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{sha256, to_hex, Hash};
-use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_sdk::{mk_c_and, mk_c_imp, ProofBuilder};
 
 pub use wasm_checkers::{
@@ -678,8 +678,8 @@ fn admit_wasm_eval_returning_one(
     let TermKind::App(_, rhs) = core.kernel().arena().terms.get(thm.concl)? else {
         return Err(ProbabilisticError::Hol("WasmEval concl not eq".into()));
     };
-    match core.kernel().arena().terms.get(*rhs)? {
-        TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))) => Ok((wasm_hash, entry.thm_hash)),
+    match holw_sdk::dest_outcome_lit(core.kernel().arena(), *rhs) {
+        Some(VmOutcome::Ok(Some(Val::I32(1)))) => Ok((wasm_hash, entry.thm_hash)),
         other => Err(ProbabilisticError::Wasm(format!(
             "WasmEval did not return Ok(Some(I32(1))): {other:?}"
         ))),

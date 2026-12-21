@@ -18,7 +18,7 @@ use holw_core::hol::{HolArena, ProofOp, TermKind, CONST_WASM_STEP};
 use holw_core::holb::encode_holb;
 use holw_core::relation::{Relationship, ScoreRecord};
 use holw_core::sha256::Hash;
-use holw_core::wasm::{Trap, Val, VmOutcome};
+use holw_sdk::detwasm::{Trap, Val, VmOutcome};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true, ProofBuilder};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -324,8 +324,8 @@ fn canonical_printer_handles_all_variants_unknown_consts_and_shared_dags() {
     let b_short = arena.intern_bytes(&[0x01, 0x23, 0xFF]);
     let b_long = arena.intern_bytes(&[0x55; 64]);
     let u64_term = arena.intern_term(TermKind::U64Lit(99));
-    let out_ok = arena.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
-    let out_trap = arena.intern_term(TermKind::OutcomeLit(VmOutcome::Trap(Trap::OutOfFuel)));
+    let out_ok = holw_sdk::intern_outcome_lit(&mut arena, VmOutcome::Ok(Some(Val::I32(1))));
+    let out_trap = holw_sdk::intern_outcome_lit(&mut arena, VmOutcome::Trap(Trap::OutOfFuel));
     let fvar = arena.mk_fvar(3, u32_ty);
 
     assert!(format_canonical_term(&arena, h_term)

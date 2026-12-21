@@ -820,14 +820,63 @@ pub fn verify_effect_obligation(
 pub struct CoreIoAuditReport {
     pub files_audited: usize,
     pub pure_vm_kernel_files: usize,
+    pub seed_kernel_files: usize,
+}
+
+/// Audit Layer-0 C99 kernel sources (`core/seed/{hol.c,vm.c,ledger.c,hash.c,core.h,hash.h}`)
+/// to confirm ZERO host I/O headers or process/file calls.
+pub fn audit_core_seed_zero_host_io(
+    core_seed_dir: &Path,
+) -> Result<usize, EffectObligationError> {
+    let seed_kernel_files = [
+        "hol.c",
+        "vm.c",
+        "ledger.c",
+        "hash.c",
+        "core.h",
+        "hash.h",
+    ];
+    let forbidden_in_seed_kernel = [
+        "<stdio.h>",
+        "<stdlib.h>",
+        "<unistd.h>",
+        "<fcntl.h>",
+        "fopen",
+        "system",
+        "popen",
+        "fork",
+    ];
+
+    let mut audited = 0usize;
+    for fname in seed_kernel_files {
+        let path = core_seed_dir.join(fname);
+        let src = fs::read_to_string(&path).map_err(|e| {
+            EffectObligationError::CoreIoBoundaryViolation(format!(
+                "cannot read {}: {e}",
+                path.display()
+            ))
+        })?;
+        audited += 1;
+        for pat in forbidden_in_seed_kernel {
+            if src.contains(pat) {
+                return Err(EffectObligationError::CoreIoBoundaryViolation(format!(
+                    "forbidden host I/O token `{pat}` found in Layer-0 kernel file core/seed/{fname}"
+                )));
+            }
+        }
+    }
+    Ok(audited)
 }
 
 /// Negative Control 4: Audit `core/src/` to confirm ZERO host I/O, network,
-/// or process imports anywhere in `core/`, and ZERO filesystem/env imports
-/// inside the pure HOL-W kernel and `DetVm` (`wasm.rs`, `hol.rs`, etc.).
+/// or process imports in pure verifier modules (exempting `core/src/seed.rs` and
+/// `core/src/main.rs` which are the thin IPC/CLI host adapters per Lock 1 §5.5),
+/// ZERO filesystem/env imports inside the pure HOL-W kernel (`hol.rs`, `holb.rs`, etc.),
+/// and ZERO host I/O headers/calls in the Layer-0 C99 kernel (`core/seed/`).
 pub fn audit_core_zero_host_io(
     core_src_dir: &Path,
 ) -> Result<CoreIoAuditReport, EffectObligationError> {
+    let host_adapter_exempt = ["seed.rs", "main.rs"];
     let forbidden_anywhere = [
         "std::net",
         "std::process::Command",
@@ -884,11 +933,13 @@ pub fn audit_core_zero_host_io(
             .map_err(|e| EffectObligationError::CoreIoBoundaryViolation(e.to_string()))?;
         files_audited += 1;
 
-        for pat in forbidden_anywhere {
-            if src.contains(pat) {
-                return Err(EffectObligationError::CoreIoBoundaryViolation(format!(
-                    "forbidden host I/O token `{pat}` found in core/src/{fname}"
-                )));
+        if !host_adapter_exempt.contains(&fname) {
+            for pat in forbidden_anywhere {
+                if src.contains(pat) {
+                    return Err(EffectObligationError::CoreIoBoundaryViolation(format!(
+                        "forbidden host I/O token `{pat}` found in core/src/{fname}"
+                    )));
+                }
             }
         }
         if pure_files.contains(&fname) {
@@ -910,9 +961,15 @@ pub fn audit_core_zero_host_io(
         )));
     }
 
+    let seed_kernel_files = match core_src_dir.parent().map(|p| p.join("seed")) {
+        Some(seed_dir) if seed_dir.is_dir() => audit_core_seed_zero_host_io(&seed_dir)?,
+        _ => 0,
+    };
+
     Ok(CoreIoAuditReport {
         files_audited,
         pure_vm_kernel_files,
+        seed_kernel_files,
     })
 }
 
@@ -1014,8 +1071,10 @@ mod tests {
     #[test]
     fn audits_core_src_zero_host_io_imports() {
         let core_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../core/src");
-        let rep = audit_core_zero_host_io(&core_src).expect("core/src must stay free of host I/O");
+        let rep = audit_core_zero_host_io(&core_src)
+            .expect("core/src and core/seed must stay free of host I/O");
         assert!(rep.files_audited >= 10);
-        assert_eq!(rep.pure_vm_kernel_files, 8);
+        assert!(rep.pure_vm_kernel_files >= 5);
+        assert_eq!(rep.seed_kernel_files, 6);
     }
 }

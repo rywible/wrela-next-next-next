@@ -15,9 +15,9 @@ use holw_core::hol::{
 use holw_core::holb::{
     decode_holb, decode_wchk, encode_term_canonical, hash_thm_concl, HOLB_MAGIC, WCHK_MAGIC,
 };
-use holw_core::isa::{decode_alu, eval_alu, AluOp, ALU_TABLE};
+use holw_sdk::detwasm::{decode_alu, eval_alu, AluOp, ALU_TABLE};
 use holw_core::sha256::{to_hex, Hash};
-use holw_core::wasm::{
+use holw_sdk::detwasm::{
     eval_module_bytes_with_config, parse_det_wasm, ParseError, Trap, Val, ValType, VmMemoryConfig,
     VmOutcome, DEFAULT_MAX_MEM_PAGES, MAX_MEM_PAGES,
 };
@@ -457,9 +457,8 @@ impl<'a> ShadowHolStepper<'a> {
                 type_arities.insert(id, arity);
             }
         }
-        let vm_cfg = core_ctx.map_or_else(VmMemoryConfig::default_4mib, |c| {
-            c.kernel().vm_mem_config()
-        });
+        let aux_kernel = core_ctx
+            .map_or_else(Kernel::new, |c| Kernel::with_mem_config(c.kernel().vm_mem_config()));
         Self {
             arena,
             core_ctx,
@@ -472,7 +471,7 @@ impl<'a> ShadowHolStepper<'a> {
             type_depth_cache: HashMap::new(),
             core_ty_map: HashMap::new(),
             core_tm_map: HashMap::new(),
-            aux_kernel: Kernel::with_mem_config(vm_cfg),
+            aux_kernel,
             aux_registered_mods: HashSet::new(),
             aux_axiom_cache: HashMap::new(),
             used_external_ctx: false,
@@ -2052,7 +2051,11 @@ fn diagnose_wchk_bytes(
         }
     };
 
-    let mem_cfg = core.kernel().vm_mem_config();
+    let core_mem_cfg = core.kernel().vm_mem_config();
+    let mem_cfg = VmMemoryConfig {
+        max_mem_pages: core_mem_cfg.max_mem_pages,
+        page_alloc_fuel: core_mem_cfg.page_alloc_fuel,
+    };
     let trace = step_diag_vm(&diag_mod, &vm_input, decoded.fuel, mem_cfg);
     let det_run = eval_module_bytes_with_config(&det_mod, &vm_input, decoded.fuel, mem_cfg);
     if trace.outcome != det_run.outcome || trace.fuel_used != det_run.fuel_used {

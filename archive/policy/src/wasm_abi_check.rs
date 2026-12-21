@@ -1,10 +1,10 @@
 //! Minimal audited Wasm binary ABI scanner for `WasmAbi::verify_module_bytes`.
 //!
-//! Runs after `holw_core::wasm::parse_det_wasm` has already validated DetWasm conformance.
+//! Runs after `holw_sdk::detwasm::parse_det_wasm` has already validated DetWasm conformance.
 //! Extracts only linear-memory presence, entry export arity (`check`/`run`/`search`/first),
 //! and `0xFD` `v128` SIMD opcode presence without depending on untrusted `archive/policy/`.
 
-use holw_core::wasm::ParseError;
+use holw_sdk::detwasm::ParseError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WasmAbiSummary {

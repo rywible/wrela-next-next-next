@@ -3,7 +3,7 @@ use holw_core::core::Core;
 use holw_core::hol::{HolArena, TermKind};
 use holw_core::relation::Relationship;
 use holw_core::sha256::Hash;
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{mk_eval_eq_term, ProofBuilder, WasmBuilder};
 use mini_rust_to_wasm::{
     admit_eq_checker_spec, compile_file_to_wasm, load_eq_checker_spec,

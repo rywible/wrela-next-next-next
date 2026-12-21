@@ -89,7 +89,7 @@ mod tests {
 
     use holw_core::core::Core;
     use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-    use holw_core::wasm::{
+    use holw_sdk::detwasm::{
         eval_module_bytes, eval_module_bytes_with_config, parse_det_wasm, Trap, Val,
         VmMemoryConfig, VmOutcome, PAGE_ALLOC_FUEL,
     };

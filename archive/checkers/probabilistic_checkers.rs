@@ -9,7 +9,7 @@
 //! 2. Machine-checked fragment membership proofs (`IS_MPOLY_DEG_LE` / `IS_MAT_MOD`), and
 //! 3. A machine-checked exact rational error bound proof (`eps <= 2^-target`).
 
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, ParseError, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, ParseError, Val, VmOutcome};
 
 /// Scratch base inside the 1-page (64 KiB) Schwartz-Zippel DetWasm memory:
 /// - `[0 .. 60416)`: input buffer (header + RPN bytecode + challenge vectors)

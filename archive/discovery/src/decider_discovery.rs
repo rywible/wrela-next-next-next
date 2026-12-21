@@ -44,7 +44,7 @@ use archive_theories::deciders::{admit_decider_theories, DeciderTheoryHashes};
 use archive_theories::rewrites::admit_rewrite_theory_package;
 use holw_core::core::Core;
 use holw_core::sha256::{to_hex, Hash};
-use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::detwasm::{Val, VmOutcome};
 
 use crate::separating::{discover_minimal_separating_set, find_separating_collision};
 

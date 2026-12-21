@@ -39,7 +39,7 @@ use holw_core::hol::{
 use holw_core::holb::decode_holb;
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::Hash;
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
 use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 use holw_sdk::{
     mk_c_and, mk_c_imp, mk_conj_list, mk_eval_eq_term, mk_eval_wasm_term, mk_le32_input,
@@ -253,7 +253,7 @@ fn ty_denote(a: &mut HolArena) -> TypeId {
 }
 
 fn mk_oof_lit(a: &mut HolArena) -> TermId {
-    a.intern_term(TermKind::OutcomeLit(VmOutcome::Trap(Trap::OutOfFuel)))
+    holw_sdk::intern_outcome_lit(a, VmOutcome::Trap(Trap::OutOfFuel))
 }
 
 fn mk_wasm_step_term(a: &mut HolArena, op: SymbolicAluOp, lhs: TermId, rhs: TermId) -> TermId {
@@ -849,7 +849,7 @@ pub fn build_explicit_success_concrete_holb(
     let inp_t = mk_le32_input(&mut a, x);
     let f_t = a.intern_term(TermKind::U64Lit(fuel));
     let out = VmOutcome::Ok(Some(Val::I32(expected_y)));
-    let out_t = a.intern_term(TermKind::OutcomeLit(out));
+    let out_t = holw_sdk::intern_outcome_lit(&mut a, out);
     let e1_t = mk_eval_wasm_term(&mut a, h1_t, inp_t, f_t);
     let e2_t = mk_eval_wasm_term(&mut a, h2_t, inp_t, f_t);
     let c1_concl = a.mk_eq_typed(to, e1_t, out_t);
@@ -910,7 +910,7 @@ pub fn build_concrete_fuel_lift_holb(
     let f_t = a.intern_term(TermKind::U64Lit(fuel));
     let f_prime = a.mk_fvar(10, tu64);
     let out = VmOutcome::Ok(Some(Val::I32(expected_y)));
-    let out_t = a.intern_term(TermKind::OutcomeLit(out));
+    let out_t = holw_sdk::intern_outcome_lit(&mut a, out);
     let ef = mk_eval_wasm_term(&mut a, h_t, inp_t, f_t);
     let efp = mk_eval_wasm_term(&mut a, h_t, inp_t, f_prime);
     let oof = mk_oof_lit(&mut a);
@@ -2609,7 +2609,7 @@ mod tests {
     use holw_core::core::{Core, CoreError};
     use holw_core::hol::{AxiomSet, HolError};
     use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-    use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
+    use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
 
     use super::{
         admit_bytecode_reflection_suite, admit_concrete_productive_equiv,

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use holw_core::hol::{ConstSig, HolArena, ProofOp, TermId, TermKind, TypeId, CONST_EVAL_WASM, CONST_WASM_DECODE_OK, CONST_WASM_IS_OK, CONST_WASM_STEP};
-use holw_core::wasm::{Trap, Val, VmOutcome};
+use holw_sdk::detwasm::{Trap, Val, VmOutcome};
 use syn::{Attribute, BinOp, Block, Expr, Fields, FnArg, Item, ItemEnum, ItemFn, ItemStruct, Lit, Member, Pat, Path, PointerMutability, ReturnType, StaticMutability, Stmt, Type, UnOp, UseTree};
 
 use crate::{spec_const_id, SpecError as E, SPEC_CONST_BASE};
@@ -370,8 +370,8 @@ impl Lowerer {
         let (cid, params, ret) = match name.as_str() {
             "forall" | "exists" => return self.lower_quant(name == "forall", &args, locals),
             "implies" => { let [a, b] = args.as_slice() else { return Err(te("implies takes 2 args")); }; let (la, lb) = (self.lower_expr(a, locals, Some(&SpecType::Bool))?, self.lower_expr(b, locals, Some(&SpecType::Bool))?); req_bool(&la.ty, "implies")?; req_bool(&lb.ty, "implies")?; return Ok(TypedTerm::plain(self.arena.mk_imp(la.term, lb.term), SpecType::Bool)); }
-            "ok_i32" => { let [a] = args.as_slice() else { return Err(te("ok_i32 takes 1 arg")); }; let v = self.eval_int(a, SpecType::U32)? as u32; return Ok(TypedTerm::plain(self.arena.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(v))))), SpecType::Outcome)); }
-            "trap_out_of_fuel" => return if args.is_empty() { Ok(TypedTerm::plain(self.arena.intern_term(TermKind::OutcomeLit(VmOutcome::Trap(Trap::OutOfFuel))), SpecType::Outcome)) } else { Err(te("trap_out_of_fuel takes 0 args")) },
+            "ok_i32" => { let [a] = args.as_slice() else { return Err(te("ok_i32 takes 1 arg")); }; let v = self.eval_int(a, SpecType::U32)? as u32; return Ok(TypedTerm::plain(holw_sdk::intern_outcome_lit(&mut self.arena, VmOutcome::Ok(Some(Val::I32(v)))), SpecType::Outcome)); }
+            "trap_out_of_fuel" => return if args.is_empty() { Ok(TypedTerm::plain(holw_sdk::intern_outcome_lit(&mut self.arena, VmOutcome::Trap(Trap::OutOfFuel)), SpecType::Outcome)) } else { Err(te("trap_out_of_fuel takes 0 args")) },
             "eval_wasm" => (CONST_EVAL_WASM, vec![SpecType::Hash, SpecType::Bytes, SpecType::U64], SpecType::Outcome),
             "wasm_step" => (CONST_WASM_STEP, vec![SpecType::U32, SpecType::U32, SpecType::U32], SpecType::U32),
             "wasm_is_ok" => (CONST_WASM_IS_OK, vec![SpecType::Outcome], SpecType::Bool),

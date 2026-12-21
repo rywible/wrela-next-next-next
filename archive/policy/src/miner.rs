@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use holw_core::sha256::sha256;
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::WasmBuilder;
 use mini_rust_to_wasm::compile_source_to_wasm;
 

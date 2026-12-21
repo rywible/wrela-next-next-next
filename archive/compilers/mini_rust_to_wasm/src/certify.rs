@@ -4,7 +4,7 @@ use std::path::Path;
 use holw_core::core::{Core, CoreError};
 use holw_core::hol::{HolArena, HolError, TermId, TermKind};
 use holw_core::sha256::Hash;
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
 use holw_sdk::{
     mk_c_and, mk_conj_list, mk_eval_eq_term, mk_eval_wasm_term, PreludeRefs, ProofBuilder,
 };
@@ -220,7 +220,7 @@ fn mk_spec_body(
 ) -> TermId {
     let to = arena.ty_outcome();
     let ec = mk_eval_wasm_term(arena, c, inp, fuel);
-    let one = arena.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
+    let one = holw_sdk::intern_outcome_lit(arena, VmOutcome::Ok(Some(Val::I32(1))));
     let req = arena.mk_eq_typed(to, ec, one);
     let el = mk_eval_wasm_term(arena, l, inp, fuel);
     let er = mk_eval_wasm_term(arena, r, inp, fuel);

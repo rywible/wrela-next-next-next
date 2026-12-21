@@ -23,7 +23,7 @@ use holw_core::hol::{
 };
 use holw_core::relation::Relationship;
 use holw_core::sha256::Hash;
-use holw_core::wasm::{parse_det_wasm, DetModule, Trap, Val, VmOutcome};
+use holw_sdk::detwasm::{parse_det_wasm, DetModule, Trap, Val, VmOutcome};
 use holw_core::wasm_axioms::{BlockAluOp, WasmBridgeAxiomKind};
 use holw_sdk::{mk_c_and, mk_c_imp};
 
@@ -769,7 +769,7 @@ fn admit_k1_eval_sound(
 
     // Discover func 1 loop head PC dynamically from entry block [0..?]
     let (_, entry_lift) = ctx.lift_of(1, 0);
-    let holw_core::wasm::VmBlockTerm::Jump { target_pc: loop_pc } = entry_lift.term else {
+    let holw_sdk::detwasm::VmBlockTerm::Jump { target_pc: loop_pc } = entry_lift.term else {
         return Err(CoreError::Hol(HolError::InvalidHolb("k1 func1 entry must jump")));
     };
     let loop_pc_t = mk_u32(tp.arena_mut(), loop_pc);
@@ -3900,12 +3900,12 @@ pub fn admit_k1_unconditional_soundness(
         .map_err(|_| CoreError::Hol(HolError::InvalidHolb("k1 invalid wasm")))?;
     let eval_thm = admit_k1_eval_sound(core, sem, k1_hash, &k1_mod)?;
     let compile_thm = admit_k1_compile_sound(core, sem, k1_hash, &k1_mod)?;
-    let f2_blocks = discover_func_blocks(&k1_mod, 2, holw_core::wasm::VmMemoryConfig::default())
+    let f2_blocks = discover_func_blocks(&k1_mod, 2, holw_sdk::detwasm::VmMemoryConfig::default())
         .map_err(|m| CoreError::Hol(HolError::InvalidHolb(m)))?;
     let loop_pc = f2_blocks
         .iter()
         .find_map(|(&spc, (_, lift))| match lift.term {
-            holw_core::wasm::VmBlockTerm::Jump { target_pc } if target_pc < spc => Some(target_pc),
+            holw_sdk::detwasm::VmBlockTerm::Jump { target_pc } if target_pc < spc => Some(target_pc),
             _ => None,
         })
         .ok_or(CoreError::Hol(HolError::InvalidHolb("k1 func2 missing probe loop")))?;
@@ -4019,7 +4019,7 @@ pub fn admit_k1_unconditional_soundness(
         let pk = mk_c_app2(&mut a, CONST_PACK_WCHK_INPUT, ipi, iphi);
         let ev_c = a.mk_const0(CONST_EVAL_WASM);
         let ev = mk_app3(&mut a, ev_c, ik, pk, if_);
-        let ok1 = a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
+        let ok1 = holw_sdk::intern_outcome_lit(&mut a, VmOutcome::Ok(Some(Val::I32(1))));
         let to = a.ty_outcome();
         let eq1 = a.mk_eq_typed(to, ev, ok1);
         let is_ok_c = a.mk_const0(holw_core::hol::CONST_WASM_IS_OK);
@@ -4942,7 +4942,7 @@ pub fn admit_k1_unconditional_soundness(
                                                                                     run_34_probes(ctx, tp, &probe_env, 0, init_ps, Vec::with_capacity(34))
                                                                                 };
                                                                                 let (_, l_init) = ctx.lift_of(st_loop_init.func_idx, st_loop_init.pc);
-                                                                                if matches!(l_init.term, holw_core::wasm::VmBlockTerm::Jump { .. }) {
+                                                                                if matches!(l_init.term, holw_sdk::detwasm::VmBlockTerm::Jump { .. }) {
                                                                                     ctx.step_jump_cps(tp, &st_loop_init, enter_probes)
                                                                                 } else {
                                                                                     enter_probes(ctx, tp, st_loop_init)
@@ -4991,7 +4991,7 @@ pub fn admit_k1_unconditional_soundness(
         let ib = a.intern_bytes(inp);
         let ft = a.intern_term(TermKind::U64Lit(fuel));
         let lhs = mk_app3(a, ev_c, h_lit, ib, ft);
-        let rhs = a.intern_term(TermKind::OutcomeLit(out));
+        let rhs = holw_sdk::intern_outcome_lit(a, out);
         a.mk_eq_typed(a.ty_outcome(), lhs, rhs)
     };
     let c_acc = mk_ev_concl(&mut tp, valid_in, valid_fuel, VmOutcome::Ok(Some(Val::I32(1))));

@@ -7,10 +7,10 @@ use archive_provers::{
     prove_io_table_spec_def,
 };
 use holw_core::core::Core;
-use holw_core::isa::{decode_alu, AluOp, ALU_TABLE};
+use holw_sdk::detwasm::{decode_alu, AluOp, ALU_TABLE};
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{sha256, Hash};
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_core::wasm_axioms::SymbolicAluOp;
 use holw_sdk::WasmBuilder;
 use wrela_ir::{IrBinaryOp, IrExpr, IrExprKind, IrType, IrUnaryOp, MachineIr, TransitionUpdate};
@@ -252,7 +252,9 @@ fn push_expected_expr_instrs(expr: &WrappingI32Expr, out: &mut Vec<DecodedWasmIn
         WrappingI32Expr::BinOp { op, lhs, rhs } => {
             push_expected_expr_instrs(lhs, out);
             push_expected_expr_instrs(rhs, out);
-            out.push(DecodedWasmInstr::Alu(op.to_alu_op()));
+            out.push(DecodedWasmInstr::Alu(
+                decode_alu(op.opcode_byte()).expect("symbolic alu opcode"),
+            ));
         }
         WrappingI32Expr::UnaryEqz(a) => {
             push_expected_expr_instrs(a, out);
@@ -1001,7 +1003,7 @@ mod tests {
 
     use archive_provers::prove_io_table_implements;
     use holw_core::core::Core;
-    use holw_core::isa::AluOp;
+    use holw_sdk::detwasm::AluOp;
     use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
     use holw_core::wasm_axioms::SymbolicAluOp;
 

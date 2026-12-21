@@ -61,71 +61,31 @@ fn write_func_body(out: &mut Vec<u8>, local_i32s: u32, body: &[u8]) {
     out.extend_from_slice(&fb);
 }
 
-fn map_core_val(v: holw_core::wasm::Val) -> Val {
-    match v {
-        holw_core::wasm::Val::I32(x) => Val::I32(x),
-        holw_core::wasm::Val::I64(x) => Val::I64(x),
-        holw_core::wasm::Val::V128(x) => Val::V128(x),
-    }
-}
-
-fn map_core_trap(t: holw_core::wasm::Trap) -> Trap {
-    match t {
-        holw_core::wasm::Trap::Unreachable => Trap::Unreachable,
-        holw_core::wasm::Trap::OutOfFuel => Trap::OutOfFuel,
-        holw_core::wasm::Trap::StackUnderflow => Trap::StackUnderflow,
-        holw_core::wasm::Trap::TypeMismatch => Trap::TypeMismatch,
-        holw_core::wasm::Trap::BadLocal => Trap::BadLocal,
-        holw_core::wasm::Trap::BadGlobal => Trap::BadGlobal,
-        holw_core::wasm::Trap::BadFunc => Trap::BadFunc,
-        holw_core::wasm::Trap::BadIndirectCall => Trap::BadIndirectCall,
-        holw_core::wasm::Trap::OutOfBounds => Trap::OutOfBounds,
-        holw_core::wasm::Trap::DivByZero => Trap::DivByZero,
-        holw_core::wasm::Trap::IntOverflow => Trap::IntOverflow,
-        holw_core::wasm::Trap::CallDepthExceeded => Trap::CallDepthExceeded,
-    }
-}
-
-fn map_core_outcome(o: holw_core::wasm::VmOutcome) -> VmOutcome {
-    match o {
-        holw_core::wasm::VmOutcome::Ok(v) => VmOutcome::Ok(v.map(map_core_val)),
-        holw_core::wasm::VmOutcome::Trap(t) => VmOutcome::Trap(map_core_trap(t)),
-    }
-}
-
-fn to_core_val(v: Val) -> holw_core::wasm::Val {
-    match v {
-        Val::I32(x) => holw_core::wasm::Val::I32(x),
-        Val::I64(x) => holw_core::wasm::Val::I64(x),
-        Val::V128(x) => holw_core::wasm::Val::V128(x),
-    }
-}
-
-fn assert_eval_bytes_parity(wasm: &[u8], input: &[u8], fuel: u64) {
+fn assert_eval_bytes_deterministic(wasm: &[u8], input: &[u8], fuel: u64, expected: VmOutcome) {
     let sdk_mod = parse_det_wasm(wasm).expect("sdk parse_det_wasm");
-    let core_mod = holw_core::wasm::parse_det_wasm(wasm).expect("core parse_det_wasm");
-    let sdk_res = eval_module_bytes(&sdk_mod, input, fuel);
-    let core_res = holw_core::wasm::eval_module_bytes(&core_mod, input, fuel);
-    assert_eq!(sdk_res.outcome, map_core_outcome(core_res.outcome));
-    assert_eq!(sdk_res.fuel_used, core_res.fuel_used);
-    assert_eq!(sdk_res.memory, core_res.memory);
+    let r1 = eval_module_bytes(&sdk_mod, input, fuel);
+    let r2 = eval_module_bytes(&sdk_mod, input, fuel);
+    assert_eq!(r1.outcome, expected);
+    assert_eq!(r1.outcome, r2.outcome);
+    assert_eq!(r1.fuel_used, r2.fuel_used);
+    assert_eq!(r1.memory, r2.memory);
 }
 
-fn assert_eval_export_parity(
+fn assert_eval_export_deterministic(
     wasm: &[u8],
     export_name: &str,
     args: &[Val],
     init_mem: Option<&[u8]>,
     fuel: u64,
+    expected: VmOutcome,
 ) {
     let sdk_mod = parse_det_wasm(wasm).expect("sdk parse_det_wasm");
-    let core_mod = holw_core::wasm::parse_det_wasm(wasm).expect("core parse_det_wasm");
-    let core_args: Vec<holw_core::wasm::Val> = args.iter().copied().map(to_core_val).collect();
-    let sdk_res = eval_export(&sdk_mod, export_name, args, init_mem, fuel);
-    let core_res = holw_core::wasm::eval_export(&core_mod, export_name, &core_args, init_mem, fuel);
-    assert_eq!(sdk_res.outcome, map_core_outcome(core_res.outcome));
-    assert_eq!(sdk_res.fuel_used, core_res.fuel_used);
-    assert_eq!(sdk_res.memory, core_res.memory);
+    let r1 = eval_export(&sdk_mod, export_name, args, init_mem, fuel);
+    let r2 = eval_export(&sdk_mod, export_name, args, init_mem, fuel);
+    assert_eq!(r1.outcome, expected);
+    assert_eq!(r1.outcome, r2.outcome);
+    assert_eq!(r1.fuel_used, r2.fuel_used);
+    assert_eq!(r1.memory, r2.memory);
 }
 
 /// Build a Stage 5 §4.2-compatible zero-import DetWasm module:
@@ -317,7 +277,7 @@ fn build_oob_module() -> Vec<u8> {
 }
 
 #[test]
-fn parity_with_holw_core_wasm_across_features_and_traps() {
+fn detwasm_semantics_across_features_traps_and_lifters() {
     // 1. Arithmetic & bitwise module
     let mut arith = WasmBuilder::new();
     arith
@@ -330,8 +290,21 @@ fn parity_with_holw_core_wasm_across_features_and_traps() {
         .i32_xor();
     let arith_wasm = arith.finish();
     for x in [0u32, 1, 42, u32::MAX, 0x1234_5678] {
-        assert_eval_bytes_parity(&arith_wasm, &x.to_le_bytes(), 10_000);
-        assert_eval_export_parity(&arith_wasm, "check", &[Val::I32(x)], None, 10_000);
+        let expected = x.wrapping_mul(7).wrapping_add(13) ^ 0x5a;
+        assert_eval_bytes_deterministic(
+            &arith_wasm,
+            &x.to_le_bytes(),
+            10_000,
+            VmOutcome::Ok(Some(Val::I32(expected))),
+        );
+        assert_eval_export_deterministic(
+            &arith_wasm,
+            "check",
+            &[Val::I32(x)],
+            None,
+            10_000,
+            VmOutcome::Ok(Some(Val::I32(expected))),
+        );
     }
 
     // 2. Loop module: sum 1..=n (and OOF trap when fuel is tiny)
@@ -356,13 +329,23 @@ fn parity_with_holw_core_wasm_across_features_and_traps() {
         .end()
         .local_get(1);
     let loop_wasm = looper.finish();
-    assert_eval_bytes_parity(&loop_wasm, &25u32.to_le_bytes(), 50_000);
-    // Out-of-fuel parity
-    assert_eval_bytes_parity(&loop_wasm, &100u32.to_le_bytes(), 10);
+    assert_eval_bytes_deterministic(
+        &loop_wasm,
+        &25u32.to_le_bytes(),
+        50_000,
+        VmOutcome::Ok(Some(Val::I32(325))),
+    );
+    // Out-of-fuel trap
+    assert_eval_bytes_deterministic(
+        &loop_wasm,
+        &100u32.to_le_bytes(),
+        10,
+        VmOutcome::Trap(Trap::OutOfFuel),
+    );
 
     // 3. Linear memory load/store + globals + data segments (trampoline module)
     let tramp_wasm = build_stage5_trampoline_module();
-    assert_eval_export_parity(
+    assert_eval_export_deterministic(
         &tramp_wasm,
         "wrela_step",
         &[Val::I32(16), Val::I32(4), Val::I32(64), Val::I32(32)],
@@ -371,46 +354,54 @@ fn parity_with_holw_core_wasm_across_features_and_traps() {
             1, 2, 3, 4, // 16..20
         ]),
         50_000,
+        VmOutcome::Ok(Some(Val::I32(8))),
     );
-    // Div-by-zero & signed overflow parity
-    assert_eval_export_parity(&tramp_wasm, "div_i32", &[Val::I32(10), Val::I32(0)], None, 10_000);
-    assert_eval_export_parity(
+    // Div-by-zero & signed overflow traps
+    assert_eval_export_deterministic(
+        &tramp_wasm,
+        "div_i32",
+        &[Val::I32(10), Val::I32(0)],
+        None,
+        10_000,
+        VmOutcome::Trap(Trap::DivByZero),
+    );
+    assert_eval_export_deterministic(
         &tramp_wasm,
         "div_i32",
         &[Val::I32(i32::MIN as u32), Val::I32(u32::MAX)],
         None,
         10_000,
+        VmOutcome::Trap(Trap::IntOverflow),
     );
 
-    // 4. SIMD v128 parity
+    // 4. SIMD v128
     let simd_wasm = build_simd_module();
-    assert_eval_bytes_parity(&simd_wasm, &29u32.to_le_bytes(), 10_000);
-    let simd_mod = parse_det_wasm(&simd_wasm).expect("parse simd");
-    assert_eq!(
-        eval_module_bytes(&simd_mod, &29u32.to_le_bytes(), 10_000).outcome,
-        VmOutcome::Ok(Some(Val::I32(42)))
+    assert_eval_bytes_deterministic(
+        &simd_wasm,
+        &29u32.to_le_bytes(),
+        10_000,
+        VmOutcome::Ok(Some(Val::I32(42))),
     );
 
-    // 5. Out-of-bounds trap parity
+    // 5. Out-of-bounds trap
     let oob_wasm = build_oob_module();
-    assert_eval_export_parity(&oob_wasm, "oob", &[], None, 10_000);
-    let oob_mod = parse_det_wasm(&oob_wasm).expect("parse oob");
-    assert_eq!(
-        eval_export(&oob_mod, "oob", &[], None, 10_000).outcome,
-        VmOutcome::Trap(Trap::OutOfBounds)
+    assert_eval_export_deterministic(
+        &oob_wasm,
+        "oob",
+        &[],
+        None,
+        10_000,
+        VmOutcome::Trap(Trap::OutOfBounds),
     );
 
-    // 6. Lifter parity: straight-line i32 lift & DetVm init/block lift
+    // 6. Lifters: straight-line i32 lift & DetVm init/block lift
     let sdk_arith = parse_det_wasm(&arith_wasm).expect("sdk parse arith");
-    let core_arith = holw_core::wasm::parse_det_wasm(&arith_wasm).expect("core parse arith");
     let sdk_lift =
         lift_straight_line_i32(&sdk_arith, VmMemoryConfig::default_4mib()).expect("sdk lift");
-    let core_lift =
-        holw_core::wasm::lift_straight_line_i32(&core_arith, holw_core::wasm::VmMemoryConfig::default_4mib())
-            .expect("core lift");
-    assert_eq!(sdk_lift.required_fuel, core_lift.required_fuel);
+    assert!(sdk_lift.required_fuel > 0);
     for x in [0u32, 7, 99, 0xDEAD_BEEF] {
-        assert_eq!(sdk_lift.eval(x), core_lift.eval(x));
+        let expected = x.wrapping_mul(7).wrapping_add(13) ^ 0x5a;
+        assert_eq!(sdk_lift.eval(x), Some(expected));
     }
 
     // Minimal linear-memory check(i32) -> i32 module with no data segments for DetVm lift
@@ -428,29 +419,15 @@ fn parity_with_holw_core_wasm_across_features_and_traps() {
     write_section(&mut mem_mod_bytes, 10, &code);
 
     let sdk_mm = parse_det_wasm(&mem_mod_bytes).expect("sdk parse mem_mod");
-    let core_mm = holw_core::wasm::parse_det_wasm(&mem_mod_bytes).expect("core parse mem_mod");
     let sdk_init = lift_detvm_init(&sdk_mm, VmMemoryConfig::default_4mib()).expect("sdk init");
-    let core_init = holw_core::wasm::lift_detvm_init(
-        &core_mm,
-        holw_core::wasm::VmMemoryConfig::default_4mib(),
-    )
-    .expect("core init");
-    assert_eq!(sdk_init.entry_func, core_init.entry_func);
-    assert_eq!(sdk_init.mem_len, core_init.mem_len);
-    assert_eq!(sdk_init.alloc_fuel, core_init.alloc_fuel);
-    assert_eq!(sdk_init.total_locals, core_init.total_locals);
+    assert_eq!(sdk_init.entry_func, 0);
+    assert_eq!(sdk_init.mem_len, 65_536);
+    assert_eq!(sdk_init.alloc_fuel, PAGE_ALLOC_FUEL);
+    assert_eq!(sdk_init.total_locals, 1);
     let sdk_blk =
         lift_detvm_block(&sdk_mm, 0, 0, 4, VmMemoryConfig::default_4mib()).expect("sdk blk");
-    let core_blk = holw_core::wasm::lift_detvm_block(
-        &core_mm,
-        0,
-        0,
-        4,
-        holw_core::wasm::VmMemoryConfig::default_4mib(),
-    )
-    .expect("core blk");
-    assert_eq!(sdk_blk.cost, core_blk.cost);
-    assert_eq!(sdk_blk.num_locals, core_blk.num_locals);
+    assert!(sdk_blk.cost > 0);
+    assert_eq!(sdk_blk.num_locals, 1);
 }
 
 #[test]

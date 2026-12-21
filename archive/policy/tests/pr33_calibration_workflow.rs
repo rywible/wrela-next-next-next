@@ -8,7 +8,7 @@ use archive_policy::{
     CalibrationCase, CalibrationEntry, CalibrationJit, CalibrationReport, CostModel,
     CostScoreBreakdown, DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS, DEFAULT_IQR_CUTOFF_BPS,
 };
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 

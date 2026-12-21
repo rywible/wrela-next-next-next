@@ -8,7 +8,7 @@ use archive_theories::godel_switch::{
 use holw_core::core::Core;
 use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, VmOutcome};
 
 use crate::cost_band::{cost_interval_bounds, CalibratedErrorBand, GoodhartSanityCheck};
 use crate::discovery_gate::{
@@ -7288,7 +7288,7 @@ mod tests {
     #[test]
     fn v2_activation_enforces_exact_obligation_migration_and_tamper_resistance() {
         use holw_core::hol::{HolArena, TermKind};
-        use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+        use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
         use holw_sdk::{mk_eval_eq_term, ProofBuilder};
 
         use crate::obligation::{
@@ -7894,8 +7894,8 @@ mod tests {
         // Admit a genuine single passing sample rollout witness (`WasmEval` concrete witness).
         let witness_wasm = dummy_wasm(42);
         let witness_input = [0u8, 0, 0, 0];
-        let witness_fuel = holw_core::wasm::eval_module_bytes(
-            &holw_core::wasm::parse_det_wasm(&witness_wasm).expect("parse witness"),
+        let witness_fuel = holw_sdk::detwasm::eval_module_bytes(
+            &holw_sdk::detwasm::parse_det_wasm(&witness_wasm).expect("parse witness"),
             &witness_input,
             100,
         )
@@ -8043,7 +8043,7 @@ mod tests {
     fn pr21_cold_install_vs_proved_upgrade_separation_and_impersonation_controls() {
         use holw_core::hol::{HolArena, TermKind};
         use holw_core::sha256::Hash;
-        use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+        use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
         use holw_sdk::{mk_eval_eq_term, ProofBuilder};
 
         use crate::obligation::{
@@ -8761,7 +8761,7 @@ mod tests {
         use std::collections::BTreeSet;
 
         use holw_core::sha256::sha256;
-        use holw_core::wasm::VmOutcome;
+        use holw_sdk::detwasm::VmOutcome;
         use holw_sdk::{mk_eval_eq_term, ProofBuilder, WasmBuilder};
 
         use crate::risk_ledger::{
@@ -8843,7 +8843,7 @@ mod tests {
                 h_lit,
                 inp,
                 f_lit,
-                VmOutcome::Ok(Some(holw_core::wasm::Val::I32(1))),
+                VmOutcome::Ok(Some(holw_sdk::detwasm::Val::I32(1))),
             );
             let mut pb = ProofBuilder::new(&mut arena);
             let tb = pb.ref_thm(target_bound_thm);
@@ -8868,7 +8868,7 @@ mod tests {
     #[test]
     fn grounded_rollout_uses_encoded_trace_workload_inputs() {
         use holw_core::hol::{HolArena, TermKind};
-        use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+        use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
         use holw_sdk::{mk_eval_eq_term, ProofBuilder, WasmBuilder};
 
         use crate::obligation::{
@@ -9186,7 +9186,7 @@ mod tests {
     }
 
     mod pr35_checkers {
-        use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+        use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 
         #[derive(Debug, Clone, Copy)]
         pub enum RpnOp {
@@ -9358,7 +9358,7 @@ mod tests {
 
     #[test]
     fn interrogate_rejects_inflated_jobs_per_sweep() {
-        use holw_core::wasm::{eval_module_bytes, parse_det_wasm};
+        use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm};
 
         let fast_wasm = dummy_wasm(7);
         let slow_wasm = busy_loop_wasm(7, 250);
@@ -9501,7 +9501,7 @@ mod tests {
         }
         simd_slow_wasm.extend_from_slice(&code_sec);
 
-        assert!(holw_core::wasm::parse_det_wasm(&simd_slow_wasm).is_ok());
+        assert!(holw_sdk::detwasm::parse_det_wasm(&simd_slow_wasm).is_ok());
         assert!(
             crate::wasm_abi_check::inspect_wasm_abi(&simd_slow_wasm)
                 .expect("abi")
@@ -9657,7 +9657,7 @@ mod tests {
             wasm.extend_from_slice(&[7, 9, 1, 5, b'c', b'h', b'e', b'c', b'k', 0x00, 0]);
             wasm.extend_from_slice(&[10, (body.len() + 2) as u8, 1, body.len() as u8]);
             wasm.extend_from_slice(&body);
-            holw_core::wasm::parse_det_wasm(&wasm).expect("valid 8-byte mem wasm");
+            holw_sdk::detwasm::parse_det_wasm(&wasm).expect("valid 8-byte mem wasm");
             wasm
         };
 

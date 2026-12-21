@@ -1,4 +1,4 @@
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{CheckerCase, WasmBuilder};
 
 pub const PROG_FUEL: u64 = 128;

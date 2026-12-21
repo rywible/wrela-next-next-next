@@ -16,7 +16,7 @@ use holw_core::hol::{
 };
 use holw_core::holb::{HOLB_MAGIC, HOLB_VERSION};
 use holw_core::sha256::{sha256, to_hex, Hash};
-use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_sdk::{C_AND, C_IMP, C_TRUE};
 
 use crate::checker_registry::resolve_checker_hash_by_id;
@@ -388,18 +388,19 @@ pub fn format_hol_term_compact(arena: &HolArena, root: TermId) -> String {
                     Ok(TermKind::U64Lit(v)) => {
                         let _ = write!(out, "{v}u64");
                     }
-                    Ok(TermKind::OutcomeLit(o)) => match o {
-                        VmOutcome::Ok(None) => out.push_str("Ok(void)"),
-                        VmOutcome::Ok(Some(Val::I32(v))) => {
+                    Ok(k @ TermKind::OutcomeLit(_)) => match holw_sdk::outcome_lit_from_kind(k) {
+                        Some(VmOutcome::Ok(None)) => out.push_str("Ok(void)"),
+                        Some(VmOutcome::Ok(Some(Val::I32(v)))) => {
                             let _ = write!(out, "Ok(i32:{v})");
                         }
-                        VmOutcome::Ok(Some(Val::I64(v))) => {
+                        Some(VmOutcome::Ok(Some(Val::I64(v)))) => {
                             let _ = write!(out, "Ok(i64:{v})");
                         }
-                        VmOutcome::Ok(Some(Val::V128(_))) => out.push_str("Ok(v128)"),
-                        VmOutcome::Trap(t) => {
+                        Some(VmOutcome::Ok(Some(Val::V128(_)))) => out.push_str("Ok(v128)"),
+                        Some(VmOutcome::Trap(t)) => {
                             let _ = write!(out, "Trap({t:?})");
                         }
+                        None => {}
                     },
                     Err(_) => {
                         let _ = write!(out, "?tm{}", tid.0);

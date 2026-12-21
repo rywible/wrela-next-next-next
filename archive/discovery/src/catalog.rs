@@ -33,7 +33,7 @@ use holw_core::hol::{
 };
 use holw_core::relation::{AdmitEntry, Relationship};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash, Sha256};
-use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_sdk::v2::{
     hash_v2_thm_from_legacy, hv2_file_untagged, hv2_tagged, map_legacy_const_to_v2, Digest128,
     DIGEST_ALG_NAME_V2,
@@ -1255,8 +1255,10 @@ fn format_canonical_term_with_cache(
                     TermKind::U64Lit(v) => {
                         let _ = write!(out, "{v}u64");
                     }
-                    TermKind::OutcomeLit(o) => {
-                        out.push_str(&format_outcome(*o));
+                    k @ TermKind::OutcomeLit(_) => {
+                        if let Some(o) = holw_sdk::outcome_lit_from_kind(k) {
+                            out.push_str(&format_outcome(o));
+                        }
                     }
                 }
 

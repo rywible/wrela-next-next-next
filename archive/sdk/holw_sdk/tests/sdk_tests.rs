@@ -2,7 +2,7 @@ use holw_core::core::{Core, CoreError};
 use holw_core::hol::{AxiomSet, HolArena, HolError, TermKind};
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::Hash;
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{
     checker_spec_formula, mk_and_rhs, mk_c_and, mk_c_imp, mk_c_true, mk_imp_rhs,
     policy_surjective_formula, prove_policy_refines, prove_policy_surjective, prove_resource_bound,
@@ -321,7 +321,7 @@ fn zero_axiom_implements_resource_policy_refines_and_checker_proofs() {
 
 #[test]
 fn wasm_builder_narrow_profile_rejects_non_narrow_opcodes() {
-    use holw_core::wasm::ParseError;
+    use holw_sdk::detwasm::ParseError;
 
     let mut wb_le = WasmBuilder::new();
     wb_le.local_get(0).i32_const(8).i32_le_u();

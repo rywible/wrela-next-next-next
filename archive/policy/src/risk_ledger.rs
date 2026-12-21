@@ -42,7 +42,7 @@ use holw_core::hol::{
 use holw_core::holb::hash_thm_concl;
 use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{C_AND, C_IMP, C_TRUE};
 
 use crate::obligation::ProofScope;
@@ -1368,12 +1368,13 @@ fn extract_wasm_eval_accept_from_concl(
             "wasm_eval conclusion is not an equality".to_owned(),
         ));
     };
-    match arena
-        .terms
-        .get(*rhs)
-        .map_err(|e| RiskLedgerError::ChallengeBindingMismatch(format!("hol term: {e:?}")))?
-    {
-        TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))) => {}
+    match holw_sdk::outcome_lit_from_kind(
+        arena
+            .terms
+            .get(*rhs)
+            .map_err(|e| RiskLedgerError::ChallengeBindingMismatch(format!("hol term: {e:?}")))?,
+    ) {
+        Some(VmOutcome::Ok(Some(Val::I32(1)))) => {}
         other => {
             return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
                 "wasm_eval outcome is not Ok(Some(I32(1))): {other:?}"
@@ -3539,7 +3540,7 @@ fn is_candidate_eval_app(arena: &HolArena, t: TermId, candidate_module_hash: &Ha
 }
 
 fn is_ok_outcome_term(arena: &HolArena, t: TermId) -> bool {
-    if matches!(arena.terms.get(t), Ok(TermKind::OutcomeLit(VmOutcome::Ok(_)))) {
+    if matches!(holw_sdk::dest_outcome_lit(arena, t), Some(VmOutcome::Ok(_))) {
         return true;
     }
     matches!(
@@ -4773,7 +4774,7 @@ mod tests {
     use holw_core::hol::{FoundationalAxiomKind, HolArena, TermKind};
     use holw_core::relation::Relationship;
     use holw_core::sha256::sha256;
-    use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
+    use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
     use holw_sdk::{mk_eval_eq_term, ProofBuilder, WasmBuilder};
 
     use super::{
@@ -4835,7 +4836,8 @@ mod tests {
                 f_lit,
                 VmOutcome::Trap(Trap::OutOfFuel),
             );
-            let ok_lit = arena.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
+            let ok_lit =
+                holw_sdk::intern_outcome_lit(&mut arena, VmOutcome::Ok(Some(Val::I32(1))));
             let ty_out = arena.ty_outcome();
             let rhs_tm = arena.mk_eq_typed(ty_out, ok_lit, ok_lit);
             let mut pb = ProofBuilder::new(&mut arena);

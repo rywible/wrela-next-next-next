@@ -8,7 +8,7 @@ use archive_policy::{
 };
 use holw_core::core::Core;
 use holw_core::sha256::{sha256, to_hex, Hash};
-use holw_core::wasm::{
+use holw_sdk::detwasm::{
     eval_into_scratch, parse_det_wasm, DetModule, Val, VmMemoryConfig, VmOutcome, VmScratch,
 };
 
@@ -342,7 +342,11 @@ pub fn bench_checker_bytes(
         .map_err(|e| format!("invalid prototype DetWasm module: {e:?}"))?;
     let proto_wasm_hash = sha256(proto_wasm);
     let mem_cfg = cas_core.map_or_else(VmMemoryConfig::default_4mib, |c| {
-        c.kernel().vm_mem_config()
+        let cfg = c.kernel().vm_mem_config();
+        VmMemoryConfig {
+            max_mem_pages: cfg.max_mem_pages,
+            page_alloc_fuel: cfg.page_alloc_fuel,
+        }
     });
 
     let mut baseline_refs = Vec::new();

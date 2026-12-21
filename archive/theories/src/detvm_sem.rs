@@ -19,7 +19,7 @@ use holw_core::hol::{
 };
 use holw_core::relation::Relationship;
 use holw_core::sha256::Hash;
-use holw_core::wasm::{
+use holw_sdk::detwasm::{
     lift_detvm_block, CallPost, DetModule, DetVmBlockLift, VmBlockTerm, VmMemoryConfig,
 };
 use holw_core::wasm_axioms::{BlockAluOp, WasmBridgeAxiomKind};
@@ -7102,8 +7102,7 @@ mod tests {
     use crate::test_poly34_checker as poly34_checker;
     use super::*;
     use crate::prov_holw::admit_prov_holw;
-    use holw_core::hol::{build_detvm_block_concl, build_detvm_init_concl};
-    use holw_core::wasm::{lift_detvm_init, parse_det_wasm};
+    use holw_sdk::detwasm::{lift_detvm_init, parse_det_wasm};
 
     #[test]
     fn stage1_detvm_sem_admits_and_all_k1_k2_blocks_lift_and_admit() {
@@ -7131,7 +7130,7 @@ mod tests {
 
             let mut a = TheoryArena::new();
             register_detvm_sem_sigs(&mut a);
-            let init_concl = build_detvm_init_concl(&mut a, mh, &init_lift).expect("init concl");
+            let init_concl = holw_sdk::build_detvm_init_concl_sdk(&mut a, mh, &init_lift).expect("init concl");
             let mut tp = TheoryProof::new(&mut a);
             let _ = tp.wasm_step_refl(mh, init_lift.entry_func, u32::MAX, u32::MAX, init_concl);
             core.admit(&tp.encode_holb().expect("enc init"), Relationship::Theorem)
@@ -7145,7 +7144,7 @@ mod tests {
                 for (&spc, (epc, lift)) in &blocks {
                     let mut a2 = TheoryArena::new();
                     register_detvm_sem_sigs(&mut a2);
-                    let concl = build_detvm_block_concl(&mut a2, mh, lift)
+                    let concl = holw_sdk::build_detvm_block_concl_sdk(&mut a2, mh, lift)
                         .unwrap_or_else(|e| panic!("{name} f{fidx}[{spc}..{epc}] concl: {e:?}"));
                     let mut tp2 = TheoryProof::new(&mut a2);
                     let _ = tp2.wasm_step_refl(mh, fidx, spc, *epc, concl);
