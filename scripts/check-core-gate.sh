@@ -44,7 +44,11 @@ fi
 
 cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
 import json
+import os
 import sys
+
+root_dir = os.path.realpath(sys.argv[1])
+core_src = os.path.realpath(os.path.join(root_dir, "core", "src"))
 
 metadata = json.load(sys.stdin)
 packages = [p for p in metadata.get("packages", []) if p.get("name") == "holw-core"]
@@ -52,12 +56,32 @@ if len(packages) != 1:
     print(f"FAIL: expected exactly 1 holw-core package in workspace, found {len(packages)}", file=sys.stderr)
     sys.exit(1)
 
-deps = packages[0].get("dependencies", [])
+pkg = packages[0]
+deps = pkg.get("dependencies", [])
 if len(deps) != 0:
     dep_names = [d.get("name", "<unknown>") for d in deps]
     print(f"FAIL: holw-core must have 0 dependencies, found {len(deps)}: {dep_names}", file=sys.stderr)
     sys.exit(1)
-'
+
+for target in pkg.get("targets", []):
+    kinds = set(target.get("kind", []))
+    raw_src_path = target.get("src_path", "")
+    tname = target.get("name", "<unknown>")
+    if "custom-build" in kinds:
+        print(f"FAIL: forbidden custom-build script target in holw-core: {raw_src_path}", file=sys.stderr)
+        sys.exit(1)
+    if "proc-macro" in kinds:
+        print(f"FAIL: forbidden proc-macro target in holw-core: {raw_src_path}", file=sys.stderr)
+        sys.exit(1)
+    if kinds & {"lib", "rlib", "dylib", "cdylib", "staticlib", "bin"}:
+        src_path = os.path.realpath(raw_src_path)
+        if not (src_path == core_src or src_path.startswith(core_src + os.sep)):
+            print(
+                f"FAIL: holw-core target {tname} escapes core/src/: {src_path}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+' "$ROOT_DIR"
 
 python3 - "$ROOT_DIR" "$CORE_SRC" "$TCB_LOCK" "$CODEOWNERS" <<'PY'
 import hashlib
@@ -65,7 +89,22 @@ import os
 import re
 import sys
 
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
 root_dir, core_src, tcb_lock, codeowners = sys.argv[1:5]
+
+CHAR_LIT_RE = re.compile(
+    r"""'(?:\\(?:['"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F][0-9a-fA-F_]*\})|[^'\\\n\r\t])'"""
+)
+BYTE_LIT_RE = re.compile(
+    r"""b'(?:\\(?:['"\\nrt0]|x[0-9a-fA-F]{2})|[\x20-\x26\x28-\x5b\x5d-\x7e])'"""
+)
+
+def is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
 
 def strip_comments_and_strings(src: str) -> str:
     out = []
@@ -74,6 +113,7 @@ def strip_comments_and_strings(src: str) -> str:
     while i < n:
         c = src[i]
         nxt = src[i + 1] if i + 1 < n else ""
+        prev_ident = i > 0 and is_ident_char(src[i - 1])
         if c == "/" and nxt == "/":
             while i < n and src[i] != "\n":
                 i += 1
@@ -91,24 +131,26 @@ def strip_comments_and_strings(src: str) -> str:
                     if src[i] == "\n":
                         out.append("\n")
                     i += 1
-        elif c == '"' or (c == "b" and nxt == '"'):
-            if c == "b":
+        elif not prev_ident and c == "b" and nxt == "'":
+            m = BYTE_LIT_RE.match(src, i)
+            if m:
+                out.append("b''")
+                i = m.end()
+            else:
+                out.append(c)
                 i += 1
-            i += 1
-            out.append('""')
-            while i < n:
-                if src[i] == "\\":
-                    i += 2
-                elif src[i] == '"':
-                    i += 1
-                    break
-                else:
-                    if src[i] == "\n":
-                        out.append("\n")
-                    i += 1
-        elif c == "r" and (nxt == "#" or nxt == '"'):
+        elif c == "'":
+            m = CHAR_LIT_RE.match(src, i)
+            if m:
+                out.append("''")
+                i = m.end()
+            else:
+                out.append(c)
+                i += 1
+        elif not prev_ident and ((c in ("b", "c") and nxt == "r") or c == "r"):
+            r_pos = i + 1 if c in ("b", "c") else i
             hashes = 0
-            j = i + 1
+            j = r_pos + 1
             while j < n and src[j] == "#":
                 hashes += 1
                 j += 1
@@ -117,16 +159,155 @@ def strip_comments_and_strings(src: str) -> str:
                 end = '"' + ("#" * hashes)
                 idx = src.find(end, i)
                 if idx == -1:
+                    out.append('""')
                     break
-                out.append("\n" * src[i:idx].count("\n"))
+                out.append('""' + ("\n" * src[i:idx].count("\n")))
                 i = idx + len(end)
             else:
                 out.append(c)
                 i += 1
+        elif c == '"' or (not prev_ident and c in ("b", "c") and nxt == '"'):
+            if c in ("b", "c"):
+                i += 1
+            i += 1
+            out.append('""')
+            while i < n:
+                if src[i] == "\\":
+                    if i + 1 < n and src[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
         else:
             out.append(c)
             i += 1
     return "".join(out)
+
+def check_no_overflow_checks_disabled(obj, path_prefix=""):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            full_key = f"{path_prefix}.{k}" if path_prefix else k
+            if k == "overflow-checks" and v is not True:
+                print(
+                    f"FAIL: root Cargo.toml disables overflow-checks at `{full_key} = {v!r}`",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            check_no_overflow_checks_disabled(v, full_key)
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            check_no_overflow_checks_disabled(item, f"{path_prefix}[{idx}]")
+
+# 0. Root Cargo.toml and core/Cargo.toml manifest invariants
+root_cargo_path = os.path.join(root_dir, "Cargo.toml")
+core_cargo_path = os.path.join(root_dir, "core", "Cargo.toml")
+required_ws_members = ("core", "specs/bridges", "specs/policy")
+
+if tomllib is not None:
+    try:
+        with open(root_cargo_path, "rb") as f:
+            root_toml = tomllib.load(f)
+    except Exception as e:
+        print(f"FAIL: failed to parse root Cargo.toml: {e}", file=sys.stderr)
+        sys.exit(1)
+    ws = root_toml.get("workspace")
+    if not isinstance(ws, dict):
+        print("FAIL: root Cargo.toml missing [workspace] table", file=sys.stderr)
+        sys.exit(1)
+    members = ws.get("members")
+    if not isinstance(members, list):
+        print("FAIL: root Cargo.toml missing [workspace].members list", file=sys.stderr)
+        sys.exit(1)
+    for req_member in required_ws_members:
+        if req_member not in members:
+            print(
+                f"FAIL: root Cargo.toml [workspace].members missing required member {req_member!r}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    excluded = ws.get("exclude", [])
+    if isinstance(excluded, list):
+        for req_member in required_ws_members:
+            if req_member in excluded:
+                print(
+                    f"FAIL: root Cargo.toml [workspace].exclude must not exclude {req_member!r}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+    default_members = ws.get("default-members")
+    if isinstance(default_members, list):
+        for req_member in required_ws_members:
+            if req_member not in default_members:
+                print(
+                    f"FAIL: root Cargo.toml [workspace].default-members missing required member {req_member!r}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+    check_no_overflow_checks_disabled(root_toml)
+
+    try:
+        with open(core_cargo_path, "rb") as f:
+            core_toml = tomllib.load(f)
+    except Exception as e:
+        print(f"FAIL: failed to parse core/Cargo.toml: {e}", file=sys.stderr)
+        sys.exit(1)
+    core_pkg = core_toml.get("package")
+    if not isinstance(core_pkg, dict):
+        print("FAIL: core/Cargo.toml missing [package] table", file=sys.stderr)
+        sys.exit(1)
+    if core_pkg.get("build") not in (None, False):
+        print(
+            f"FAIL: forbidden build script hook in core/Cargo.toml: build = {core_pkg.get('build')!r}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    core_lib = core_toml.get("lib")
+    if isinstance(core_lib, dict):
+        if core_lib.get("proc-macro"):
+            print("FAIL: core/Cargo.toml must not enable proc-macro", file=sys.stderr)
+            sys.exit(1)
+        lib_path = core_lib.get("path")
+        if lib_path is not None:
+            norm_p = os.path.normpath(str(lib_path))
+            if os.path.isabs(str(lib_path)) or norm_p.startswith("..") or not norm_p.startswith("src" + os.sep):
+                print(f"FAIL: core/Cargo.toml [lib].path escapes core/src/: {lib_path!r}", file=sys.stderr)
+                sys.exit(1)
+    for section in ("bin", "example"):
+        entries = core_toml.get(section, [])
+        if isinstance(entries, list):
+            for ent in entries:
+                if isinstance(ent, dict) and ent.get("path") is not None:
+                    ent_path = str(ent["path"])
+                    norm_p = os.path.normpath(ent_path)
+                    if os.path.isabs(ent_path) or norm_p.startswith("..") or not norm_p.startswith("src" + os.sep):
+                        print(
+                            f"FAIL: core/Cargo.toml [[{section}]].path escapes core/src/: {ent_path!r}",
+                            file=sys.stderr,
+                        )
+                        sys.exit(1)
+else:
+    root_raw = "\n".join(l.split("#", 1)[0] for l in open(root_cargo_path, "r", encoding="utf-8"))
+    if re.search(r"\boverflow-checks\s*=\s*false\b", root_raw):
+        print("FAIL: root Cargo.toml must not contain overflow-checks = false", file=sys.stderr)
+        sys.exit(1)
+    m_mem = re.search(r"\[workspace\].*?\bmembers\s*=\s*\[(.*?)\]", root_raw, re.S)
+    if not m_mem:
+        print("FAIL: root Cargo.toml missing [workspace] members", file=sys.stderr)
+        sys.exit(1)
+    for req_member in required_ws_members:
+        if f'"{req_member}"' not in m_mem.group(1):
+            print(f"FAIL: root Cargo.toml missing required workspace member {req_member!r}", file=sys.stderr)
+            sys.exit(1)
+    core_raw = "\n".join(l.split("#", 1)[0] for l in open(core_cargo_path, "r", encoding="utf-8"))
+    m_build = re.search(r"^\s*build\s*=\s*(.+)$", core_raw, re.M)
+    if m_build and m_build.group(1).strip() != "false":
+        print(f"FAIL: forbidden build script hook in core/Cargo.toml: {m_build.group(0).strip()}", file=sys.stderr)
+        sys.exit(1)
 
 def strip_cfg_test_blocks(code: str) -> str:
     lines = code.splitlines(keepends=True)
@@ -174,6 +355,13 @@ escape_patterns = [
     (r"\bpub\s+fn\s+remove_wchk_if_new\b", "pub fn remove_wchk_if_new"),
 ]
 
+include_escape_patterns = [
+    (r"\binclude!\s*[\(\[\{]", "include!"),
+    (r"\binclude_str!\s*[\(\[\{]", "include_str!"),
+    (r"\binclude_bytes!\s*[\(\[\{]", "include_bytes!"),
+    (r"#\s*!?\s*\[\s*path\s*=", "#[path = ...]"),
+]
+
 rs_files = []
 for dirpath, _, filenames in os.walk(core_src):
     for fn in filenames:
@@ -185,7 +373,13 @@ rs_files.sort()
 
 for rel, full in rs_files:
     raw = open(full, "r", encoding="utf-8").read()
-    stripped = strip_cfg_test_blocks(strip_comments_and_strings(raw))
+    no_comments_or_strings = strip_comments_and_strings(raw)
+    for pat, label in include_escape_patterns:
+        for m in re.finditer(pat, no_comments_or_strings):
+            lineno = no_comments_or_strings[:m.start()].count("\n") + 1
+            print(f"FAIL: forbidden external-file inclusion `{label}` in {rel}:{lineno}", file=sys.stderr)
+            sys.exit(1)
+    stripped = strip_cfg_test_blocks(no_comments_or_strings)
     for pat, label in panic_patterns:
         for m in re.finditer(pat, stripped):
             lineno = stripped[:m.start()].count("\n") + 1
