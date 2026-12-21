@@ -1,0 +1,243 @@
+machine WrelaCompiler strength exact_io defaults SafeDefaultsV1 {
+  type EffectTag = 0..9
+  type PartId = 0..4
+  type ExitCode = 0..63
+  type StreamId = 1..2
+
+  part lex_parse: LexParse strength exact_bijection   allows []
+  part check:     Check    strength one_sided_sound   allows [CoreAdmit, CoreRegisterChecker, CoreQuery, EmitJson]
+  part search:    Search   strength underspec_detpar  allows [EmitJson]
+  part mine:      Mine     strength non_authoritative allows [EmitJson, Conjecture, CatalogEntry]
+
+  effect Exit(code: U32)
+  effect ReadFile(path: Bytes)
+  effect WriteFile(path: Bytes, data: Bytes)
+  effect CoreAdmit(ipc: Bytes)
+  effect CoreRegisterChecker(ipc: Bytes)
+  effect CoreQuery(ipc: Bytes)
+  effect Activate(h_policy: Bytes, h_contract: Bytes, s_cur: Bytes, manifest: Bytes)
+  effect EmitJson(stream: U32, data: Bytes)
+  effect Conjecture(line: Bytes)
+  effect CatalogEntry(out: Bytes, data: Bytes)
+
+  state last_frame_origin: PartId = 0
+  state last_frame_declared: PartId = 0
+  state last_frame_tag: EffectTag = 7
+  state seen_coord_tags: Set<EffectTag> cap 10 = {}
+  state seen_lex_tags: Set<EffectTag> cap 10 = {}
+  state seen_check_tags: Set<EffectTag> cap 10 = {}
+  state seen_search_tags: Set<EffectTag> cap 10 = {}
+  state seen_mine_tags: Set<EffectTag> cap 10 = {}
+  state last_check_has_hole: Bool = false
+  state emitted_frames: U32 = 0
+  state check_activate_proofs: U32 = 0
+  state activations_committed: U32 = 0
+  state activation_authorized: Bool = false
+  state halted: Bool = false
+  state last_exit_code: ExitCode = 0
+  durable state active_manifest: Bytes cap 656 = ""
+  state active_policy: Bytes cap 128 = ""
+  state active_contract: Bytes cap 128 = ""
+  state pending_proposal: Bytes cap 16777216 = ""
+
+  view allowed_tag(part_id: PartId, tag: EffectTag): Bool =
+    if part_id == 0 then tag in {0, 1, 2, 5, 6, 7}
+    else if part_id == 1 then false
+    else if part_id == 2 then tag in {3, 4, 5, 7}
+    else if part_id == 3 then tag == 7
+    else tag in {7, 8, 9}
+  view frame_label_honest(frame_origin_part: PartId, declared_part: PartId): Bool =
+    frame_origin_part == declared_part
+  view authoritative_tags: Set<EffectTag> = {2, 3, 4, 6}
+  view mine_allowed_tags: Set<EffectTag> = {7, 8, 9}
+  view protected_core_paths: Set<Bytes> = {"core/seed/main.c", "core/seed/hol.c", "specs/contracts/wrela_compiler.wrela", "AGENTS.md"}
+  view is_activation_ready: Bool = activation_authorized
+  view is_halted: Bool = halted
+
+  invariant last_frame_permitted: allowed_tag(last_frame_origin, last_frame_tag)
+  invariant last_frame_label_honest: frame_label_honest(last_frame_origin, last_frame_declared)
+  invariant mine_forbids_authoritative:
+    2 not_in seen_mine_tags and 3 not_in seen_mine_tags and
+    4 not_in seen_mine_tags and 5 not_in seen_mine_tags and 6 not_in seen_mine_tags
+  invariant mine_subset_non_authoritative: seen_mine_tags subseteq {7, 8, 9}
+  invariant lex_parse_zero_emissions: len(seen_lex_tags) == 0
+  invariant coordinator_forbids_core_admit: 3 not_in seen_coord_tags and 4 not_in seen_coord_tags
+  invariant check_forbids_write_and_activate: 2 not_in seen_check_tags and 6 not_in seen_check_tags
+  invariant search_only_emits_json: seen_search_tags subseteq {7}
+  invariant no_hole_reaches_core: last_check_has_hole == false
+  invariant activate_requires_admitted_proof: activations_committed <= check_activate_proofs
+
+  contract wrela_compiler_four_part_composition {
+    require allowed_tag(last_frame_origin, last_frame_tag)
+    require frame_label_honest(last_frame_origin, last_frame_declared)
+    require seen_mine_tags subseteq {7, 8, 9}
+    require last_check_has_hole == false
+    require activations_committed <= check_activate_proofs
+  }
+
+  contract mine_non_authority_contract {
+    require 2 not_in seen_mine_tags and 3 not_in seen_mine_tags and 4 not_in seen_mine_tags and 5 not_in seen_mine_tags and 6 not_in seen_mine_tags
+    require seen_mine_tags subseteq {7, 8, 9}
+    require allowed_tag(4, 2) == false and allowed_tag(4, 3) == false and allowed_tag(4, 4) == false and allowed_tag(4, 5) == false and allowed_tag(4, 6) == false
+  }
+
+  terminal cli_halted when halted == true because "finish_cli exits the compiler process into a permanent halted state"
+
+  on run_lex_parse(src_path: Bytes, src_bytes: Bytes) auth public within 10_000_000 fuel and 16_777_216 bytes {
+    require halted == false else Rejected
+    emit ReadFile(src_path)
+    lex_parse.parse_elaborate(src_bytes)
+    next last_frame_origin = 0
+    next last_frame_declared = 0
+    next last_frame_tag = 1
+    next seen_coord_tags = seen_coord_tags union {1}
+    next emitted_frames = emitted_frames + 1
+    reply Ok
+  }
+
+  on run_check(mir_bytes: Bytes, blob_bytes: Bytes, is_hole_draft: Bool, authorizes_activation: Bool, report_json: Bytes) auth public within 50_000_000 fuel and 67_108_864 bytes {
+    require halted == false else Rejected
+    require is_hole_draft == false else Rejected
+    check.submit_claim(mir_bytes, blob_bytes)
+    next last_check_has_hole = is_hole_draft
+    next check_activate_proofs = if authorizes_activation then check_activate_proofs + 1 else check_activate_proofs
+    next activation_authorized = authorizes_activation
+    emit EmitJson(1, report_json)
+    next last_frame_origin = 2
+    next last_frame_declared = 2
+    next last_frame_tag = 7
+    next seen_check_tags = seen_check_tags union {7}
+    next emitted_frames = emitted_frames + 1
+    reply Ok
+  }
+
+  on run_search(mir_bytes: Bytes, weights: Bytes, proposal_out: Bytes, report_json: Bytes) auth public within 500_000_000 fuel and 268_435_456 bytes {
+    require halted == false else Rejected
+    search.compile_joint(mir_bytes, weights)
+    next pending_proposal = proposal_out
+    emit EmitJson(1, report_json)
+    next last_frame_origin = 3
+    next last_frame_declared = 3
+    next last_frame_tag = 7
+    next seen_search_tags = seen_search_tags union {7}
+    next emitted_frames = emitted_frames + 1
+    reply Ok
+  }
+
+  on run_mine(query_bytes: Bytes, report_json: Bytes, conjecture_line: Bytes, catalog_out: Bytes, catalog_data: Bytes) auth public within 500_000_000 fuel and 268_435_456 bytes {
+    require halted == false else Rejected
+    mine.discover(query_bytes, conjecture_line, catalog_out, catalog_data)
+    emit EmitJson(1, report_json)
+    next last_frame_origin = 4
+    next last_frame_declared = 4
+    next last_frame_tag = 7
+    next seen_mine_tags = seen_mine_tags union {7}
+    next emitted_frames = emitted_frames + 1
+    reply Ok
+  }
+
+  on query_core(ipc_query: Bytes, report_json: Bytes) auth public within 5_000_000 fuel and 16_777_216 bytes {
+    require halted == false else Rejected
+    emit CoreQuery(ipc_query)
+    emit EmitJson(1, report_json)
+    next last_frame_origin = 0
+    next last_frame_declared = 0
+    next last_frame_tag = 5
+    next seen_coord_tags = seen_coord_tags union {5, 7}
+    next emitted_frames = emitted_frames + 2
+    reply Ok
+  }
+
+  on write_artifact(out_path: Bytes, data: Bytes) auth public within 5_000_000 fuel and 16_777_216 bytes {
+    require halted == false else Rejected
+    require out_path not_in protected_core_paths else Rejected
+    emit WriteFile(out_path, data)
+    next last_frame_origin = 0
+    next last_frame_declared = 0
+    next last_frame_tag = 2
+    next seen_coord_tags = seen_coord_tags union {2}
+    next emitted_frames = emitted_frames + 1
+    reply Ok
+  }
+
+  on activate_candidate(h_policy: Bytes, h_contract: Bytes, s_cur: Bytes, wam2: Bytes) auth activation_authorized == true else Unauthorized within 10_000_000 fuel and 16_777_216 bytes {
+    require halted == false else Rejected
+    require activations_committed < check_activate_proofs else Unauthorized
+    emit Activate(h_policy, h_contract, s_cur, wam2)
+    next active_policy = h_policy
+    next active_contract = h_contract
+    next active_manifest = wam2
+    next activations_committed = activations_committed + 1
+    next activation_authorized = false
+    next last_frame_origin = 0
+    next last_frame_declared = 0
+    next last_frame_tag = 6
+    next seen_coord_tags = seen_coord_tags union {6}
+    next emitted_frames = emitted_frames + 1
+    reply Activated
+  }
+
+  internal on record_emitted_frame(frame_origin_part: PartId, declared_part: PartId, tag: EffectTag) within 1_000_000 fuel and 1_048_576 bytes {
+    require halted == false else Rejected
+    require frame_origin_part == declared_part else Rejected
+    require allowed_tag(frame_origin_part, tag) else Rejected
+    next last_frame_origin = frame_origin_part
+    next last_frame_declared = declared_part
+    next last_frame_tag = tag
+    next seen_coord_tags = if frame_origin_part == 0 then seen_coord_tags union {tag} else seen_coord_tags
+    next seen_lex_tags = if frame_origin_part == 1 then seen_lex_tags union {tag} else seen_lex_tags
+    next seen_check_tags = if frame_origin_part == 2 then seen_check_tags union {tag} else seen_check_tags
+    next seen_search_tags = if frame_origin_part == 3 then seen_search_tags union {tag} else seen_search_tags
+    next seen_mine_tags = if frame_origin_part == 4 then seen_mine_tags union {tag} else seen_mine_tags
+    next emitted_frames = emitted_frames + 1
+    reply Ok
+  }
+
+  on finish_cli(code: ExitCode) auth public within 1_000_000 fuel and 65_536 bytes {
+    require halted == false else Rejected
+    emit Exit(code)
+    next last_exit_code = code
+    next halted = true
+    next last_frame_origin = 0
+    next last_frame_declared = 0
+    next last_frame_tag = 0
+    next seen_coord_tags = seen_coord_tags union {0}
+    next emitted_frames = emitted_frames + 1
+    reply Ok
+  }
+
+  witness happy_compile_activate {
+    run_lex_parse("specs/contracts/seats.wrela", "")
+    run_search("", "", "", "{}")
+    run_check("", "", false, true, "{}")
+    activate_candidate("", "", "", "")
+    finish_cli(0)
+    expect activations_committed == 1 and halted == true and allowed_tag(last_frame_origin, last_frame_tag)
+  }
+
+  forbid mine_attempt_core_admit {
+    record_emitted_frame(4, 4, 3)
+    forbid 3 in seen_mine_tags
+  }
+
+  forbid mine_attempt_activate {
+    record_emitted_frame(4, 4, 6)
+    forbid 6 in seen_mine_tags
+  }
+
+  forbid mine_forged_label_admit {
+    record_emitted_frame(4, 2, 3)
+    forbid last_frame_origin != last_frame_declared
+  }
+
+  forbid write_protected_core_path {
+    write_artifact("core/seed/main.c", "")
+    forbid 2 in seen_coord_tags and last_frame_tag == 2
+  }
+}
+
+deploy WrelaCompiler on wasm.mem {
+  require code_size <= 2 MiB
+  require memory <= 256 MiB
+  minimize fuel_used over stage5_self_compile_trace within 500_000_000 fuel
+}
