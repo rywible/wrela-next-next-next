@@ -1,0 +1,12 @@
+-R . WrelaHash
+
+ByteOps.v
+Sha512Spec.v
+Sha3Spec.v
+HashV2Spec.v
+hash_clight.v
+ClightMem.v
+ClightUtil.v
+Sha512Clight.v
+Sha3Clight.v
+HashClightProof.v
