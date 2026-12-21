@@ -3,6 +3,7 @@
 pub mod cas_admit;
 pub mod catalog_cli;
 pub mod effects_host;
+pub mod explain_hol;
 pub mod explain_json;
 pub mod rsi_cli;
 
@@ -201,6 +202,9 @@ pub enum CliCommand {
         profile_constraints: bool,
         profile_max_fuel: Option<u64>,
         profile_max_wall_ms: Option<u64>,
+        hol: bool,
+        check_pinned: bool,
+        pinned_path: Option<PathBuf>,
     },
     Deploy {
         machine_path: PathBuf,
@@ -430,9 +434,12 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             })
         }
         "explain" => {
-            let machine_path = PathBuf::from(args.get(2).ok_or(
-                "usage: wrela explain <machine.wrela> [--json] [--profile-constraints] [--max-fuel <u64>] [--max-wall-ms <u64>] [--cost-model <unit|throughput|locality|simd|compact>] [--max-code-size <bytes>] [--cas <dir>] [--optimizer <egraph|noop>] [--band <manifest.json>]",
-            )?);
+            const USAGE: &str = "usage: wrela explain [<machine.wrela|dir>] [--hol] [--check-pinned] [--pinned <file.hol>] [--json] [--profile-constraints] [--max-fuel <u64>] [--max-wall-ms <u64>] [--cost-model <unit|throughput|locality|simd|compact>] [--max-code-size <bytes>] [--cas <dir>] [--optimizer <egraph|noop>] [--band <manifest.json>]";
+            let (machine_path, mut i) = match args.get(2) {
+                Some(first) if !first.starts_with("--") => (PathBuf::from(first), 3),
+                Some(_) => (PathBuf::from("specs/contracts"), 2),
+                None => return Err(USAGE.to_owned()),
+            };
             let mut cost_model = CostModel::throughput_x86();
             let mut max_code_size = None;
             let mut cas_dir = None;
@@ -442,9 +449,27 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let mut profile_constraints = false;
             let mut profile_max_fuel = None;
             let mut profile_max_wall_ms = None;
-            let mut i = 3;
+            let mut hol = false;
+            let mut check_pinned = false;
+            let mut pinned_path = None;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--hol" => {
+                        hol = true;
+                        i += 1;
+                    }
+                    "--check-pinned" => {
+                        hol = true;
+                        check_pinned = true;
+                        i += 1;
+                    }
+                    "--pinned" => {
+                        let v = args.get(i + 1).ok_or("missing value for --pinned")?;
+                        hol = true;
+                        check_pinned = true;
+                        pinned_path = Some(PathBuf::from(v));
+                        i += 2;
+                    }
                     "--json" => {
                         json = true;
                         i += 1;
@@ -511,6 +536,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 profile_constraints,
                 profile_max_fuel,
                 profile_max_wall_ms,
+                hol,
+                check_pinned,
+                pinned_path,
             })
         }
         "deploy" => {
@@ -1048,6 +1076,22 @@ pub fn execute_command_with_status(cmd: &CliCommand) -> Result<(String, i32), St
         let exit_code = if report.ok { 0 } else { EXIT_CODE_ERROR };
         return Ok((out, exit_code));
     }
+    if let CliCommand::Explain {
+        machine_path,
+        json,
+        hol: true,
+        check_pinned,
+        pinned_path,
+        ..
+    } = cmd
+    {
+        return explain_hol::cmd_explain_hol_with_status(
+            machine_path,
+            *check_pinned,
+            pinned_path.as_deref(),
+            *json,
+        );
+    }
     let out = execute_command(cmd)?;
     Ok((out, 0))
 }
@@ -1116,7 +1160,22 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             profile_constraints,
             profile_max_fuel,
             profile_max_wall_ms,
+            hol,
+            check_pinned,
+            pinned_path,
         } => {
+            if *hol {
+                let (out, code) = explain_hol::cmd_explain_hol_with_status(
+                    machine_path,
+                    *check_pinned,
+                    pinned_path.as_deref(),
+                    *json,
+                )?;
+                if code != 0 {
+                    return Err(out);
+                }
+                return Ok(out);
+            }
             let mut budget = ConstraintProfilerBudget::default();
             if let Some(f) = profile_max_fuel {
                 budget.max_fuel = *f;
