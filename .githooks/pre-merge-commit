@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Stage 4 (PR-46c): Pre-merge-commit guardrail for merges onto `main`.
+# If a valid full-gate receipt already exists for MERGE_HEAD^{tree} and matches the
+# staged merge index bit-for-bit (e.g. via scripts/merge-to-main.sh), passes quickly
+# after verifying per-commit isolation. Otherwise runs scripts/check-arch-gate.sh --full.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+cur_branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+if [[ "$cur_branch" != "main" ]]; then
+  exit 0
+fi
+
+merge_head="$(git rev-parse --verify --quiet MERGE_HEAD 2>/dev/null || true)"
+if [[ -z "$merge_head" ]]; then
+  exec "$ROOT_DIR/scripts/check-arch-gate.sh" --base main --full
+fi
+
+merge_tree="$(git rev-parse --verify "${merge_head}^{tree}")"
+common_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd)"
+receipt="${common_dir}/wrela-gate-pass/${merge_tree}"
+
+# Verify staged merge index matches MERGE_HEAD^{tree} cleanly (no diverged manual conflict edits).
+if ! git diff --cached --quiet "$merge_tree"; then
+  echo "FAIL [.githooks/pre-merge-commit]: merge index differs from MERGE_HEAD^{tree} ($merge_tree)." >&2
+  echo "Rebase your branch onto main so the verified tree OID matches the merge commit 1-to-1, then run:" >&2
+  echo "  ./scripts/merge-to-main.sh <branch>" >&2
+  exit 1
+fi
+
+receipt_valid=0
+if [[ -f "$receipt" ]]; then
+  r_tree=""
+  r_mode=""
+  while IFS='=' read -r k v; do
+    case "$k" in
+      tree) r_tree="$v" ;;
+      mode) r_mode="$v" ;;
+    esac
+  done < "$receipt"
+  if [[ "$r_tree" == "$merge_tree" && "$r_mode" == "full" ]]; then
+    receipt_valid=1
+  fi
+fi
+
+if [[ "$receipt_valid" -eq 1 ]]; then
+  empty_tree="$(git hash-object -t tree /dev/null)"
+  non_merges="$(git rev-list --no-merges --reverse "main..${merge_head}")"
+  while IFS= read -r c; do
+    [[ -n "$c" ]] || continue
+    p="$(git rev-parse --verify --quiet "${c}^1" 2>/dev/null || echo "$empty_tree")"
+    "$ROOT_DIR/scripts/check-scope-isolation.sh" --base "$p" --head "$c" >/dev/null
+  done <<< "$non_merges"
+  echo "PASS [.githooks/pre-merge-commit]: verified full-gate receipt matches merge tree ${merge_tree}."
+  exit 0
+fi
+
+# No existing receipt (bare `git merge --no-ff <branch>`): run full gate and stamp receipt.
+exec "$ROOT_DIR/scripts/check-arch-gate.sh" --base main --head "$merge_head" --full --stamp-tree

@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Stage 4 (PR-46c): Pre-push guardrail for refs/heads/main.
+# Before `main` leaves the machine, verifies a local full-gate receipt exists at
+# <git-common-dir>/wrela-gate-pass/<tree-oid> (or falls back to scripts/check-arch-gate.sh --fast
+# when pushing current HEAD without a local receipt).
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+main_local_oid=""
+main_remote_oid=""
+
+while read -r local_ref local_oid remote_ref remote_oid; do
+  [[ -n "${local_ref:-}" ]] || continue
+  if [[ "$remote_ref" == "refs/heads/main" || "$local_ref" == "refs/heads/main" ]]; then
+    if [[ "$local_oid" =~ [^0] ]]; then
+      main_local_oid="$local_oid"
+      main_remote_oid="$remote_oid"
+    fi
+  fi
+done
+
+if [[ -z "$main_local_oid" ]]; then
+  exit 0
+fi
+
+common_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd)"
+local_tree="$(git rev-parse --verify "${main_local_oid}^{tree}")"
+receipt="${common_dir}/wrela-gate-pass/${local_tree}"
+
+receipt_valid=0
+if [[ -f "$receipt" ]]; then
+  r_tree=""
+  r_mode=""
+  while IFS='=' read -r k v; do
+    case "$k" in
+      tree) r_tree="$v" ;;
+      mode) r_mode="$v" ;;
+    esac
+  done < "$receipt"
+  if [[ "$r_tree" == "$local_tree" && "$r_mode" == "full" ]]; then
+    receipt_valid=1
+  fi
+fi
+
+# Determine comparison base for per-commit / fast checks.
+push_base=""
+if [[ -n "$main_remote_oid" && "$main_remote_oid" =~ [^0] ]] && git cat-file -e "${main_remote_oid}^{commit}" 2>/dev/null; then
+  push_base="$main_remote_oid"
+elif git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null 2>&1; then
+  push_base="origin/main"
+elif git rev-parse --verify --quiet "${main_local_oid}~1" >/dev/null 2>&1; then
+  push_base="${main_local_oid}~1"
+else
+  push_base="$(git hash-object -t tree /dev/null)"
+fi
+
+if [[ "$receipt_valid" -eq 1 ]]; then
+  if [[ "$push_base" != "$main_local_oid" ]]; then
+    empty_tree="$(git hash-object -t tree /dev/null)"
+    non_merges="$(git rev-list --no-merges --reverse "${push_base}..${main_local_oid}")"
+    while IFS= read -r c; do
+      [[ -n "$c" ]] || continue
+      p="$(git rev-parse --verify --quiet "${c}^1" 2>/dev/null || echo "$empty_tree")"
+      "$ROOT_DIR/scripts/check-scope-isolation.sh" --base "$p" --head "$c" >/dev/null
+    done <<< "$non_merges"
+  fi
+  echo "PASS [.githooks/pre-push]: verified full-gate receipt for refs/heads/main tree ${local_tree}."
+  exit 0
+fi
+
+if [[ "$main_local_oid" != "$(git rev-parse HEAD)" ]]; then
+  echo "FAIL [.githooks/pre-push]: missing full-gate receipt at ${receipt} for refs/heads/main (${main_local_oid}) and HEAD differs." >&2
+  echo "Check out main or run ./scripts/merge-to-main.sh <branch> before pushing main." >&2
+  exit 1
+fi
+
+echo "NOTE [.githooks/pre-push]: no local full-gate receipt at ${receipt}; running fast architecture gate before push..." >&2
+"$ROOT_DIR/scripts/check-arch-gate.sh" --base "$push_base" --head "$main_local_oid" --fast
