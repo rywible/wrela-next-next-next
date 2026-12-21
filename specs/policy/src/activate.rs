@@ -20,15 +20,14 @@ use crate::obligation::{
     ObligationError, PersistedObligation, ProofScope, POLICY_VER_V1, POLICY_VER_V2,
 };
 use crate::risk_ledger::{
-    expected_continuation_utility_dominates_u64, verify_candidate_module_binding,
-    verify_deductive_thm_isolation, verify_holb_deductive_isolation,
-    verify_probabilistic_checker_binding, CandidateCommitment, ChallengeReceipt,
-    DeployedArtifactRiskView, DyadicRisk, EscalationJobStatus, EscalationTrigger,
-    HostEntropySource, ProbabilisticPromotionEvidence, ProofEscalationJob, RiskAllocation,
-    RiskAuditRecord, RiskLedger, RiskLedgerError, RiskLedgerReplaySummary, RiskPolicySpec,
-    PR36_RISK_AUDIT_KEYS,
+    derive_probabilistic_candidate_probes, expected_continuation_utility_dominates_u64,
+    verify_candidate_module_binding, verify_deductive_thm_isolation,
+    verify_holb_deductive_isolation, verify_probabilistic_checker_binding, CandidateCommitment,
+    ChallengeReceipt, DeployedArtifactRiskView, DyadicRisk, EscalationJobStatus, EscalationTrigger,
+    ExactBigUint, HostEntropySource, ProbabilisticPromotionEvidence, ProofEscalationJob,
+    RiskAllocation, RiskAuditRecord, RiskLedger, RiskLedgerError, RiskLedgerReplaySummary,
+    RiskPolicySpec, PR36_RISK_AUDIT_KEYS,
 };
-use crate::wasm_abi_check::inspect_wasm_abi;
 
 pub const ACTIVATION_AUDIT_SPLIT: &str = "godel_activation";
 
@@ -286,7 +285,9 @@ impl RolloutPatchSpec {
                 next_policy,
                 ..
             } => {
-                new_worker.safe
+                current_worker.cost_per_sweep > 0
+                    && current_worker.jobs_per_sweep > 0
+                    && new_worker.safe
                     && new_worker.cost_per_sweep > 0
                     && new_worker.jobs_per_sweep > 0
                     && next_policy
@@ -3932,7 +3933,16 @@ impl Activator {
         verify_candidate_module_binding(
             core,
             patch.candidate_module_hash,
+            evidence.target_bound_thm_hash,
             evidence.wasm_eval_thm_hash,
+            &evidence.challenge_receipt.challenge_digest,
+        )?;
+        verify_probabilistic_incumbent_probe_equivalence(
+            core,
+            &self.snapshot.active_module_hash,
+            &patch.candidate_module_hash,
+            &evidence.challenge_receipt.challenge_digest,
+            contract_obligation.fuel_policy.fuel_cap.max(100_000),
         )?;
 
         let actual_patch_hash = patch.patch_hash();
@@ -5769,14 +5779,36 @@ fn verify_activation_audit_log_full(
                         rec.label
                     )
                 })?;
-                verify_candidate_module_binding(core, rec.new_module_hash, eval_thm).map_err(
-                    |e| {
-                        format!(
-                            "activation {} candidate module binding failed on replay: {e}",
-                            rec.label
-                        )
-                    },
-                )?;
+                verify_candidate_module_binding(
+                    core,
+                    rec.new_module_hash,
+                    bnd_thm,
+                    eval_thm,
+                    &receipt.challenge_digest,
+                )
+                .map_err(|e| {
+                    format!(
+                        "activation {} candidate module binding failed on replay: {e}",
+                        rec.label
+                    )
+                })?;
+                let replay_probe_fuel = rec
+                    .obligation
+                    .as_ref()
+                    .map_or(100_000, |ob| ob.fuel_cap.max(100_000));
+                verify_probabilistic_incumbent_probe_equivalence(
+                    core,
+                    &rec.prev_module_hash,
+                    &rec.new_module_hash,
+                    &receipt.challenge_digest,
+                    replay_probe_fuel,
+                )
+                .map_err(|e| {
+                    format!(
+                        "activation {} incumbent probe equivalence failed on replay: {e}",
+                        rec.label
+                    )
+                })?;
 
                 // Verify exact expected continuation utility inequality!
                 let ok_point = expected_continuation_utility_dominates_u64(
@@ -6308,7 +6340,7 @@ fn grounded_rollout_probes(
         7u32.to_le_bytes(),
         15u32.to_le_bytes(),
     ];
-    const MAX_DOMAIN_PROBES: usize = 8;
+    const MAX_DOMAIN_PROBES: usize = 256;
 
     let probe_fuel = contract_obligation.map_or(DEFAULT_PROBE_FUEL, |ob| {
         ob.fuel_policy.fuel_cap.max(DEFAULT_PROBE_FUEL)
@@ -6360,33 +6392,109 @@ fn grounded_rollout_probes(
             ObligationDomain::Prog2FiniteDomain { domain, .. } => {
                 let acc: Vec<[u8; 4]> = domain.accepted.iter().map(|e| e.input_bytes).collect();
                 let rej: Vec<[u8; 4]> = domain.rejected.iter().map(|r| r.input_bytes).collect();
-                let half = MAX_DOMAIN_PROBES / 2;
-                let acc_cap = if rej.is_empty() {
-                    MAX_DOMAIN_PROBES
+                let total = acc.len().saturating_add(rej.len());
+                let probes: Vec<Vec<u8>> = if total <= MAX_DOMAIN_PROBES {
+                    acc.into_iter()
+                        .chain(rej)
+                        .map(|b| b.to_vec())
+                        .collect()
                 } else {
-                    MAX_DOMAIN_PROBES.saturating_sub(rej.len().min(half))
+                    let acc_cap = if rej.is_empty() {
+                        MAX_DOMAIN_PROBES
+                    } else if acc.is_empty() {
+                        0
+                    } else {
+                        ((MAX_DOMAIN_PROBES as u128 * acc.len() as u128) / total as u128)
+                            .clamp(1, (MAX_DOMAIN_PROBES - 1) as u128) as usize
+                    };
+                    let acc_samples = sample_evenly(&acc, acc_cap);
+                    let rej_cap = MAX_DOMAIN_PROBES.saturating_sub(acc_samples.len());
+                    let rej_samples = sample_evenly(&rej, rej_cap);
+                    acc_samples
+                        .into_iter()
+                        .chain(rej_samples)
+                        .map(|b| b.to_vec())
+                        .collect()
                 };
-                let acc_samples = sample_evenly(&acc, acc_cap);
-                let rej_cap = MAX_DOMAIN_PROBES.saturating_sub(acc_samples.len());
-                let rej_samples = sample_evenly(&rej, rej_cap);
-                let probes: Vec<Vec<u8>> = acc_samples
-                    .into_iter()
-                    .chain(rej_samples)
-                    .map(|b| b.to_vec())
-                    .collect();
                 if !probes.is_empty() {
                     return (probes, probe_fuel);
                 }
             }
+            ObligationDomain::ProbabilisticClaim {
+                challenge_digest, ..
+            } => {
+                let probes: Vec<Vec<u8>> = derive_probabilistic_candidate_probes(challenge_digest)
+                    .into_iter()
+                    .map(|p| p.to_vec())
+                    .collect();
+                return (probes, probe_fuel);
+            }
             ObligationDomain::SeatsFinite128 { .. }
             | ObligationDomain::Prog2DigestSummary { .. }
-            | ObligationDomain::UniversalClaim { .. }
-            | ObligationDomain::ProbabilisticClaim { .. } => {}
+            | ObligationDomain::UniversalClaim { .. } => {}
         }
     }
 
     let fallback = DEFAULT_PROBES.into_iter().map(|p| p.to_vec()).collect();
     (fallback, probe_fuel)
+}
+
+fn verify_probabilistic_incumbent_probe_equivalence(
+    core: &Core,
+    prev_module_hash: &Hash,
+    cand_module_hash: &Hash,
+    challenge_digest: &Hash,
+    probe_fuel: u64,
+) -> Result<(), ActivationError> {
+    if *prev_module_hash == [0u8; 32] || prev_module_hash == cand_module_hash {
+        return Ok(());
+    }
+    let Ok(prev_wasm) = core.get_wasm(prev_module_hash) else {
+        return Ok(());
+    };
+    let cand_wasm = core.get_wasm(cand_module_hash).map_err(|_| {
+        ActivationError::RiskLedger(RiskLedgerError::ChallengeBindingMismatch(format!(
+            "candidate module {} is not registered in CAS",
+            to_hex(cand_module_hash)
+        )))
+    })?;
+    let prev_mod = parse_det_wasm(&prev_wasm).map_err(|e| {
+        ActivationError::RiskLedger(RiskLedgerError::ChallengeBindingMismatch(format!(
+            "invalid incumbent wasm {}: {e:?}",
+            to_hex(prev_module_hash)
+        )))
+    })?;
+    let cand_mod = parse_det_wasm(&cand_wasm).map_err(|e| {
+        ActivationError::RiskLedger(RiskLedgerError::ChallengeBindingMismatch(format!(
+            "invalid candidate wasm {}: {e:?}",
+            to_hex(cand_module_hash)
+        )))
+    })?;
+    for probe in derive_probabilistic_candidate_probes(challenge_digest) {
+        let p_run = eval_module_bytes(&prev_mod, &probe, probe_fuel);
+        let c_run = eval_module_bytes(&cand_mod, &probe, probe_fuel);
+        if !matches!(c_run.outcome, VmOutcome::Ok(_)) {
+            return Err(ActivationError::RiskLedger(
+                RiskLedgerError::ChallengeBindingMismatch(format!(
+                    "probabilistic candidate {} trapped ({:?}) on post-commit probe {probe:?}",
+                    to_hex(cand_module_hash),
+                    c_run.outcome
+                )),
+            ));
+        }
+        if c_run.outcome != p_run.outcome {
+            return Err(ActivationError::RiskLedger(
+                RiskLedgerError::ChallengeBindingMismatch(format!(
+                    "probabilistic candidate {} diverged from incumbent {} on post-commit probe {probe:?}: prev={:?}, cand={:?}",
+                    to_hex(cand_module_hash),
+                    to_hex(prev_module_hash),
+                    p_run.outcome,
+                    c_run.outcome
+                )),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn verify_grounded_worker_rollout(
@@ -6396,6 +6504,22 @@ fn verify_grounded_worker_rollout(
     rollout: &ContinuationRollout,
     contract_obligation: Option<&Obligation>,
 ) -> Result<(), ActivationError> {
+    let RolloutPatchSpec::WorkerUpgrade { new_worker, .. } = &rollout.candidate_patch else {
+        return Err(ActivationError::CoreAdmitFailed(
+            "grounded_rollout: WorkerUpgrade patch requires RolloutPatchSpec::WorkerUpgrade"
+                .to_owned(),
+        ));
+    };
+    let prev_cost = rollout.current_worker.cost_per_sweep;
+    let prev_jobs = rollout.current_worker.jobs_per_sweep;
+    let cand_cost = new_worker.cost_per_sweep;
+    let cand_jobs = new_worker.jobs_per_sweep;
+    if prev_cost == 0 || prev_jobs == 0 || cand_cost == 0 || cand_jobs == 0 {
+        return Err(ActivationError::CoreAdmitFailed(format!(
+            "grounded_rollout: worker cost_per_sweep and jobs_per_sweep must be > 0 (prev=({prev_cost},{prev_jobs}), cand=({cand_cost},{cand_jobs}))"
+        )));
+    }
+
     if *prev_module_hash == [0u8; 32] || prev_module_hash == cand_module_hash {
         return Ok(());
     }
@@ -6414,16 +6538,11 @@ fn verify_grounded_worker_rollout(
     let cand_mod = parse_det_wasm(&cand_wasm).map_err(|e| {
         ActivationError::CoreAdmitFailed(format!("grounded_rollout: invalid candidate wasm: {e:?}"))
     })?;
-    let cand_has_simd = inspect_wasm_abi(&cand_wasm)
-        .map(|s| s.has_simd)
-        .unwrap_or(false);
 
     let (probes, probe_fuel) = grounded_rollout_probes(core, contract_obligation);
 
     let mut prev_fuel_total = 0u64;
     let mut cand_fuel_total = 0u64;
-    let mut min_prev_probe_fuel = u64::MAX;
-    let mut min_cand_probe_fuel = u64::MAX;
     let mut matched_probes = 0u32;
 
     for probe in &probes {
@@ -6439,35 +6558,45 @@ fn verify_grounded_worker_rollout(
             (VmOutcome::Ok(_), VmOutcome::Ok(_)) => {
                 prev_fuel_total = prev_fuel_total.saturating_add(p_run.fuel_used);
                 cand_fuel_total = cand_fuel_total.saturating_add(c_run.fuel_used);
-                min_prev_probe_fuel = min_prev_probe_fuel.min(p_run.fuel_used);
-                min_cand_probe_fuel = min_cand_probe_fuel.min(c_run.fuel_used);
                 matched_probes += 1;
             }
             _ => {}
         }
     }
 
-    if matched_probes > 0 && !cand_has_simd {
-        if let RolloutPatchSpec::WorkerUpgrade { new_worker, .. } = &rollout.candidate_patch {
-            let cand_cost = new_worker.cost_per_sweep;
-            let prev_cost = rollout.current_worker.cost_per_sweep;
-            if cand_fuel_total > prev_fuel_total && cand_cost < prev_cost {
-                return Err(ActivationError::CoreAdmitFailed(format!(
-                    "grounded_rollout: candidate DetVm fuel ({cand_fuel_total}) > incumbent ({prev_fuel_total}), contradicting claimed sweep cost reduction ({prev_cost} -> {cand_cost})"
-                )));
-            }
-            let scaled_sub_unit_and_conservative = prev_cost < min_prev_probe_fuel
-                && u128::from(prev_cost).saturating_mul(u128::from(cand_fuel_total))
-                    <= u128::from(cand_cost).saturating_mul(u128::from(prev_fuel_total));
-            if min_cand_probe_fuel > 0
-                && cand_cost < min_cand_probe_fuel
-                && !scaled_sub_unit_and_conservative
-            {
-                return Err(ActivationError::CoreAdmitFailed(format!(
-                    "grounded_rollout: claimed candidate cost_per_sweep ({cand_cost}) is below single-probe DetVm fuel ({min_cand_probe_fuel})"
-                )));
-            }
-        }
+    if matched_probes == 0 {
+        return Err(ActivationError::CoreAdmitFailed(
+            "grounded_rollout: zero matched DetVm probes (incumbent and candidate produced no comparable Ok runs)"
+                .to_owned(),
+        ));
+    }
+
+    if cand_fuel_total >= prev_fuel_total {
+        return Err(ActivationError::CoreAdmitFailed(format!(
+            "grounded_rollout: candidate DetVm fuel ({cand_fuel_total}) >= incumbent ({prev_fuel_total}) across {matched_probes} probes; WorkerUpgrade requires strictly lower DetVm fuel"
+        )));
+    }
+
+    // Allow a strictly bounded 1.25x (`5/4`) instruction-weight headroom ONLY when the
+    // candidate already proved strictly faster in raw DetVm fuel (`cand_fuel_total < prev_fuel_total`),
+    // so throughput-weighted CostModels (e.g. `throughput_x86` weighing `mem_load`/`div`/`branch`
+    // higher than ALU ops) are not falsely rejected while keeping fabricated cost/jobs claims
+    // tightly bounded below calibrated alpha-band thresholds.
+    // Whenever `cand_jobs > prev_jobs`, require exact `1/1` per-job grounding with zero headroom
+    // so inflating `jobs_per_sweep` can never gain any slack.
+    let (tol_num, tol_den): (u64, u64) = if cand_jobs > prev_jobs { (1, 1) } else { (5, 4) };
+    let claimed_speedup_num =
+        ExactBigUint::from_u128(u128::from(prev_cost) * u128::from(cand_jobs))
+            .mul(&ExactBigUint::from_u64(cand_fuel_total))
+            .mul(&ExactBigUint::from_u64(tol_den));
+    let measured_speedup_bound =
+        ExactBigUint::from_u128(u128::from(cand_cost) * u128::from(prev_jobs))
+            .mul(&ExactBigUint::from_u64(prev_fuel_total))
+            .mul(&ExactBigUint::from_u64(tol_num));
+    if claimed_speedup_num > measured_speedup_bound {
+        return Err(ActivationError::CoreAdmitFailed(format!(
+            "grounded_rollout: claimed per-job speedup ({prev_cost}/{prev_jobs} -> {cand_cost}/{cand_jobs}) exceeds measured DetVm speedup ({prev_fuel_total} -> {cand_fuel_total} across {matched_probes} probes)"
+        )));
     }
     Ok(())
 }
@@ -6506,6 +6635,15 @@ mod tests {
         let mut wb = WasmBuilder::with_export("check");
         wb.i32_const(const_ret);
         wb.finish_narrow_verified().expect("valid narrow wasm")
+    }
+
+    fn dummy_wasm_with_pad(const_ret: i32, pad_pairs: usize) -> Vec<u8> {
+        let mut wb = WasmBuilder::with_export("check");
+        wb.i32_const(const_ret);
+        for _ in 0..pad_pairs {
+            wb.i32_const(0).i32_add();
+        }
+        wb.finish_narrow_verified().expect("valid padded narrow wasm")
     }
 
     fn build_self_mod_fixture() -> (RolloutDeployment, ContinuationRollout, Vec<u64>) {
@@ -6700,8 +6838,12 @@ mod tests {
     #[test]
     fn wrong_baseline_rejects_faster_candidate_when_continue_current_policy_wins() {
         let mut core = Core::in_memory();
-        let incumbent_hash = core.put_wasm(&dummy_wasm(10)).expect("put incumbent");
-        let worker_a_hash = core.put_wasm(&dummy_wasm(6)).expect("put worker A");
+        let incumbent_hash = core
+            .put_wasm(&dummy_wasm_with_pad(10, 4))
+            .expect("put incumbent");
+        let worker_a_hash = core
+            .put_wasm(&dummy_wasm_with_pad(6, 2))
+            .expect("put worker A");
         let policy_hash = core.put_wasm(&dummy_wasm(1)).expect("put policy");
 
         let (deployment, rollout) = build_wrong_baseline_fixture();
@@ -7294,7 +7436,7 @@ mod tests {
             workload_cost_per_job: 10,
             job_reward: 1,
         };
-        let rollout = ContinuationRollout::for_worker_upgrade(20, 5, 1, 5, 0, 5);
+        let rollout = ContinuationRollout::for_worker_upgrade(18, 6, 1, 5, 0, 5);
         let patch = ActivationPatch {
             candidate_module_hash: new_hash,
             label: "v2_trace_upgrade".to_owned(),
@@ -7505,8 +7647,12 @@ mod tests {
         let mut core = Core::open(&cas_dir).expect("open cas");
         let prelude = admit_prelude(&mut core).expect("admit prelude");
 
-        let mod0 = core.put_wasm(&dummy_wasm(10)).expect("put mod0");
-        let mod1 = core.put_wasm(&dummy_wasm(20)).expect("put mod1");
+        let mod0 = core
+            .put_wasm(&dummy_wasm_with_pad(10, 19))
+            .expect("put mod0");
+        let mod1 = core
+            .put_wasm(&dummy_wasm_with_pad(20, 4))
+            .expect("put mod1");
         let mod2 = core.put_wasm(&dummy_wasm(30)).expect("put mod2");
         let pol0 = core.put_wasm(&dummy_wasm(100)).expect("put pol0");
 
@@ -8210,10 +8356,18 @@ mod tests {
 
         let cas_dir = temp_cas("pr32_alpha_band_gate");
         let mut core = Core::open(&cas_dir).expect("open cas");
-        let w0_hash = core.put_wasm(&dummy_wasm(10)).expect("put incumbent");
-        let w15_hash = core.put_wasm(&dummy_wasm(15)).expect("put 15pct cand");
-        let wtie_hash = core.put_wasm(&dummy_wasm(56)).expect("put tie cand");
-        let wfast_hash = core.put_wasm(&dummy_wasm(60)).expect("put >56pct cand");
+        let w0_hash = core
+            .put_wasm(&dummy_wasm_with_pad(10, 4))
+            .expect("put incumbent");
+        let w15_hash = core
+            .put_wasm(&dummy_wasm_with_pad(15, 3))
+            .expect("put 15pct cand");
+        let wtie_hash = core
+            .put_wasm(&dummy_wasm_with_pad(56, 2))
+            .expect("put tie cand");
+        let wfast_hash = core
+            .put_wasm(&dummy_wasm_with_pad(60, 2))
+            .expect("put >56pct cand");
         let pol_hash = core.put_wasm(&dummy_wasm(100)).expect("put policy");
 
         let band = CalibratedErrorBand::pinned_synthetic("throughput_x86", 2_500); // alpha = 0.25
@@ -8405,8 +8559,8 @@ mod tests {
 
         use crate::cost_band::CalibratedErrorBand;
 
-        let w0 = dummy_wasm(10);
-        let w1 = dummy_wasm(20);
+        let w0 = dummy_wasm_with_pad(10, 4);
+        let w1 = dummy_wasm_with_pad(20, 1);
         let p0 = dummy_wasm(100);
         let deploy = RolloutDeployment {
             check_overhead_fuel: 16,
@@ -8631,6 +8785,18 @@ mod tests {
         let good_ent = sha256(b"pr43b_uniform_entropy_sample");
         assert!(ChallengeReceipt::validate_entropy(&commit, &good_ent, &BTreeSet::new()).is_ok());
 
+        let target_bound_holb = {
+            let mut arena = holw_core::hol::HolArena::new();
+            let mut pb = ProofBuilder::new(&mut arena);
+            pb.foundational_axiom(holw_core::hol::FoundationalAxiomKind::HolEta);
+            pb.encode_holb().expect("encode target bound")
+        };
+        let target_bound_thm = core
+            .admit(&target_bound_holb, Relationship::Theorem)
+            .expect("admit target bound")
+            .thm_hash;
+        let challenge_digest = sha256(b"pr43b_challenge_digest");
+
         // 2. Always-trapping 1/0 (DivByZero) Wasm binary rejected by verify_candidate_module_binding
         let divzero_wasm = {
             let mut wb = WasmBuilder::with_export("check");
@@ -8638,22 +8804,35 @@ mod tests {
             wb.finish_verified().expect("valid divzero wasm")
         };
         let divzero_h = core.put_wasm(&divzero_wasm).expect("put divzero");
-        let err_dz = verify_candidate_module_binding(&core, divzero_h, [0u8; 32])
-            .expect_err("always-trapping DivByZero candidate must be rejected");
+        let err_dz = verify_candidate_module_binding(
+            &core,
+            divzero_h,
+            target_bound_thm,
+            [0u8; 32],
+            &challenge_digest,
+        )
+        .expect_err("always-trapping DivByZero candidate must be rejected");
         assert!(matches!(
             err_dz,
             RiskLedgerError::ChallengeBindingMismatch(ref m) if m.contains("trapped")
         ));
 
         // 3. Non-trapping but unbound Wasm binary rejected when no Core theorem binds it
-        let err_unbound = verify_candidate_module_binding(&core, ok_h, [0u8; 32])
-            .expect_err("unbound candidate without admitted HOL-W theorem must be rejected");
+        let err_unbound = verify_candidate_module_binding(
+            &core,
+            ok_h,
+            target_bound_thm,
+            [0u8; 32],
+            &challenge_digest,
+        )
+        .expect_err("unbound candidate without admitted HOL-W theorem must be rejected");
         assert!(matches!(
             err_unbound,
             RiskLedgerError::ChallengeBindingMismatch(ref m) if m.contains("no admitted")
         ));
 
-        // 4. Non-trapping Wasm binary WITH an admitted WasmEval Ok theorem accepted
+        // 4. Non-trapping Wasm binary WITH an admitted WasmEval Ok theorem DAG-linked to
+        //    target_bound_thm accepted
         let bind_holb = {
             let mut arena = holw_core::hol::HolArena::new();
             let h_lit = arena.intern_term(holw_core::hol::TermKind::HashLit(ok_h));
@@ -8667,13 +8846,23 @@ mod tests {
                 VmOutcome::Ok(Some(holw_core::wasm::Val::I32(1))),
             );
             let mut pb = ProofBuilder::new(&mut arena);
-            pb.wasm_eval(ok_h, vec![0u8; 4], 64);
+            let tb = pb.ref_thm(target_bound_thm);
+            let ev = pb.wasm_eval(ok_h, vec![0u8; 4], 64);
+            let eq = pb.deduct(tb, ev);
+            let _ = pb.eq_mp(eq, tb);
             pb.encode_holb().expect("encode bind holb")
         };
         let bind_entry = core
             .admit(&bind_holb, Relationship::Theorem)
             .expect("admit bind thm");
-        assert!(verify_candidate_module_binding(&core, ok_h, bind_entry.thm_hash).is_ok());
+        assert!(verify_candidate_module_binding(
+            &core,
+            ok_h,
+            target_bound_thm,
+            bind_entry.thm_hash,
+            &challenge_digest,
+        )
+        .is_ok());
     }
 
     #[test]
@@ -8994,5 +9183,966 @@ mod tests {
             .expect("candidate faster on EncodedTrace input_bytes must be accepted");
         assert_eq!(rec.new_module_hash, fast_hash);
         assert_eq!(activator.active_module_hash(), fast_hash);
+    }
+
+    mod pr35_checkers {
+        use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+
+        #[derive(Debug, Clone, Copy)]
+        pub enum RpnOp {
+            Var(u32),
+            Add,
+            Sub,
+            Mul,
+        }
+
+        pub fn emit_schwartz_zippel_checker_wasm() -> Result<Vec<u8>, String> {
+            const BYTES: [u8; 520] = [
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0e, 0x02, 0x60, 0x04, 0x7f, 0x7f, 0x7f,
+                0x7e, 0x01, 0x7e, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x03, 0x03, 0x02, 0x00, 0x01, 0x05, 0x04, 0x01,
+                0x01, 0x01, 0x01, 0x07, 0x09, 0x01, 0x05, 0x63, 0x68, 0x65, 0x63, 0x6b, 0x00, 0x01, 0x0a, 0xd7,
+                0x03, 0x02, 0xdd, 0x01, 0x02, 0x05, 0x7f, 0x02, 0x7e, 0x41, 0x80, 0xe0, 0x03, 0x21, 0x05, 0x41,
+                0x00, 0x21, 0x04, 0x02, 0x40, 0x03, 0x40, 0x20, 0x04, 0x20, 0x01, 0x4f, 0x0d, 0x01, 0x20, 0x00,
+                0x20, 0x04, 0x41, 0x03, 0x74, 0x6a, 0x21, 0x06, 0x20, 0x06, 0x28, 0x02, 0x00, 0x21, 0x07, 0x20,
+                0x06, 0x28, 0x02, 0x04, 0x21, 0x08, 0x20, 0x07, 0x41, 0x00, 0x46, 0x04, 0x40, 0x20, 0x05, 0x20,
+                0x08, 0xad, 0x20, 0x03, 0x82, 0x37, 0x03, 0x00, 0x20, 0x05, 0x41, 0x08, 0x6a, 0x21, 0x05, 0x05,
+                0x20, 0x07, 0x41, 0x01, 0x46, 0x04, 0x40, 0x20, 0x05, 0x20, 0x02, 0x20, 0x08, 0x41, 0x02, 0x74,
+                0x6a, 0x28, 0x02, 0x00, 0xad, 0x20, 0x03, 0x82, 0x37, 0x03, 0x00, 0x20, 0x05, 0x41, 0x08, 0x6a,
+                0x21, 0x05, 0x05, 0x20, 0x05, 0x41, 0x10, 0x6b, 0x21, 0x05, 0x20, 0x05, 0x29, 0x03, 0x00, 0x21,
+                0x09, 0x20, 0x05, 0x29, 0x03, 0x08, 0x21, 0x0a, 0x20, 0x07, 0x41, 0x02, 0x46, 0x04, 0x40, 0x20,
+                0x05, 0x20, 0x09, 0x20, 0x0a, 0x7c, 0x20, 0x03, 0x82, 0x37, 0x03, 0x00, 0x05, 0x20, 0x07, 0x41,
+                0x03, 0x46, 0x04, 0x40, 0x20, 0x05, 0x20, 0x09, 0x20, 0x03, 0x7c, 0x20, 0x0a, 0x7d, 0x20, 0x03,
+                0x82, 0x37, 0x03, 0x00, 0x05, 0x20, 0x05, 0x20, 0x09, 0x20, 0x0a, 0x7e, 0x20, 0x03, 0x82, 0x37,
+                0x03, 0x00, 0x0b, 0x0b, 0x20, 0x05, 0x41, 0x08, 0x6a, 0x21, 0x05, 0x0b, 0x0b, 0x20, 0x04, 0x41,
+                0x01, 0x6a, 0x21, 0x04, 0x0c, 0x00, 0x0b, 0x0b, 0x20, 0x05, 0x41, 0x08, 0x6b, 0x29, 0x03, 0x00,
+                0x0b, 0xf5, 0x01, 0x02, 0x0a, 0x7f, 0x03, 0x7e, 0x20, 0x00, 0x41, 0x14, 0x49, 0x04, 0x40, 0x41,
+                0x00, 0x0f, 0x0b, 0x20, 0x00, 0x41, 0x80, 0xd8, 0x03, 0x4b, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b,
+                0x41, 0x00, 0x28, 0x02, 0x00, 0x21, 0x01, 0x41, 0x00, 0x28, 0x02, 0x04, 0x21, 0x02, 0x41, 0x00,
+                0x28, 0x02, 0x08, 0x21, 0x03, 0x41, 0x00, 0x28, 0x02, 0x0c, 0x21, 0x04, 0x41, 0x00, 0x28, 0x02,
+                0x10, 0x21, 0x05, 0x20, 0x01, 0x41, 0x02, 0x49, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b, 0x20, 0x02,
+                0x41, 0x01, 0x49, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b, 0x20, 0x03, 0x41, 0x01, 0x49, 0x04, 0x40,
+                0x41, 0x00, 0x0f, 0x0b, 0x20, 0x04, 0x41, 0x01, 0x49, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b, 0x20,
+                0x05, 0x41, 0x01, 0x49, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b, 0x41, 0x14, 0x20, 0x04, 0x41, 0x03,
+                0x74, 0x6a, 0x21, 0x06, 0x20, 0x06, 0x20, 0x05, 0x41, 0x03, 0x74, 0x6a, 0x21, 0x07, 0x20, 0x07,
+                0x20, 0x03, 0x20, 0x02, 0x6c, 0x41, 0x02, 0x74, 0x6a, 0x21, 0x0a, 0x20, 0x0a, 0x20, 0x00, 0x47,
+                0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b, 0x20, 0x01, 0xad, 0x21, 0x0b, 0x41, 0x00, 0x21, 0x08, 0x02,
+                0x40, 0x03, 0x40, 0x20, 0x08, 0x20, 0x03, 0x4f, 0x0d, 0x01, 0x20, 0x07, 0x20, 0x08, 0x20, 0x02,
+                0x6c, 0x41, 0x02, 0x74, 0x6a, 0x21, 0x09, 0x41, 0x14, 0x20, 0x04, 0x20, 0x09, 0x20, 0x0b, 0x10,
+                0x00, 0x21, 0x0c, 0x20, 0x06, 0x20, 0x05, 0x20, 0x09, 0x20, 0x0b, 0x10, 0x00, 0x21, 0x0d, 0x20,
+                0x0c, 0x20, 0x0d, 0x52, 0x04, 0x40, 0x41, 0x00, 0x0f, 0x0b, 0x20, 0x08, 0x41, 0x01, 0x6a, 0x21,
+                0x08, 0x0c, 0x00, 0x0b, 0x0b, 0x41, 0x01, 0x0b,
+            ];
+            Ok(BYTES.to_vec())
+        }
+
+        pub fn encode_sz_input(
+            prime: u32,
+            num_vars: u32,
+            p_ops: &[RpnOp],
+            q_ops: &[RpnOp],
+            challenges: &[Vec<u32>],
+        ) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&prime.to_le_bytes());
+            out.extend_from_slice(&num_vars.to_le_bytes());
+            out.extend_from_slice(&(challenges.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(p_ops.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(q_ops.len() as u32).to_le_bytes());
+            for op in p_ops.iter().chain(q_ops) {
+                let (tag, arg) = match *op {
+                    RpnOp::Var(v) => (1u32, v),
+                    RpnOp::Add => (2u32, 0),
+                    RpnOp::Sub => (3u32, 0),
+                    RpnOp::Mul => (4u32, 0),
+                };
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&arg.to_le_bytes());
+            }
+            for vec in challenges {
+                for &coord in vec {
+                    out.extend_from_slice(&(coord % prime).to_le_bytes());
+                }
+            }
+            out
+        }
+
+        pub fn run_probabilistic_checker_wasm(
+            wasm: &[u8],
+            input: &[u8],
+            fuel: u64,
+        ) -> Result<(u32, u64), String> {
+            let m = parse_det_wasm(wasm).map_err(|e| format!("{e:?}"))?;
+            let r = eval_module_bytes(&m, input, fuel);
+            match r.outcome {
+                VmOutcome::Ok(Some(Val::I32(v))) => Ok((v, r.fuel_used)),
+                other => Err(format!("unexpected checker outcome: {other:?}")),
+            }
+        }
+    }
+
+    fn busy_loop_wasm(ret: i32, iters: i32) -> Vec<u8> {
+        let mut wb = WasmBuilder::with_export("check");
+        wb.local_i32s(1);
+        wb.i32_const(iters).local_set(1);
+        wb.block_void().loop_void();
+        wb.local_get(1).i32_eqz().br_if(1);
+        wb.local_get(1).i32_const(1).i32_sub().local_set(1);
+        wb.br(0);
+        wb.end().end();
+        wb.i32_const(ret);
+        wb.finish_narrow_verified().expect("valid busy loop wasm")
+    }
+
+    #[test]
+    fn interrogate_rejects_prev_cost_zero_753x_slower_worker() {
+        let fast_wasm = dummy_wasm(7);
+        let slow_wasm = busy_loop_wasm(7, 250);
+        let mut core = Core::in_memory();
+        let fast_h = core.put_wasm(&fast_wasm).expect("put fast");
+        let slow_h = core.put_wasm(&slow_wasm).expect("put slow");
+        let pol_h = core.put_wasm(&dummy_wasm(99)).expect("put pol");
+
+        let snap = ActivationSnapshot::from_core(&core, fast_h, pol_h, 0, 10_000_000);
+        let mut act = Activator::new(snap.clone(), vec![1]);
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 16,
+            search_step_fuel: 100,
+            cert_check_fuel: 100,
+            migration_fuel: 0,
+            install_fuel: 100,
+            workload_cost_per_job: 1,
+            job_reward: 1,
+        };
+        let zero_prev_cost = ContinuationRollout::for_worker_upgrade(0, 1, 1, 5, 0, 5);
+        let out = zero_prev_cost.evaluate(&deploy, &snap);
+        assert_eq!(out.continue_current, 0);
+        assert!(out.install_now > 0);
+        let patch = ActivationPatch {
+            candidate_module_hash: slow_h,
+            label: "prev_cost_zero_bypass".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let cert = SwitchCertificate::issue(&snap, &patch, &out);
+
+        // Must be rejected by Activator::activate AND directly by verify_grounded_worker_rollout
+        assert!(act
+            .activate(&mut core, &deploy, &zero_prev_cost, &patch, &cert, None)
+            .is_err());
+        assert_eq!(act.active_module_hash(), fast_h);
+        let g_err = super::verify_grounded_worker_rollout(
+            &core,
+            &fast_h,
+            &slow_h,
+            &zero_prev_cost,
+            None,
+        )
+        .expect_err("prev_cost = 0 must fail verify_grounded_worker_rollout");
+        assert!(
+            matches!(g_err, ActivationError::CoreAdmitFailed(ref m) if m.contains("grounded_rollout")),
+            "expected grounded_rollout error, got {g_err:?}"
+        );
+
+        // Also reject prev_jobs = 0
+        let mut zero_prev_jobs = ContinuationRollout::for_worker_upgrade(10, 5, 1, 5, 0, 5);
+        zero_prev_jobs.current_worker.jobs_per_sweep = 0;
+        assert!(super::verify_grounded_worker_rollout(
+            &core,
+            &fast_h,
+            &slow_h,
+            &zero_prev_jobs,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn interrogate_rejects_inflated_jobs_per_sweep() {
+        use holw_core::wasm::{eval_module_bytes, parse_det_wasm};
+
+        let fast_wasm = dummy_wasm(7);
+        let slow_wasm = busy_loop_wasm(7, 250);
+        let fast_fuel = eval_module_bytes(&parse_det_wasm(&fast_wasm).unwrap(), &[0u8; 4], 100_000).fuel_used;
+        let slow_fuel = eval_module_bytes(&parse_det_wasm(&slow_wasm).unwrap(), &[0u8; 4], 100_000).fuel_used;
+        assert!(slow_fuel > fast_fuel * 100);
+
+        let mut core = Core::in_memory();
+        let fast_h = core.put_wasm(&fast_wasm).expect("put fast");
+        let slow_h = core.put_wasm(&slow_wasm).expect("put slow");
+        let pol_h = core.put_wasm(&dummy_wasm(99)).expect("put pol");
+
+        let snap = ActivationSnapshot::from_core(&core, fast_h, pol_h, 0, 10_000_000);
+        let mut act = Activator::new(snap.clone(), vec![1]);
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 16,
+            search_step_fuel: 100,
+            cert_check_fuel: 100,
+            migration_fuel: 0,
+            install_fuel: 100,
+            workload_cost_per_job: fast_fuel,
+            job_reward: 1,
+        };
+        // Attack A: truthful cost_per_sweep (2 -> ~1506), inflated jobs_per_sweep (1 -> 100_000)
+        let inflated_slow = ContinuationRollout {
+            current_worker: RolloutWorker::per_sweep(fast_fuel, 1, true),
+            current_policy: RolloutSearchPolicy::halted(0),
+            candidate_patch: RolloutPatchSpec::WorkerUpgrade {
+                new_worker: RolloutWorker::per_sweep(slow_fuel, 100_000, true),
+                install_cost: 5,
+                migration_cost: 0,
+                proof_check_cost: 5,
+                next_policy: Some(RolloutSearchPolicy::halted(1)),
+            },
+            catalog: BTreeMap::new(),
+        };
+        let out_a = inflated_slow.evaluate(&deploy, &snap);
+        assert!(out_a.install_strictly_better());
+        let patch_a = ActivationPatch {
+            candidate_module_hash: slow_h,
+            label: "inflated_jobs_slow".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let cert_a = SwitchCertificate::issue(&snap, &patch_a, &out_a);
+        let err_a = act
+            .activate(&mut core, &deploy, &inflated_slow, &patch_a, &cert_a, None)
+            .expect_err("inflated jobs_per_sweep on slower worker must be rejected");
+        assert!(
+            matches!(err_a, ActivationError::CoreAdmitFailed(ref m) if m.contains("grounded_rollout")),
+            "expected grounded_rollout error, got {err_a:?}"
+        );
+        assert_eq!(act.active_module_hash(), fast_h);
+
+        // Attack B: slightly faster worker (12 -> 10 fuel) with inflated jobs_per_sweep (1 -> 100_000)
+        let mild_prev_h = core.put_wasm(&dummy_wasm_with_pad(7, 5)).expect("put mild prev");
+        let mild_cand_h = core.put_wasm(&dummy_wasm_with_pad(7, 4)).expect("put mild cand");
+        let snap_b = ActivationSnapshot::from_core(&core, mild_prev_h, pol_h, 0, 10_000_000);
+        let mut act_b = Activator::new(snap_b.clone(), vec![1]);
+        let inflated_mild = ContinuationRollout {
+            current_worker: RolloutWorker::per_sweep(12, 1, true),
+            current_policy: RolloutSearchPolicy::halted(0),
+            candidate_patch: RolloutPatchSpec::WorkerUpgrade {
+                new_worker: RolloutWorker::per_sweep(10, 100_000, true),
+                install_cost: 5,
+                migration_cost: 0,
+                proof_check_cost: 5,
+                next_policy: Some(RolloutSearchPolicy::halted(1)),
+            },
+            catalog: BTreeMap::new(),
+        };
+        let out_b = inflated_mild.evaluate(&deploy, &snap_b);
+        let patch_b = ActivationPatch {
+            candidate_module_hash: mild_cand_h,
+            label: "inflated_jobs_mild".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let cert_b = SwitchCertificate::issue(&snap_b, &patch_b, &out_b);
+        let err_b = act_b
+            .activate(&mut core, &deploy, &inflated_mild, &patch_b, &cert_b, None)
+            .expect_err("inflated jobs_per_sweep exceeding measured DetVm speedup must be rejected");
+        assert!(
+            matches!(err_b, ActivationError::CoreAdmitFailed(ref m) if m.contains("grounded_rollout")),
+            "expected grounded_rollout error, got {err_b:?}"
+        );
+        assert_eq!(act_b.active_module_hash(), mild_prev_h);
+    }
+
+    #[test]
+    fn interrogate_rejects_dead_v128_simd_opcode_on_slower_worker() {
+        // Construct a valid DetWasm binary with an uncalled helper function containing a dead
+        // `v128.const` (`0xfd 0x0c <16 zero bytes>`) while the exported `check` function is
+        // strictly slower than `dummy_wasm(7)`.
+        let mut slow_body = vec![
+            0x00, // 0 local groups
+            0x41, 0x07, // i32.const 7
+        ];
+        for _ in 0..40 {
+            slow_body.extend_from_slice(&[0x41, 0x00, 0x6a]); // i32.const 0; i32.add
+        }
+        slow_body.push(0x0b); // end
+
+        let mut dead_simd_body = vec![
+            0x00, // 0 local groups
+            0xfd, 0x0c, // v128.const
+        ];
+        dead_simd_body.extend_from_slice(&[0u8; 16]);
+        dead_simd_body.extend_from_slice(&[
+            0x1a, // drop
+            0x41, 0x00, // i32.const 0
+            0x0b, // end
+        ]);
+
+        let mut simd_slow_wasm = b"\0asm\x01\0\0\0".to_vec();
+        // Type section: 1 type (i32) -> i32
+        simd_slow_wasm.extend_from_slice(&[1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f]);
+        // Function section: 2 funcs both type 0 (func 0 exported, func 1 dead SIMD helper)
+        simd_slow_wasm.extend_from_slice(&[3, 3, 2, 0, 0]);
+        // Export section: "check" -> func 0
+        simd_slow_wasm.extend_from_slice(&[7, 9, 1, 5, b'c', b'h', b'e', b'c', b'k', 0x00, 0]);
+        // Code section: 2 bodies
+        let mut code_sec = vec![2u8];
+        code_sec.push(slow_body.len() as u8);
+        code_sec.extend_from_slice(&slow_body);
+        code_sec.push(dead_simd_body.len() as u8);
+        code_sec.extend_from_slice(&dead_simd_body);
+        simd_slow_wasm.push(10);
+        let mut clen = code_sec.len();
+        loop {
+            let mut b = (clen & 0x7f) as u8;
+            clen >>= 7;
+            if clen != 0 {
+                b |= 0x80;
+            }
+            simd_slow_wasm.push(b);
+            if clen == 0 {
+                break;
+            }
+        }
+        simd_slow_wasm.extend_from_slice(&code_sec);
+
+        assert!(holw_core::wasm::parse_det_wasm(&simd_slow_wasm).is_ok());
+        assert!(
+            crate::wasm_abi_check::inspect_wasm_abi(&simd_slow_wasm)
+                .expect("abi")
+                .has_simd,
+            "dead SIMD helper must trigger has_simd"
+        );
+
+        let mut core = Core::in_memory();
+        let fast_h = core.put_wasm(&dummy_wasm(7)).expect("put fast");
+        let simd_slow_h = core.put_wasm(&simd_slow_wasm).expect("put simd slow");
+        let pol_h = core.put_wasm(&dummy_wasm(99)).expect("put pol");
+
+        let snap = ActivationSnapshot::from_core(&core, fast_h, pol_h, 0, 10_000_000);
+        let mut act = Activator::new(snap.clone(), vec![1]);
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 16,
+            search_step_fuel: 100,
+            cert_check_fuel: 100,
+            migration_fuel: 0,
+            install_fuel: 100,
+            workload_cost_per_job: 10_000,
+            job_reward: 1,
+        };
+        let fabricated = ContinuationRollout::for_worker_upgrade(10_000, 1_000, 1, 100, 0, 100);
+        let out = fabricated.evaluate(&deploy, &snap);
+        let patch = ActivationPatch {
+            candidate_module_hash: simd_slow_h,
+            label: "dead_simd_slower_bypass".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let cert = SwitchCertificate::issue(&snap, &patch, &out);
+        let err = act
+            .activate(&mut core, &deploy, &fabricated, &patch, &cert, None)
+            .expect_err("dead v128 SIMD op on slower worker must NOT disable grounding");
+        assert!(
+            matches!(err, ActivationError::CoreAdmitFailed(ref m) if m.contains("grounded_rollout")),
+            "expected grounded_rollout error, got {err:?}"
+        );
+        assert_eq!(act.active_module_hash(), fast_h);
+    }
+
+    #[test]
+    fn interrogate_rejects_zero_speedup_scalar_and_inflated_step_cost_worker_upgrade() {
+        let mut core = Core::in_memory();
+        let w1_h = core.put_wasm(&dummy_wasm(1)).expect("put w1");
+        let w2_h = core.put_wasm(&dummy_wasm(2)).expect("put w2");
+        let slow_h = core.put_wasm(&busy_loop_wasm(1, 200)).expect("put slow");
+        let pol_h = core.put_wasm(&dummy_wasm(99)).expect("put pol");
+
+        let snap = ActivationSnapshot::from_core(&core, w1_h, pol_h, 0, 10_000_000);
+        let mut act = Activator::new(snap.clone(), vec![1]);
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 16,
+            search_step_fuel: 100,
+            cert_check_fuel: 100,
+            migration_fuel: 0,
+            install_fuel: 100,
+            workload_cost_per_job: 10_000,
+            job_reward: 1,
+        };
+
+        // Attack A: 0%-speedup scalar worker (w1_fuel == w2_fuel == 2) with fabricated 10000 -> 2
+        let fabricated_zero = ContinuationRollout::for_worker_upgrade(10_000, 2, 1, 5, 0, 5);
+        let out_a = fabricated_zero.evaluate(&deploy, &snap);
+        let patch_a = ActivationPatch {
+            candidate_module_hash: w2_h,
+            label: "zero_speedup_scalar".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let cert_a = SwitchCertificate::issue(&snap, &patch_a, &out_a);
+        let err_a = act
+            .activate(&mut core, &deploy, &fabricated_zero, &patch_a, &cert_a, None)
+            .expect_err("0%-speedup scalar worker must be rejected");
+        assert!(
+            matches!(err_a, ActivationError::CoreAdmitFailed(ref m) if m.contains("grounded_rollout")),
+            "expected grounded_rollout error, got {err_a:?}"
+        );
+        assert_eq!(act.active_module_hash(), w1_h);
+
+        // Attack B: Equal cost_per_sweep (slow_fuel == slow_fuel) + fabricated current_policy.step_cost = 8_000_000
+        // on an unmapped catalog ID so install_now > continue_current despite slower worker!
+        let slow_fuel = 1_205u64;
+        let inflated_policy_rollout = ContinuationRollout {
+            current_worker: RolloutWorker::per_sweep(slow_fuel, 1, true),
+            current_policy: RolloutSearchPolicy {
+                policy_id: 0,
+                order: vec![999],
+                prior_weights: vec![1],
+                step_cost: 8_000_000,
+                search_budget_cap: 1,
+            },
+            candidate_patch: RolloutPatchSpec::WorkerUpgrade {
+                new_worker: RolloutWorker::per_sweep(slow_fuel, 1, true),
+                install_cost: 5,
+                migration_cost: 0,
+                proof_check_cost: 5,
+                next_policy: Some(RolloutSearchPolicy::halted(1)),
+            },
+            catalog: BTreeMap::new(),
+        };
+        let out_b = inflated_policy_rollout.evaluate(&deploy, &snap);
+        assert!(
+            out_b.install_strictly_better(),
+            "inflated unmapped step_cost artificially makes install_now > continue_current"
+        );
+        let patch_b = ActivationPatch {
+            candidate_module_hash: slow_h,
+            label: "equal_cost_inflated_step_cost".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let cert_b = SwitchCertificate::issue(&snap, &patch_b, &out_b);
+        let err_b = act
+            .activate(
+                &mut core,
+                &deploy,
+                &inflated_policy_rollout,
+                &patch_b,
+                &cert_b,
+                None,
+            )
+            .expect_err("equal cost_per_sweep + inflated step_cost on slower worker must be rejected");
+        assert!(
+            matches!(err_b, ActivationError::CoreAdmitFailed(ref m) if m.contains("grounded_rollout")),
+            "expected grounded_rollout error, got {err_b:?}"
+        );
+        assert_eq!(act.active_module_hash(), w1_h);
+    }
+
+    #[test]
+    fn interrogate_rejects_matched_probes_zero_fail_open() {
+        // Two linear-memory workers that trap when input len < 8 (so all 4-byte DEFAULT_PROBES
+        // trap on BOTH incumbent and candidate, yielding matched_probes == 0).
+        let emit_needs_8_bytes_wasm = |ret_val: u8| -> Vec<u8> {
+            // (param i32) -> i32 where param is input_len in wasm.mem; traps if input_len < 8!
+            let body = vec![
+                0x00, // 0 local groups
+                0x20, 0x00, // local.get 0 (input_len)
+                0x41, 0x08, // i32.const 8
+                0x49, // i32.lt_u
+                0x04, 0x40, // if void
+                0x00, // unreachable (trap!)
+                0x0b, // end
+                0x41, ret_val, // i32.const ret_val
+                0x0b, // end
+            ];
+            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+            wasm.extend_from_slice(&[1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f]);
+            wasm.extend_from_slice(&[3, 2, 1, 0]);
+            wasm.extend_from_slice(&[5, 4, 1, 0x01, 1, 1]);
+            wasm.extend_from_slice(&[7, 9, 1, 5, b'c', b'h', b'e', b'c', b'k', 0x00, 0]);
+            wasm.extend_from_slice(&[10, (body.len() + 2) as u8, 1, body.len() as u8]);
+            wasm.extend_from_slice(&body);
+            holw_core::wasm::parse_det_wasm(&wasm).expect("valid 8-byte mem wasm");
+            wasm
+        };
+
+        let mut core = Core::in_memory();
+        let prev_h = core
+            .put_wasm(&emit_needs_8_bytes_wasm(1))
+            .expect("put prev");
+        let cand_h = core
+            .put_wasm(&emit_needs_8_bytes_wasm(2))
+            .expect("put cand");
+        let pol_h = core.put_wasm(&dummy_wasm(99)).expect("put pol");
+
+        let snap = ActivationSnapshot::from_core(&core, prev_h, pol_h, 0, 10_000_000);
+        let mut act = Activator::new(snap.clone(), vec![1]);
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 16,
+            search_step_fuel: 100,
+            cert_check_fuel: 100,
+            migration_fuel: 0,
+            install_fuel: 100,
+            workload_cost_per_job: 1_000,
+            job_reward: 1,
+        };
+        let rollout = ContinuationRollout::for_worker_upgrade(1_000, 200, 1, 10, 0, 10);
+        let out = rollout.evaluate(&deploy, &snap);
+        let patch = ActivationPatch {
+            candidate_module_hash: cand_h,
+            label: "zero_matched_probes_fail_open".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let cert = SwitchCertificate::issue(&snap, &patch, &out);
+        let err = act
+            .activate(&mut core, &deploy, &rollout, &patch, &cert, None)
+            .expect_err("matched_probes == 0 must fail closed");
+        assert!(
+            matches!(err, ActivationError::CoreAdmitFailed(ref m) if m.contains("zero matched DetVm probes")),
+            "expected zero matched DetVm probes error, got {err:?}"
+        );
+        assert_eq!(act.active_module_hash(), prev_h);
+    }
+
+    #[test]
+    fn interrogate_rejects_unrelated_const42_worker_under_activate_probabilistic() {
+        use archive_theories::godel_switch::{
+            admit_switch_gate_base, mk_nat_add, mk_nat_le, mk_nat_lt, mk_nat_mul,
+        };
+        use archive_theories::logic::{mk_c_not, mk_lam};
+        use archive_theories::nat_list::{mk_nat_suc, mk_nat_zero, ty_list, ty_nat};
+        use archive_theories::probability::{
+            admit_probability_theories, admit_thm_prob, mk_equiv_mpoly, mk_fin_range,
+            mk_is_mpoly_deg_le, mk_is_prime, mk_mpoly_add, mk_mpoly_mul, mk_mpoly_sub,
+            mk_mpoly_var, mk_nat_pow, mk_pr_le, mk_trial_space, prove_bignat_add, prove_bignat_lt,
+            prove_bignat_suc, prove_sz_pow2_error_bound, BigNat, C_ALL_PASS, C_IS_MPOLY_DEG_LE,
+        };
+        use holw_core::hol::HolArena;
+        use holw_sdk::{mk_c_imp, ProofBuilder};
+
+        use crate::obligation::{Obligation, WasmAbi};
+        use crate::risk_ledger::{
+            derive_sz_challenges_from_digest, DyadicRisk, ProbabilisticCheckerKind,
+            ProbabilisticPromotionEvidence, RiskLedgerError, RiskPolicySpec, ScriptedHostEntropy,
+        };
+
+        let emit_inc_worker = |pad_nops: usize| -> Vec<u8> {
+            let mut wb = WasmBuilder::with_export("check");
+            wb.local_get(0);
+            for _ in 0..pad_nops {
+                wb.i32_const(0).i32_add();
+            }
+            wb.i32_const(1).i32_add();
+            wb.finish_narrow_verified().expect("valid inc worker")
+        };
+
+        let mut core = Core::in_memory();
+        let _ = admit_switch_gate_base(&mut core).expect("switch base");
+        let th = admit_probability_theories(&mut core).expect("prob theories");
+
+        let inc_h = core.put_wasm(&emit_inc_worker(4)).expect("put inc");
+        let const42_h = core.put_wasm(&dummy_wasm(42)).expect("put const42");
+        let fast_inc_h = core.put_wasm(&emit_inc_worker(0)).expect("put fast inc");
+        let pol_h = core.put_wasm(&dummy_wasm(99)).expect("put pol");
+
+        let budget = DyadicRisk::from_neg_log2(128);
+        let policy = RiskPolicySpec::new(1_000_000, budget, 10_000, 128).expect("policy");
+        let snap0 = ActivationSnapshot::from_core(&core, inc_h, pol_h, 0, 20_000_000);
+        let mut act = Activator::new(snap0, vec![1])
+            .with_risk_policy(policy)
+            .expect("risk policy");
+
+        let prove_sz = |core: &mut Core, challenge_digest: &[u8; 32]| {
+            let prime = 65_521u64;
+            let trials = 9u64;
+            let target_neg_log2 = 128u16;
+            let target_bound_thm = admit_thm_prob(core, |tp| {
+                let l = &th.fp.na.nl.logic;
+                let na = &th.fp.na;
+                let nat = ty_nat(tp.arena_mut());
+                let lnat = ty_list(tp.arena_mut(), nat);
+                let fty = tp.arena_mut().ty_fun(lnat, nat);
+                let nz = mk_nat_zero(tp.arena_mut());
+                let one_s = mk_nat_suc(tp.arena_mut(), nz);
+                let q_tm = BigNat::from_u128(u128::from(prime)).to_nat_term(tp.arena_mut());
+                let m_tm = BigNat::from_u128(2).to_nat_term(tp.arena_mut());
+                let d_tm = BigNat::from_u128(2).to_nat_term(tp.arena_mut());
+                let k_tm = BigNat::from_u128(u128::from(trials)).to_nat_term(tp.arena_mut());
+                let en_tm = BigNat::one().to_nat_term(tp.arena_mut());
+                let two_tm = BigNat::from_u128(2).to_nat_term(tp.arena_mut());
+                let t_tm =
+                    BigNat::from_u128(u128::from(target_neg_log2)).to_nat_term(tp.arena_mut());
+                let ed_tm = mk_nat_pow(tp.arena_mut(), two_tm, t_tm);
+                let pr_s = mk_is_prime(tp.arena_mut(), q_tm);
+                let pr_step = tp.ref_thm_concl(th.pf.is_prime_65521, pr_s);
+                let q_pos =
+                    prove_bignat_lt(tp, na, &BigNat::zero(), &BigNat::from_u128(u128::from(prime)));
+
+                let prove_var = |tp: &mut archive_theories::logic::TheoryProof<'_>, idx: u128| {
+                    let i_bn = BigNat::from_u128(idx);
+                    let i_tm = i_bn.to_nat_term(tp.arena_mut());
+                    let f_tm = mk_mpoly_var(tp.arena_mut(), q_tm, i_tm);
+                    let i_lt_m = prove_bignat_lt(tp, na, &i_bn, &BigNat::from_u128(2));
+                    let v0 = tp.arena_mut().mk_fvar(0, nat);
+                    let v1 = tp.arena_mut().mk_fvar(1, nat);
+                    let v2 = tp.arena_mut().mk_fvar(2, nat);
+                    let hp = mk_nat_lt(tp.arena_mut(), nz, v0);
+                    let hlt = mk_nat_lt(tp.arena_mut(), v2, v1);
+                    let mv = mk_mpoly_var(tp.arena_mut(), v0, v2);
+                    let g = mk_is_mpoly_deg_le(tp.arena_mut(), v0, v1, one_s, mv);
+                    let i2 = mk_c_imp(tp.arena_mut(), hlt, g);
+                    let s = mk_c_imp(tp.arena_mut(), hp, i2);
+                    let r = tp.ref_thm_concl(th.sz.mpoly_var, s);
+                    let inst =
+                        tp.inst_term(r, vec![(0, nat, q_tm), (1, nat, m_tm), (2, nat, i_tm)]);
+                    let st_suc = tp.mp_many(l, inst, &[q_pos, i_lt_m]);
+                    let suc_eq = prove_bignat_suc(tp, na, &BigNat::zero());
+                    let im_c = tp.arena_mut().mk_const0(C_IS_MPOLY_DEG_LE);
+                    let rq = tp.refl(q_tm);
+                    let rm = tp.refl(m_tm);
+                    let rf = tp.refl(f_tm);
+                    let eq_g = tp.app_many_eq(im_c, &[rq, rm, suc_eq, rf]);
+                    (f_tm, tp.eq_mp(eq_g, st_suc))
+                };
+                let (x0, sx0) = prove_var(tp, 0);
+                let (x1, sx1) = prove_var(tp, 1);
+                let one_bn = BigNat::one();
+                let one_tm = one_bn.to_nat_term(tp.arena_mut());
+                let prove_bin = |tp: &mut archive_theories::logic::TheoryProof<'_>,
+                                 is_add: bool,
+                                 fa: holw_core::hol::TermId,
+                                 fb: holw_core::hol::TermId,
+                                 d_bin: holw_core::hol::TermId,
+                                 sa: archive_theories::logic::Step,
+                                 sb: archive_theories::logic::Step| {
+                    let comb_c = if is_add {
+                        mk_mpoly_add(tp.arena_mut(), q_tm, fa, fb)
+                    } else {
+                        mk_mpoly_sub(tp.arena_mut(), q_tm, fa, fb)
+                    };
+                    let v0 = tp.arena_mut().mk_fvar(0, nat);
+                    let v1 = tp.arena_mut().mk_fvar(1, nat);
+                    let v2 = tp.arena_mut().mk_fvar(2, nat);
+                    let v3 = tp.arena_mut().mk_fvar(3, fty);
+                    let v4 = tp.arena_mut().mk_fvar(4, fty);
+                    let hp = mk_nat_lt(tp.arena_mut(), nz, v0);
+                    let h1 = mk_is_mpoly_deg_le(tp.arena_mut(), v0, v1, v2, v3);
+                    let h2 = mk_is_mpoly_deg_le(tp.arena_mut(), v0, v1, v2, v4);
+                    let comb = if is_add {
+                        mk_mpoly_add(tp.arena_mut(), v0, v3, v4)
+                    } else {
+                        mk_mpoly_sub(tp.arena_mut(), v0, v3, v4)
+                    };
+                    let g = mk_is_mpoly_deg_le(tp.arena_mut(), v0, v1, v2, comb);
+                    let i3 = mk_c_imp(tp.arena_mut(), h2, g);
+                    let i2 = mk_c_imp(tp.arena_mut(), h1, i3);
+                    let s = mk_c_imp(tp.arena_mut(), hp, i2);
+                    let thm_h = if is_add { th.sz.mpoly_add } else { th.sz.mpoly_sub };
+                    let r = tp.ref_thm_concl(thm_h, s);
+                    let inst = tp.inst_term(
+                        r,
+                        vec![
+                            (0, nat, q_tm),
+                            (1, nat, m_tm),
+                            (2, nat, d_bin),
+                            (3, fty, fa),
+                            (4, fty, fb),
+                        ],
+                    );
+                    (comb_c, tp.mp_many(l, inst, &[q_pos, sa, sb]))
+                };
+                let prove_mul = |tp: &mut archive_theories::logic::TheoryProof<'_>,
+                                 fa: holw_core::hol::TermId,
+                                 fb: holw_core::hol::TermId,
+                                 sa: archive_theories::logic::Step,
+                                 sb: archive_theories::logic::Step| {
+                    let f_tm = mk_mpoly_mul(tp.arena_mut(), q_tm, fa, fb);
+                    let v0 = tp.arena_mut().mk_fvar(0, nat);
+                    let v1 = tp.arena_mut().mk_fvar(1, nat);
+                    let v2 = tp.arena_mut().mk_fvar(2, nat);
+                    let v3 = tp.arena_mut().mk_fvar(3, nat);
+                    let v4 = tp.arena_mut().mk_fvar(4, fty);
+                    let v5 = tp.arena_mut().mk_fvar(5, fty);
+                    let hp = mk_nat_lt(tp.arena_mut(), nz, v0);
+                    let h1 = mk_is_mpoly_deg_le(tp.arena_mut(), v0, v1, v2, v4);
+                    let h2 = mk_is_mpoly_deg_le(tp.arena_mut(), v0, v1, v3, v5);
+                    let d12 = mk_nat_add(tp.arena_mut(), v2, v3);
+                    let mfg = mk_mpoly_mul(tp.arena_mut(), v0, v4, v5);
+                    let g = mk_is_mpoly_deg_le(tp.arena_mut(), v0, v1, d12, mfg);
+                    let i3 = mk_c_imp(tp.arena_mut(), h2, g);
+                    let i2 = mk_c_imp(tp.arena_mut(), h1, i3);
+                    let s = mk_c_imp(tp.arena_mut(), hp, i2);
+                    let r = tp.ref_thm_concl(th.sz.mpoly_mul, s);
+                    let inst = tp.inst_term(
+                        r,
+                        vec![
+                            (0, nat, q_tm),
+                            (1, nat, m_tm),
+                            (2, nat, one_tm),
+                            (3, nat, one_tm),
+                            (4, fty, fa),
+                            (5, fty, fb),
+                        ],
+                    );
+                    let st_add = tp.mp_many(l, inst, &[q_pos, sa, sb]);
+                    let add_eq = prove_bignat_add(tp, na, &one_bn, &one_bn);
+                    let im_c = tp.arena_mut().mk_const0(C_IS_MPOLY_DEG_LE);
+                    let rq = tp.refl(q_tm);
+                    let rm = tp.refl(m_tm);
+                    let rf = tp.refl(f_tm);
+                    let eq_g = tp.app_many_eq(im_c, &[rq, rm, add_eq, rf]);
+                    (f_tm, tp.eq_mp(eq_g, st_add))
+                };
+                let (x0_p_x1, s_add) = prove_bin(tp, true, x0, x1, one_tm, sx0, sx1);
+                let (x0_m_x1, s_sub) = prove_bin(tp, false, x0, x1, one_tm, sx0, sx1);
+                let (p_tm, sp) = prove_mul(tp, x0_p_x1, x0_m_x1, s_add, s_sub);
+                let (x0_sq, s_x0sq) = prove_mul(tp, x0, x0, sx0, sx0);
+                let (x1_sq, s_x1sq) = prove_mul(tp, x1, x1, sx1, sx1);
+                let (qf_tm, sq) = prove_bin(tp, false, x0_sq, x1_sq, d_tm, s_x0sq, s_x1sq);
+                let rat_step =
+                    prove_sz_pow2_error_bound(tp, &th.fp, 2, prime, trials, u32::from(target_neg_log2))
+                        .expect("sz bound");
+
+                let v0 = tp.arena_mut().mk_fvar(0, nat);
+                let v1 = tp.arena_mut().mk_fvar(1, nat);
+                let v2 = tp.arena_mut().mk_fvar(2, nat);
+                let v3 = tp.arena_mut().mk_fvar(3, fty);
+                let v4 = tp.arena_mut().mk_fvar(4, fty);
+                let v5 = tp.arena_mut().mk_fvar(5, nat);
+                let v6 = tp.arena_mut().mk_fvar(6, nat);
+                let v7 = tp.arena_mut().mk_fvar(7, nat);
+                let h_pr = mk_is_prime(tp.arena_mut(), v0);
+                let h_p = mk_is_mpoly_deg_le(tp.arena_mut(), v0, v1, v2, v3);
+                let h_q = mk_is_mpoly_deg_le(tp.arena_mut(), v0, v1, v2, v4);
+                let eqv = mk_equiv_mpoly(tp.arena_mut(), v0, v1, v3, v4);
+                let h_neq = mk_c_not(tp.arena_mut(), eqv);
+                let dk = mk_nat_pow(tp.arena_mut(), v2, v5);
+                let qk = mk_nat_pow(tp.arena_mut(), v0, v5);
+                let lmul = mk_nat_mul(tp.arena_mut(), dk, v7);
+                let rmul = mk_nat_mul(tp.arena_mut(), v6, qk);
+                let h_rat = mk_nat_le(tp.arena_mut(), lmul, rmul);
+                let wv = tp.arena_mut().mk_fvar(13, lnat);
+                let pv = tp.arena_mut().mk_app(v3, wv);
+                let qv = tp.arena_mut().mk_app(v4, wv);
+                let pq_eq = tp.arena_mut().mk_eq_typed(nat, pv, qv);
+                let ev_eq = mk_lam(tp.arena_mut(), 13, lnat, pq_eq);
+                let fr = mk_fin_range(tp.arena_mut(), v0);
+                let ts = mk_trial_space(tp.arena_mut(), nat, fr, v1);
+                let tsk = mk_trial_space(tp.arena_mut(), lnat, ts, v5);
+                let ap_c = tp.arena_mut().mk_const(C_ALL_PASS, vec![lnat]);
+                let ap_f = tp.arena_mut().mk_app(ap_c, ev_eq);
+                let l_ln = ty_list(tp.arena_mut(), lnat);
+                let goal = mk_pr_le(tp.arena_mut(), l_ln, ap_f, tsk, v6, v7);
+                let i5 = mk_c_imp(tp.arena_mut(), h_rat, goal);
+                let i4 = mk_c_imp(tp.arena_mut(), h_neq, i5);
+                let i3 = mk_c_imp(tp.arena_mut(), h_q, i4);
+                let i2 = mk_c_imp(tp.arena_mut(), h_p, i3);
+                let s = mk_c_imp(tp.arena_mut(), h_pr, i2);
+                let r = tp.ref_thm_concl(th.sz.schwartz_zippel_amplified_sound, s);
+                let inst = tp.inst_term(
+                    r,
+                    vec![
+                        (0, nat, q_tm),
+                        (1, nat, m_tm),
+                        (2, nat, d_tm),
+                        (3, fty, p_tm),
+                        (4, fty, qf_tm),
+                        (5, nat, k_tm),
+                        (6, nat, en_tm),
+                        (7, nat, ed_tm),
+                    ],
+                );
+                let step_imp = tp.mp_many(l, inst, &[pr_step, sp, sq]);
+                let eqv_c = mk_equiv_mpoly(tp.arena_mut(), q_tm, m_tm, p_tm, qf_tm);
+                let neq_c = mk_c_not(tp.arena_mut(), eqv_c);
+                let a_neq = tp.assume(neq_c);
+                let step_pr = tp.mp_many(l, step_imp, &[a_neq, rat_step]);
+                tp.disch(l, neq_c, step_pr)
+            })
+            .expect("admit sz target bound");
+
+            let sz_wasm = pr35_checkers::emit_schwartz_zippel_checker_wasm().expect("sz wasm");
+            let p_ops = [
+                pr35_checkers::RpnOp::Var(0),
+                pr35_checkers::RpnOp::Var(1),
+                pr35_checkers::RpnOp::Add,
+                pr35_checkers::RpnOp::Var(0),
+                pr35_checkers::RpnOp::Var(1),
+                pr35_checkers::RpnOp::Sub,
+                pr35_checkers::RpnOp::Mul,
+            ];
+            let q_ops = [
+                pr35_checkers::RpnOp::Var(0),
+                pr35_checkers::RpnOp::Var(0),
+                pr35_checkers::RpnOp::Mul,
+                pr35_checkers::RpnOp::Var(1),
+                pr35_checkers::RpnOp::Var(1),
+                pr35_checkers::RpnOp::Mul,
+                pr35_checkers::RpnOp::Sub,
+            ];
+            let chals =
+                derive_sz_challenges_from_digest(challenge_digest, prime as u32, 2, trials as usize);
+            let input =
+                pr35_checkers::encode_sz_input(prime as u32, 2, &p_ops, &q_ops, &chals);
+            let (verdict, fuel) =
+                pr35_checkers::run_probabilistic_checker_wasm(&sz_wasm, &input, 500_000)
+                    .expect("run sz");
+            assert_eq!(verdict, 1);
+            let chk_h = core.put_wasm(&sz_wasm).expect("put sz");
+            let eval_holb = {
+                let mut arena = HolArena::new();
+                let mut pb = ProofBuilder::new(&mut arena);
+                let _ = pb.wasm_eval(chk_h, input, fuel);
+                pb.encode_holb().expect("encode sz eval")
+            };
+            let eval_thm = core
+                .admit(&eval_holb, Relationship::Theorem)
+                .expect("admit sz eval")
+                .thm_hash;
+            (th.sz.schwartz_zippel_amplified_sound, target_bound_thm, eval_thm, chk_h)
+        };
+
+        let admit_dag_binding = |core: &mut Core, cand_h: [u8; 32], target_bound_thm: [u8; 32]| {
+            let holb = {
+                let mut arena = HolArena::new();
+                let mut pb = ProofBuilder::new(&mut arena);
+                let tb = pb.ref_thm(target_bound_thm);
+                let ev = pb.wasm_eval(cand_h, vec![0u8; 4], 64);
+                let eq = pb.deduct(tb, ev);
+                let _ = pb.eq_mp(eq, tb);
+                pb.encode_holb().expect("encode dag bind")
+            };
+            core.admit(&holb, Relationship::Theorem)
+                .expect("admit dag bind")
+                .thm_hash
+        };
+
+        let deploy = RolloutDeployment {
+            check_overhead_fuel: 16,
+            search_step_fuel: 100,
+            cert_check_fuel: 100,
+            migration_fuel: 50,
+            install_fuel: 100,
+            workload_cost_per_job: 1_000,
+            job_reward: 1,
+        };
+        let rollout = ContinuationRollout::for_worker_upgrade(1_000, 400, 64, 100, 50, 100);
+        let mut ent = ScriptedHostEntropy::from_host_salt(b"interrogate_const42_prob", 4);
+
+        // 1. Unrelated `const 42` candidate trying to replace `x -> x + 1` incumbent — EVEN WITH
+        //    valid PR-35 SZ proof AND DAG-linked WasmEval binding -> MUST BE REJECTED!
+        let c_bad = act.commit_candidate(&core, const42_h).expect("commit const42");
+        let r_bad = act
+            .draw_host_challenge(&c_bad, &mut ent)
+            .expect("draw bad challenge");
+        let (snd_b, bnd_b, eval_b, chk_b) = prove_sz(&mut core, &r_bad.challenge_digest);
+        let _ = admit_dag_binding(&mut core, const42_h, bnd_b);
+        let ev_bad = ProbabilisticPromotionEvidence {
+            checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
+            max_eps_neg_log2: 128,
+            blast_radius: 100,
+            soundness_thm_hash: snd_b,
+            target_bound_thm_hash: bnd_b,
+            wasm_eval_thm_hash: eval_b,
+            checker_wasm_hash: chk_b,
+            challenge_receipt: r_bad.clone(),
+        };
+        let ob_bad = Obligation::for_probabilistic_bound(
+            "inc_worker".to_owned(),
+            128,
+            WasmAbi::Narrow,
+            const42_h,
+            64,
+            64,
+            snd_b,
+            bnd_b,
+            eval_b,
+            chk_b,
+            r_bad.challenge_digest,
+            "const42_bypass".to_owned(),
+        )
+        .expect("ob_bad");
+        act.sync_observation(&core, 0, 20_000_000);
+        let snap_bad = act.snapshot().clone();
+        let patch_bad = ActivationPatch {
+            candidate_module_hash: const42_h,
+            label: "unrelated_const42".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let out_bad = rollout.evaluate(&deploy, &snap_bad);
+        let cert_bad = SwitchCertificate::issue_with_obligation(&snap_bad, &patch_bad, &out_bad, &ob_bad)
+            .expect("cert_bad");
+        let err_bad = act
+            .activate_probabilistic(
+                &mut core, &deploy, &rollout, &patch_bad, &cert_bad, &ob_bad, &ev_bad, None, None,
+            )
+            .expect_err("unrelated const 42 worker must be rejected under activate_probabilistic");
+        assert!(
+            matches!(
+                err_bad,
+                ActivationError::RiskLedger(RiskLedgerError::ChallengeBindingMismatch(ref m))
+                    if m.contains("diverged from incumbent")
+            ),
+            "expected incumbent divergence error, got {err_bad:?}"
+        );
+        assert_eq!(act.active_module_hash(), inc_h);
+
+        // 2. Genuine faster equivalent `x -> x + 1` worker WITH valid PR-35 SZ proof AND
+        //    DAG-linked binding -> SUCCEEDS and verifies cleanly on audit log replay!
+        let c_good = act.commit_candidate(&core, fast_inc_h).expect("commit fast inc");
+        let r_good = act
+            .draw_host_challenge(&c_good, &mut ent)
+            .expect("draw good challenge");
+        let (snd_g, bnd_g, eval_g, chk_g) = prove_sz(&mut core, &r_good.challenge_digest);
+        let _ = admit_dag_binding(&mut core, fast_inc_h, bnd_g);
+        let ev_good = ProbabilisticPromotionEvidence {
+            checker_kind: ProbabilisticCheckerKind::SchwartzZippel,
+            max_eps_neg_log2: 128,
+            blast_radius: 100,
+            soundness_thm_hash: snd_g,
+            target_bound_thm_hash: bnd_g,
+            wasm_eval_thm_hash: eval_g,
+            checker_wasm_hash: chk_g,
+            challenge_receipt: r_good.clone(),
+        };
+        let ob_good = Obligation::for_probabilistic_bound(
+            "inc_worker".to_owned(),
+            128,
+            WasmAbi::Narrow,
+            fast_inc_h,
+            64,
+            64,
+            snd_g,
+            bnd_g,
+            eval_g,
+            chk_g,
+            r_good.challenge_digest,
+            "genuine_fast_inc".to_owned(),
+        )
+        .expect("ob_good");
+        act.sync_observation(&core, 0, 20_000_000);
+        let snap_good = act.snapshot().clone();
+        let patch_good = ActivationPatch {
+            candidate_module_hash: fast_inc_h,
+            label: "genuine_fast_inc".to_owned(),
+            kind: PatchKind::WorkerUpgrade,
+            migration_status: MigrationProofStatus::NotRequired,
+        };
+        let out_good = rollout.evaluate(&deploy, &snap_good);
+        let cert_good = SwitchCertificate::issue_with_obligation(
+            &snap_good,
+            &patch_good,
+            &out_good,
+            &ob_good,
+        )
+        .expect("cert_good");
+        let rec = act
+            .activate_probabilistic(
+                &mut core, &deploy, &rollout, &patch_good, &cert_good, &ob_good, &ev_good, None,
+                None,
+            )
+            .expect("genuine equivalent faster worker must succeed under activate_probabilistic");
+        assert_eq!(rec.new_module_hash, fast_inc_h);
+        assert_eq!(act.active_module_hash(), fast_inc_h);
+        let verified = verify_activation_audit_log(&core).expect("verify audit log replay");
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0], rec);
     }
 }

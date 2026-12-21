@@ -1811,13 +1811,18 @@ impl Obligation {
 
     fn verify_implements_clause(&self, core: &Core) -> Result<(), ObligationError> {
         if let ObligationDomain::ProbabilisticClaim {
-            wasm_eval_thm_hash, ..
+            target_bound_thm_hash,
+            wasm_eval_thm_hash,
+            challenge_digest,
+            ..
         } = &self.domain
         {
             crate::risk_ledger::verify_candidate_module_binding(
                 core,
                 self.candidate_module_hash,
+                *target_bound_thm_hash,
                 *wasm_eval_thm_hash,
+                challenge_digest,
             )
             .map_err(|e| ObligationError::RelationshipMismatch(e.to_string()))?;
             return Ok(());
