@@ -736,12 +736,12 @@ def run_hol_and_gate_self_checks(spec: E.HolWasmSpec) -> int:
         except H.HolV2Error:
             checks += 1
 
-    # 2. Live table-driven mutation test: mutate i32.add (0x30130113) -> bv32_sub (0x30130114)
+    # 2. Live table-driven mutation test: mutate i32.add (C_BV32_ADD 0x30130038) -> C_BV32_SUB (0x30130039)
     dec_src = open(os.path.join(WASM_DIR, "decode.hol"), "r", encoding="utf-8").read()
     val_src = open(os.path.join(WASM_DIR, "validate.hol"), "r", encoding="utf-8").read()
     exe_src = open(os.path.join(WASM_DIR, "exec_wasm_op.hol"), "r", encoding="utf-8").read()
-    assert "0x30130113" in exe_src
-    mut_exe_src = exe_src.replace("(const 0x30130113)", "(const 0x30130114)", 1)
+    assert "0x30130038" in exe_src
+    mut_exe_src = exe_src.replace("(const 0x30130038)", "(const 0x30130039)", 1)
     mut_spec = E.HolWasmSpec.from_sources(dec_src, val_src, mut_exe_src, verify_pin=False)
     add_wasm = (
         b"\x00asm\x01\x00\x00\x00"
