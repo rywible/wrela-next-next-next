@@ -1,13 +1,16 @@
-//! CLI handlers for `wrela catalog` subcommands (Stage 4 PR-44 / PR-45 / PR-46).
+//! CLI handlers for `wrela catalog` subcommands (Stage 4 PR-44 / PR-45 / PR-46 / PR-49).
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use archive_discovery::catalog::{
+    build_curation_queue_with_alg, detect_mechanical_file_digest_alg,
+    sync_mechanical_catalog_with_alg, CatalogDigestAlg,
+};
 use archive_discovery::{
-    build_curation_queue, build_seeded_catalog_cas, push_json_str, query_catalog,
-    show_catalog_entry, sync_mechanical_catalog, validate_catalog, CatalogProofScope, CatalogQuery,
-    CatalogRelationshipFilter, CatalogStatusFilter, CATALOG_SCHEMA_VERSION,
-    DEFAULT_CURATION_QUEUE_LIMIT,
+    build_seeded_catalog_cas, push_json_str, query_catalog, show_catalog_entry, validate_catalog,
+    CatalogProofScope, CatalogQuery, CatalogRelationshipFilter, CatalogStatusFilter,
+    CATALOG_SCHEMA_VERSION, DEFAULT_CURATION_QUEUE_LIMIT,
 };
 use holw_core::core::Core;
 use holw_core::sha256::to_hex;
@@ -20,6 +23,7 @@ pub enum CatalogAction {
     Sync {
         cas_dir: PathBuf,
         out_path: PathBuf,
+        digest_alg: Option<CatalogDigestAlg>,
         check_only: bool,
         admitted_commit: String,
         json: bool,
@@ -31,6 +35,7 @@ pub enum CatalogAction {
     Queue {
         cas_dir: PathBuf,
         catalog_dir: PathBuf,
+        digest_alg: Option<CatalogDigestAlg>,
         limit: usize,
         json: bool,
     },
@@ -55,11 +60,11 @@ pub const CATALOG_HELP_TEXT: &str = "\
 usage: wrela catalog <subcommand> [options]
 
 subcommands:
-  sync      --cas <dir> --out <path> [--check] [--commit <sha>] [--json]
+  sync      --cas <dir> --out <path> [--digest-alg <v1|v2>] [--check] [--commit <sha>] [--json]
             Replay CAS read-only and generate (or --check) mechanical.jsonl.
   seed      --cas <dir> [--json]
             Initialize a clean CAS directory with deterministic seeded Wrela theories.
-  queue     --cas <dir> --catalog <dir> [--limit <n>] [--json]
+  queue     --cas <dir> --catalog <dir> [--digest-alg <v1|v2>] [--limit <n>] [--json]
             Emit blinded mathematical curation dossiers for uncurated theorems.
   validate  --catalog <dir> [--cas <dir>] [--json]
             Validate curated overlay cards against mechanical.jsonl (and optional CAS replay).
@@ -83,6 +88,7 @@ pub fn parse_catalog_args(rest: &[String]) -> Result<CatalogAction, String> {
         "sync" => {
             let mut cas_dir: Option<PathBuf> = None;
             let mut out_path: Option<PathBuf> = None;
+            let mut digest_alg: Option<CatalogDigestAlg> = None;
             let mut check_only = false;
             let mut admitted_commit = String::new();
             let mut json = false;
@@ -98,6 +104,11 @@ pub fn parse_catalog_args(rest: &[String]) -> Result<CatalogAction, String> {
                     "--out" => {
                         let v = rest.get(i + 1).ok_or("missing value for --out")?;
                         out_path = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--digest-alg" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --digest-alg")?;
+                        digest_alg = Some(CatalogDigestAlg::parse(v)?);
                         i += 2;
                     }
                     "--check" => {
@@ -119,14 +130,15 @@ pub fn parse_catalog_args(rest: &[String]) -> Result<CatalogAction, String> {
                 }
             }
             let cas_dir = cas_dir.ok_or(
-                "usage: wrela catalog sync --cas <dir> --out <path> [--check] [--commit <sha>] [--json]",
+                "usage: wrela catalog sync --cas <dir> --out <path> [--digest-alg <v1|v2>] [--check] [--commit <sha>] [--json]",
             )?;
             let out_path = out_path.ok_or(
-                "usage: wrela catalog sync --cas <dir> --out <path> [--check] [--commit <sha>] [--json]",
+                "usage: wrela catalog sync --cas <dir> --out <path> [--digest-alg <v1|v2>] [--check] [--commit <sha>] [--json]",
             )?;
             Ok(CatalogAction::Sync {
                 cas_dir,
                 out_path,
+                digest_alg,
                 check_only,
                 admitted_commit,
                 json,
@@ -159,6 +171,7 @@ pub fn parse_catalog_args(rest: &[String]) -> Result<CatalogAction, String> {
         "queue" => {
             let mut cas_dir: Option<PathBuf> = None;
             let mut catalog_dir: Option<PathBuf> = None;
+            let mut digest_alg: Option<CatalogDigestAlg> = None;
             let mut limit = DEFAULT_CURATION_QUEUE_LIMIT;
             let mut json = false;
             let mut i = 1;
@@ -173,6 +186,11 @@ pub fn parse_catalog_args(rest: &[String]) -> Result<CatalogAction, String> {
                     "--catalog" => {
                         let v = rest.get(i + 1).ok_or("missing value for --catalog")?;
                         catalog_dir = Some(PathBuf::from(v));
+                        i += 2;
+                    }
+                    "--digest-alg" => {
+                        let v = rest.get(i + 1).ok_or("missing value for --digest-alg")?;
+                        digest_alg = Some(CatalogDigestAlg::parse(v)?);
                         i += 2;
                     }
                     "--limit" => {
@@ -192,14 +210,15 @@ pub fn parse_catalog_args(rest: &[String]) -> Result<CatalogAction, String> {
                 }
             }
             let cas_dir = cas_dir.ok_or(
-                "usage: wrela catalog queue --cas <dir> --catalog <dir> [--limit <n>] [--json]",
+                "usage: wrela catalog queue --cas <dir> --catalog <dir> [--digest-alg <v1|v2>] [--limit <n>] [--json]",
             )?;
             let catalog_dir = catalog_dir.ok_or(
-                "usage: wrela catalog queue --cas <dir> --catalog <dir> [--limit <n>] [--json]",
+                "usage: wrela catalog queue --cas <dir> --catalog <dir> [--digest-alg <v1|v2>] [--limit <n>] [--json]",
             )?;
             Ok(CatalogAction::Queue {
                 cas_dir,
                 catalog_dir,
+                digest_alg,
                 limit,
                 json,
             })
@@ -372,13 +391,28 @@ pub fn execute_catalog_action(action: &CatalogAction) -> Result<String, String> 
         CatalogAction::Sync {
             cas_dir,
             out_path,
+            digest_alg,
             check_only,
             admitted_commit,
             json,
         } => {
             let core = Core::replay(cas_dir)
                 .map_err(|e| format!("failed to replay CAS {}: {e}", cas_dir.display()))?;
-            let report = sync_mechanical_catalog(&core, out_path, *check_only, admitted_commit)?;
+            let resolved_alg = match digest_alg {
+                Some(alg) => *alg,
+                None if *check_only => detect_mechanical_file_digest_alg(out_path)
+                    .unwrap_or(CatalogDigestAlg::V1Sha256),
+                // Retained at V1Sha256 when `--digest-alg` is omitted on Layer-1 `Core` CAS
+                // so unmodifiable PR-45/46 CLI tests stay green until PR-50 retires Layer-1.
+                None => CatalogDigestAlg::V1Sha256,
+            };
+            let report = sync_mechanical_catalog_with_alg(
+                &core,
+                out_path,
+                *check_only,
+                admitted_commit,
+                resolved_alg,
+            )?;
             if *json {
                 let mut out = report.to_json();
                 out.push('\n');
@@ -386,13 +420,15 @@ pub fn execute_catalog_action(action: &CatalogAction) -> Result<String, String> 
             } else {
                 let mode = if report.check_only { "check" } else { "write" };
                 Ok(format!(
-                    "OK: catalog sync ({mode}) out={} rows={} entries={} deductive={} probabilistic={} changed={} sha256={}\n",
+                    "OK: catalog sync ({mode}) out={} alg={} rows={} entries={} deductive={} probabilistic={} changed={} digest={} sha256={}\n",
                     report.out_path.display(),
+                    report.digest_alg,
                     report.row_count,
                     report.total_entries_scanned,
                     report.deductive_count,
                     report.probabilistic_count,
                     report.changed,
+                    report.file_digest,
                     to_hex(&report.file_sha256),
                 ))
             }
@@ -422,12 +458,18 @@ pub fn execute_catalog_action(action: &CatalogAction) -> Result<String, String> 
         CatalogAction::Queue {
             cas_dir,
             catalog_dir,
+            digest_alg,
             limit,
             json,
         } => {
             let core = Core::replay(cas_dir)
                 .map_err(|e| format!("failed to replay CAS {}: {e}", cas_dir.display()))?;
-            let report = build_curation_queue(&core, catalog_dir, *limit)?;
+            let resolved_alg = match digest_alg {
+                Some(alg) => *alg,
+                None => detect_mechanical_file_digest_alg(&catalog_dir.join("mechanical.jsonl"))
+                    .unwrap_or_default(),
+            };
+            let report = build_curation_queue_with_alg(&core, catalog_dir, *limit, resolved_alg)?;
             if *json {
                 let mut out = report.to_json();
                 out.push('\n');

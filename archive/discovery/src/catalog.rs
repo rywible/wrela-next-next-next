@@ -10,8 +10,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,7 +22,7 @@ use archive_provers::admit_wrapping_i32_theory_library;
 use archive_theories::{admit_logic, admit_nat_list};
 use holw_core::core::Core;
 use holw_core::hol::{
-    HolArena, TermId, TermKind, TypeId, TypeKind, CONST_BYTES_GET32, CONST_BYTES_GET8,
+    HolArena, Kernel, TermId, TermKind, TypeId, TypeKind, CONST_BYTES_GET32, CONST_BYTES_GET8,
     CONST_BYTES_LEN, CONST_CHOICE, CONST_ENCODE_I32_LE, CONST_EQ, CONST_EVAL_WASM,
     CONST_IND_TYPE_ID, CONST_OUTCOME_OK_I32, CONST_PACK_WCHK_INPUT, CONST_U64_ADD, CONST_U64_LE,
     CONST_U64_SUB, CONST_VM_CALL_DEPTH, CONST_VM_DONE, CONST_VM_FUEL, CONST_VM_FUEL_LT,
@@ -34,19 +34,44 @@ use holw_core::hol::{
 use holw_core::relation::{AdmitEntry, Relationship};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash, Sha256};
 use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::v2::{
+    hash_v2_thm_from_legacy, hv2_file_untagged, hv2_tagged, map_legacy_const_to_v2, Digest128,
+    DIGEST_ALG_NAME_V2,
+};
 use holw_sdk::{C_AND, C_IMP, C_TRUE};
 
 use crate::machine_check::push_json_str;
 use crate::store::ensure_outside_cas_ledger;
 
 pub const CATALOG_SCHEMA_VERSION: u32 = 1;
-pub const DEFAULT_DIGEST_ALG: &str = "v1:sha256";
+pub const V1_DIGEST_ALG: &str = "v1:sha256";
+pub const V2_DIGEST_ALG: &str = DIGEST_ALG_NAME_V2;
+pub const DEFAULT_V2_DIGEST_ALG: &str = V2_DIGEST_ALG;
+/// Retained at `V1_DIGEST_ALG` for compatibility with unmodifiable Layer-1 PR-44/45/46
+/// tests (`pr44_catalog_sync`, `pr45_catalog_curation`, `pr45_catalog_cli`,
+/// `pr46_catalog_cli`), `archive/provers/src/catalog_loader.rs`, and kernel-zone
+/// `scripts/check-scope-isolation.sh` until PR-50 retires Layer-1 `Core`.
+/// Use `CatalogDigestAlg::default()` (`CatalogDigestAlg::V2Sha512Sha3_512`) or
+/// `V2_DIGEST_ALG` / `DEFAULT_V2_DIGEST_ALG` for v2 catalog writers.
+pub const DEFAULT_DIGEST_ALG: &str = V1_DIGEST_ALG;
 pub const DEFAULT_CURATION_QUEUE_LIMIT: usize = 20;
 
 /// Domain separation prefix hashed before `canonical_statement` UTF-8 bytes when
-/// computing `MechanicalCatalogRow::statement_digest`:
+/// computing `v1:sha256` `MechanicalCatalogRow::statement_digest`:
 /// `SHA-256(b"HOLW-STMT-V1\0" || canonical_statement.as_bytes())`.
 pub const STATEMENT_DIGEST_DOMAIN: &[u8] = b"HOLW-STMT-V1\0";
+
+/// Domain separation prefix hashed before `canonical_statement` UTF-8 bytes when
+/// computing `v2:sha512+sha3_512` `statement_digest`:
+/// `SHA-512(b"HOLW-STMT-V2\0" || stmt) || SHA3-512(b"HOLW-STMT-V2\0" || stmt)`.
+pub const STATEMENT_DIGEST_DOMAIN_V2: &[u8] = b"HOLW-STMT-V2\0";
+
+/// Domain separation prefixes used when projecting Layer-1 32-byte `Core` hashes
+/// (`thm_hash` fallback for legacy non-0x07 terms, `proof_hash`, `module_hash`)
+/// into 128-byte `v2:sha512+sha3_512` `Digest128` catalog identifiers.
+pub const CATALOG_V2_THM_DOMAIN: &[u8] = b"WRELA-CAT-V2-THM\0";
+pub const CATALOG_V2_PROOF_DOMAIN: &[u8] = b"WRELA-CAT-V2-PROOF\0";
+pub const CATALOG_V2_MODULE_DOMAIN: &[u8] = b"WRELA-CAT-V2-MODULE\0";
 
 const MAX_TERM_VISITS: usize = 500_000;
 const MAX_CANONICAL_CHARS: usize = 4 * 1024 * 1024;
@@ -86,6 +111,376 @@ impl CatalogProofScope {
     }
 }
 
+/// Cryptographic digest algorithm used for catalog snapshots (`mechanical.jsonl`,
+/// curated cards, and blind curation dossiers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum CatalogDigestAlg {
+    /// Legacy Layer-1 SHA-256 (`"v1:sha256"`, 64 lowercase hex chars).
+    V1Sha256,
+    /// Stage 4 Layer-0 dual-family FIPS SHA-512 || SHA3-512 (`"v2:sha512+sha3_512"`, 256 lowercase hex chars).
+    #[default]
+    V2Sha512Sha3_512,
+}
+
+impl CatalogDigestAlg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1Sha256 => V1_DIGEST_ALG,
+            Self::V2Sha512Sha3_512 => V2_DIGEST_ALG,
+        }
+    }
+
+    pub const fn hex_len(self) -> usize {
+        match self {
+            Self::V1Sha256 => 64,
+            Self::V2Sha512Sha3_512 => 256,
+        }
+    }
+
+    /// Parses strict canonical wire names (`"v1:sha256"` or `"v2:sha512+sha3_512"`).
+    pub fn parse_wire(s: &str) -> Result<Self, String> {
+        match s {
+            V1_DIGEST_ALG => Ok(Self::V1Sha256),
+            V2_DIGEST_ALG => Ok(Self::V2Sha512Sha3_512),
+            other => Err(format!(
+                "unsupported digest_alg `{other}` (expected `{V1_DIGEST_ALG}` or `{V2_DIGEST_ALG}`)"
+            )),
+        }
+    }
+
+    /// Parses CLI / API selectors (`"v1"`, `"v1:sha256"`, `"v2"`, `"v2:sha512+sha3_512"`).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "v1" | "v1:sha256" => Ok(Self::V1Sha256),
+            "v2" | "v2:sha512+sha3_512" => Ok(Self::V2Sha512Sha3_512),
+            other => Err(format!(
+                "unknown digest algorithm `{other}` (expected v1|v2|v1:sha256|v2:sha512+sha3_512)"
+            )),
+        }
+    }
+}
+
+/// Digest-algorithm-agile representation of a catalog row's `relationship` hashes
+/// (64-hex for `v1:sha256`, 256-hex for `v2:sha512+sha3_512`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogRelationship {
+    Theorem,
+    Implements {
+        spec_hash: String,
+        module_hash: String,
+    },
+    Refines {
+        old_module_hash: String,
+        new_module_hash: String,
+        spec_hash: String,
+    },
+    Equivalent {
+        lhs_hash: String,
+        rhs_hash: String,
+    },
+    SoundChecker {
+        checker_hash: String,
+        spec_hash: String,
+    },
+    ResourceBound {
+        module_hash: String,
+        max_fuel: u64,
+    },
+    RegisterChecker {
+        checker_id: u32,
+        checker_hash: String,
+        soundness_thm_hash: String,
+        switch_thm_hash: String,
+        parent_checker_id: u32,
+    },
+}
+
+impl CatalogRelationship {
+    fn from_legacy_v1(rel: &Relationship) -> Self {
+        match rel {
+            Relationship::Theorem => Self::Theorem,
+            Relationship::Implements {
+                spec_hash,
+                module_hash,
+            } => Self::Implements {
+                spec_hash: to_hex(spec_hash),
+                module_hash: to_hex(module_hash),
+            },
+            Relationship::Refines {
+                old_module_hash,
+                new_module_hash,
+                spec_hash,
+            } => Self::Refines {
+                old_module_hash: to_hex(old_module_hash),
+                new_module_hash: to_hex(new_module_hash),
+                spec_hash: to_hex(spec_hash),
+            },
+            Relationship::Equivalent { lhs_hash, rhs_hash } => Self::Equivalent {
+                lhs_hash: to_hex(lhs_hash),
+                rhs_hash: to_hex(rhs_hash),
+            },
+            Relationship::SoundChecker {
+                checker_hash,
+                spec_hash,
+            } => Self::SoundChecker {
+                checker_hash: to_hex(checker_hash),
+                spec_hash: to_hex(spec_hash),
+            },
+            Relationship::ResourceBound {
+                module_hash,
+                max_fuel,
+            } => Self::ResourceBound {
+                module_hash: to_hex(module_hash),
+                max_fuel: *max_fuel,
+            },
+            Relationship::RegisterChecker {
+                checker_id,
+                checker_hash,
+                soundness_thm_hash,
+                switch_thm_hash,
+                parent_checker_id,
+            } => Self::RegisterChecker {
+                checker_id: *checker_id,
+                checker_hash: to_hex(checker_hash),
+                soundness_thm_hash: to_hex(soundness_thm_hash),
+                switch_thm_hash: to_hex(switch_thm_hash),
+                parent_checker_id: *parent_checker_id,
+            },
+        }
+    }
+
+    fn from_legacy_v2(
+        rel: &Relationship,
+        kernel: &Kernel,
+        thm_cache: &mut HashMap<Hash, (Hash, String)>,
+        mod_cache: &mut HashMap<Hash, (Hash, String)>,
+    ) -> (Self, Relationship) {
+        match rel {
+            Relationship::Theorem => (Self::Theorem, Relationship::Theorem),
+            Relationship::Implements {
+                spec_hash,
+                module_hash,
+            } => {
+                let (sh_p, sh_hex) = derive_v2_thm_cached(kernel, *spec_hash, false, thm_cache);
+                let (mh_p, mh_hex) = derive_v2_module_cached(*module_hash, mod_cache);
+                (
+                    Self::Implements {
+                        spec_hash: sh_hex,
+                        module_hash: mh_hex,
+                    },
+                    Relationship::Implements {
+                        spec_hash: sh_p,
+                        module_hash: mh_p,
+                    },
+                )
+            }
+            Relationship::Refines {
+                old_module_hash,
+                new_module_hash,
+                spec_hash,
+            } => {
+                let (oh_p, oh_hex) = derive_v2_module_cached(*old_module_hash, mod_cache);
+                let (nh_p, nh_hex) = derive_v2_module_cached(*new_module_hash, mod_cache);
+                let (sh_p, sh_hex) = derive_v2_thm_cached(kernel, *spec_hash, false, thm_cache);
+                (
+                    Self::Refines {
+                        old_module_hash: oh_hex,
+                        new_module_hash: nh_hex,
+                        spec_hash: sh_hex,
+                    },
+                    Relationship::Refines {
+                        old_module_hash: oh_p,
+                        new_module_hash: nh_p,
+                        spec_hash: sh_p,
+                    },
+                )
+            }
+            Relationship::Equivalent { lhs_hash, rhs_hash } => {
+                let (lh_p, lh_hex) = derive_v2_module_cached(*lhs_hash, mod_cache);
+                let (rh_p, rh_hex) = derive_v2_module_cached(*rhs_hash, mod_cache);
+                (
+                    Self::Equivalent {
+                        lhs_hash: lh_hex,
+                        rhs_hash: rh_hex,
+                    },
+                    Relationship::Equivalent {
+                        lhs_hash: lh_p,
+                        rhs_hash: rh_p,
+                    },
+                )
+            }
+            Relationship::SoundChecker {
+                checker_hash,
+                spec_hash,
+            } => {
+                let (ch_p, ch_hex) = derive_v2_module_cached(*checker_hash, mod_cache);
+                let (sh_p, sh_hex) = derive_v2_thm_cached(kernel, *spec_hash, false, thm_cache);
+                (
+                    Self::SoundChecker {
+                        checker_hash: ch_hex,
+                        spec_hash: sh_hex,
+                    },
+                    Relationship::SoundChecker {
+                        checker_hash: ch_p,
+                        spec_hash: sh_p,
+                    },
+                )
+            }
+            Relationship::ResourceBound {
+                module_hash,
+                max_fuel,
+            } => {
+                let (mh_p, mh_hex) = derive_v2_module_cached(*module_hash, mod_cache);
+                (
+                    Self::ResourceBound {
+                        module_hash: mh_hex,
+                        max_fuel: *max_fuel,
+                    },
+                    Relationship::ResourceBound {
+                        module_hash: mh_p,
+                        max_fuel: *max_fuel,
+                    },
+                )
+            }
+            Relationship::RegisterChecker {
+                checker_id,
+                checker_hash,
+                soundness_thm_hash,
+                switch_thm_hash,
+                parent_checker_id,
+            } => {
+                let (ch_p, ch_hex) = derive_v2_module_cached(*checker_hash, mod_cache);
+                let (st_p, st_hex) =
+                    derive_v2_thm_cached(kernel, *soundness_thm_hash, false, thm_cache);
+                let (sw_p, sw_hex) =
+                    derive_v2_thm_cached(kernel, *switch_thm_hash, false, thm_cache);
+                (
+                    Self::RegisterChecker {
+                        checker_id: *checker_id,
+                        checker_hash: ch_hex,
+                        soundness_thm_hash: st_hex,
+                        switch_thm_hash: sw_hex,
+                        parent_checker_id: *parent_checker_id,
+                    },
+                    Relationship::RegisterChecker {
+                        checker_id: *checker_id,
+                        checker_hash: ch_p,
+                        soundness_thm_hash: st_p,
+                        switch_thm_hash: sw_p,
+                        parent_checker_id: *parent_checker_id,
+                    },
+                )
+            }
+        }
+    }
+
+    fn validate_digests(&self, digest_alg: &str) -> Result<(), String> {
+        let check = |field: &str, hex: &str| -> Result<(), String> {
+            if is_valid_digest_hex_for(digest_alg, hex) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "invalid relationship.{field} digest `{hex}` for digest_alg `{digest_alg}`"
+                ))
+            }
+        };
+        match self {
+            Self::Theorem => Ok(()),
+            Self::Implements {
+                spec_hash,
+                module_hash,
+            } => {
+                check("spec_hash", spec_hash)?;
+                check("module_hash", module_hash)
+            }
+            Self::Refines {
+                old_module_hash,
+                new_module_hash,
+                spec_hash,
+            } => {
+                check("old_module_hash", old_module_hash)?;
+                check("new_module_hash", new_module_hash)?;
+                check("spec_hash", spec_hash)
+            }
+            Self::Equivalent { lhs_hash, rhs_hash } => {
+                check("lhs_hash", lhs_hash)?;
+                check("rhs_hash", rhs_hash)
+            }
+            Self::SoundChecker {
+                checker_hash,
+                spec_hash,
+            } => {
+                check("checker_hash", checker_hash)?;
+                check("spec_hash", spec_hash)
+            }
+            Self::ResourceBound { module_hash, .. } => check("module_hash", module_hash),
+            Self::RegisterChecker {
+                checker_hash,
+                soundness_thm_hash,
+                switch_thm_hash,
+                ..
+            } => {
+                check("checker_hash", checker_hash)?;
+                check("soundness_thm_hash", soundness_thm_hash)?;
+                check("switch_thm_hash", switch_thm_hash)
+            }
+        }
+    }
+
+    fn to_legacy_prefix(&self) -> Result<Relationship, String> {
+        match self {
+            Self::Theorem => Ok(Relationship::Theorem),
+            Self::Implements {
+                spec_hash,
+                module_hash,
+            } => Ok(Relationship::Implements {
+                spec_hash: prefix_hash_from_validated_hex(spec_hash)?,
+                module_hash: prefix_hash_from_validated_hex(module_hash)?,
+            }),
+            Self::Refines {
+                old_module_hash,
+                new_module_hash,
+                spec_hash,
+            } => Ok(Relationship::Refines {
+                old_module_hash: prefix_hash_from_validated_hex(old_module_hash)?,
+                new_module_hash: prefix_hash_from_validated_hex(new_module_hash)?,
+                spec_hash: prefix_hash_from_validated_hex(spec_hash)?,
+            }),
+            Self::Equivalent { lhs_hash, rhs_hash } => Ok(Relationship::Equivalent {
+                lhs_hash: prefix_hash_from_validated_hex(lhs_hash)?,
+                rhs_hash: prefix_hash_from_validated_hex(rhs_hash)?,
+            }),
+            Self::SoundChecker {
+                checker_hash,
+                spec_hash,
+            } => Ok(Relationship::SoundChecker {
+                checker_hash: prefix_hash_from_validated_hex(checker_hash)?,
+                spec_hash: prefix_hash_from_validated_hex(spec_hash)?,
+            }),
+            Self::ResourceBound {
+                module_hash,
+                max_fuel,
+            } => Ok(Relationship::ResourceBound {
+                module_hash: prefix_hash_from_validated_hex(module_hash)?,
+                max_fuel: *max_fuel,
+            }),
+            Self::RegisterChecker {
+                checker_id,
+                checker_hash,
+                soundness_thm_hash,
+                switch_thm_hash,
+                parent_checker_id,
+            } => Ok(Relationship::RegisterChecker {
+                checker_id: *checker_id,
+                checker_hash: prefix_hash_from_validated_hex(checker_hash)?,
+                soundness_thm_hash: prefix_hash_from_validated_hex(soundness_thm_hash)?,
+                switch_thm_hash: prefix_hash_from_validated_hex(switch_thm_hash)?,
+                parent_checker_id: *parent_checker_id,
+            }),
+        }
+    }
+}
+
 /// One deterministic machine-extracted catalog row backed by `Core::replay`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MechanicalCatalogRow {
@@ -93,15 +488,21 @@ pub struct MechanicalCatalogRow {
     pub digest_alg: String,
     pub entry_id: u64,
     pub thm_hash: Hash,
+    pub thm_hash_hex: String,
     pub proof_hash: Hash,
+    pub proof_hash_hex: String,
     pub checker_id: u32,
     pub relationship: Relationship,
+    pub catalog_relationship: CatalogRelationship,
     pub used_axioms: u32,
     pub proof_scope: CatalogProofScope,
     pub used_thms: Vec<Hash>,
+    pub used_thms_hex: Vec<String>,
     pub used_modules: Vec<Hash>,
+    pub used_modules_hex: Vec<String>,
     pub canonical_statement: String,
     pub statement_digest: Hash,
+    pub statement_digest_hex: String,
     pub type_signature: String,
     pub head_symbols: Vec<String>,
     pub binder_arity: usize,
@@ -110,7 +511,7 @@ pub struct MechanicalCatalogRow {
     pub admitted_commit: String,
 }
 
-/// Summary report returned by `sync_mechanical_catalog`.
+/// Summary report returned by `sync_mechanical_catalog` / `sync_mechanical_catalog_with_alg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogSyncReport {
     pub out_path: PathBuf,
@@ -120,6 +521,7 @@ pub struct CatalogSyncReport {
     pub probabilistic_count: usize,
     pub digest_alg: String,
     pub file_sha256: Hash,
+    pub file_digest: String,
     pub check_only: bool,
     pub changed: bool,
     pub admitted_commit: String,
@@ -127,7 +529,7 @@ pub struct CatalogSyncReport {
 
 impl CatalogSyncReport {
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(320);
+        let mut out = String::with_capacity(512);
         let _ = write!(out, r#"{{"schema_version":{},"out_path":"#, CATALOG_SCHEMA_VERSION);
         push_json_str(&mut out, &self.out_path.to_string_lossy());
         let _ = write!(
@@ -141,8 +543,13 @@ impl CatalogSyncReport {
         push_json_str(&mut out, &self.digest_alg);
         let _ = write!(
             out,
-            r#","file_sha256":"{}","check_only":{},"changed":{},"admitted_commit":"#,
+            r#","file_sha256":"{}","file_digest":"#,
             to_hex(&self.file_sha256),
+        );
+        push_json_str(&mut out, &self.file_digest);
+        let _ = write!(
+            out,
+            r#","check_only":{},"changed":{},"admitted_commit":"#,
             if self.check_only { "true" } else { "false" },
             if self.changed { "true" } else { "false" },
         );
@@ -152,13 +559,138 @@ impl CatalogSyncReport {
     }
 }
 
-/// Computes the domain-tagged SHA-256 digest of a canonical HOL-W statement:
+/// Computes the domain-tagged SHA-256 digest of a canonical HOL-W statement (`v1:sha256`):
 /// `SHA-256(b"HOLW-STMT-V1\0" || canonical_statement.as_bytes())`.
 pub fn compute_statement_digest(canonical_statement: &str) -> Hash {
     let mut h = Sha256::new();
     h.update(STATEMENT_DIGEST_DOMAIN);
     h.update(canonical_statement.as_bytes());
     h.finalize()
+}
+
+/// Computes the domain-tagged dual-family FIPS SHA-512 || SHA3-512 digest of a canonical
+/// HOL-W statement (`v2:sha512+sha3_512`, 128 bytes / 256 lowercase hex):
+/// `SHA-512(b"HOLW-STMT-V2\0" || stmt) || SHA3-512(b"HOLW-STMT-V2\0" || stmt)`.
+pub fn compute_statement_digest_v2(canonical_statement: &str) -> Digest128 {
+    hv2_tagged(STATEMENT_DIGEST_DOMAIN_V2, canonical_statement.as_bytes())
+}
+
+/// Computes the canonical lowercase hex `statement_digest` for `alg`.
+pub fn compute_statement_digest_hex(alg: CatalogDigestAlg, canonical_statement: &str) -> String {
+    match alg {
+        CatalogDigestAlg::V1Sha256 => to_hex(&compute_statement_digest(canonical_statement)),
+        CatalogDigestAlg::V2Sha512Sha3_512 => {
+            compute_statement_digest_v2(canonical_statement).to_hex()
+        }
+    }
+}
+
+fn prefix_hash_from_digest128(d: &Digest128) -> Hash {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d.as_bytes()[..32]);
+    out
+}
+
+fn prefix_hash_from_validated_hex(hex: &str) -> Result<Hash, String> {
+    let prefix = hex
+        .get(..64)
+        .ok_or_else(|| format!("digest hex too short: `{hex}`"))?;
+    from_hex(prefix).ok_or_else(|| format!("invalid hex digest `{hex}`"))
+}
+
+fn short_hash_prefix(hex: &str) -> &str {
+    match hex.get(..16) {
+        Some(p) => p,
+        None => hex,
+    }
+}
+
+/// Computes the deterministic `v2:sha512+sha3_512` `Digest128` for a theorem admitted in `core`.
+///
+/// For pure `0x07` terms, this matches `holw-seed` Layer-0 `WRELA-V2-THM\0` canonical
+/// hashing (`holw_sdk::v2::hash_v2_thm_from_legacy`). For legacy Layer-1 terms containing
+/// Wasm/u32/bytes literals or non-0x07 built-ins, this projects the Layer-1 SHA-256 hash
+/// under the distinct domain tag `CATALOG_V2_THM_DOMAIN` (`b"WRELA-CAT-V2-THM\0"`).
+pub fn compute_catalog_v2_thm_digest(core: &Core, thm_hash: &Hash) -> Digest128 {
+    derive_v2_thm_digest_raw(core.kernel(), *thm_hash, false)
+}
+
+/// Computes the deterministic `v2:sha512+sha3_512` `Digest128` for a Layer-1 `proof_hash`.
+pub fn compute_catalog_v2_proof_digest(proof_hash: &Hash) -> Digest128 {
+    hv2_tagged(CATALOG_V2_PROOF_DOMAIN, proof_hash)
+}
+
+/// Computes the deterministic `v2:sha512+sha3_512` `Digest128` for a Layer-1 `module_hash`.
+pub fn compute_catalog_v2_module_digest(module_hash: &Hash) -> Digest128 {
+    hv2_tagged(CATALOG_V2_MODULE_DOMAIN, module_hash)
+}
+
+fn derive_v2_thm_digest_raw(
+    kernel: &Kernel,
+    thm_hash: Hash,
+    known_legacy_only: bool,
+) -> Digest128 {
+    if !known_legacy_only {
+        if let Some(thm) = kernel.get_thm(&thm_hash) {
+            if let Ok(d) = hash_v2_thm_from_legacy(kernel.arena(), thm.concl) {
+                return d;
+            }
+        }
+    }
+    hv2_tagged(CATALOG_V2_THM_DOMAIN, &thm_hash)
+}
+
+fn derive_v2_thm_cached(
+    kernel: &Kernel,
+    thm_hash: Hash,
+    known_legacy_only: bool,
+    cache: &mut HashMap<Hash, (Hash, String)>,
+) -> (Hash, String) {
+    if let Some(existing) = cache.get(&thm_hash) {
+        return existing.clone();
+    }
+    let d = derive_v2_thm_digest_raw(kernel, thm_hash, known_legacy_only);
+    let pair = (prefix_hash_from_digest128(&d), d.to_hex());
+    cache.insert(thm_hash, pair.clone());
+    pair
+}
+
+fn derive_v2_module_cached(
+    module_hash: Hash,
+    cache: &mut HashMap<Hash, (Hash, String)>,
+) -> (Hash, String) {
+    if let Some(existing) = cache.get(&module_hash) {
+        return existing.clone();
+    }
+    let d = compute_catalog_v2_module_digest(&module_hash);
+    let pair = (prefix_hash_from_digest128(&d), d.to_hex());
+    cache.insert(module_hash, pair.clone());
+    pair
+}
+
+/// Inspects the first non-empty line of a `mechanical.jsonl` file and detects its
+/// declared `digest_alg` (`v1:sha256` or `v2:sha512+sha3_512`).
+pub fn detect_mechanical_file_digest_alg(path: &Path) -> Option<CatalogDigestAlg> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let needle = "\"digest_alg\":\"";
+        let start = trimmed.find(needle)?;
+        let rest = trimmed.get(start + needle.len()..)?;
+        let end = rest.find('"')?;
+        let alg_str = rest.get(..end)?;
+        return CatalogDigestAlg::parse_wire(alg_str).ok();
+    }
 }
 
 /// Returns a deterministic canonical display name for a HOL-W type constructor ID.
@@ -866,12 +1398,16 @@ fn extract_binders_and_type_signature(
     Ok((binder_arity, sig))
 }
 
-/// Iteratively computes `(term_nodes, const_ids)` over the hash-consed term DAG
+/// Iteratively computes `(term_nodes, const_ids, has_legacy_only)` over the hash-consed term DAG
 /// with explicit depth and visit bounds.
-fn collect_term_const_ids(arena: &HolArena, root: TermId) -> Result<(usize, BTreeSet<u32>), String> {
+fn collect_term_const_ids(
+    arena: &HolArena,
+    root: TermId,
+) -> Result<(usize, BTreeSet<u32>, bool), String> {
     let mut stack: Vec<(TermId, usize)> = vec![(root, 0)];
     let mut visited: HashSet<TermId> = HashSet::new();
     let mut const_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut has_legacy_only = false;
 
     while let Some((tid, depth)) = stack.pop() {
         if depth > MAX_AST_DEPTH as usize {
@@ -890,6 +1426,9 @@ fn collect_term_const_ids(arena: &HolArena, root: TermId) -> Result<(usize, BTre
         {
             TermKind::Const(id, _) => {
                 const_ids.insert(*id);
+                if map_legacy_const_to_v2(*id).is_err() {
+                    has_legacy_only = true;
+                }
             }
             TermKind::App(f, a) => {
                 stack.push((*a, depth + 1));
@@ -898,28 +1437,29 @@ fn collect_term_const_ids(arena: &HolArena, root: TermId) -> Result<(usize, BTre
             TermKind::Abs(_, body) => {
                 stack.push((*body, depth + 1));
             }
-            TermKind::BVar(_, _)
-            | TermKind::FVar(_, _)
-            | TermKind::HashLit(_)
+            TermKind::BVar(_, _) | TermKind::FVar(_, _) => {}
+            TermKind::HashLit(_)
             | TermKind::BytesLit(_)
             | TermKind::U32Lit(_)
             | TermKind::U64Lit(_)
-            | TermKind::OutcomeLit(_) => {}
+            | TermKind::OutcomeLit(_) => {
+                has_legacy_only = true;
+            }
         }
     }
 
-    Ok((visited.len(), const_ids))
+    Ok((visited.len(), const_ids, has_legacy_only))
 }
 
-/// Iteratively computes `(term_nodes, head_symbols)` over the hash-consed term DAG
+/// Iteratively computes `(term_nodes, head_symbols, has_legacy_only)` over the hash-consed term DAG
 /// with explicit depth and visit bounds.
-fn analyze_term_dag(arena: &HolArena, root: TermId) -> Result<(usize, Vec<String>), String> {
-    let (nodes, const_ids) = collect_term_const_ids(arena, root)?;
+fn analyze_term_dag(arena: &HolArena, root: TermId) -> Result<(usize, Vec<String>, bool), String> {
+    let (nodes, const_ids, has_legacy_only) = collect_term_const_ids(arena, root)?;
     let mut symbols: BTreeSet<String> = BTreeSet::new();
     for id in const_ids {
         symbols.insert(const_display_name(id));
     }
-    Ok((nodes, symbols.into_iter().collect()))
+    Ok((nodes, symbols.into_iter().collect(), has_legacy_only))
 }
 
 /// Counts unique AST nodes in a term DAG iteratively with explicit depth and visit guards.
@@ -927,14 +1467,34 @@ pub fn count_term_nodes(arena: &HolArena, root: TermId) -> Result<usize, String>
     Ok(analyze_term_dag(arena, root)?.0)
 }
 
-/// Builds the read-only mechanical catalog rows directly from `&Core`.
+/// Builds the read-only mechanical catalog rows directly from `&Core` using legacy
+/// `v1:sha256` (`DEFAULT_DIGEST_ALG`). Use [`build_mechanical_catalog_v2`] or
+/// [`build_mechanical_catalog_with_alg`] for `v2:sha512+sha3_512` snapshots.
+pub fn build_mechanical_catalog(
+    core: &Core,
+    admitted_commit: &str,
+) -> Result<Vec<MechanicalCatalogRow>, String> {
+    build_mechanical_catalog_with_alg(core, admitted_commit, CatalogDigestAlg::V1Sha256)
+}
+
+/// Builds the read-only mechanical catalog rows directly from `&Core` using the Stage 4
+/// default `v2:sha512+sha3_512` dual-family digest (`CatalogDigestAlg::default()`).
+pub fn build_mechanical_catalog_v2(
+    core: &Core,
+    admitted_commit: &str,
+) -> Result<Vec<MechanicalCatalogRow>, String> {
+    build_mechanical_catalog_with_alg(core, admitted_commit, CatalogDigestAlg::default())
+}
+
+/// Builds the read-only mechanical catalog rows directly from `&Core` for `alg`.
 ///
 /// Emits one deterministic row per admitted `thm_hash`, sorted by `entry_id` ascending.
 /// When a `thm_hash` appears in multiple ledger entries (under different relationships),
 /// the canonical first `entry_id` entry (matching `Core::by_thm`) is indexed.
-pub fn build_mechanical_catalog(
+pub fn build_mechanical_catalog_with_alg(
     core: &Core,
     admitted_commit: &str,
+    alg: CatalogDigestAlg,
 ) -> Result<Vec<MechanicalCatalogRow>, String> {
     let mut contaminated_hashes = collect_probabilistic_thm_hashes_from_core(core);
     let kernel = core.kernel();
@@ -945,6 +1505,11 @@ pub fn build_mechanical_catalog(
 
     let mut seen_thms: HashSet<Hash> = HashSet::with_capacity(ordered_entries.len());
     let mut type_cache: HashMap<TypeId, String> = HashMap::new();
+    let mut v2_thm_cache: HashMap<Hash, (Hash, String)> = match alg {
+        CatalogDigestAlg::V1Sha256 => HashMap::new(),
+        CatalogDigestAlg::V2Sha512Sha3_512 => HashMap::with_capacity(ordered_entries.len()),
+    };
+    let mut v2_mod_cache: HashMap<Hash, (Hash, String)> = HashMap::new();
     let mut rows = Vec::with_capacity(ordered_entries.len());
 
     for entry in ordered_entries {
@@ -961,10 +1526,9 @@ pub fn build_mechanical_catalog(
 
         let canonical_statement =
             format_canonical_term_with_cache(arena, thm.concl, &mut type_cache)?;
-        let statement_digest = compute_statement_digest(&canonical_statement);
         let (binder_arity, type_signature) =
             extract_binders_and_type_signature(arena, thm.concl, &mut type_cache)?;
-        let (term_nodes, head_symbols) = analyze_term_dag(arena, thm.concl)?;
+        let (term_nodes, head_symbols, has_legacy_only) = analyze_term_dag(arena, thm.concl)?;
         let proof_scope =
             if verify_deductive_thm_isolation(core, entry.thm_hash, &contaminated_hashes).is_err() {
                 contaminated_hashes.insert(entry.thm_hash);
@@ -974,27 +1538,124 @@ pub fn build_mechanical_catalog(
             };
         let reuse_count = core.dependents_of(&entry.thm_hash).len();
 
-        let mut used_thms = entry.used_thms.clone();
-        used_thms.sort_unstable();
-        used_thms.dedup();
-        let mut used_modules = entry.used_modules.clone();
-        used_modules.sort_unstable();
-        used_modules.dedup();
+        let (
+            thm_hash,
+            thm_hash_hex,
+            proof_hash,
+            proof_hash_hex,
+            relationship,
+            catalog_relationship,
+            used_thms,
+            used_thms_hex,
+            used_modules,
+            used_modules_hex,
+            statement_digest,
+            statement_digest_hex,
+        ) = match alg {
+            CatalogDigestAlg::V1Sha256 => {
+                let stmt_d = compute_statement_digest(&canonical_statement);
+                let stmt_hex = to_hex(&stmt_d);
+                let mut u_thms = entry.used_thms.clone();
+                u_thms.sort_unstable();
+                u_thms.dedup();
+                let u_thms_hex: Vec<String> = u_thms.iter().map(to_hex).collect();
+                let mut u_mods = entry.used_modules.clone();
+                u_mods.sort_unstable();
+                u_mods.dedup();
+                let u_mods_hex: Vec<String> = u_mods.iter().map(to_hex).collect();
+                (
+                    entry.thm_hash,
+                    to_hex(&entry.thm_hash),
+                    entry.proof_hash,
+                    to_hex(&entry.proof_hash),
+                    entry.relationship.clone(),
+                    CatalogRelationship::from_legacy_v1(&entry.relationship),
+                    u_thms,
+                    u_thms_hex,
+                    u_mods,
+                    u_mods_hex,
+                    stmt_d,
+                    stmt_hex,
+                )
+            }
+            CatalogDigestAlg::V2Sha512Sha3_512 => {
+                let (thm_p, thm_hex) = derive_v2_thm_cached(
+                    kernel,
+                    entry.thm_hash,
+                    has_legacy_only,
+                    &mut v2_thm_cache,
+                );
+                let proof_d = compute_catalog_v2_proof_digest(&entry.proof_hash);
+                let proof_p = prefix_hash_from_digest128(&proof_d);
+                let proof_hex = proof_d.to_hex();
+                let (cat_rel, rel_p) = CatalogRelationship::from_legacy_v2(
+                    &entry.relationship,
+                    kernel,
+                    &mut v2_thm_cache,
+                    &mut v2_mod_cache,
+                );
+                let mut u_thm_pairs: Vec<(String, Hash)> =
+                    Vec::with_capacity(entry.used_thms.len());
+                for &dep_h in &entry.used_thms {
+                    let (dp, dh) = derive_v2_thm_cached(kernel, dep_h, false, &mut v2_thm_cache);
+                    u_thm_pairs.push((dh, dp));
+                }
+                u_thm_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                u_thm_pairs.dedup_by(|a, b| a.0 == b.0);
+                let u_thms: Vec<Hash> = u_thm_pairs.iter().map(|(_, p)| *p).collect();
+                let u_thms_hex: Vec<String> = u_thm_pairs.into_iter().map(|(h, _)| h).collect();
+
+                let mut u_mod_pairs: Vec<(String, Hash)> =
+                    Vec::with_capacity(entry.used_modules.len());
+                for &mod_h in &entry.used_modules {
+                    let (mp, mh) = derive_v2_module_cached(mod_h, &mut v2_mod_cache);
+                    u_mod_pairs.push((mh, mp));
+                }
+                u_mod_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                u_mod_pairs.dedup_by(|a, b| a.0 == b.0);
+                let u_mods: Vec<Hash> = u_mod_pairs.iter().map(|(_, p)| *p).collect();
+                let u_mods_hex: Vec<String> = u_mod_pairs.into_iter().map(|(h, _)| h).collect();
+
+                let stmt_d = compute_statement_digest_v2(&canonical_statement);
+                let stmt_p = prefix_hash_from_digest128(&stmt_d);
+                let stmt_hex = stmt_d.to_hex();
+                (
+                    thm_p,
+                    thm_hex,
+                    proof_p,
+                    proof_hex,
+                    rel_p,
+                    cat_rel,
+                    u_thms,
+                    u_thms_hex,
+                    u_mods,
+                    u_mods_hex,
+                    stmt_p,
+                    stmt_hex,
+                )
+            }
+        };
 
         rows.push(MechanicalCatalogRow {
             schema_version: CATALOG_SCHEMA_VERSION,
-            digest_alg: DEFAULT_DIGEST_ALG.to_owned(),
+            digest_alg: alg.as_str().to_owned(),
             entry_id: entry.entry_id,
-            thm_hash: entry.thm_hash,
-            proof_hash: entry.proof_hash,
+            thm_hash,
+            thm_hash_hex,
+            proof_hash,
+            proof_hash_hex,
             checker_id: entry.checker_id,
-            relationship: entry.relationship.clone(),
+            relationship,
+            catalog_relationship,
             used_axioms: entry.used_axioms,
             proof_scope,
             used_thms,
+            used_thms_hex,
             used_modules,
+            used_modules_hex,
             canonical_statement,
             statement_digest,
+            statement_digest_hex,
             type_signature,
             head_symbols,
             binder_arity,
@@ -1007,53 +1668,43 @@ pub fn build_mechanical_catalog(
     Ok(rows)
 }
 
-fn write_relationship_json(out: &mut String, rel: &Relationship) {
+fn write_catalog_relationship_json(out: &mut String, rel: &CatalogRelationship) {
     let _ = match rel {
-        Relationship::Theorem => write!(out, r#"{{"kind":"theorem"}}"#),
-        Relationship::Implements {
+        CatalogRelationship::Theorem => write!(out, r#"{{"kind":"theorem"}}"#),
+        CatalogRelationship::Implements {
             spec_hash,
             module_hash,
         } => write!(
             out,
-            r#"{{"kind":"implements","spec_hash":"{}","module_hash":"{}"}}"#,
-            to_hex(spec_hash),
-            to_hex(module_hash)
+            r#"{{"kind":"implements","spec_hash":"{spec_hash}","module_hash":"{module_hash}"}}"#,
         ),
-        Relationship::Refines {
+        CatalogRelationship::Refines {
             old_module_hash,
             new_module_hash,
             spec_hash,
         } => write!(
             out,
-            r#"{{"kind":"refines","old_module_hash":"{}","new_module_hash":"{}","spec_hash":"{}"}}"#,
-            to_hex(old_module_hash),
-            to_hex(new_module_hash),
-            to_hex(spec_hash)
+            r#"{{"kind":"refines","old_module_hash":"{old_module_hash}","new_module_hash":"{new_module_hash}","spec_hash":"{spec_hash}"}}"#,
         ),
-        Relationship::Equivalent { lhs_hash, rhs_hash } => write!(
+        CatalogRelationship::Equivalent { lhs_hash, rhs_hash } => write!(
             out,
-            r#"{{"kind":"equivalent","lhs_hash":"{}","rhs_hash":"{}"}}"#,
-            to_hex(lhs_hash),
-            to_hex(rhs_hash)
+            r#"{{"kind":"equivalent","lhs_hash":"{lhs_hash}","rhs_hash":"{rhs_hash}"}}"#,
         ),
-        Relationship::SoundChecker {
+        CatalogRelationship::SoundChecker {
             checker_hash,
             spec_hash,
         } => write!(
             out,
-            r#"{{"kind":"sound_checker","checker_hash":"{}","spec_hash":"{}"}}"#,
-            to_hex(checker_hash),
-            to_hex(spec_hash)
+            r#"{{"kind":"sound_checker","checker_hash":"{checker_hash}","spec_hash":"{spec_hash}"}}"#,
         ),
-        Relationship::ResourceBound {
+        CatalogRelationship::ResourceBound {
             module_hash,
             max_fuel,
         } => write!(
             out,
-            r#"{{"kind":"resource_bound","module_hash":"{}","max_fuel":{max_fuel}}}"#,
-            to_hex(module_hash)
+            r#"{{"kind":"resource_bound","module_hash":"{module_hash}","max_fuel":{max_fuel}}}"#,
         ),
-        Relationship::RegisterChecker {
+        CatalogRelationship::RegisterChecker {
             checker_id,
             checker_hash,
             soundness_thm_hash,
@@ -1061,22 +1712,19 @@ fn write_relationship_json(out: &mut String, rel: &Relationship) {
             parent_checker_id,
         } => write!(
             out,
-            r#"{{"kind":"register_checker","checker_id":{checker_id},"checker_hash":"{}","soundness_thm_hash":"{}","switch_thm_hash":"{}","parent_checker_id":{parent_checker_id}}}"#,
-            to_hex(checker_hash),
-            to_hex(soundness_thm_hash),
-            to_hex(switch_thm_hash)
+            r#"{{"kind":"register_checker","checker_id":{checker_id},"checker_hash":"{checker_hash}","soundness_thm_hash":"{soundness_thm_hash}","switch_thm_hash":"{switch_thm_hash}","parent_checker_id":{parent_checker_id}}}"#,
         ),
     };
 }
 
-fn push_hash_array(out: &mut String, hashes: &[Hash]) {
+fn push_hex_string_array(out: &mut String, hashes: &[String]) {
     out.push('[');
     for (i, h) in hashes.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push('"');
-        out.push_str(&to_hex(h));
+        out.push_str(h);
         out.push('"');
     }
     out.push(']');
@@ -1095,33 +1743,35 @@ fn push_string_array(out: &mut String, items: &[String]) {
 
 impl MechanicalCatalogRow {
     pub fn to_json_line(&self) -> String {
-        let mut out = String::with_capacity(512);
+        let cap = if self.digest_alg == V2_DIGEST_ALG {
+            1536
+        } else {
+            512
+        };
+        let mut out = String::with_capacity(cap);
         let _ = write!(out, r#"{{"schema_version":{},"digest_alg":"#, self.schema_version);
         push_json_str(&mut out, &self.digest_alg);
         let _ = write!(
             out,
             r#","entry_id":{},"thm_hash":"{}","proof_hash":"{}","checker_id":{},"relationship":"#,
-            self.entry_id,
-            to_hex(&self.thm_hash),
-            to_hex(&self.proof_hash),
-            self.checker_id,
+            self.entry_id, self.thm_hash_hex, self.proof_hash_hex, self.checker_id,
         );
-        write_relationship_json(&mut out, &self.relationship);
+        write_catalog_relationship_json(&mut out, &self.catalog_relationship);
         let _ = write!(
             out,
             r#","used_axioms":{},"proof_scope":"{}","used_thms":"#,
             self.used_axioms,
             self.proof_scope.as_str(),
         );
-        push_hash_array(&mut out, &self.used_thms);
+        push_hex_string_array(&mut out, &self.used_thms_hex);
         out.push_str(r#","used_modules":"#);
-        push_hash_array(&mut out, &self.used_modules);
+        push_hex_string_array(&mut out, &self.used_modules_hex);
         out.push_str(r#","canonical_statement":"#);
         push_json_str(&mut out, &self.canonical_statement);
         let _ = write!(
             out,
             r#","statement_digest":"{}","type_signature":"#,
-            to_hex(&self.statement_digest)
+            self.statement_digest_hex
         );
         push_json_str(&mut out, &self.type_signature);
         out.push_str(r#","head_symbols":"#);
@@ -1141,16 +1791,16 @@ impl MechanicalCatalogRow {
         let mut schema_version = 0u32;
         let mut digest_alg = String::new();
         let mut entry_id = 0u64;
-        let mut thm_hash = [0u8; 32];
-        let mut proof_hash = [0u8; 32];
+        let mut thm_hash_hex = String::new();
+        let mut proof_hash_hex = String::new();
         let mut checker_id = 0u32;
-        let mut relationship = Relationship::Theorem;
+        let mut catalog_relationship = CatalogRelationship::Theorem;
         let mut used_axioms = 0u32;
         let mut proof_scope = CatalogProofScope::Deductive;
-        let mut used_thms = Vec::new();
-        let mut used_modules = Vec::new();
+        let mut used_thms_hex = Vec::new();
+        let mut used_modules_hex = Vec::new();
         let mut canonical_statement = String::new();
-        let mut statement_digest = [0u8; 32];
+        let mut statement_digest_hex = String::new();
         let mut type_signature = String::new();
         let mut head_symbols = Vec::new();
         let mut binder_arity = 0usize;
@@ -1173,11 +1823,11 @@ impl MechanicalCatalogRow {
                 Ok(2)
             }
             "thm_hash" => {
-                thm_hash = c.hash()?;
+                thm_hash_hex = c.str()?;
                 Ok(3)
             }
             "proof_hash" => {
-                proof_hash = c.hash()?;
+                proof_hash_hex = c.str()?;
                 Ok(4)
             }
             "checker_id" => {
@@ -1186,7 +1836,7 @@ impl MechanicalCatalogRow {
                 Ok(5)
             }
             "relationship" => {
-                relationship = parse_relationship_json(c)?;
+                catalog_relationship = parse_catalog_relationship_json(c)?;
                 Ok(6)
             }
             "used_axioms" => {
@@ -1199,11 +1849,11 @@ impl MechanicalCatalogRow {
                 Ok(8)
             }
             "used_thms" => {
-                used_thms = c.hash_array()?;
+                used_thms_hex = c.string_array()?;
                 Ok(9)
             }
             "used_modules" => {
-                used_modules = c.hash_array()?;
+                used_modules_hex = c.string_array()?;
                 Ok(10)
             }
             "canonical_statement" => {
@@ -1211,7 +1861,7 @@ impl MechanicalCatalogRow {
                 Ok(11)
             }
             "statement_digest" => {
-                statement_digest = c.hash()?;
+                statement_digest_hex = c.str()?;
                 Ok(12)
             }
             "type_signature" => {
@@ -1254,13 +1904,62 @@ impl MechanicalCatalogRow {
                 "unsupported catalog schema_version {schema_version} (expected {CATALOG_SCHEMA_VERSION})"
             ));
         }
-        let expected_digest = compute_statement_digest(&canonical_statement);
-        if statement_digest != expected_digest {
+
+        let alg = CatalogDigestAlg::parse_wire(&digest_alg)?;
+        if !is_valid_digest_hex_for(&digest_alg, &thm_hash_hex) {
             return Err(format!(
-                "statement_digest mismatch: expected {}, got {}",
-                to_hex(&expected_digest),
-                to_hex(&statement_digest)
+                "invalid thm_hash `{thm_hash_hex}` for digest_alg `{digest_alg}` (expected {} lowercase hex chars)",
+                alg.hex_len()
             ));
+        }
+        if !is_valid_digest_hex_for(&digest_alg, &proof_hash_hex) {
+            return Err(format!(
+                "invalid proof_hash `{proof_hash_hex}` for digest_alg `{digest_alg}` (expected {} lowercase hex chars)",
+                alg.hex_len()
+            ));
+        }
+        if !is_valid_digest_hex_for(&digest_alg, &statement_digest_hex) {
+            return Err(format!(
+                "invalid statement_digest `{statement_digest_hex}` for digest_alg `{digest_alg}` (expected {} lowercase hex chars)",
+                alg.hex_len()
+            ));
+        }
+        catalog_relationship.validate_digests(&digest_alg)?;
+        for dep in &used_thms_hex {
+            if !is_valid_digest_hex_for(&digest_alg, dep) {
+                return Err(format!(
+                    "invalid used_thms entry `{dep}` for digest_alg `{digest_alg}` (expected {} lowercase hex chars)",
+                    alg.hex_len()
+                ));
+            }
+        }
+        for m in &used_modules_hex {
+            if !is_valid_digest_hex_for(&digest_alg, m) {
+                return Err(format!(
+                    "invalid used_modules entry `{m}` for digest_alg `{digest_alg}` (expected {} lowercase hex chars)",
+                    alg.hex_len()
+                ));
+            }
+        }
+
+        let expected_digest = compute_statement_digest_hex(alg, &canonical_statement);
+        if statement_digest_hex != expected_digest {
+            return Err(format!(
+                "statement_digest mismatch for digest_alg `{digest_alg}`: expected {expected_digest}, got {statement_digest_hex}"
+            ));
+        }
+
+        let thm_hash = prefix_hash_from_validated_hex(&thm_hash_hex)?;
+        let proof_hash = prefix_hash_from_validated_hex(&proof_hash_hex)?;
+        let statement_digest = prefix_hash_from_validated_hex(&statement_digest_hex)?;
+        let relationship = catalog_relationship.to_legacy_prefix()?;
+        let mut used_thms = Vec::with_capacity(used_thms_hex.len());
+        for dep in &used_thms_hex {
+            used_thms.push(prefix_hash_from_validated_hex(dep)?);
+        }
+        let mut used_modules = Vec::with_capacity(used_modules_hex.len());
+        for m in &used_modules_hex {
+            used_modules.push(prefix_hash_from_validated_hex(m)?);
         }
 
         Ok(Self {
@@ -1268,15 +1967,21 @@ impl MechanicalCatalogRow {
             digest_alg,
             entry_id,
             thm_hash,
+            thm_hash_hex,
             proof_hash,
+            proof_hash_hex,
             checker_id,
             relationship,
+            catalog_relationship,
             used_axioms,
             proof_scope,
             used_thms,
+            used_thms_hex,
             used_modules,
+            used_modules_hex,
             canonical_statement,
             statement_digest,
+            statement_digest_hex,
             type_signature,
             head_symbols,
             binder_arity,
@@ -1289,7 +1994,12 @@ impl MechanicalCatalogRow {
 
 /// Serializes catalog rows into canonical newline-delimited JSON.
 pub fn serialize_mechanical_jsonl(rows: &[MechanicalCatalogRow]) -> String {
-    let mut out = String::with_capacity(rows.len() * 512);
+    let per_row = if rows.first().is_some_and(|r| r.digest_alg == V2_DIGEST_ALG) {
+        1536
+    } else {
+        512
+    };
+    let mut out = String::with_capacity(rows.len() * per_row);
     for row in rows {
         out.push_str(&row.to_json_line());
         out.push('\n');
@@ -1342,7 +2052,9 @@ fn describe_byte_drift(expected: &[u8], actual: &[u8]) -> String {
     )
 }
 
-/// Regenerates or checks `mechanical.jsonl` strictly from `&Core` (read-only).
+/// Regenerates or checks `mechanical.jsonl` strictly from `&Core` (read-only) using
+/// legacy `v1:sha256` (`DEFAULT_DIGEST_ALG`). Use [`sync_mechanical_catalog_v2`] or
+/// [`sync_mechanical_catalog_with_alg`] for `v2:sha512+sha3_512` snapshots.
 ///
 /// When `check_only` is `true`, returns `Err` on any single-character drift or missing file.
 pub fn sync_mechanical_catalog(
@@ -1351,10 +2063,50 @@ pub fn sync_mechanical_catalog(
     check_only: bool,
     admitted_commit: &str,
 ) -> Result<CatalogSyncReport, String> {
-    let rows = build_mechanical_catalog(core, admitted_commit)?;
+    sync_mechanical_catalog_with_alg(
+        core,
+        out_path,
+        check_only,
+        admitted_commit,
+        CatalogDigestAlg::V1Sha256,
+    )
+}
+
+/// Regenerates or checks `mechanical.jsonl` strictly from `&Core` (read-only) using
+/// the Stage 4 default `v2:sha512+sha3_512` digest (`CatalogDigestAlg::default()`).
+pub fn sync_mechanical_catalog_v2(
+    core: &Core,
+    out_path: &Path,
+    check_only: bool,
+    admitted_commit: &str,
+) -> Result<CatalogSyncReport, String> {
+    sync_mechanical_catalog_with_alg(
+        core,
+        out_path,
+        check_only,
+        admitted_commit,
+        CatalogDigestAlg::default(),
+    )
+}
+
+/// Regenerates or checks `mechanical.jsonl` strictly from `&Core` (read-only) for `alg`.
+///
+/// When `check_only` is `true`, returns `Err` on any single-character drift or missing file.
+pub fn sync_mechanical_catalog_with_alg(
+    core: &Core,
+    out_path: &Path,
+    check_only: bool,
+    admitted_commit: &str,
+    alg: CatalogDigestAlg,
+) -> Result<CatalogSyncReport, String> {
+    let rows = build_mechanical_catalog_with_alg(core, admitted_commit, alg)?;
     let rendered = serialize_mechanical_jsonl(&rows);
     let rendered_bytes = rendered.as_bytes();
     let file_sha256 = sha256(rendered_bytes);
+    let file_digest = match alg {
+        CatalogDigestAlg::V1Sha256 => to_hex(&file_sha256),
+        CatalogDigestAlg::V2Sha512Sha3_512 => hv2_file_untagged(rendered_bytes).to_hex(),
+    };
 
     let deductive_count = rows
         .iter()
@@ -1383,8 +2135,9 @@ pub fn sync_mechanical_catalog(
             total_entries_scanned,
             deductive_count,
             probabilistic_count,
-            digest_alg: DEFAULT_DIGEST_ALG.to_owned(),
+            digest_alg: alg.as_str().to_owned(),
             file_sha256,
+            file_digest,
             check_only: true,
             changed: false,
             admitted_commit: admitted_commit.to_owned(),
@@ -1435,8 +2188,9 @@ pub fn sync_mechanical_catalog(
         total_entries_scanned,
         deductive_count,
         probabilistic_count,
-        digest_alg: DEFAULT_DIGEST_ALG.to_owned(),
+        digest_alg: alg.as_str().to_owned(),
         file_sha256,
+        file_digest,
         check_only: false,
         changed,
         admitted_commit: admitted_commit.to_owned(),
@@ -1483,43 +2237,51 @@ pub fn build_seeded_catalog_cas(cas_dir: &Path) -> Result<Core, String> {
 // Zero-Dependency Strict JSON Parser for Mechanical Catalog Rows
 // ============================================================================
 
-fn parse_relationship_json(c: &mut JsonCursor<'_>) -> Result<Relationship, String> {
+fn parse_catalog_relationship_json(c: &mut JsonCursor<'_>) -> Result<CatalogRelationship, String> {
     let mut kind = String::new();
     let mut fuel = 0u64;
     let mut cid = 0u32;
     let mut pcid = 0u32;
-    let mut h = [[0u8; 32]; 9];
+    let mut spec_hash = String::new();
+    let mut module_hash = String::new();
+    let mut old_module_hash = String::new();
+    let mut new_module_hash = String::new();
+    let mut lhs_hash = String::new();
+    let mut rhs_hash = String::new();
+    let mut checker_hash = String::new();
+    let mut soundness_thm_hash = String::new();
+    let mut switch_thm_hash = String::new();
     let mask = c.obj(|k, c| match k {
         "kind" => {
             kind = c.str()?;
             Ok(0)
         }
         "spec_hash" => {
-            h[0] = c.hash()?;
+            spec_hash = c.str()?;
             Ok(1)
         }
         "module_hash" => {
-            h[1] = c.hash()?;
+            module_hash = c.str()?;
             Ok(2)
         }
         "old_module_hash" => {
-            h[2] = c.hash()?;
+            old_module_hash = c.str()?;
             Ok(3)
         }
         "new_module_hash" => {
-            h[3] = c.hash()?;
+            new_module_hash = c.str()?;
             Ok(4)
         }
         "lhs_hash" => {
-            h[4] = c.hash()?;
+            lhs_hash = c.str()?;
             Ok(5)
         }
         "rhs_hash" => {
-            h[5] = c.hash()?;
+            rhs_hash = c.str()?;
             Ok(6)
         }
         "checker_hash" => {
-            h[6] = c.hash()?;
+            checker_hash = c.str()?;
             Ok(7)
         }
         "max_fuel" => {
@@ -1531,11 +2293,11 @@ fn parse_relationship_json(c: &mut JsonCursor<'_>) -> Result<Relationship, Strin
             Ok(9)
         }
         "soundness_thm_hash" => {
-            h[7] = c.hash()?;
+            soundness_thm_hash = c.str()?;
             Ok(10)
         }
         "switch_thm_hash" => {
-            h[8] = c.hash()?;
+            switch_thm_hash = c.str()?;
             Ok(11)
         }
         "parent_checker_id" => {
@@ -1547,33 +2309,30 @@ fn parse_relationship_json(c: &mut JsonCursor<'_>) -> Result<Relationship, Strin
     })?;
 
     match (kind.as_str(), mask) {
-        ("theorem", 0x0001) => Ok(Relationship::Theorem),
-        ("implements", 0x0007) => Ok(Relationship::Implements {
-            spec_hash: h[0],
-            module_hash: h[1],
+        ("theorem", 0x0001) => Ok(CatalogRelationship::Theorem),
+        ("implements", 0x0007) => Ok(CatalogRelationship::Implements {
+            spec_hash,
+            module_hash,
         }),
-        ("refines", 0x001b) => Ok(Relationship::Refines {
-            old_module_hash: h[2],
-            new_module_hash: h[3],
-            spec_hash: h[0],
+        ("refines", 0x001b) => Ok(CatalogRelationship::Refines {
+            old_module_hash,
+            new_module_hash,
+            spec_hash,
         }),
-        ("equivalent", 0x0061) => Ok(Relationship::Equivalent {
-            lhs_hash: h[4],
-            rhs_hash: h[5],
+        ("equivalent", 0x0061) => Ok(CatalogRelationship::Equivalent { lhs_hash, rhs_hash }),
+        ("sound_checker", 0x0083) => Ok(CatalogRelationship::SoundChecker {
+            checker_hash,
+            spec_hash,
         }),
-        ("sound_checker", 0x0083) => Ok(Relationship::SoundChecker {
-            checker_hash: h[6],
-            spec_hash: h[0],
-        }),
-        ("resource_bound", 0x0105) => Ok(Relationship::ResourceBound {
-            module_hash: h[1],
+        ("resource_bound", 0x0105) => Ok(CatalogRelationship::ResourceBound {
+            module_hash,
             max_fuel: fuel,
         }),
-        ("register_checker", 0x1e81) => Ok(Relationship::RegisterChecker {
+        ("register_checker", 0x1e81) => Ok(CatalogRelationship::RegisterChecker {
             checker_id: cid,
-            checker_hash: h[6],
-            soundness_thm_hash: h[7],
-            switch_thm_hash: h[8],
+            checker_hash,
+            soundness_thm_hash,
+            switch_thm_hash,
             parent_checker_id: pcid,
         }),
         _ => Err(format!("invalid relationship kind or fields: `{kind}`")),
@@ -1668,11 +2427,6 @@ impl<'a> JsonCursor<'a> {
             .map_err(|_| "u64 overflow".to_owned())
     }
 
-    fn hash(&mut self) -> Result<Hash, String> {
-        let s = self.str()?;
-        from_hex(&s).ok_or_else(|| format!("invalid hex hash `{s}`"))
-    }
-
     fn str(&mut self) -> Result<String, String> {
         self.expect_byte(b'"')?;
         let mut out = String::new();
@@ -1730,21 +2484,6 @@ impl<'a> JsonCursor<'a> {
             }
         }
         Err("unterminated JSON string".to_owned())
-    }
-
-    fn hash_array(&mut self) -> Result<Vec<Hash>, String> {
-        self.expect_byte(b'[')?;
-        let mut out = Vec::new();
-        if self.eat(b']') {
-            return Ok(out);
-        }
-        loop {
-            out.push(self.hash()?);
-            if !self.eat(b',') {
-                self.expect_byte(b']')?;
-                return Ok(out);
-            }
-        }
     }
 
     fn opt_str(&mut self) -> Result<Option<String>, String> {
@@ -1851,12 +2590,27 @@ pub fn is_valid_canonical_name(name: &str) -> bool {
     seg_count >= 2
 }
 
-/// Checks whether `s` is a valid lowercase hex cryptographic digest (`[0-9a-f]{64,128}`, even length).
+/// Checks whether `s` is a valid lowercase hex cryptographic digest for a supported
+/// catalog algorithm (`64` hex chars for `v1:sha256` or `256` hex chars for `v2:sha512+sha3_512`).
 pub fn is_valid_digest_hex(s: &str) -> bool {
-    let len = s.len();
-    (64..=128).contains(&len)
-        && len.is_multiple_of(2)
+    matches!(s.len(), 64 | 256)
         && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Checks whether `hex` is a valid lowercase hex cryptographic digest strictly matching
+/// `alg`:
+/// - `"v1:sha256"` requires strictly 64 lowercase hex characters.
+/// - `"v2:sha512+sha3_512"` requires strictly 256 lowercase hex characters.
+///
+/// Any unknown `alg` returns `false`.
+pub fn is_valid_digest_hex_for(alg: &str, hex: &str) -> bool {
+    let Ok(parsed) = CatalogDigestAlg::parse_wire(alg) else {
+        return false;
+    };
+    hex.len() == parsed.hex_len()
+        && hex
+            .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -2115,6 +2869,7 @@ pub struct UnfoldedConstDef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectDepStatement {
     pub thm_hash: Hash,
+    pub thm_hash_hex: String,
     pub canonical_statement: String,
 }
 
@@ -2124,7 +2879,9 @@ pub struct DirectDepStatement {
 pub struct BlindCurationDossier {
     pub digest_alg: String,
     pub thm_hash: Hash,
+    pub thm_hash_hex: String,
     pub statement_digest: Hash,
+    pub statement_digest_hex: String,
     pub entry_id: u64,
     pub reuse_count: usize,
     pub canonical_statement: String,
@@ -2132,13 +2889,18 @@ pub struct BlindCurationDossier {
     pub used_axioms: u32,
     pub proof_scope: CatalogProofScope,
     pub relationship: Relationship,
+    pub catalog_relationship: CatalogRelationship,
     pub const_defs: Vec<UnfoldedConstDef>,
     pub used_thms: Vec<DirectDepStatement>,
 }
 
 impl BlindCurationDossier {
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(if self.digest_alg == V2_DIGEST_ALG {
+            1536
+        } else {
+            512
+        });
         self.write_json_into(&mut out);
         out
     }
@@ -2149,10 +2911,7 @@ impl BlindCurationDossier {
         let _ = write!(
             out,
             r#","thm_hash":"{}","statement_digest":"{}","entry_id":{},"reuse_count":{},"canonical_statement":"#,
-            to_hex(&self.thm_hash),
-            to_hex(&self.statement_digest),
-            self.entry_id,
-            self.reuse_count,
+            self.thm_hash_hex, self.statement_digest_hex, self.entry_id, self.reuse_count,
         );
         push_json_str(out, &self.canonical_statement);
         out.push_str(r#","type_signature":"#);
@@ -2163,7 +2922,7 @@ impl BlindCurationDossier {
             self.used_axioms,
             self.proof_scope.as_str(),
         );
-        write_relationship_json(out, &self.relationship);
+        write_catalog_relationship_json(out, &self.catalog_relationship);
         out.push_str(r#","const_defs":["#);
         for (i, def) in self.const_defs.iter().enumerate() {
             if i > 0 {
@@ -2183,7 +2942,7 @@ impl BlindCurationDossier {
             let _ = write!(
                 out,
                 r#"{{"thm_hash":"{}","canonical_statement":"#,
-                to_hex(&dep.thm_hash)
+                dep.thm_hash_hex
             );
             push_json_str(out, &dep.canonical_statement);
             out.push('}');
@@ -2239,7 +2998,6 @@ impl CurationQueueReport {
             self.dossiers.len(),
         );
         for (idx, d) in self.dossiers.iter().enumerate() {
-            let hex = to_hex(&d.thm_hash);
             let _ = writeln!(
                 out,
                 "  [{}] entry_id={} reuse={} scope={} axioms={} thm={} type=\"{}\" stmt=\"{}\" const_defs={} used_thms={}",
@@ -2248,7 +3006,7 @@ impl CurationQueueReport {
                 d.reuse_count,
                 d.proof_scope.as_str(),
                 d.used_axioms,
-                &hex[..16],
+                short_hash_prefix(&d.thm_hash_hex),
                 d.type_signature,
                 d.canonical_statement,
                 d.const_defs.len(),
@@ -2276,20 +3034,65 @@ fn format_term_cached(
 /// Builds a ranked, blinded curation queue strictly from `&Core` while excluding
 /// every `thm_hash` that already has a curated card under `<catalog_dir>/curated/**/*.json`.
 ///
-/// Ranked deterministically by `reuse_count` descending, then `entry_id` ascending,
-/// truncated to `limit`.
+/// Auto-detects the catalog's `digest_alg` from `<catalog_dir>/mechanical.jsonl` when present
+/// (defaulting to `v1:sha256` for legacy Layer-1 callers if absent). Use
+/// [`build_curation_queue_v2`] or [`build_curation_queue_with_alg`] to explicitly request
+/// `v2:sha512+sha3_512`.
 pub fn build_curation_queue(
     core: &Core,
     catalog_dir: &Path,
     limit: usize,
 ) -> Result<CurationQueueReport, String> {
+    let alg = detect_mechanical_file_digest_alg(&catalog_dir.join("mechanical.jsonl"))
+        .unwrap_or(CatalogDigestAlg::V1Sha256);
+    build_curation_queue_with_alg(core, catalog_dir, limit, alg)
+}
+
+/// Builds a ranked, blinded curation queue using the Stage 4 default `v2:sha512+sha3_512`
+/// digest algorithm (`CatalogDigestAlg::default()`).
+pub fn build_curation_queue_v2(
+    core: &Core,
+    catalog_dir: &Path,
+    limit: usize,
+) -> Result<CurationQueueReport, String> {
+    build_curation_queue_with_alg(core, catalog_dir, limit, CatalogDigestAlg::default())
+}
+
+/// Builds a ranked, blinded curation queue strictly from `&Core` for `alg`, excluding
+/// every theorem that already has a curated card under `<catalog_dir>/curated/**/*.json`
+/// (whether curated under its `v1:sha256` or `v2:sha512+sha3_512` hash).
+///
+/// Ranked deterministically by `reuse_count` descending, then `entry_id` ascending,
+/// truncated to `limit`.
+pub fn build_curation_queue_with_alg(
+    core: &Core,
+    catalog_dir: &Path,
+    limit: usize,
+    alg: CatalogDigestAlg,
+) -> Result<CurationQueueReport, String> {
     let curated_cards = load_curated_cards(catalog_dir)?;
-    let mut curated_hashes: HashSet<Hash> = HashSet::with_capacity(curated_cards.len());
+    let mut curated_v1_hashes: HashSet<Hash> = HashSet::new();
+    let mut curated_v2_hashes: HashSet<String> = HashSet::new();
     for (_, _, card) in &curated_cards {
-        if let Some(h) = from_hex(&card.thm_hash) {
-            curated_hashes.insert(h);
+        if card.thm_hash.len() == 64 {
+            if let Some(h) = from_hex(&card.thm_hash) {
+                curated_v1_hashes.insert(h);
+            }
+        } else if is_valid_digest_hex_for(V2_DIGEST_ALG, &card.thm_hash) {
+            curated_v2_hashes.insert(card.thm_hash.clone());
         }
     }
+
+    let kernel = core.kernel();
+    let arena = kernel.arena();
+    let mut v2_thm_cache: HashMap<Hash, (Hash, String)> = if !curated_v2_hashes.is_empty()
+        || alg == CatalogDigestAlg::V2Sha512Sha3_512
+    {
+        HashMap::with_capacity(core.entries().len())
+    } else {
+        HashMap::new()
+    };
+    let mut v2_mod_cache: HashMap<Hash, (Hash, String)> = HashMap::new();
 
     let mut ordered_entries: Vec<&AdmitEntry> = core.entries().iter().collect();
     ordered_entries.sort_by_key(|e| e.entry_id);
@@ -2303,7 +3106,12 @@ pub fn build_curation_queue(
             continue;
         }
         total_admitted += 1;
-        if curated_hashes.contains(&entry.thm_hash) {
+        let already_curated = curated_v1_hashes.contains(&entry.thm_hash)
+            || (!curated_v2_hashes.is_empty() && {
+                let (_, v2_hex) = derive_v2_thm_cached(kernel, entry.thm_hash, false, &mut v2_thm_cache);
+                curated_v2_hashes.contains(&v2_hex)
+            });
+        if already_curated {
             continue;
         }
         let reuse_count = core.dependents_of(&entry.thm_hash).len();
@@ -2317,9 +3125,6 @@ pub fn build_curation_queue(
     candidates.truncate(limit);
 
     let mut contaminated_hashes = collect_probabilistic_thm_hashes_from_core(core);
-    let kernel = core.kernel();
-    let arena = kernel.arena();
-
     let mut type_cache: HashMap<TypeId, String> = HashMap::new();
     let mut term_cache: HashMap<TermId, String> = HashMap::new();
     let mut const_def_cache: HashMap<u32, String> = HashMap::new();
@@ -2336,7 +3141,6 @@ pub fn build_curation_queue(
 
         let canonical_statement =
             format_term_cached(arena, thm.concl, &mut type_cache, &mut term_cache)?;
-        let statement_digest = compute_statement_digest(&canonical_statement);
         let (_, type_signature) =
             extract_binders_and_type_signature(arena, thm.concl, &mut type_cache)?;
         let proof_scope =
@@ -2347,7 +3151,7 @@ pub fn build_curation_queue(
                 CatalogProofScope::Deductive
             };
 
-        let (_, const_ids) = collect_term_const_ids(arena, thm.concl)?;
+        let (_, const_ids, has_legacy_only) = collect_term_const_ids(arena, thm.concl)?;
         let mut const_defs = Vec::new();
         for cid in const_ids {
             let Some(rhs_tid) = kernel.const_def(cid) else {
@@ -2368,37 +3172,115 @@ pub fn build_curation_queue(
             });
         }
 
-        let mut dep_hashes = entry.used_thms.clone();
-        dep_hashes.sort_unstable();
-        dep_hashes.dedup();
-        let mut used_thms = Vec::with_capacity(dep_hashes.len());
-        for dep_hash in dep_hashes {
-            let dep_thm = kernel.get_thm(&dep_hash).ok_or_else(|| {
-                format!(
-                    "kernel missing dependency theorem {} referenced by entry_id {}",
-                    to_hex(&dep_hash),
-                    entry.entry_id
+        let (
+            thm_hash,
+            thm_hash_hex,
+            statement_digest,
+            statement_digest_hex,
+            relationship,
+            catalog_relationship,
+            used_thms,
+        ) = match alg {
+            CatalogDigestAlg::V1Sha256 => {
+                let stmt_d = compute_statement_digest(&canonical_statement);
+                let mut dep_hashes = entry.used_thms.clone();
+                dep_hashes.sort_unstable();
+                dep_hashes.dedup();
+                let mut deps = Vec::with_capacity(dep_hashes.len());
+                for dep_hash in dep_hashes {
+                    let dep_thm = kernel.get_thm(&dep_hash).ok_or_else(|| {
+                        format!(
+                            "kernel missing dependency theorem {} referenced by entry_id {}",
+                            to_hex(&dep_hash),
+                            entry.entry_id
+                        )
+                    })?;
+                    let dep_stmt = format_term_cached(
+                        arena,
+                        dep_thm.concl,
+                        &mut type_cache,
+                        &mut term_cache,
+                    )?;
+                    deps.push(DirectDepStatement {
+                        thm_hash: dep_hash,
+                        thm_hash_hex: to_hex(&dep_hash),
+                        canonical_statement: dep_stmt,
+                    });
+                }
+                (
+                    entry.thm_hash,
+                    to_hex(&entry.thm_hash),
+                    stmt_d,
+                    to_hex(&stmt_d),
+                    entry.relationship.clone(),
+                    CatalogRelationship::from_legacy_v1(&entry.relationship),
+                    deps,
                 )
-            })?;
-            let dep_stmt =
-                format_term_cached(arena, dep_thm.concl, &mut type_cache, &mut term_cache)?;
-            used_thms.push(DirectDepStatement {
-                thm_hash: dep_hash,
-                canonical_statement: dep_stmt,
-            });
-        }
+            }
+            CatalogDigestAlg::V2Sha512Sha3_512 => {
+                let (thm_p, thm_hex) = derive_v2_thm_cached(
+                    kernel,
+                    entry.thm_hash,
+                    has_legacy_only,
+                    &mut v2_thm_cache,
+                );
+                let stmt_d = compute_statement_digest_v2(&canonical_statement);
+                let stmt_p = prefix_hash_from_digest128(&stmt_d);
+                let stmt_hex = stmt_d.to_hex();
+                let (cat_rel, rel_p) = CatalogRelationship::from_legacy_v2(
+                    &entry.relationship,
+                    kernel,
+                    &mut v2_thm_cache,
+                    &mut v2_mod_cache,
+                );
+                let mut dep_items: Vec<(String, Hash, Hash)> =
+                    Vec::with_capacity(entry.used_thms.len());
+                for &dep_hash in &entry.used_thms {
+                    let (dp, dh) =
+                        derive_v2_thm_cached(kernel, dep_hash, false, &mut v2_thm_cache);
+                    dep_items.push((dh, dp, dep_hash));
+                }
+                dep_items.sort_by(|a, b| a.0.cmp(&b.0));
+                dep_items.dedup_by(|a, b| a.0 == b.0);
+                let mut deps = Vec::with_capacity(dep_items.len());
+                for (dep_hex, dep_p, orig_dep_hash) in dep_items {
+                    let dep_thm = kernel.get_thm(&orig_dep_hash).ok_or_else(|| {
+                        format!(
+                            "kernel missing dependency theorem {} referenced by entry_id {}",
+                            to_hex(&orig_dep_hash),
+                            entry.entry_id
+                        )
+                    })?;
+                    let dep_stmt = format_term_cached(
+                        arena,
+                        dep_thm.concl,
+                        &mut type_cache,
+                        &mut term_cache,
+                    )?;
+                    deps.push(DirectDepStatement {
+                        thm_hash: dep_p,
+                        thm_hash_hex: dep_hex,
+                        canonical_statement: dep_stmt,
+                    });
+                }
+                (thm_p, thm_hex, stmt_p, stmt_hex, rel_p, cat_rel, deps)
+            }
+        };
 
         dossiers.push(BlindCurationDossier {
-            digest_alg: DEFAULT_DIGEST_ALG.to_owned(),
-            thm_hash: entry.thm_hash,
+            digest_alg: alg.as_str().to_owned(),
+            thm_hash,
+            thm_hash_hex,
             statement_digest,
+            statement_digest_hex,
             entry_id: entry.entry_id,
             reuse_count,
             canonical_statement,
             type_signature,
             used_axioms: entry.used_axioms,
             proof_scope,
-            relationship: entry.relationship.clone(),
+            relationship,
+            catalog_relationship,
             const_defs,
             used_thms,
         });
@@ -2406,7 +3288,7 @@ pub fn build_curation_queue(
 
     Ok(CurationQueueReport {
         schema_version: CATALOG_SCHEMA_VERSION,
-        digest_alg: DEFAULT_DIGEST_ALG.to_owned(),
+        digest_alg: alg.as_str().to_owned(),
         total_admitted,
         curated_count,
         uncurated_count,
@@ -2487,16 +3369,16 @@ fn rows_match_kernel_fields(a: &MechanicalCatalogRow, b: &MechanicalCatalogRow) 
     a.schema_version == b.schema_version
         && a.digest_alg == b.digest_alg
         && a.entry_id == b.entry_id
-        && a.thm_hash == b.thm_hash
-        && a.proof_hash == b.proof_hash
+        && a.thm_hash_hex == b.thm_hash_hex
+        && a.proof_hash_hex == b.proof_hash_hex
         && a.checker_id == b.checker_id
-        && a.relationship == b.relationship
+        && a.catalog_relationship == b.catalog_relationship
         && a.used_axioms == b.used_axioms
         && a.proof_scope == b.proof_scope
-        && a.used_thms == b.used_thms
-        && a.used_modules == b.used_modules
+        && a.used_thms_hex == b.used_thms_hex
+        && a.used_modules_hex == b.used_modules_hex
         && a.canonical_statement == b.canonical_statement
-        && a.statement_digest == b.statement_digest
+        && a.statement_digest_hex == b.statement_digest_hex
         && a.type_signature == b.type_signature
         && a.head_symbols == b.head_symbols
         && a.binder_arity == b.binder_arity
@@ -2519,6 +3401,10 @@ fn push_diag(
 
 /// Validates `<catalog_dir>/mechanical.jsonl` (optionally cross-checked against a
 /// replayed `&Core`) and every curated overlay file under `<catalog_dir>/curated/`.
+///
+/// Supports `v1:sha256` (64-hex), `v2:sha512+sha3_512` (256-hex), and mixed v1+v2
+/// snapshots while strictly rejecting alg/length mismatches, statement digest
+/// mismatches, and `<thm_hash_16>.json` filename mismatches.
 pub fn validate_catalog(
     catalog_dir: &Path,
     core: Option<&Core>,
@@ -2567,16 +3453,16 @@ pub fn validate_catalog(
         }
     };
 
-    let mut mech_by_hash: HashMap<Hash, usize> = HashMap::with_capacity(mech_rows.len());
+    let mut mech_by_hash: HashMap<&str, usize> = HashMap::with_capacity(mech_rows.len());
     for (idx, row) in mech_rows.iter().enumerate() {
-        if mech_by_hash.insert(row.thm_hash, idx).is_some() {
+        if mech_by_hash.insert(row.thm_hash_hex.as_str(), idx).is_some() {
             push_diag(
                 &mut diagnostics,
                 "duplicate_mechanical_thm_hash",
                 "mechanical.jsonl",
                 format!(
                     "duplicate thm_hash {} in mechanical.jsonl",
-                    to_hex(&row.thm_hash)
+                    row.thm_hash_hex
                 ),
             );
         }
@@ -2595,8 +3481,30 @@ pub fn validate_catalog(
                 ),
             );
         }
-        let replayed_rows = build_mechanical_catalog(replayed_core, "")?;
-        if mech_rows.len() != replayed_rows.len() {
+        let has_v1 = mech_rows.iter().any(|r| r.digest_alg == V1_DIGEST_ALG);
+        let has_v2 = mech_rows.iter().any(|r| r.digest_alg == V2_DIGEST_ALG);
+        let replayed_v1 = if has_v1 || !has_v2 {
+            Some(build_mechanical_catalog_with_alg(
+                replayed_core,
+                "",
+                CatalogDigestAlg::V1Sha256,
+            )?)
+        } else {
+            None
+        };
+        let replayed_v2 = if has_v2 {
+            Some(build_mechanical_catalog_with_alg(
+                replayed_core,
+                "",
+                CatalogDigestAlg::V2Sha512Sha3_512,
+            )?)
+        } else {
+            None
+        };
+        let expected_len = replayed_v2
+            .as_ref()
+            .map_or_else(|| replayed_v1.as_ref().map_or(0, Vec::len), Vec::len);
+        if mech_rows.len() != expected_len {
             push_diag(
                 &mut diagnostics,
                 "cas_mechanical_mismatch",
@@ -2604,26 +3512,48 @@ pub fn validate_catalog(
                 format!(
                     "mechanical.jsonl has {} rows, but replayed CAS has {} rows",
                     mech_rows.len(),
-                    replayed_rows.len()
+                    expected_len
                 ),
             );
         } else {
-            for (idx, (m, r)) in mech_rows.iter().zip(replayed_rows.iter()).enumerate() {
-                if !rows_match_kernel_fields(m, r) {
-                    push_diag(
-                        &mut diagnostics,
-                        "cas_mechanical_mismatch",
-                        "mechanical.jsonl",
-                        format!(
-                            "row {} (entry_id={}, thm_hash={}) diverges from replayed CAS (expected entry_id={}, thm_hash={})",
-                            idx + 1,
-                            m.entry_id,
-                            to_hex(&m.thm_hash),
-                            r.entry_id,
-                            to_hex(&r.thm_hash),
-                        ),
-                    );
-                    break;
+            for (idx, m) in mech_rows.iter().enumerate() {
+                let expected_row = match m.digest_alg.as_str() {
+                    V1_DIGEST_ALG => replayed_v1.as_ref().and_then(|v| v.get(idx)),
+                    V2_DIGEST_ALG => replayed_v2.as_ref().and_then(|v| v.get(idx)),
+                    _ => None,
+                };
+                match expected_row {
+                    Some(r) if rows_match_kernel_fields(m, r) => {}
+                    Some(r) => {
+                        push_diag(
+                            &mut diagnostics,
+                            "cas_mechanical_mismatch",
+                            "mechanical.jsonl",
+                            format!(
+                                "row {} (entry_id={}, digest_alg={}, thm_hash={}) diverges from replayed CAS (expected entry_id={}, thm_hash={})",
+                                idx + 1,
+                                m.entry_id,
+                                m.digest_alg,
+                                m.thm_hash_hex,
+                                r.entry_id,
+                                r.thm_hash_hex,
+                            ),
+                        );
+                        break;
+                    }
+                    None => {
+                        push_diag(
+                            &mut diagnostics,
+                            "cas_mechanical_mismatch",
+                            "mechanical.jsonl",
+                            format!(
+                                "row {} has unsupported digest_alg `{}`",
+                                idx + 1,
+                                m.digest_alg
+                            ),
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -2695,25 +3625,38 @@ pub fn validate_catalog(
 
         curated_cards += 1;
 
-        let valid_thm_hex = is_valid_digest_hex(&card.thm_hash);
-        if !valid_thm_hex {
+        if let Err(alg_err) = CatalogDigestAlg::parse_wire(&card.digest_alg) {
+            push_diag(
+                &mut diagnostics,
+                "unsupported_digest_alg",
+                &diag_path,
+                alg_err,
+            );
+        }
+
+        let valid_thm_hex_for_alg = is_valid_digest_hex_for(&card.digest_alg, &card.thm_hash);
+        if !valid_thm_hex_for_alg {
             push_diag(
                 &mut diagnostics,
                 "invalid_thm_hash",
                 &diag_path,
-                format!("invalid lowercase hex thm_hash `{}`", card.thm_hash),
+                format!(
+                    "invalid lowercase hex thm_hash `{}` for digest_alg `{}`",
+                    card.thm_hash, card.digest_alg
+                ),
             );
         }
 
-        let valid_stmt_hex = is_valid_digest_hex(&card.statement_digest);
-        if !valid_stmt_hex {
+        let valid_stmt_hex_for_alg =
+            is_valid_digest_hex_for(&card.digest_alg, &card.statement_digest);
+        if !valid_stmt_hex_for_alg {
             push_diag(
                 &mut diagnostics,
                 "invalid_statement_digest",
                 &diag_path,
                 format!(
-                    "invalid lowercase hex statement_digest `{}`",
-                    card.statement_digest
+                    "invalid lowercase hex statement_digest `{}` for digest_alg `{}`",
+                    card.statement_digest, card.digest_alg
                 ),
             );
         }
@@ -2723,8 +3666,8 @@ pub fn validate_catalog(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        if valid_thm_hex {
-            let expected_fname = format!("{}.json", &card.thm_hash[..16]);
+        if is_valid_digest_hex(&card.thm_hash) {
+            let expected_fname = format!("{}.json", short_hash_prefix(&card.thm_hash));
             if actual_fname != expected_fname {
                 push_diag(
                     &mut diagnostics,
@@ -2760,13 +3703,8 @@ pub fn validate_catalog(
             );
         }
 
-        let parsed_thm_hash = if valid_thm_hex {
-            from_hex(&card.thm_hash)
-        } else {
-            None
-        };
-        if let Some(mech_row) = parsed_thm_hash
-            .and_then(|h| mech_by_hash.get(&h))
+        if let Some(mech_row) = mech_by_hash
+            .get(card.thm_hash.as_str())
             .map(|&idx| &mech_rows[idx])
         {
             if card.digest_alg != mech_row.digest_alg {
@@ -2780,15 +3718,14 @@ pub fn validate_catalog(
                     ),
                 );
             }
-            let expected_stmt = to_hex(&mech_row.statement_digest);
-            if card.statement_digest != expected_stmt {
+            if card.statement_digest != mech_row.statement_digest_hex {
                 push_diag(
                     &mut diagnostics,
                     "statement_digest_mismatch",
                     &diag_path,
                     format!(
-                        "card statement_digest `{}` does not match mechanical row `{expected_stmt}`",
-                        card.statement_digest
+                        "card statement_digest `{}` does not match mechanical row `{}`",
+                        card.statement_digest, mech_row.statement_digest_hex
                     ),
                 );
             }
@@ -2825,7 +3762,8 @@ pub fn validate_catalog(
             );
         } else if card.is_active() {
             active_curated_cards += 1;
-            if let Some(prev_path) = active_names.insert(card.canonical_name.clone(), diag_path.clone())
+            if let Some(prev_path) =
+                active_names.insert(card.canonical_name.clone(), diag_path.clone())
             {
                 push_diag(
                     &mut diagnostics,
@@ -2848,17 +3786,42 @@ pub fn validate_catalog(
                     format!("superseded_by must not equal card thm_hash `{target}`"),
                 );
             } else {
-                let target_exists = is_valid_digest_hex(target)
-                    && from_hex(target).is_some_and(|h| mech_by_hash.contains_key(&h));
-                if !target_exists {
+                let valid_target_hex = is_valid_digest_hex_for(&card.digest_alg, target);
+                if !valid_target_hex {
                     push_diag(
                         &mut diagnostics,
-                        "dangling_superseded_by",
+                        "invalid_superseded_by",
                         &diag_path,
                         format!(
-                            "superseded_by `{target}` is not an admitted thm_hash in mechanical.jsonl"
+                            "superseded_by `{target}` is not a valid digest for digest_alg `{}`",
+                            card.digest_alg
                         ),
                     );
+                }
+                match mech_by_hash.get(target.as_str()).map(|&idx| &mech_rows[idx]) {
+                    Some(target_row) => {
+                        if target_row.digest_alg != card.digest_alg {
+                            push_diag(
+                                &mut diagnostics,
+                                "digest_alg_mismatch",
+                                &diag_path,
+                                format!(
+                                    "superseded_by `{target}` has digest_alg `{}` != card digest_alg `{}`",
+                                    target_row.digest_alg, card.digest_alg
+                                ),
+                            );
+                        }
+                    }
+                    None => {
+                        push_diag(
+                            &mut diagnostics,
+                            "dangling_superseded_by",
+                            &diag_path,
+                            format!(
+                                "superseded_by `{target}` is not an admitted thm_hash in mechanical.jsonl"
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -3007,8 +3970,10 @@ pub struct CatalogQuery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogQueryHit {
     pub thm_hash: Hash,
+    pub thm_hash_hex: String,
     pub digest_alg: String,
     pub statement_digest: Hash,
+    pub statement_digest_hex: String,
     pub entry_id: u64,
     pub canonical_statement: String,
     pub type_signature: String,
@@ -3016,6 +3981,7 @@ pub struct CatalogQueryHit {
     pub used_axioms: u32,
     pub proof_scope: CatalogProofScope,
     pub relationship: Relationship,
+    pub catalog_relationship: CatalogRelationship,
     pub reuse_count: usize,
     pub canonical_name: Option<String>,
     pub domain: Option<String>,
@@ -3029,19 +3995,22 @@ pub struct CatalogQueryHit {
 
 impl CatalogQueryHit {
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(if self.digest_alg == V2_DIGEST_ALG {
+            1536
+        } else {
+            512
+        });
         self.write_json_into(&mut out);
         out
     }
 
     fn write_json_into(&self, out: &mut String) {
-        let _ = write!(out, r#"{{"thm_hash":"{}","digest_alg":"#, to_hex(&self.thm_hash));
+        let _ = write!(out, r#"{{"thm_hash":"{}","digest_alg":"#, self.thm_hash_hex);
         push_json_str(out, &self.digest_alg);
         let _ = write!(
             out,
             r#","statement_digest":"{}","entry_id":{},"canonical_statement":"#,
-            to_hex(&self.statement_digest),
-            self.entry_id,
+            self.statement_digest_hex, self.entry_id,
         );
         push_json_str(out, &self.canonical_statement);
         out.push_str(r#","type_signature":"#);
@@ -3054,7 +4023,7 @@ impl CatalogQueryHit {
             self.used_axioms,
             self.proof_scope.as_str(),
         );
-        write_relationship_json(out, &self.relationship);
+        write_catalog_relationship_json(out, &self.catalog_relationship);
         let _ = write!(out, r#","reuse_count":{},"canonical_name":"#, self.reuse_count);
         push_opt_json_str(out, self.canonical_name.as_deref());
         out.push_str(r#","domain":"#);
@@ -3074,14 +4043,13 @@ impl CatalogQueryHit {
 
     pub fn to_text(&self) -> String {
         let mut out = String::with_capacity(320);
-        let hex = to_hex(&self.thm_hash);
         let name_label = self.canonical_name.as_deref().unwrap_or("<uncurated>");
         let status_label = self.status.map_or("uncurated", CuratedCardStatus::as_str);
         let _ = writeln!(
             out,
             "OK: catalog entry {} (thm={}, entry_id={}, reuse={}, scope={}, axioms={}, rel={}, status={})",
             name_label,
-            hex,
+            self.thm_hash_hex,
             self.entry_id,
             self.reuse_count,
             self.proof_scope.as_str(),
@@ -3156,7 +4124,6 @@ impl CatalogQueryReport {
             self.hits.len(),
         );
         for (idx, hit) in self.hits.iter().enumerate() {
-            let hex = to_hex(&hit.thm_hash);
             let name = hit.canonical_name.as_deref().unwrap_or("<uncurated>");
             let status = hit.status.map_or("uncurated", CuratedCardStatus::as_str);
             let _ = writeln!(
@@ -3166,7 +4133,7 @@ impl CatalogQueryReport {
                 hit.score,
                 hit.reuse_count,
                 hit.entry_id,
-                &hex[..16],
+                short_hash_prefix(&hit.thm_hash_hex),
                 name,
                 status,
                 hit.proof_scope.as_str(),
@@ -3190,10 +4157,10 @@ struct CuratedOverlay {
     card: CuratedCard,
 }
 
-fn load_curated_overlay_map(catalog_dir: &Path) -> Result<HashMap<Hash, CuratedOverlay>, String> {
+fn load_curated_overlay_map(catalog_dir: &Path) -> Result<HashMap<String, CuratedOverlay>, String> {
     let curated_dir = catalog_dir.join("curated");
     let entries = walk_curated_entries(&curated_dir)?;
-    let mut map: HashMap<Hash, CuratedOverlay> = HashMap::with_capacity(entries.len());
+    let mut map: HashMap<String, CuratedOverlay> = HashMap::with_capacity(entries.len());
 
     for entry in entries {
         if entry.is_symlink {
@@ -3209,17 +4176,18 @@ fn load_curated_overlay_map(catalog_dir: &Path) -> Result<HashMap<Hash, CuratedO
             .map_err(|e| format!("read curated card {}: {e}", entry.full_path.display()))?;
         let card = parse_curated_card_json(&raw)
             .map_err(|e| format!("parse curated card {}: {e}", entry.rel_path))?;
-        let Some(thm_hash) = from_hex(&card.thm_hash) else {
+        if !is_valid_digest_hex(&card.thm_hash) {
             continue;
-        };
+        }
         let domain = entry
             .rel_path
             .rsplit_once('/')
             .map(|(dom, _)| dom.to_owned());
-        match map.get(&thm_hash) {
+        let key = card.thm_hash.clone();
+        match map.get(&key) {
             Some(prev) if prev.card.is_active() => {}
             _ => {
-                map.insert(thm_hash, CuratedOverlay { domain, card });
+                map.insert(key, CuratedOverlay { domain, card });
             }
         }
     }
@@ -3235,8 +4203,10 @@ fn build_query_hit(
     match overlay {
         Some(ov) => CatalogQueryHit {
             thm_hash: row.thm_hash,
+            thm_hash_hex: row.thm_hash_hex.clone(),
             digest_alg: row.digest_alg.clone(),
             statement_digest: row.statement_digest,
+            statement_digest_hex: row.statement_digest_hex.clone(),
             entry_id: row.entry_id,
             canonical_statement: row.canonical_statement.clone(),
             type_signature: row.type_signature.clone(),
@@ -3244,6 +4214,7 @@ fn build_query_hit(
             used_axioms: row.used_axioms,
             proof_scope: row.proof_scope,
             relationship: row.relationship.clone(),
+            catalog_relationship: row.catalog_relationship.clone(),
             reuse_count: row.reuse_count,
             canonical_name: Some(ov.card.canonical_name.clone()),
             domain: ov.domain.clone(),
@@ -3256,8 +4227,10 @@ fn build_query_hit(
         },
         None => CatalogQueryHit {
             thm_hash: row.thm_hash,
+            thm_hash_hex: row.thm_hash_hex.clone(),
             digest_alg: row.digest_alg.clone(),
             statement_digest: row.statement_digest,
+            statement_digest_hex: row.statement_digest_hex.clone(),
             entry_id: row.entry_id,
             canonical_statement: row.canonical_statement.clone(),
             type_signature: row.type_signature.clone(),
@@ -3265,6 +4238,7 @@ fn build_query_hit(
             used_axioms: row.used_axioms,
             proof_scope: row.proof_scope,
             relationship: row.relationship.clone(),
+            catalog_relationship: row.catalog_relationship.clone(),
             reuse_count: row.reuse_count,
             canonical_name: None,
             domain: None,
@@ -3423,13 +4397,13 @@ pub fn query_catalog(
 
     let digest_alg = mech_rows
         .first()
-        .map_or_else(|| DEFAULT_DIGEST_ALG.to_owned(), |r| r.digest_alg.clone());
+        .map_or_else(|| CatalogDigestAlg::default().as_str().to_owned(), |r| r.digest_alg.clone());
     let total_mechanical = mech_rows.len();
     let mut total_curated = 0usize;
     let mut hits = Vec::new();
 
     for row in &mech_rows {
-        let overlay = curated_map.get(&row.thm_hash);
+        let overlay = curated_map.get(&row.thm_hash_hex);
         if overlay.is_some() {
             total_curated += 1;
         }
@@ -3487,7 +4461,7 @@ pub fn query_catalog(
             .cmp(&a.score)
             .then_with(|| b.reuse_count.cmp(&a.reuse_count))
             .then_with(|| a.entry_id.cmp(&b.entry_id))
-            .then_with(|| a.thm_hash.cmp(&b.thm_hash))
+            .then_with(|| a.thm_hash_hex.cmp(&b.thm_hash_hex))
     });
 
     let total_matched = hits.len();
@@ -3529,7 +4503,7 @@ fn select_unique_match(
     let sample: Vec<String> = matches
         .iter()
         .take(5)
-        .map(|(r, _)| to_hex(&r.thm_hash)[..16].to_owned())
+        .map(|(r, _)| short_hash_prefix(&r.thm_hash_hex).to_owned())
         .collect();
     Err(format!(
         "ambiguous {kind} `{selector}` matches {} entries ({})",
@@ -3538,8 +4512,8 @@ fn select_unique_match(
     ))
 }
 
-/// Resolves a single catalog entry by exact `canonical_name`, alias, exact `thm_hash`,
-/// or unique unambiguous `thm_hash` prefix.
+/// Resolves a single catalog entry by exact `canonical_name`, alias, exact `thm_hash`
+/// (`v1` 64-hex or `v2` 256-hex), or unique unambiguous `thm_hash` prefix.
 pub fn show_catalog_entry(
     catalog_dir: &Path,
     name_or_hash: &str,
@@ -3555,7 +4529,7 @@ pub fn show_catalog_entry(
     let by_name: Vec<(&MechanicalCatalogRow, Option<&CuratedOverlay>)> = mech_rows
         .iter()
         .filter_map(|row| {
-            let ov = curated_map.get(&row.thm_hash)?;
+            let ov = curated_map.get(&row.thm_hash_hex)?;
             (ov.card.canonical_name == selector).then_some((row, Some(ov)))
         })
         .collect();
@@ -3566,7 +4540,7 @@ pub fn show_catalog_entry(
     let by_alias: Vec<(&MechanicalCatalogRow, Option<&CuratedOverlay>)> = mech_rows
         .iter()
         .filter_map(|row| {
-            let ov = curated_map.get(&row.thm_hash)?;
+            let ov = curated_map.get(&row.thm_hash_hex)?;
             ov.card
                 .aliases
                 .iter()
@@ -3579,28 +4553,28 @@ pub fn show_catalog_entry(
     }
 
     let lower = selector.to_ascii_lowercase();
-    if let Some(exact_hash) = from_hex(&lower) {
-        if let Some(row) = mech_rows.iter().find(|r| r.thm_hash == exact_hash) {
-            return Ok(build_query_hit(row, curated_map.get(&row.thm_hash), 0));
+    if is_valid_digest_hex(&lower) {
+        if let Some(row) = mech_rows.iter().find(|r| r.thm_hash_hex == lower) {
+            return Ok(build_query_hit(row, curated_map.get(&row.thm_hash_hex), 0));
         }
     }
 
     if lower.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut prefix_matches: Vec<&MechanicalCatalogRow> = Vec::new();
         for row in &mech_rows {
-            if to_hex(&row.thm_hash).starts_with(&lower) {
+            if row.thm_hash_hex.starts_with(&lower) {
                 prefix_matches.push(row);
             }
         }
         if prefix_matches.len() == 1 {
             let row = prefix_matches[0];
-            return Ok(build_query_hit(row, curated_map.get(&row.thm_hash), 0));
+            return Ok(build_query_hit(row, curated_map.get(&row.thm_hash_hex), 0));
         }
         if prefix_matches.len() > 1 {
             let sample: Vec<String> = prefix_matches
                 .iter()
                 .take(5)
-                .map(|r| to_hex(&r.thm_hash)[..16].to_owned())
+                .map(|r| short_hash_prefix(&r.thm_hash_hex).to_owned())
                 .collect();
             return Err(format!(
                 "ambiguous thm_hash prefix `{selector}` matches {} entries ({})",
