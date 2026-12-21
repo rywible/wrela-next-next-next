@@ -10,7 +10,9 @@ pub mod lower;
 pub mod num_lemmas;
 pub mod pkg_reader;
 pub mod proof_helpers;
+pub mod reflected_hol;
 pub mod step_synth;
+pub mod synth;
 pub mod vm_lemmas;
 
 pub use hoare::{
@@ -36,10 +38,25 @@ pub use pkg_reader::{
     emit_skip_pkg_sig, emit_verify_ctx_exact, PkgHeaderVars, OFF_CERT_LEN, OFF_CLAIM_LEN,
     OFF_PKG_START, SCRATCH_REGION_0, SCRATCH_REGION_1, SCRATCH_REGION_2, SCRATCH_REGION_3,
 };
+pub use reflected_hol::{
+    admit_reflected_hol_theorems, mk_htm_and, mk_htm_eq, mk_htm_false, mk_htm_forall, mk_htm_imp,
+    mk_htm_list, mk_htm_not, mk_htm_true, mk_hty_bool, mk_hty_fun, mk_hty_ind, mk_pkg_wf, mk_sig0,
+    mk_tm_has_ty, mk_ty_wf, prove_list_mem_nth, rh_abs, rh_and_elim1, rh_and_elim2, rh_and_intro,
+    rh_assume, rh_beta, rh_close_prov_holw, rh_cong_arg, rh_cong_fun, rh_ctx_nth,
+    rh_deduct_antisym, rh_eq_mp, rh_eq_sym, rh_eqt_elim, rh_eqt_intro, rh_forall_elim,
+    rh_inst_term, rh_inst_type, rh_mk_comb, rh_mp, rh_ref_ctx, rh_refl, rh_rewrite_lhs,
+    rh_rewrite_rhs, rh_sym, rh_trans, ReflectedHolTheorems,
+};
 pub use step_synth::{
     admit_cf_step_theorems, build_v2_chk_blob, build_v2_reg_blob, prove_vm_step_at_pc,
     prove_vm_step_at_pc_norm, sync_core_to_seed, verify_soundness_template_exact,
     write_v2_cas_ledger, CfStepTheorems, ProgTreeNode, SeedSyncState,
+};
+pub use synth::{
+    admit_cf_ram_theorems, emit_check_bytes_exact_chunked, mk_bytes_eq_conj, mk_inv_mem_ro,
+    prove_bv64_of_num_id, prove_mem_store64_load64_nonoverlap, prove_mem_store64_load64_same,
+    prove_mem_store64_preserves_ro, CfRamTheorems, CheckBytesSpec, ChunkedBytesProof, ProofSynth,
+    DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE,
 };
 pub use vm_lemmas::{
     admit_cf_vm_theorems, convert_to_prim_soundness_template, mk_cf_safe, mk_cf_safe_at,
