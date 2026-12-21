@@ -4,7 +4,9 @@ use holw_core::hol::{
     HolArena, TermId, TermKind, TypeId, TypeKind, CONST_EQ, CONST_EVAL_WASM, CONST_WASM_DECODE_OK,
     CONST_WASM_IS_OK, CONST_WASM_STEP, TY_BOOL, TY_BYTES, TY_FUN, TY_HASH, TY_OUTCOME, TY_U32, TY_U64,
 };
-use holw_core::{sha256::to_hex, wasm::{Val, VmOutcome}};
+use holw_core::sha256::to_hex;
+use holw_sdk::detwasm::{Val, VmOutcome};
+use holw_sdk::outcome_lit_from_kind;
 
 pub(crate) fn format_type(a: &HolArena, ty: TypeId) -> String { let mut s = String::new(); fmt_ty(a, ty, &mut s); s }
 
@@ -91,11 +93,14 @@ impl Fmt<'_> {
                 for &c in b { if c.is_ascii_graphic() || c == b' ' { if matches!(c, b'"' | b'\\') { self.out.push('\\'); } self.out.push(c as char); } else { let _ = write!(self.out, "\\x{c:02x}"); } }
                 self.out.push('"');
             }
-            Ok(TermKind::OutcomeLit(VmOutcome::Ok(None))) => self.out.push_str("Ok(())"),
-            Ok(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(v))))) => { let _ = write!(self.out, "Ok(I32({v}))"); }
-            Ok(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I64(v))))) => { let _ = write!(self.out, "Ok(I64({v}))"); }
-            Ok(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::V128(v))))) => { let _ = write!(self.out, "Ok(V128({v:02x?}))"); }
-            Ok(TermKind::OutcomeLit(VmOutcome::Trap(tr))) => { let _ = write!(self.out, "Trap({tr:?})"); }
+            Ok(k @ TermKind::OutcomeLit(_)) => match outcome_lit_from_kind(k) {
+                Some(VmOutcome::Ok(None)) => self.out.push_str("Ok(())"),
+                Some(VmOutcome::Ok(Some(Val::I32(v)))) => { let _ = write!(self.out, "Ok(I32({v}))"); }
+                Some(VmOutcome::Ok(Some(Val::I64(v)))) => { let _ = write!(self.out, "Ok(I64({v}))"); }
+                Some(VmOutcome::Ok(Some(Val::V128(v)))) => { let _ = write!(self.out, "Ok(V128({v:02x?}))"); }
+                Some(VmOutcome::Trap(tr)) => { let _ = write!(self.out, "Trap({tr:?})"); }
+                None => self.out.push('?'),
+            },
             Err(_) => self.out.push('?'),
         }
     }

@@ -1,6 +1,6 @@
 use holw_core::hol::{HolArena, HolError, TermId, TermKind};
 use holw_core::sha256::Hash;
-use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_sdk::{mk_eval_eq_term, PreludeRefs, ProofBuilder};
 
 use crate::{

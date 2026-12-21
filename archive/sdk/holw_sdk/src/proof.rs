@@ -5,7 +5,7 @@ use holw_core::hol::{
 };
 use holw_core::holb::encode_holb;
 use holw_core::sha256::Hash;
-use holw_core::wasm::VmOutcome;
+use crate::detwasm::VmOutcome;
 
 pub const C_TRUE: u32 = 100;
 pub const C_AND: u32 = 101;
@@ -161,15 +161,234 @@ pub fn mk_eval_wasm_term(
     arena.mk_app(a2, fuel_term)
 }
 
+/// Temporary PR-50 Step 1 bridge converting `holw_sdk::detwasm` outcome/trap values
+/// to/from `holw_core::hol::TermKind::OutcomeLit` until `core/src/hol.rs` retires
+/// `OutcomeLit` in PR-50 Step 1 (`kernel`).
+mod core_outcome_bridge {
+    use crate::detwasm::{Trap, Val, VmOutcome};
+    use holw_core::wasm as core_wasm;
+
+    pub fn to_core_val(v: Val) -> core_wasm::Val {
+        match v {
+            Val::I32(x) => core_wasm::Val::I32(x),
+            Val::I64(x) => core_wasm::Val::I64(x),
+            Val::V128(x) => core_wasm::Val::V128(x),
+        }
+    }
+
+    pub fn from_core_val(v: core_wasm::Val) -> Val {
+        match v {
+            core_wasm::Val::I32(x) => Val::I32(x),
+            core_wasm::Val::I64(x) => Val::I64(x),
+            core_wasm::Val::V128(x) => Val::V128(x),
+        }
+    }
+
+    pub fn to_core_trap(t: Trap) -> core_wasm::Trap {
+        match t {
+            Trap::Unreachable => core_wasm::Trap::Unreachable,
+            Trap::OutOfFuel => core_wasm::Trap::OutOfFuel,
+            Trap::StackUnderflow => core_wasm::Trap::StackUnderflow,
+            Trap::TypeMismatch => core_wasm::Trap::TypeMismatch,
+            Trap::BadLocal => core_wasm::Trap::BadLocal,
+            Trap::BadGlobal => core_wasm::Trap::BadGlobal,
+            Trap::BadFunc => core_wasm::Trap::BadFunc,
+            Trap::BadIndirectCall => core_wasm::Trap::BadIndirectCall,
+            Trap::OutOfBounds => core_wasm::Trap::OutOfBounds,
+            Trap::DivByZero => core_wasm::Trap::DivByZero,
+            Trap::IntOverflow => core_wasm::Trap::IntOverflow,
+            Trap::CallDepthExceeded => core_wasm::Trap::CallDepthExceeded,
+        }
+    }
+
+    pub fn from_core_trap(t: core_wasm::Trap) -> Trap {
+        match t {
+            core_wasm::Trap::Unreachable => Trap::Unreachable,
+            core_wasm::Trap::OutOfFuel => Trap::OutOfFuel,
+            core_wasm::Trap::StackUnderflow => Trap::StackUnderflow,
+            core_wasm::Trap::TypeMismatch => Trap::TypeMismatch,
+            core_wasm::Trap::BadLocal => Trap::BadLocal,
+            core_wasm::Trap::BadGlobal => Trap::BadGlobal,
+            core_wasm::Trap::BadFunc => Trap::BadFunc,
+            core_wasm::Trap::BadIndirectCall => Trap::BadIndirectCall,
+            core_wasm::Trap::OutOfBounds => Trap::OutOfBounds,
+            core_wasm::Trap::DivByZero => Trap::DivByZero,
+            core_wasm::Trap::IntOverflow => Trap::IntOverflow,
+            core_wasm::Trap::CallDepthExceeded => Trap::CallDepthExceeded,
+        }
+    }
+
+    pub fn to_core_outcome(o: VmOutcome) -> core_wasm::VmOutcome {
+        match o {
+            VmOutcome::Ok(v) => core_wasm::VmOutcome::Ok(v.map(to_core_val)),
+            VmOutcome::Trap(t) => core_wasm::VmOutcome::Trap(to_core_trap(t)),
+        }
+    }
+
+    pub fn from_core_outcome(o: core_wasm::VmOutcome) -> VmOutcome {
+        match o {
+            core_wasm::VmOutcome::Ok(v) => VmOutcome::Ok(v.map(from_core_val)),
+            core_wasm::VmOutcome::Trap(t) => VmOutcome::Trap(from_core_trap(t)),
+        }
+    }
+    pub fn to_core_detvm_init(init: &crate::detwasm::DetVmInitLift) -> core_wasm::DetVmInitLift {
+        core_wasm::DetVmInitLift {
+            entry_func: init.entry_func,
+            mem_len: init.mem_len,
+            alloc_fuel: init.alloc_fuel,
+            total_locals: init.total_locals,
+            global_inits: init.global_inits.clone(),
+        }
+    }
+
+    fn to_core_block_alu_op(op: crate::detwasm::BlockAluOp) -> holw_core::wasm_axioms::BlockAluOp {
+        holw_core::wasm_axioms::BlockAluOp::from_opcode_byte(op.opcode_byte())
+            .expect("BlockAluOp parity")
+    }
+
+    fn to_core_vm_expr_node(node: &crate::detwasm::VmExprNode) -> core_wasm::VmExprNode {
+        match *node {
+            crate::detwasm::VmExprNode::Const(c) => core_wasm::VmExprNode::Const(c),
+            crate::detwasm::VmExprNode::Local(i) => core_wasm::VmExprNode::Local(i),
+            crate::detwasm::VmExprNode::Global(i) => core_wasm::VmExprNode::Global(i),
+            crate::detwasm::VmExprNode::Mem8 { base, offset } => {
+                core_wasm::VmExprNode::Mem8 { base, offset }
+            }
+            crate::detwasm::VmExprNode::Mem32 { base, offset } => {
+                core_wasm::VmExprNode::Mem32 { base, offset }
+            }
+            crate::detwasm::VmExprNode::Alu { op, lhs, rhs } => core_wasm::VmExprNode::Alu {
+                op: to_core_block_alu_op(op),
+                lhs,
+                rhs,
+            },
+        }
+    }
+
+    fn to_core_bounds_guard(g: &crate::detwasm::VmBoundsGuard) -> core_wasm::VmBoundsGuard {
+        core_wasm::VmBoundsGuard {
+            base: g.base,
+            limit: g.limit,
+        }
+    }
+
+    fn to_core_mem_write(w: &crate::detwasm::VmMemWrite) -> core_wasm::VmMemWrite {
+        core_wasm::VmMemWrite {
+            base: w.base,
+            offset: w.offset,
+            val: w.val,
+        }
+    }
+
+    fn to_core_call_post(p: &crate::detwasm::CallPost) -> core_wasm::CallPost {
+        match *p {
+            crate::detwasm::CallPost::LocalSet { dst, next_pc } => {
+                core_wasm::CallPost::LocalSet { dst, next_pc }
+            }
+            crate::detwasm::CallPost::Return => core_wasm::CallPost::Return,
+        }
+    }
+
+    fn to_core_block_term(t: &crate::detwasm::VmBlockTerm) -> core_wasm::VmBlockTerm {
+        match t {
+            crate::detwasm::VmBlockTerm::Jump { target_pc } => {
+                core_wasm::VmBlockTerm::Jump { target_pc: *target_pc }
+            }
+            crate::detwasm::VmBlockTerm::Branch {
+                cond,
+                taken_pc,
+                fallthrough_pc,
+            } => core_wasm::VmBlockTerm::Branch {
+                cond: *cond,
+                taken_pc: *taken_pc,
+                fallthrough_pc: *fallthrough_pc,
+            },
+            crate::detwasm::VmBlockTerm::Return { val } => {
+                core_wasm::VmBlockTerm::Return { val: *val }
+            }
+            crate::detwasm::VmBlockTerm::Call {
+                callee_idx,
+                callee_extra_locals,
+                args,
+                post,
+            } => core_wasm::VmBlockTerm::Call {
+                callee_idx: *callee_idx,
+                callee_extra_locals: *callee_extra_locals,
+                args: args.clone(),
+                post: to_core_call_post(post),
+            },
+        }
+    }
+
+    pub fn to_core_detvm_block(lift: &crate::detwasm::DetVmBlockLift) -> core_wasm::DetVmBlockLift {
+        core_wasm::DetVmBlockLift {
+            func_idx: lift.func_idx,
+            start_pc: lift.start_pc,
+            end_pc: lift.end_pc,
+            mem_len: lift.mem_len,
+            cost: lift.cost,
+            num_locals: lift.num_locals,
+            num_globals: lift.num_globals,
+            nodes: lift.nodes.iter().map(to_core_vm_expr_node).collect(),
+            guards: lift.guards.iter().map(to_core_bounds_guard).collect(),
+            locals: lift.locals.clone(),
+            globals: lift.globals.clone(),
+            mem_write: lift.mem_write.as_ref().map(to_core_mem_write),
+            term: to_core_block_term(&lift.term),
+        }
+    }
+
+    impl From<core_wasm::VmOutcome> for VmOutcome {
+        fn from(o: core_wasm::VmOutcome) -> Self {
+            from_core_outcome(o)
+        }
+    }
+}
+
+pub fn build_detvm_init_concl_sdk(
+    arena: &mut HolArena,
+    module_hash: Hash,
+    init: &crate::detwasm::DetVmInitLift,
+) -> Result<TermId, HolError> {
+    let core_init = core_outcome_bridge::to_core_detvm_init(init);
+    holw_core::hol::build_detvm_init_concl(arena, module_hash, &core_init)
+}
+
+pub fn build_detvm_block_concl_sdk(
+    arena: &mut HolArena,
+    module_hash: Hash,
+    lift: &crate::detwasm::DetVmBlockLift,
+) -> Result<TermId, HolError> {
+    let core_lift = core_outcome_bridge::to_core_detvm_block(lift);
+    holw_core::hol::build_detvm_block_concl(arena, module_hash, &core_lift)
+}
+
+pub fn intern_outcome_lit(arena: &mut HolArena, outcome: VmOutcome) -> TermId {
+    arena.intern_term(TermKind::OutcomeLit(core_outcome_bridge::to_core_outcome(
+        outcome,
+    )))
+}
+
+pub fn outcome_lit_from_kind(kind: &TermKind) -> Option<VmOutcome> {
+    match kind {
+        TermKind::OutcomeLit(o) => Some(core_outcome_bridge::from_core_outcome(*o)),
+        _ => None,
+    }
+}
+
+pub fn dest_outcome_lit(arena: &HolArena, term: TermId) -> Option<VmOutcome> {
+    arena.terms.get(term).ok().and_then(outcome_lit_from_kind)
+}
+
 pub fn mk_eval_eq_term(
     arena: &mut HolArena,
     module_term: TermId,
     input_term: TermId,
     fuel_term: TermId,
-    outcome: VmOutcome,
+    outcome: impl Into<VmOutcome>,
 ) -> TermId {
     let lhs = mk_eval_wasm_term(arena, module_term, input_term, fuel_term);
-    let rhs = arena.intern_term(TermKind::OutcomeLit(outcome));
+    let rhs = intern_outcome_lit(arena, outcome.into());
     arena.mk_eq_typed(arena.ty_outcome(), lhs, rhs)
 }
 

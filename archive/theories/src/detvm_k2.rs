@@ -29,7 +29,7 @@ pub fn admit_k2_unconditional_soundness(
 mod cfg_inspect {
     use crate::test_poly34_checker as poly34_checker;
     use crate::detvm_sem::discover_func_blocks;
-    use holw_core::wasm::{parse_det_wasm, VmMemoryConfig};
+    use holw_sdk::detwasm::{parse_det_wasm, VmMemoryConfig};
 
     #[test]
     fn inspect_k1_k2_block_cfgs() {

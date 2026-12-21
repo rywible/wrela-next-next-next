@@ -27,7 +27,7 @@ use archive_policy::{
 use holw_core::core::Core;
 use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 use holw_core::sha256::sha256;
-use holw_core::wasm::Trap;
+use holw_sdk::detwasm::Trap;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 

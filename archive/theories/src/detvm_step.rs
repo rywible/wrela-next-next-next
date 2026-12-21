@@ -8,12 +8,12 @@
 use std::collections::BTreeMap;
 
 use holw_core::hol::{
-    build_detvm_block_concl, build_detvm_init_concl, TermId, TermKind, CONST_PACK_WCHK_INPUT,
-    CONST_VM_DONE, CONST_VM_GLOBAL, CONST_VM_MEM32, CONST_VM_MEM8, CONST_VM_RET_OK,
-    CONST_VM_RET_VAL, CONST_VM_RUN, CONST_WASM_IS_OK, CONST_WASM_STEP,
+    TermId, TermKind, CONST_PACK_WCHK_INPUT, CONST_VM_DONE, CONST_VM_GLOBAL, CONST_VM_MEM32,
+    CONST_VM_MEM8, CONST_VM_RET_OK, CONST_VM_RET_VAL, CONST_VM_RUN, CONST_WASM_IS_OK,
+    CONST_WASM_STEP,
 };
 use holw_core::sha256::Hash;
-use holw_core::wasm::{
+use holw_sdk::detwasm::{
     lift_detvm_init, CallPost, DetModule, DetVmBlockLift, VmBlockTerm, VmExprNode, VmMemoryConfig,
 };
 use holw_core::wasm_axioms::{BlockAluOp, WasmBridgeAxiomKind};
@@ -298,7 +298,7 @@ impl SymCtx {
         if let Some(&step) = self.refl_cache.get(&(func_idx, start_pc)) {
             return (step, lift);
         }
-        let concl = build_detvm_block_concl(tp.arena_mut(), self.module_hash, &lift)
+        let concl = holw_sdk::build_detvm_block_concl_sdk(tp.arena_mut(), self.module_hash, &lift)
             .expect("build_detvm_block_concl");
         let step = tp.wasm_step_refl(self.module_hash, func_idx, start_pc, epc, concl);
         self.refl_cache.insert((func_idx, start_pc), step);
@@ -768,6 +768,8 @@ impl SymCtx {
                     }
                 }
                 VmExprNode::Alu { op, lhs, rhs } => {
+                    let op = BlockAluOp::from_opcode_byte(op.opcode_byte())
+                        .expect("BlockAluOp parity");
                     let l_eq = out[lhs];
                     let r_eq = out[rhs];
                     let step_head = {
@@ -1030,7 +1032,7 @@ impl SymCtx {
         &self,
         tp: &mut TheoryProof<'_>,
         prev_state: TermId,
-        w: holw_core::wasm::VmMemWrite,
+        w: holw_sdk::detwasm::VmMemWrite,
         node_eqs: &[Step],
         wr_raw: Step,
         frame8: Step,
@@ -1802,7 +1804,7 @@ impl SymCtx {
         let cfg = VmMemoryConfig::default();
         let init_lift = lift_detvm_init(module, cfg).expect("lift_detvm_init");
         let init_concl =
-            build_detvm_init_concl(tp.arena_mut(), self.module_hash, &init_lift).expect("init_concl");
+            holw_sdk::build_detvm_init_concl_sdk(tp.arena_mut(), self.module_hash, &init_lift).expect("init_concl");
         let init_th = tp.wasm_step_refl(
             self.module_hash,
             init_lift.entry_func,
@@ -2223,7 +2225,7 @@ impl SymCtx {
         let cfg = VmMemoryConfig::default();
         let init_lift = lift_detvm_init(module, cfg).expect("lift_detvm_init");
         let init_concl =
-            build_detvm_init_concl(tp.arena_mut(), self.module_hash, &init_lift).expect("init_concl");
+            holw_sdk::build_detvm_init_concl_sdk(tp.arena_mut(), self.module_hash, &init_lift).expect("init_concl");
         let init_th = tp.wasm_step_refl(
             self.module_hash,
             init_lift.entry_func,

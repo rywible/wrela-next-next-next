@@ -18,7 +18,7 @@ use holw_core::hol::{
 };
 use holw_core::relation::Relationship;
 use holw_core::sha256::{sha256, Hash};
-use holw_core::wasm::{Trap, Val, VmOutcome};
+use holw_sdk::detwasm::{Trap, Val, VmOutcome};
 use holw_core::wasm_axioms::{BlockAluOp, WasmAxiomKind, WasmBridgeAxiomKind};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
@@ -3303,7 +3303,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         );
         let packed = mk_pack_wchk_app(a, vpi, vphi);
         let ev = mk_eval_wasm_app(a, vk, packed, vf);
-        let ok1 = a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
+        let ok1 = holw_sdk::intern_outcome_lit(a, VmOutcome::Ok(Some(Val::I32(1))));
         let eq1 = a.mk_eq_typed(to, ev, ok1);
         let is_ok_c = a.mk_const0(CONST_WASM_IS_OK);
         let is_ok = a.mk_app(is_ok_c, ev);
@@ -4300,7 +4300,7 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
         let acc = mk_detvm_accepts_app(&mut a, vk, vpi, vphi, vf);
         let packed = mk_pack_wchk_app(&mut a, vpi, vphi);
         let ev = mk_eval_wasm_app(&mut a, vk, packed, vf);
-        let ok1 = a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
+        let ok1 = holw_sdk::intern_outcome_lit(&mut a, VmOutcome::Ok(Some(Val::I32(1))));
         let eq1 = a.mk_eq_typed(to, ev, ok1);
         let is_ok_c = a.mk_const0(CONST_WASM_IS_OK);
         let is_ok = a.mk_app(is_ok_c, ev);
@@ -4315,13 +4315,13 @@ pub fn admit_prov_holw(core: &mut Core) -> Result<ProvHolwHashes, CoreError> {
             let aok = a.mk_app(is_ok_c, aev);
             let z0 = a.intern_term(TermKind::U64Lit(0));
             let aev0 = mk_eval_wasm_app(&mut a, ah, ainp, z0);
-            let oof = a.intern_term(TermKind::OutcomeLit(VmOutcome::Trap(Trap::OutOfFuel)));
+            let oof = holw_sdk::intern_outcome_lit(&mut a, VmOutcome::Trap(Trap::OutOfFuel));
             let aeq = a.mk_eq_typed(to, aev0, oof);
             a.mk_imp(aok, aeq)
         };
         let z0 = a.intern_term(TermKind::U64Lit(0));
         let ev0 = mk_eval_wasm_app(&mut a, vk, packed, z0);
-        let oof = a.intern_term(TermKind::OutcomeLit(VmOutcome::Trap(Trap::OutOfFuel)));
+        let oof = holw_sdk::intern_outcome_lit(&mut a, VmOutcome::Trap(Trap::OutOfFuel));
         let goal_eq = a.mk_eq_typed(to, ev0, oof);
         let prim_imp_eq_concl = {
             let vp = a.mk_fvar(0, b);
@@ -4866,7 +4866,7 @@ pub fn build_k1_relative_soundness_holb(
         let hl = a.intern_term(TermKind::HashLit(k1_hash));
         let bl = a.intern_bytes(inp);
         let fl = a.intern_term(TermKind::U64Lit(fuel));
-        let ol = a.intern_term(TermKind::OutcomeLit(out));
+        let ol = holw_sdk::intern_outcome_lit(a, out);
         let ev = mk_eval_wasm_app(a, hl, bl, fl);
         a.mk_eq_typed(to, ev, ol)
     };
@@ -4951,7 +4951,7 @@ pub fn build_k2_relative_soundness_via_k1_holb(
         let hl = a.intern_term(TermKind::HashLit(k2_hash));
         let bl = a.intern_bytes(inp);
         let fl = a.intern_term(TermKind::U64Lit(fuel));
-        let ol = a.intern_term(TermKind::OutcomeLit(out));
+        let ol = holw_sdk::intern_outcome_lit(a, out);
         let ev = mk_eval_wasm_app(a, hl, bl, fl);
         a.mk_eq_typed(to, ev, ol)
     };

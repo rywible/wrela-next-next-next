@@ -31,7 +31,7 @@ use holw_core::hol::{ConstSig, HolArena, HolError, TermId, TermKind, CONST_CHOIC
 use holw_core::holb::hash_thm_concl;
 use holw_core::relation::Relationship;
 use holw_core::sha256::Hash;
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_eval_eq_term, mk_le32_input};
 
 use crate::seats::{

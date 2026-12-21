@@ -23,7 +23,7 @@ use archive_theories::prov_holw::admit_prov_holw;
 use holw_core::core::Core;
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{from_hex, sha256, Hash};
-use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::detwasm::{Val, VmOutcome};
 
 use crate::mining::downstream_benchmark_wrapping_i32_expr;
 use crate::probes::SplitMix64;

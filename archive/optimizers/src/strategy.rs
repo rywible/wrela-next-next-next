@@ -5,7 +5,7 @@ use archive_policy::CostModel;
 use holw_core::core::Core;
 use holw_core::relation::ScoreRecord;
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
 use holw_sdk::WasmBuilder;
 use wrela_ir::MachineIr;
 

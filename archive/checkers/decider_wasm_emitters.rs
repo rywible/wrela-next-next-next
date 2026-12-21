@@ -6,7 +6,7 @@
 //! own without a `Core`-admitted Artifact-2 HOL-W soundness theorem and checked
 //! fragment membership proofs.
 
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, ParseError, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, ParseError, VmOutcome};
 use holw_sdk::WasmBuilder;
 
 /// Packs two 8-bit `(mask, bias)` pairs into a 32-bit DetWasm input word.

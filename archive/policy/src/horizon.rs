@@ -6,7 +6,7 @@ use holw_core::hol::HolArena;
 use holw_core::holb::decode_holb;
 use holw_core::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{sha256, to_hex, Hash};
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use mini_rust_to_wasm::{
     expected_checker_domain_thm_hash, precheck_checker_soundness, prove_checker_refines,
     prove_checker_resource_bound, prove_sound_checker_domain, CertError, CheckerDomain,

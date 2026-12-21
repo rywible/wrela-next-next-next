@@ -22,7 +22,7 @@ use archive_policy::{
 use holw_core::core::Core;
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{sha256, to_hex, Hash};
-use holw_core::wasm::{
+use holw_sdk::detwasm::{
     eval_module_bytes_with_config, parse_det_wasm, Val, VmMemoryConfig, VmOutcome,
 };
 use wrela_ir::{compile_wrela_file, explain_program, EffectEquivContract, MachineIr, ProgramIr};
@@ -565,7 +565,7 @@ pub fn deploy_durable_store_to_cas(
         active_policy,
         theory_hashes,
         verified,
-        max_mem_pages: holw_core::wasm::DEFAULT_MAX_MEM_PAGES,
+        max_mem_pages: holw_sdk::detwasm::DEFAULT_MAX_MEM_PAGES,
         wasm_modules: replayed.wasm_count(),
         ledger_entries: replayed.entries().len(),
         durable_host: Some(host_rep),

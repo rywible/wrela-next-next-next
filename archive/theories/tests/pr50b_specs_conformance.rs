@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use holw_core::seed::SeedCore;
-use holw_core::wasm::{
+use holw_sdk::detwasm::{
     eval_export, eval_module_bytes, parse_det_wasm, Trap, Val as CoreVal, VmOutcome,
 };
 use holw_sdk::v2::{
@@ -5150,7 +5150,7 @@ fn gen_valid_fuzz_module(rng: &mut SplitMix64, idx: usize) -> Vec<u8> {
                 table_elems: Some((4, &[1, 2, 3])),
             })
         }
-        // 5: Deterministic v128 i32x4 + bitwise + memory SIMD (supported by BOTH HolWasmSpec & holw_core::wasm!)
+        // 5: Deterministic v128 i32x4 + bitwise + memory SIMD (supported by BOTH HolWasmSpec & holw_sdk::detwasm!)
         _ => {
             let mut code = Vec::new();
             let mut v0 = [0u8; 16];
@@ -5283,7 +5283,7 @@ fn test_detwasm_offline_wast_conformance_and_diff_fuzz() {
         Ok(vec![HVal::I32(7)])
     );
 
-    // 2. Determinism gate: all 12 forbidden binary categories rejected by BOTH HolWasmSpec & holw_core::wasm
+    // 2. Determinism gate: all 12 forbidden binary categories rejected by BOTH HolWasmSpec & holw_sdk::detwasm
     let mut f32x4_op = vec![0x20, 0x00, 0x20, 0x01, 0xFD];
     uleb(0xE4, &mut f32x4_op);
     let mut relaxed_op = vec![0x20, 0x00, 0x20, 0x01, 0xFD];
@@ -5323,7 +5323,7 @@ fn test_detwasm_offline_wast_conformance_and_diff_fuzz() {
         );
         assert!(
             parse_det_wasm(blob).is_err(),
-            "holw_core::wasm::parse_det_wasm failed to reject forbidden feature {label}"
+            "holw_sdk::detwasm::parse_det_wasm failed to reject forbidden feature {label}"
         );
     }
 
@@ -5339,7 +5339,7 @@ fn test_detwasm_offline_wast_conformance_and_diff_fuzz() {
 
     let cmds = parse_wast_sexprs(&wast_src);
     let empty_excl: HashSet<&str> = HashSet::new();
-    // Exports using extended SIMD opcodes present in specs/targets/wasm/*.hol but outside holw_core::wasm's core subset
+    // Exports using extended SIMD opcodes present in specs/targets/wasm/*.hol but outside holw_sdk::detwasm's core subset
     let core_unsupported_exports: HashSet<&str> = [
         "simd_swizzle_shuffle",
         "simd_bitselect_any",
@@ -5352,7 +5352,7 @@ fn test_detwasm_offline_wast_conformance_and_diff_fuzz() {
     let stateful_exports: HashSet<&str> = ["mem_grow_ret", "simd_load_store"].into_iter().collect();
 
     let mut hol_inst: Option<HolWasmInstance<'_>> = None;
-    let mut core_mod: Option<holw_core::wasm::DetModule> = None;
+    let mut core_mod: Option<holw_sdk::detwasm::DetModule> = None;
     let mut n_return = 0usize;
     let mut n_trap = 0usize;
     let mut n_invalid = 0usize;
@@ -5371,7 +5371,7 @@ fn test_detwasm_offline_wast_conformance_and_diff_fuzz() {
                 let core_wasm = compile_wat_module(cmd, &core_unsupported_exports);
                 core_mod = Some(
                     parse_det_wasm(&core_wasm)
-                        .expect("parse fixture core-subset module in holw_core::wasm"),
+                        .expect("parse fixture core-subset module in holw_sdk::detwasm"),
                 );
             }
             "assert_return" => {
@@ -5389,7 +5389,7 @@ fn test_detwasm_offline_wast_conformance_and_diff_fuzz() {
                 assert_eq!(actual, expected, "HolWasmSpec assert_return mismatch on `{fname}`");
                 n_return += 1;
 
-                // Cross-check stateless core-supported exports directly against holw_core::wasm::eval_export
+                // Cross-check stateless core-supported exports directly against holw_sdk::detwasm::eval_export
                 if !core_unsupported_exports.contains(fname) && !stateful_exports.contains(fname) {
                     let core_args: Vec<CoreVal> = args.iter().map(|v| v.to_core()).collect();
                     let res = eval_export(core_mod.as_ref().unwrap(), fname, &core_args, None, 1_000_000);
@@ -5397,7 +5397,7 @@ fn test_detwasm_offline_wast_conformance_and_diff_fuzz() {
                     assert_eq!(
                         res.outcome,
                         VmOutcome::Ok(exp_core),
-                        "holw_core::wasm assert_return mismatch on `{fname}`"
+                        "holw_sdk::detwasm assert_return mismatch on `{fname}`"
                     );
                     n_core_crosschecked += 1;
                 }
@@ -5426,10 +5426,10 @@ fn test_detwasm_offline_wast_conformance_and_diff_fuzz() {
                     match cres.outcome {
                         VmOutcome::Trap(ct) => assert!(
                             core_trap_matches_hol(ct, exp_cls),
-                            "holw_core::wasm trap mismatch on `{fname}`: got {ct:?}, expected {exp_cls}"
+                            "holw_sdk::detwasm trap mismatch on `{fname}`: got {ct:?}, expected {exp_cls}"
                         ),
                         VmOutcome::Ok(v) => panic!(
-                            "holw_core::wasm expected trap {exp_cls} on `{fname}`, got Ok({v:?})"
+                            "holw_sdk::detwasm expected trap {exp_cls} on `{fname}`, got Ok({v:?})"
                         ),
                     }
                     n_core_crosschecked += 1;
@@ -5451,7 +5451,7 @@ fn test_detwasm_offline_wast_conformance_and_diff_fuzz() {
                 );
                 assert!(
                     parse_det_wasm(&wasm).is_err(),
-                    "assert_malformed module unexpectedly passed holw_core::wasm"
+                    "assert_malformed module unexpectedly passed holw_sdk::detwasm"
                 );
                 n_malformed += 1;
             }
@@ -5463,7 +5463,7 @@ fn test_detwasm_offline_wast_conformance_and_diff_fuzz() {
     assert_eq!(n_trap, 13, "expected 13 assert_trap from detwasm_offline.wast, got {n_trap}");
     assert_eq!(n_invalid, 4, "expected 4 assert_invalid from detwasm_offline.wast");
     assert_eq!(n_malformed, 1, "expected 1 assert_malformed");
-    assert!(n_core_crosschecked >= 50, "expected >= 50 holw_core::wasm cross-checks, got {n_core_crosschecked}");
+    assert!(n_core_crosschecked >= 50, "expected >= 50 holw_sdk::detwasm cross-checks, got {n_core_crosschecked}");
 
     // 4. Deterministic Seeded Differential Fuzzing (500 valid + 100 invalid DetWasm modules)
     let mut rng = SplitMix64::new(0x5752_454C_4150_5235);
@@ -5473,12 +5473,12 @@ fn test_detwasm_offline_wast_conformance_and_diff_fuzz() {
     for idx in 0..500usize {
         let wasm = gen_valid_fuzz_module(&mut rng, idx);
 
-        // Engine A: holw_core::wasm (tested twice to prove 100% determinism!)
+        // Engine A: holw_sdk::detwasm (tested twice to prove 100% determinism!)
         let core_m = parse_det_wasm(&wasm)
-            .unwrap_or_else(|e| panic!("fuzz case {idx} failed holw_core::wasm parse: {e:?}"));
+            .unwrap_or_else(|e| panic!("fuzz case {idx} failed holw_sdk::detwasm parse: {e:?}"));
         let r1 = eval_export(&core_m, "main", &[], None, 100_000);
         let r2 = eval_export(&core_m, "main", &[], None, 100_000);
-        assert_eq!(r1, r2, "fuzz case {idx} non-deterministic in holw_core::wasm");
+        assert_eq!(r1, r2, "fuzz case {idx} non-deterministic in holw_sdk::detwasm");
 
         // Engine B: independent .hol-table-driven interpreter (specs/targets/wasm/*.hol)
         let mut h_inst = HolWasmInstance::instantiate(&wasm, &spec)
@@ -5515,7 +5515,7 @@ fn test_detwasm_offline_wast_conformance_and_diff_fuzz() {
         let bad = gen_invalid_fuzz_module(&mut rng, idx);
         assert!(
             parse_det_wasm(&bad).is_err(),
-            "invalid fuzz module {idx} was NOT rejected by holw_core::wasm::parse_det_wasm"
+            "invalid fuzz module {idx} was NOT rejected by holw_sdk::detwasm::parse_det_wasm"
         );
     }
 

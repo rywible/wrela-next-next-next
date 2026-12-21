@@ -2,12 +2,12 @@ use holw_core::hol::{
     FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, CONST_WASM_DECODE_OK,
 };
 use holw_core::sha256::Hash;
-use holw_core::wasm::{Trap, Val, VmOutcome};
+use crate::detwasm::{Trap, Val, VmOutcome};
 use holw_core::wasm_axioms::WasmAxiomKind;
 
 use crate::proof::{
-    mk_c_imp, mk_c_true, mk_conj_list, mk_eval_eq_term, mk_eval_wasm_term, mk_le32_input,
-    PreludeRefs, ProofBuilder,
+    intern_outcome_lit, mk_c_imp, mk_c_true, mk_conj_list, mk_eval_eq_term, mk_eval_wasm_term,
+    mk_le32_input, PreludeRefs, ProofBuilder,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +72,7 @@ fn mk_fuel_mono_inst_term(
     let tf2 = arena.intern_term(TermKind::U64Lit(f2));
     let e1 = mk_eval_wasm_term(arena, module_term, input_term, tf1);
     let e2 = mk_eval_wasm_term(arena, module_term, input_term, tf2);
-    let oof = arena.intern_term(TermKind::OutcomeLit(VmOutcome::Trap(Trap::OutOfFuel)));
+    let oof = intern_outcome_lit(arena, VmOutcome::Trap(Trap::OutOfFuel));
     let to = arena.ty_outcome();
     let eq1 = arena.mk_eq_typed(to, e1, oof);
     let eq2 = arena.mk_eq_typed(to, e2, oof);

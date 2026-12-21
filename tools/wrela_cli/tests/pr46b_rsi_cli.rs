@@ -18,7 +18,7 @@ use holw_core::core::Core;
 use holw_core::hol::{HolArena, ProofOp, TermKind};
 use holw_core::holb::encode_holb;
 use holw_core::relation::Relationship;
-use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_sdk::{mk_eval_eq_term, mk_le32_input, ProofBuilder, WasmBuilder};
 use mini_rust_to_wasm::{admit_eq_checker_spec, compile_file_to_wasm, load_eq_checker_spec};
 use wrela_cli::rsi_cli::{RsiCommand, DEFAULT_WORKTREE_CAS_DIR};

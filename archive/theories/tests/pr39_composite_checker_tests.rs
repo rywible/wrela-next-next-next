@@ -15,7 +15,7 @@ use holw_core::hol::{
 use holw_core::holb::{encode_holb, encode_wchk, hash_thm_concl};
 use holw_core::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{to_hex, Hash};
-use holw_core::wasm::{Trap, Val, VmOutcome};
+use holw_sdk::detwasm::{Trap, Val, VmOutcome};
 use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1299,7 +1299,7 @@ fn setup_variant(core: &mut Core, fake_prov: bool, fake_pack: bool) -> TestTheor
         let e1 = a.mk_app(ev, vk);
         let e2 = a.mk_app(e1, inp);
         let e3 = a.mk_app(e2, vf);
-        let acc = a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
+        let acc = holw_sdk::intern_outcome_lit(a, VmOutcome::Ok(Some(Val::I32(1))));
         let eq = a.mk_eq_typed(tout, e3, acc);
         let lf = mk_lam(a, 3, tu64, eq);
         let lphi = mk_lam(a, 2, tb, lf);
@@ -1397,7 +1397,7 @@ fn admit_k1_soundness(
         let e1 = mp.a.mk_app(ev, kh);
         let e2 = mp.a.mk_app(e1, inp);
         let e = mp.a.mk_app(e2, fl);
-        let o = mp.a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
+        let o = holw_sdk::intern_outcome_lit(&mut mp.a, VmOutcome::Ok(Some(Val::I32(1))));
         mp.a.mk_eq_typed(tout, e, o)
     };
     let s_acc = mp.push(
@@ -1415,7 +1415,7 @@ fn admit_k1_soundness(
             let e1 = mp.a.mk_app(ev, kh);
             let e2 = mp.a.mk_app(e1, r_lit);
             let e = mp.a.mk_app(e2, fl);
-            let o = mp.a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(0)))));
+            let o = holw_sdk::intern_outcome_lit(&mut mp.a, VmOutcome::Ok(Some(Val::I32(0))));
             mp.a.mk_eq_typed(tout, e, o)
         };
         mp.push(
@@ -1432,7 +1432,7 @@ fn admit_k1_soundness(
         let e1 = mp.a.mk_app(ev, kh);
         let e2 = mp.a.mk_app(e1, inp);
         let e = mp.a.mk_app(e2, f0);
-        let o = mp.a.intern_term(TermKind::OutcomeLit(VmOutcome::Trap(Trap::OutOfFuel)));
+        let o = holw_sdk::intern_outcome_lit(&mut mp.a, VmOutcome::Trap(Trap::OutOfFuel));
         mp.a.mk_eq_typed(tout, e, o)
     };
     let s_oof = mp.push(
@@ -1555,7 +1555,7 @@ fn admit_k2_simulation(
         let e1 = mp.a.mk_app(ev, kh2);
         let e2 = mp.a.mk_app(e1, inp);
         let e = mp.a.mk_app(e2, fl);
-        let o = mp.a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
+        let o = holw_sdk::intern_outcome_lit(&mut mp.a, VmOutcome::Ok(Some(Val::I32(1))));
         mp.a.mk_eq_typed(tout, e, o)
     };
     let s_acc = mp.push(
@@ -1570,7 +1570,7 @@ fn admit_k2_simulation(
         let e1 = mp.a.mk_app(ev, kh2);
         let e2 = mp.a.mk_app(e1, rinp);
         let e = mp.a.mk_app(e2, fl);
-        let o = mp.a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(0)))));
+        let o = holw_sdk::intern_outcome_lit(&mut mp.a, VmOutcome::Ok(Some(Val::I32(0))));
         mp.a.mk_eq_typed(tout, e, o)
     };
     let s_rej = mp.push(
@@ -1585,7 +1585,7 @@ fn admit_k2_simulation(
         let e1 = mp.a.mk_app(ev, kh2);
         let e2 = mp.a.mk_app(e1, inp);
         let e = mp.a.mk_app(e2, f0);
-        let o = mp.a.intern_term(TermKind::OutcomeLit(VmOutcome::Trap(Trap::OutOfFuel)));
+        let o = holw_sdk::intern_outcome_lit(&mut mp.a, VmOutcome::Trap(Trap::OutOfFuel));
         mp.a.mk_eq_typed(tout, e, o)
     };
     let s_oof = mp.push(
@@ -1963,8 +1963,8 @@ fn neg3_reject_out_of_fuel_acceptance_loophole_and_missing_oof_witness() {
         err,
         CoreError::CheckerTrap {
             checker_id: 1,
-            trap: Trap::OutOfFuel
-        }
+            trap,
+        } if format!("{trap:?}") == "OutOfFuel"
     ));
     assert_eq!(core.entries().len(), entries_before);
     assert!(core.by_thm(&claim_hash).is_none());
@@ -2423,7 +2423,7 @@ fn neg9_reject_argument_dropping_pack_in_detvm_accepts() {
         let e1 = a.mk_app(ev, vk);
         let e2 = a.mk_app(e1, inp);
         let e3 = a.mk_app(e2, vf);
-        let acc = a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
+        let acc = holw_sdk::intern_outcome_lit(a, VmOutcome::Ok(Some(Val::I32(1))));
         let eq = a.mk_eq_typed(tout, e3, acc);
         let lf = mk_lam(a, 3, tu64, eq);
         let lphi = mk_lam(a, 2, tb, lf);
@@ -2495,7 +2495,7 @@ fn neg9_reject_argument_dropping_pack_in_detvm_accepts() {
             let e1 = a.mk_app(ev, kh);
             let e2 = a.mk_app(e1, inp);
             let e = a.mk_app(e2, fuel);
-            let o = a.intern_term(TermKind::OutcomeLit(out));
+            let o = holw_sdk::intern_outcome_lit(a, out);
             a.mk_eq_typed(tout, e, o)
         };
         let acc_c = mk_ev_eq(&mut mp.a, v_lit, fl, VmOutcome::Ok(Some(Val::I32(1))));

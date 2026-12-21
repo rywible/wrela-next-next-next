@@ -18,7 +18,7 @@ use holw_core::core::Core;
 use holw_core::hol::{HolArena, TermKind};
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::Hash;
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{
     mk_c_and, mk_conj_list, mk_eval_eq_term, mk_le32_input, ProofBuilder, WasmBuilder,
 };

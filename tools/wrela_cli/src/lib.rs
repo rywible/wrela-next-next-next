@@ -596,7 +596,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         }
         "replay" => {
             let mut cas_dir = None;
-            let mut max_mem_pages = holw_core::wasm::DEFAULT_MAX_MEM_PAGES;
+            let mut max_mem_pages = holw_sdk::detwasm::DEFAULT_MAX_MEM_PAGES;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -4798,7 +4798,7 @@ mod tests {
                 m,
                 inp,
                 f,
-                holw_core::wasm::VmOutcome::Ok(Some(holw_core::wasm::Val::I32(ref_cases[0].1))),
+                holw_sdk::detwasm::VmOutcome::Ok(Some(holw_sdk::detwasm::Val::I32(ref_cases[0].1))),
             );
             let af = arena.mk_abs(ty_u64, body);
             let rhs = arena.mk_abs(ty_h, af);
@@ -6717,9 +6717,9 @@ deploy DurableStore on wasm.mem {
         let eval_thm = sz_cert.wasm_eval_thm_hash;
         let chk_hash = sz_cert.wasm_hash;
         let prelude = archive_prelude::admit_prelude(&mut core).expect("admit prelude");
-        let parsed_cand = holw_core::wasm::parse_det_wasm(&cand_wasm).expect("parse cand wasm");
+        let parsed_cand = holw_sdk::detwasm::parse_det_wasm(&cand_wasm).expect("parse cand wasm");
         let cand_outcome =
-            holw_core::wasm::eval_module_bytes(&parsed_cand, &[0u8; 4], step_fuel).outcome;
+            holw_sdk::detwasm::eval_module_bytes(&parsed_cand, &[0u8; 4], step_fuel).outcome;
         let bind_holb = {
             let mut arena = HolArena::new();
             let ty_h = arena.ty_hash();

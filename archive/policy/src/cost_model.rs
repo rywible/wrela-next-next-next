@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use holw_core::isa::{decode_alu, eval_alu, AluOp};
+use holw_sdk::detwasm::{decode_alu, eval_alu, AluOp};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
-use holw_core::wasm::{
+use holw_sdk::detwasm::{
     eval_module_bytes, parse_det_wasm, ParseError, Trap, Val, ValType, VmOutcome,
     DEFAULT_MAX_MEM_PAGES, MAX_MEM_PAGES, PAGE_ALLOC_FUEL,
 };
@@ -3032,7 +3032,7 @@ fn apply_cold_fill_penalty(
     }
 }
 
-/// Decoupled holistic scoring: executes via `holw_core::wasm` for authoritative semantics
+/// Decoupled holistic scoring: executes via `holw_sdk::detwasm` for authoritative semantics
 /// and traces via the pluggable `CostModel`, asserting exact `VmOutcome` & `unit_fuel` parity.
 pub fn score_module_bytes(
     wasm: &[u8],
@@ -6367,7 +6367,7 @@ pub fn run_calibration_with_options(
 /// Runs interleaved native Wasm calibration via Wasmtime (C-API runner or scalar CLI) if available
 /// or `node` V8 TurboFan Wasm JIT, in either `CacheMode::Warm` or `CacheMode::ColdFlush`
 /// (32 MiB L2/L3 scratch flush between cold iterations), verifies 100% output parity with
-/// `holw_core::wasm`, and computes IQR, Pearson, and Spearman rank correlation.
+/// `holw_sdk::detwasm`, and computes IQR, Pearson, and Spearman rank correlation.
 pub fn calibrate_cost_model_native_with_mode(
     cases: &[CalibrationCase],
     model: &CostModel,
@@ -6472,7 +6472,7 @@ mod tests {
     use archive_prelude::admit_prelude;
     use holw_core::core::Core;
     use holw_core::sha256::sha256;
-    use holw_core::wasm::{eval_module_bytes, parse_det_wasm};
+    use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm};
     use holw_sdk::WasmBuilder;
     use mini_rust_to_wasm::{admit_eq_checker_spec, load_eq_checker_spec};
 
@@ -7292,7 +7292,7 @@ mod tests {
 
     #[test]
     fn in_wasm_batch_wrappers_and_mem_dirty_reset_preserve_exact_det_vm_parity() {
-        use holw_core::wasm::{Val, VmOutcome};
+        use holw_sdk::detwasm::{Val, VmOutcome};
         use super::{
             analyze_mem_dirty_reset, parse_trace_module, wrap_mem_batch_wasm,
             wrap_scalar_batch_wasm,

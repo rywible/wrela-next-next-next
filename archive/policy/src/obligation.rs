@@ -8,7 +8,7 @@ use holw_core::hol::{HolArena, HolError, TermId, TermKind, CONST_EVAL_WASM};
 use holw_core::holb::hash_thm_concl;
 use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
-use holw_core::wasm::{parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{
     mk_and_rhs, mk_c_and, mk_c_imp, mk_c_true, mk_conj_list, mk_eval_eq_term, mk_imp_rhs,
     mk_le32_input, C_AND, C_IMP, C_TRUE,
@@ -2855,8 +2855,7 @@ fn dest_eval_eq_bvars(arena: &HolArena, t: TermId) -> Option<(&[u8], u32)> {
     let TermKind::BytesLit(bytes) = arena.terms.get(bt).ok()? else {
         return None;
     };
-    let &TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(out)))) = arena.terms.get(rhs).ok()?
-    else {
+    let Some(VmOutcome::Ok(Some(Val::I32(out)))) = holw_sdk::dest_outcome_lit(arena, rhs) else {
         return None;
     };
     Some((bytes.as_slice(), out))
@@ -2999,8 +2998,8 @@ fn dest_prog2_reject_eq(
         return None;
     }
     if !matches!(
-        arena.terms.get(rhs).ok()?,
-        TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(0))))
+        holw_sdk::dest_outcome_lit(arena, rhs),
+        Some(VmOutcome::Ok(Some(Val::I32(0))))
     ) {
         return None;
     }

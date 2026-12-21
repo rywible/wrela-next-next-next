@@ -182,7 +182,7 @@ mod tests {
     use archive_prelude::admit_prelude;
     use holw_core::core::Core;
     use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-    use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+    use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
     use mini_rust_to_wasm::{
         admit_eq_checker_spec, compile_file_to_wasm, compile_source_to_wasm, load_eq_checker_spec,
         prove_single_eq_checker_obligation, CertError,

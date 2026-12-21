@@ -14,7 +14,7 @@ use holw_core::hol::{
 };
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::Hash;
-use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true, WasmBuilder, C_AND, C_TRUE};
 
 use crate::logic::{
@@ -1632,7 +1632,7 @@ fn mk_pack_output_body(
             let next_rep = encode_rep(next_m);
             let body_f = mk_mask_cond_tree(a, out, kf, |a, free_m| {
                 let word = pack_seats_output_u32(next_rep, reply_tag, free_m);
-                a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(word)))))
+                holw_sdk::intern_outcome_lit(a, VmOutcome::Ok(Some(Val::I32(word))))
             });
             mk_lam(a, 92, t_mask, body_f)
         });
@@ -1992,9 +1992,9 @@ impl<'a> SeatsReducer<'a> {
                     let c = a.mk_const0(C_REF_MASK_OUTCOME);
                     let lhs = a.mk_app(c, v0);
                     let rhs = mk_mask_cond_tree(a, out, v0, |a, m| {
-                        a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(
+                        holw_sdk::intern_outcome_lit(a, VmOutcome::Ok(Some(Val::I32(
                             encode_ref_u32(m),
-                        )))))
+                        ))))
                     });
                     (t_m, a.mk_eq_typed(out, lhs, rhs))
                 };
@@ -2010,9 +2010,9 @@ impl<'a> SeatsReducer<'a> {
                     let c = a.mk_const0(C_BITSET_MASK_OUTCOME);
                     let lhs = a.mk_app(c, v0);
                     let rhs = mk_mask_cond_tree(a, out, v0, |a, m| {
-                        a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(
+                        holw_sdk::intern_outcome_lit(a, VmOutcome::Ok(Some(Val::I32(
                             encode_bitset_u32(m),
-                        )))))
+                        ))))
                     });
                     (t_m, a.mk_eq_typed(out, lhs, rhs))
                 };
@@ -6360,9 +6360,9 @@ pub fn admit_seats_theory(core: &mut Core) -> Result<SeatsHashes, CoreError> {
         let out = a.ty_outcome();
         let vm = a.mk_fvar(0, tm);
         let body = mk_mask_cond_tree(a, out, vm, |a, m| {
-            a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(
+            holw_sdk::intern_outcome_lit(a, VmOutcome::Ok(Some(Val::I32(
                 encode_ref_u32(m),
-            )))))
+            ))))
         });
         mk_lam(a, 0, tm, body)
     })?;
@@ -6378,9 +6378,9 @@ pub fn admit_seats_theory(core: &mut Core) -> Result<SeatsHashes, CoreError> {
             let out = a.ty_outcome();
             let vm = a.mk_fvar(0, tm);
             let body = mk_mask_cond_tree(a, out, vm, |a, m| {
-                a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(
+                holw_sdk::intern_outcome_lit(a, VmOutcome::Ok(Some(Val::I32(
                     encode_ref_u32(m),
-                )))))
+                ))))
             });
             mk_lam(a, 0, tm, body)
         },
@@ -6391,9 +6391,9 @@ pub fn admit_seats_theory(core: &mut Core) -> Result<SeatsHashes, CoreError> {
         let out = a.ty_outcome();
         let vm = a.mk_fvar(0, tm);
         let body = mk_mask_cond_tree(a, out, vm, |a, m| {
-            a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(
+            holw_sdk::intern_outcome_lit(a, VmOutcome::Ok(Some(Val::I32(
                 encode_bitset_u32(m),
-            )))))
+            ))))
         });
         mk_lam(a, 0, tm, body)
     })?;
@@ -6409,9 +6409,9 @@ pub fn admit_seats_theory(core: &mut Core) -> Result<SeatsHashes, CoreError> {
             let out = a.ty_outcome();
             let vm = a.mk_fvar(0, tm);
             let body = mk_mask_cond_tree(a, out, vm, |a, m| {
-                a.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(
+                holw_sdk::intern_outcome_lit(a, VmOutcome::Ok(Some(Val::I32(
                     encode_bitset_u32(m),
-                )))))
+                ))))
             });
             mk_lam(a, 0, tm, body)
         },
@@ -7339,7 +7339,7 @@ fn wasm_eval_step(
         let h_lit = a.intern_term(TermKind::HashLit(wasm_hash));
         let b_lit = a.intern_bytes(&input_bytes);
         let f_lit = a.intern_term(TermKind::U64Lit(fuel));
-        let o_lit = a.intern_term(TermKind::OutcomeLit(expected_outcome));
+        let o_lit = holw_sdk::intern_outcome_lit(a, expected_outcome);
         let lhs = mk_app3(a, ev_c, h_lit, b_lit, f_lit);
         a.mk_eq_typed(out_ty, lhs, o_lit)
     };

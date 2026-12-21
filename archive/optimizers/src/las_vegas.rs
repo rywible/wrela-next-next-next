@@ -12,7 +12,7 @@
 //! without trapping or exceeding the worst-case fallback fuel cap.
 
 use archive_policy::{score_module_bytes, CostModel, LasVegasComponentCosts};
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::WasmBuilder;
 
 /// Default 64-input `isqrt` benchmark workload spanning `[0, 65_535]`,
@@ -986,7 +986,7 @@ mod tests {
             err,
             LasVegasProverError::FallbackTrapped {
                 input: _,
-                trap: holw_core::wasm::Trap::OutOfFuel
+                trap: holw_sdk::detwasm::Trap::OutOfFuel
             } | LasVegasProverError::WorstCaseFuelExceedsCap { .. }
         ));
 

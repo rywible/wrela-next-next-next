@@ -6,7 +6,7 @@ use holw_core::core::Core;
 use holw_core::hol::{HolArena, TermId, TermKind, CONST_EQ};
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
-use holw_core::wasm::parse_det_wasm;
+use holw_sdk::detwasm::parse_det_wasm;
 
 use crate::activate::{
     ActivationPatch, ActivationSnapshot, Activator, ContinuationRollout, DiscoveryPolicyGuard,

@@ -26,7 +26,7 @@ use holw_core::hol::{
 use holw_core::holb::{decode_holb, hash_thm_concl};
 use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_core::sha256::Hash;
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, VmOutcome};
 use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 use holw_sdk::{mk_c_imp, ProofBuilder};
 
@@ -2735,7 +2735,7 @@ mod tests {
     use holw_core::core::Core;
     use holw_core::hol::HolArena;
     use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
-    use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+    use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
     use holw_sdk::{ProofBuilder, WasmBuilder};
 
     use super::{

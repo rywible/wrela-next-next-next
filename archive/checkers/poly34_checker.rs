@@ -21,7 +21,7 @@
 //! - `2`: Fallback (claim is outside this checker's fast fragment; prover falls
 //!   back to emitting `.holb` for native Rust `K_0`)
 
-use holw_core::wasm::{eval_module_bytes, parse_det_wasm, ParseError, VmOutcome};
+use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, ParseError, VmOutcome};
 
 /// Constant ID of `archive_theories::prov_holw::C_POLY34_AGREES`.
 pub const POLY34_AGREES_CONST_ID: u32 = 0x300B_0060;
