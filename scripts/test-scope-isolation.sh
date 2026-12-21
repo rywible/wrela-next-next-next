@@ -12,7 +12,7 @@ git -C "$TMP" init -q
 git -C "$TMP" config user.name "Test"
 git -C "$TMP" config user.email "test@example.com"
 
-mkdir -p "$TMP/core/src" "$TMP/specs/contracts" "$TMP/archive/theories/src" \
+mkdir -p "$TMP/core/src" "$TMP/specs/contracts" "$TMP/specs/policy/src" "$TMP/archive/theories/src" \
          "$TMP/archive/catalog/curated/arith" "$TMP/docs" "$TMP/scripts"
 cp "$SCRIPT" "$TMP/scripts/check-scope-isolation.sh"
 chmod +x "$TMP/scripts/check-scope-isolation.sh"
@@ -28,16 +28,19 @@ cat > "$TMP/archive/catalog/mechanical.jsonl" <<EOF
 {"schema_version":1,"digest_alg":"v1:sha256","entry_id":2,"thm_hash":"$THM2","statement_digest":"$DIG2"}
 EOF
 echo "// base" > "$TMP/core/src/lib.rs"
+printf '// core a line 1\n// core a line 2\n// core a line 3\n// core a line 4\n' > "$TMP/core/src/a.rs"
 echo "// spec" > "$TMP/specs/contracts/seats.wrela"
+echo "// policy a" > "$TMP/specs/policy/src/a.rs"
 echo "// theory" > "$TMP/archive/theories/src/lib.rs"
 echo "# doc" > "$TMP/docs/notes.md"
+printf '[toolchain]\nchannel = "stable"\n' > "$TMP/rust-toolchain.toml"
 
 git -C "$TMP" add .
 git -C "$TMP" commit -q -m "base"
 BASE="$(git -C "$TMP" rev-parse HEAD)"
 
 run_gate() {
-  "$TMP/scripts/check-scope-isolation.sh" "$BASE"
+  env -u WRELA_CLI_BIN "$TMP/scripts/check-scope-isolation.sh" "$BASE"
 }
 
 reset_base() {
@@ -139,7 +142,111 @@ EOF
 git -C "$TMP" add . && git -C "$TMP" commit -m "duplicate canonical_name" -q
 assert_fail "duplicate active canonical_name"
 
-# 10. Perf gate: 500-file synthetic diff must finish in <= 500 ms
+# 10. Cross-zone git mv: specs/policy/src/a.rs -> archive/theories/src/moved.rs (must fail)
+reset_base
+git -C "$TMP" mv specs/policy/src/a.rs archive/theories/src/moved.rs
+git -C "$TMP" commit -m "cross-zone git mv specs -> archive-proofs" -q
+assert_fail "cross-zone git mv specs/policy/src/a.rs -> archive/theories/src/moved.rs"
+
+# 11. Cross-zone git mv: core/src/a.rs -> docs/a.rs (exact and slightly modified, must fail)
+reset_base
+git -C "$TMP" mv core/src/a.rs docs/a.rs
+git -C "$TMP" commit -m "cross-zone git mv core -> docs" -q
+assert_fail "cross-zone git mv core/src/a.rs -> docs/a.rs"
+
+reset_base
+git -C "$TMP" mv core/src/a.rs docs/a.rs
+echo "// slight tweak" >> "$TMP/docs/a.rs"
+git -C "$TMP" add docs/a.rs && git -C "$TMP" commit -m "cross-zone modified git mv core -> docs" -q
+assert_fail "cross-zone modified git mv core/src/a.rs -> docs/a.rs"
+
+# 12. Dangling symlink under archive/catalog/curated/evil.sh (must fail)
+reset_base
+mkdir -p "$TMP/archive/catalog/curated"
+ln -s /nonexistent/target/does/not/exist "$TMP/archive/catalog/curated/evil.sh"
+git -C "$TMP" add archive/catalog/curated/evil.sh
+git -C "$TMP" commit -m "dangling symlink in curated" -q
+assert_fail "dangling symlink under archive/catalog/curated/evil.sh"
+
+# 13. Symlink under archive/catalog/curated/logic/<hash16>.json -> ../../../../docs/card.json (must fail)
+reset_base
+cat > "$TMP/docs/card.json" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM1","statement_digest":"$DIG1","canonical_name":"logic.symlink_target","aliases":[],"meaning":"Symlinked card.","tags":["logic"],"status":"curated","superseded_by":null}
+EOF
+mkdir -p "$TMP/archive/catalog/curated/logic"
+ln -s ../../../../docs/card.json "$TMP/archive/catalog/curated/logic/${THM1:0:16}.json"
+git -C "$TMP" add docs/card.json "archive/catalog/curated/logic/${THM1:0:16}.json"
+git -C "$TMP" commit -m "2-step symlink curated -> docs" -q
+assert_fail "symlink archive/catalog/curated/logic/<hash16>.json -> ../../../../docs/card.json"
+
+# 14. Trailing-space filename archive/catalog/curated/arith/<hash16>.json  (must fail)
+reset_base
+mkdir -p "$TMP/archive/catalog/curated/arith"
+cat > "$TMP/archive/catalog/curated/arith/${THM1:0:16}.json " <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM1","statement_digest":"$DIG1","canonical_name":"arith.trailing_space","aliases":[],"meaning":"Trailing space.","tags":["arith"],"status":"curated","superseded_by":null}
+EOF
+git -C "$TMP" add "archive/catalog/curated/arith/${THM1:0:16}.json "
+git -C "$TMP" commit -m "trailing-space curated filename" -q
+assert_fail "trailing-space filename archive/catalog/curated/arith/<hash16>.json "
+
+# 15. Duplicate active canonical_name bypassed via superseded_by: "" on status: "curated" (must fail)
+reset_base
+mkdir -p "$TMP/archive/catalog/curated/arith" "$TMP/archive/catalog/curated/logic"
+cat > "$TMP/archive/catalog/curated/arith/${THM1:0:16}.json" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM1","statement_digest":"$DIG1","canonical_name":"shared.empty_sup_bypass","aliases":[],"meaning":"First.","tags":["arith"],"status":"curated","superseded_by":null}
+EOF
+cat > "$TMP/archive/catalog/curated/logic/${THM2:0:16}.json" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM2","statement_digest":"$DIG2","canonical_name":"shared.empty_sup_bypass","aliases":[],"meaning":"Second.","tags":["logic"],"status":"curated","superseded_by":""}
+EOF
+git -C "$TMP" add . && git -C "$TMP" commit -m "duplicate canonical_name via empty superseded_by" -q
+assert_fail "duplicate active canonical_name with superseded_by empty string"
+
+# 16. Status / superseded_by consistency (valid superseding passes; curated+non-null or superseded+null fail)
+reset_base
+mkdir -p "$TMP/archive/catalog/curated/arith" "$TMP/archive/catalog/curated/logic"
+cat > "$TMP/archive/catalog/curated/arith/${THM1:0:16}.json" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM1","statement_digest":"$DIG1","canonical_name":"arith.zero","aliases":[],"meaning":"Superseded.","tags":["arith"],"status":"superseded","superseded_by":"$THM2"}
+EOF
+cat > "$TMP/archive/catalog/curated/logic/${THM2:0:16}.json" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM2","statement_digest":"$DIG2","canonical_name":"arith.zero","aliases":[],"meaning":"Replacement.","tags":["logic"],"status":"curated","superseded_by":null}
+EOF
+git -C "$TMP" add . && git -C "$TMP" commit -m "valid superseded card" -q
+assert_pass "valid superseded card handoff"
+
+reset_base
+mkdir -p "$TMP/archive/catalog/curated/arith"
+cat > "$TMP/archive/catalog/curated/arith/${THM1:0:16}.json" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM1","statement_digest":"$DIG1","canonical_name":"arith.zero","aliases":[],"meaning":"Missing target.","tags":["arith"],"status":"superseded","superseded_by":null}
+EOF
+git -C "$TMP" add . && git -C "$TMP" commit -m "superseded without target" -q
+assert_fail "superseded status with null superseded_by"
+
+reset_base
+mkdir -p "$TMP/archive/catalog/curated/arith"
+cat > "$TMP/archive/catalog/curated/arith/${THM1:0:16}.json" <<EOF
+{"schema_version":1,"digest_alg":"v1:sha256","thm_hash":"$THM1","statement_digest":"$DIG1","canonical_name":"arith.zero","aliases":[],"meaning":"Bad curated sup.","tags":["arith"],"status":"curated","superseded_by":"$THM2"}
+EOF
+git -C "$TMP" add . && git -C "$TMP" commit -m "curated with non-null superseded_by" -q
+assert_fail "curated status with non-null superseded_by"
+
+# 17. rust-toolchain.toml classified as kernel (passes alone as zone=kernel, fails mixed with archive-proofs)
+reset_base
+echo 'targets = ["wasm32-unknown-unknown"]' >> "$TMP/rust-toolchain.toml"
+git -C "$TMP" commit -am "rust-toolchain kernel" -q
+out="$(run_gate 2>&1)"
+if [[ "$out" != *"zone=kernel"* ]]; then
+  echo "FAIL (rust-toolchain.toml kernel zone): expected zone=kernel, got: $out" >&2
+  exit 1
+fi
+echo "OK (pass): rust-toolchain.toml classified as kernel -> $out"
+
+reset_base
+echo 'targets = ["wasm32-unknown-unknown"]' >> "$TMP/rust-toolchain.toml"
+echo "// proof" >> "$TMP/archive/theories/src/lib.rs"
+git -C "$TMP" commit -am "mix rust-toolchain + archive-proofs" -q
+assert_fail "mixed rust-toolchain.toml (kernel) + archive-proofs"
+
+# 18. Perf gate: 500-file synthetic diff must finish in <= 500 ms
 reset_base
 mkdir -p "$TMP/archive/theories/src/synth"
 python3 - "$TMP" <<'PY'
@@ -150,10 +257,12 @@ for i in range(500):
 PY
 git -C "$TMP" add . && git -C "$TMP" commit -m "500 files" -q
 python3 - "$TMP" "$BASE" <<'PY'
-import subprocess, time, sys
+import os, subprocess, time, sys
 tmp, base = sys.argv[1:3]
+env = dict(os.environ)
+env.pop("WRELA_CLI_BIN", None)
 t0 = time.perf_counter()
-r = subprocess.run([f"{tmp}/scripts/check-scope-isolation.sh", base], check=True, capture_output=True, text=True)
+r = subprocess.run([f"{tmp}/scripts/check-scope-isolation.sh", base], check=True, capture_output=True, text=True, env=env)
 dt_ms = (time.perf_counter() - t0) * 1000.0
 print(f"PERF 500-file diff: {dt_ms:.2f} ms ({r.stdout.strip()})")
 if dt_ms > 500.0:
