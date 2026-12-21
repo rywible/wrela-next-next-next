@@ -1,6 +1,6 @@
 # Wrela target architecture (post-Stage 4 and Stage 5)
 
-This document defines the unified target architecture for Wrela across Stage 4 ([wrela-stage4-trust-architecture-plan.md](wrela-stage4-trust-architecture-plan.md)), Stage 5 ([wrela-stage5-self-hosted-compiler-plan.md](wrela-stage5-self-hosted-compiler-plan.md)), and Stage 6 ([wrela-stage6-native-targets-plan.md](wrela-stage6-native-targets-plan.md)). It supersedes the earlier two-tier Rust Layer-1 design in [wrela-self-improving-architecture.md](wrela-self-improving-architecture.md) and records the exact trust boundary between the Layer-0 kernel, minimal audited specifications, untrusted archive producers, and the self-hosted composite compiler.
+This document defines the unified target architecture for Wrela across Stage 4 ([wrela-stage4-trust-architecture-plan.md](wrela-stage4-trust-architecture-plan.md)), Stage 5 ([wrela-stage5-self-hosted-compiler-plan.md](wrela-stage5-self-hosted-compiler-plan.md)), and Stage 6 ([wrela-stage6-native-targets-plan.md](wrela-stage6-native-targets-plan.md)), feeding the post-Stage-6 14-pillar RSI benchmark suite in [wrela-challenge-ladder.md](wrela-challenge-ladder.md). It supersedes the earlier two-tier Rust Layer-1 design in [wrela-self-improving-architecture.md](wrela-self-improving-architecture.md) and records the exact trust boundary between the Layer-0 kernel, minimal audited specifications, untrusted archive producers, and the self-hosted composite compiler.
 
 ## Design principles
 
@@ -239,7 +239,7 @@ Treating all four `part`s as exact I/O specifications would freeze algorithms an
 
 ### Agent-acceleration tooling (zero TCB cost)
 
-Six compiler-level interfaces inside `WrelaCompiler` speed up autonomous coding agents without adding a single line to `core/seed/` or `specs/`:
+Seven compiler-level interfaces inside `WrelaCompiler` speed up autonomous coding agents without adding a single line to `core/seed/` or `specs/`:
 
 1. **Counterexample-first checking (`wrela falsify --json`, `part mine`).** Runs boundary-word checks, shrinking fuzzers, and differential checks against `0x07` semantics in under 200 ms before proof search begins, surfacing minimal failing inputs or event traces immediately so agents stop trying to prove false lemmas or buggy checkers.
 2. **Ephemeral typed proof holes (`wrela goals --json` + `wrela stitch --json`, `part check`).** Lets a coordinator draft a proof outline with named typed holes (`Hole(id, hyps, expected_concl)`), emit self-contained goal dossiers for parallel subagents, and splice closed subproofs into a zero-hole `.holb` admitted by `core/seed/` (`core/seed/` never accepts holes).
@@ -252,6 +252,7 @@ Six compiler-level interfaces inside `WrelaCompiler` speed up autonomous coding 
    - `SearchBudgetExhausted`: emits a ready-to-run `ProofSketch` / typed-hole skeleton pre-populated with `failing_goal`, `top_catalog_matches`, and the exact `wrela goals` command so an agent can decompose and permanently bank the missing building block into the archive.
    - `DegenerateSpecWarning`: flags when a verified candidate satisfies the spec vacuously or trivially (such as an event always taking its guard/error branch) and points to the missing witness case.
    Users and agents may also pass untrusted hints (`wrela compile --hint <rep|sketch|def_hash>`) directly into `part search` with zero TCB cost (`core/seed/` still verifies 100% of the proof and rejects bad hints fail-closed).
+7. **Execution and synthesis plan inspector (`wrela explain --plan --prose/--json` and `wrela compile --explain-plan --dry-run`, `part search` + `part mine`).** SQL-style `EXPLAIN PLAN` derived directly from the real `Rep` lowering IR, `core/seed/` `RefThm` dependency DAG (joined with blind-curated `archive/catalog/` provenance), `checker_hash` breakdown, CPU vs. GPU `SubmitComputeBatch`/`ReadbackBuf` execution tree, top rejected Pareto runners-up with exact `CostModel` deltas, and hottest un-optimized bottlenecks so humans and agents see exactly how `part search` fulfilled a spec and which cross-domain math to explore next.
 
 ### Daily snapshot boot vs. cold genesis and fixed-point bootstrap
 
