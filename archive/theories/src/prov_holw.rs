@@ -37,7 +37,7 @@ use crate::nat_list::{
     mk_nil, not_to_eq_false, register_nat_list_sigs, ty_list, ty_nat, NatListHashes,
 };
 
-pub use specs_bridges::prov_holw::{
+pub use crate::prov_holw_bridge::{
     mk_checker_byte_refines_app, mk_checker_sim_refines_app, mk_checker_simulates_app,
     mk_checker_sound_app, mk_detvm_accepts_app, mk_pack_wchk_app, mk_poly34_agrees_app,
     mk_prov_deriv_app, mk_prov_holw_app, ty_ast_pred, ty_check_envelope, ty_holw_rule,

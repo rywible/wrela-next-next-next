@@ -17,7 +17,7 @@ const MAX_CALL_DEPTH: usize = 256;
 const MAX_TABLE_ELEMS: u32 = 16_384;
 const MAX_LOCALS: usize = 4096;
 
-pub use specs_policy::cost_band::{
+pub use crate::cost_band::{
     cost_interval_bounds, CacheMode, CalibratedErrorBand, CostInterval, GoodhartCellObservation,
     GoodhartSanityCheck, GoodhartViolation, ALPHA_BPS_SCALE, CALIBRATION_MANIFEST_SCHEMA_VERSION,
     DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,

@@ -10,7 +10,7 @@ use mini_rust_to_wasm::{
     prove_single_eq_checker_obligation, CheckerDomain,
 };
 
-use specs_policy::obligation::{
+use archive_policy::obligation::{
     expected_encoded_trace_spec_def_hash, EncodedTraceObligationSpec, Obligation,
     ObligationError, ProofScope, WasmAbi, C_STORE_TRACE_SPEC,
 };
@@ -257,7 +257,7 @@ fn rejects_mutated_trace_wrong_digest_undeclared_trace_only_and_wrong_abi() {
     ));
 
     let mut forged_trace_digest = valid.clone();
-    if let specs_policy::obligation::ObligationDomain::EncodedTrace {
+    if let archive_policy::obligation::ObligationDomain::EncodedTrace {
         ref mut trace_digest,
         ..
     } = forged_trace_digest.domain
@@ -289,7 +289,7 @@ fn rejects_mutated_trace_wrong_digest_undeclared_trace_only_and_wrong_abi() {
     ));
 
     let mut forged_obs_digest = valid.clone();
-    if let specs_policy::obligation::ObligationDomain::EncodedTrace {
+    if let archive_policy::obligation::ObligationDomain::EncodedTrace {
         ref mut expected_digest,
         ..
     } = forged_obs_digest.domain
@@ -420,7 +420,7 @@ fn rejects_seats_128_finite_step_checks_alone_for_universal_trace_refinement() {
 
     let ref_cases: Vec<(u32, u32)> = (0..128u32).map(|i| (i, i)).collect();
     let bitset_cases: Vec<(u32, u32)> = (0..128u32).map(|i| (i, i)).collect();
-    let seats_128 = Obligation::for_seats(specs_policy::obligation::SeatsObligationSpec {
+    let seats_128 = Obligation::for_seats(archive_policy::obligation::SeatsObligationSpec {
         ref_cases: &ref_cases,
         bitset_cases: &bitset_cases,
         old_module_hash: None,
@@ -455,7 +455,7 @@ fn rejects_seats_128_finite_step_checks_alone_for_universal_trace_refinement() {
     ));
 
     // 3. UniversalTraceRefinementObligation rejects FiniteDomain scope and missing induction deps.
-    let utr = specs_policy::obligation::UniversalTraceRefinementObligation {
+    let utr = archive_policy::obligation::UniversalTraceRefinementObligation {
         contract_id: "seats".to_owned(),
         expected_thm_hash: prelude.refs.truth,
         required_induction_deps: vec![prelude.refs.and_def],
@@ -481,7 +481,7 @@ fn pinned_pr35_checker_hashes_match_emitted_wasm() {
     mod pr35_checkers;
 
     use holw_core::sha256::sha256;
-    use specs_policy::risk_ledger::{
+    use archive_policy::risk_ledger::{
         canonical_freivalds_checker_wasm_hash, canonical_sz_checker_wasm_hash,
     };
 

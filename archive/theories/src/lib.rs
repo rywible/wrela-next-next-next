@@ -84,6 +84,7 @@ pub mod nat_list;
 pub mod probability;
 pub mod proof_combinators;
 pub mod prov_holw;
+pub mod prov_holw_bridge;
 pub mod prov_holw_v2;
 pub mod rewrites;
 pub mod seats;
