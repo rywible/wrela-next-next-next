@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod detwasm;
 pub mod proof;
 pub mod proofs;
 pub mod v2;
