@@ -6,16 +6,43 @@ This reference is the sole trusted computing base (TCB) specification for Wrela.
 
 Wrela splits trust into four layers.
 
-1. **Proof and replay TCB (`core/`).** Determines which theorems, definitions, and WebAssembly evaluations enter the content-addressed store (CAS) ledger. Locked by SHA-256 manifest in `docs/tcb.lock` and verified on every CI run by `scripts/check-core-gate.sh`.
+0. **Layer-0 reflective C99 kernel (`core/seed/`, Stage 4 PR-48).** Unified ~925-LOC (cap `<= 950`, excluding `hash.{h,c}`) CompCert-compatible C99 HOL-W `0x07` + 23-opcode `ChkISA` VM reflective kernel (`holw-seed`), with zero dynamic allocation (`malloc`/`calloc`/`realloc`/`free` banned) and dual-family `v2:sha512+sha3_512` locks in `docs/tcb.lock`. Bridged additively into Rust via `core/src/seed.rs` (`SeedCore`, zero `unsafe`) while legacy Layer-1 Rust (`core/src/{hol,holb,wasm,core,...}.rs`) remains intact until retirement in PR-50.
+1. **Proof and replay TCB (`core/`).** Determines which theorems, definitions, and WebAssembly evaluations enter the content-addressed store (CAS) ledger. Locked by SHA-256 (Layer 1) and dual-family `v2:sha512+sha3_512` (Layer 0) manifests in `docs/tcb.lock` and verified on every CI run by `scripts/check-core-gate.sh`.
 2. **Host deployment and activation boundary (`specs/policy/` — `activate.rs`, `obligation.rs`, `risk_ledger.rs`, `cost_band.rs`, `discovery_gate.rs` — plus `tools/wrela_cli/`).** Reconstructs deployment obligations, checks evidence against replayed entries, enforces hash-chained activation records, and writes the active system pointer. `Core::replay` does not verify `scores.jsonl` activation records by itself. Layer 2 is covered under `/specs/` in `.github/CODEOWNERS` while staying outside Layer 1's `docs/tcb.lock`.
-3. **Platform and toolchain TCB.** Compiles and runs `holw-core` and the host deployment binary.
+3. **Platform and toolchain TCB.** Compiles and runs `holw-seed` / `holw-core` and the host deployment binary.
 4. **Optional native execution TCB (`specs/targets/`).** Pay-per-target Layer-4 boundary (hoisted from `tcb-targets/` in Stage 4 PR-42 and covered under `/specs/` in `.github/CODEOWNERS`) holding opt-in audited target specs and thin external runtimes/launchers (`specs/targets/wasm/`, with placeholders for `arm64/`, `x86_64/`, and `webgpu/`). Applies only when an operator runs an admitted artifact on an external runtime or hardware target instead of `core/`'s internal `DetVm`, keeping `archive/` 100% untrusted.
+
+## Layer 0: CompCert-compatible C99 reflective kernel (`core/seed/`, Stage 4 PR-48)
+
+`core/seed/` implements the unified Layer-0 reflective kernel (`holw-seed`) in strict CompCert-compatible C99 (`-std=c99 -pedantic -Wall -Wextra -Werror -O2`), with flat integer-indexed state in caller-owned/static `CoreState`, zero dynamic memory allocation (`malloc`/`calloc`/`realloc`/`free` banned), zero pointer graphs, zero VLAs, zero `_Static_assert` (uses `typedef char sa_*[(cond)?1:-1];`), zero `__int128`, zero bitfields/unions/function pointers/recursion/`goto`/`float`/`double`/`restrict`/inline asm, and zero `<stdio.h>`/`<stdlib.h>` outside `main.c`.
+
+### Logic LOC breakdown & dual-family lock (`docs/tcb.lock` `# v2:sha512+sha3_512`)
+
+Non-blank, non-comment lines (excluding `//`, `/*`, `*`, `*/`) across the 5 logic files are hard-capped at `<= 950` by `scripts/check-core-gate.sh`; cryptographic primitives (`hash.h`, `hash.c`) and unit tests (`core/seed/tests/`) are excluded from the logic cap, while all 8 production source/build files are locked by plain untagged `SHA-512` + `SHA3-512` dual-family digests under `# v2:sha512+sha3_512` in `docs/tcb.lock` (independently verifiable with `sha512sum` and `openssl dgst -sha3-512`):
+
+| File | Logic LOC | Counted in `<= 950` cap | Responsibility |
+| --- | ---: | :---: | --- |
+| `core/seed/core.h` | 89 | Yes | Flat integer-indexed `CoreState` arrays, capacities, `ERR_*` codes (`0..-13`), `VmOut`, and §5.3 C ABI declarations |
+| `core/seed/hol.c` | 525 | Yes | `0x07` HOL-W kernel (`TY_BOOL`, `TY_FUN`, `TY_IND`; `CONST_EQ`, `CONST_CHOICE`; 14 `ProofOp`s `0..13`), LIFO hash-consing with 4-line rollback, `(fvar_id, ty)` identity, 3 epoch-stamped non-reentrant memo tables (`MAX_TC_STEPS = 262,144`), §3.5 `defgraph_digest`, `PIN_REFLECT_DEFGRAPH`, iterative `ProgTree` + `soundness_template`, `core_c_register_checker` (with live operational non-vacuity witness execution), and `reflect_checker` |
+| `core/seed/vm.c` | 85 | Yes | 23-opcode fixed-width 4-byte `ChkISA` VM (`0..22`: `CONST` MOVZ/MOVK lanes, ALU, `& 63u` shifts, LE loads/stores, `JZ`/`JMP`, `HALT 0|1|2`), 16x`u64` regs, 8 MiB flat memory, 4 MiB max envelope, read-only prefix `[0..ro_end)`, `mem_hi` zeroing before pack, overflow-safe bounds, exact `TRAP_*` sub-codes |
+| `core/seed/ledger.c` | 149 | Yes | Zero-I/O interleaved `.holb`/`.chk`/`.reg` v2 decoders, streaming mid-stream `MAX_CANON_BYTES`-capped canonicalizer + `encode_pkg`, 272-byte `"LDG2"` records, `WRELA-V2-LEDGER\0` tip chain, transactional LIFO rollback, and AST/bytecode/ledger collision guards (`ERR_HASH_COLLISION = -8`) |
+| `core/seed/main.c` | 77 | Yes | Thin CLI shell (`replay --cas D`, `has-thm --cas D <256hex>`, `serve` §5.5 binary IPC framing) and v2 sharded CAS (`<D>/v2/<hex[0:2]>/<hex[2:128]>.<ext>`) with full 128-byte digest collision check |
+| **Logic total** | **925** | **<= 950 PASS** | Enforced mechanically by `scripts/check-core-gate.sh` |
+| `core/seed/hash.h` | 32 | Excluded | `Digest128` (`sha512[64] \|\| sha3_512[64]`) and `hv2_*` streaming API |
+| `core/seed/hash.c` | 151 | Excluded | Pure zero-table FIPS 180-4 `SHA-512` + FIPS 202 `SHA3-512` (Algorithm 5 LFSR `rc(t)`, `(t+1)(t+2)/2` rho recurrence, `0x06`/`0x86` padding) + test-only `-DWRELA_TEST_WEAK_HASH` shim (banned in release builds) |
+| `core/seed/Makefile` | — | Locked in `tcb.lock` | Atomic `tmp.$$` + `mv -f` build target `build/holw-seed` (`-std=c99 -pedantic -Wall -Wextra -Werror -O2`, zero test flags) + `make test` target |
+
+### Layer-0 trusted foundation & reflection pin
+
+- **Logical foundation (`ALLOWED_AXIOMS = 0x07`):** Only the three classical HOL axioms (`HOL_ETA = 1`, `HOL_CHOICE = 2`, `HOL_INFINITY = 4`), built-in types `{TY_BOOL=0, TY_FUN=1, TY_IND=2}`, built-in constants `{CONST_EQ=0, CONST_CHOICE=1}`, and 14 `ProofOp`s (`0..13`: `Refl`, `Trans`, `MkComb`, `Abs`, `Beta`, `Assume`, `EqMp`, `DeductAntisym`, `InstType`, `InstTerm`, `DefConst`, `DefType`, `FoundationalAxiom`, `RefThm`). Zero WebAssembly axioms or lifters exist in Layer 0.
+- **Reflective checkers (`.reg` / `.chk`):** `core_c_register_checker` verifies all 25 §3.5 root constants against `PIN_REFLECT_DEFGRAPH[128]` (using a placeholder zero pin in PR-48 until PR-47 Step 1b prints the exact theory digest; `-DWRELA_TEST_CUSTOM_PIN` is test-only and banned from release builds by `scripts/check-core-gate.sh`), checks exact hash-consed `TermId` equality against `soundness_template(code)`, and executes a real kernel-packed witness envelope via `vm_run` to `VM_ACCEPT` (blocking vacuous or always-rejecting checkers).
+- **Additive Rust IPC bridge (`core/src/seed.rs`):** Exports `SeedCore` inside `holw-core` with `#![forbid(unsafe_code)]`, zero Cargo dependencies, zero `core/build.rs`, and zero non-test panic paths, communicating with `core/seed/build/holw-seed serve` over stdin/stdout using §5.5 8-byte little-endian framing.
 
 ## Layer 1: proof and replay TCB (`core/`)
 
 `holw-core` has zero external crate dependencies, zero `build.rs`, zero non-test panic paths (`.unwrap(`, `.expect(`, `panic!`, `todo!`, `unimplemented!`, `unreachable!`), zero mutable visibility escape hatches, and sets `#![forbid(unsafe_code)]` in both `core/src/lib.rs` and `core/src/main.rs`. `./scripts/check-core-gate.sh` enforces all of these invariants plus exact SHA-256 and file-inventory verification against `docs/tcb.lock`.
 
-The current inventory is 13 Rust files plus `core/Cargo.toml`. `docs/tcb.lock` is authoritative for file hashes. The older PR-39 table below is a historical snapshot, not a description of the current registration checks. Regenerate the inventory and verify the lock with:
+The current Layer-1 inventory is 14 Rust files (including additive `core/src/seed.rs`) plus `core/Cargo.toml`, alongside the 8 Layer-0 `core/seed/` files locked under `# v2:sha512+sha3_512`. `docs/tcb.lock` is authoritative for file hashes. The older PR-39 table below is a historical snapshot, not a description of the current registration checks. Regenerate the inventory and verify the lock with:
 
 ```sh
 wc -l core/src/*.rs

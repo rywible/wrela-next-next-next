@@ -49,9 +49,11 @@ mkdir -p \
   "$TMP/.agents/skills/wrela-rsi/scripts" \
   "$TMP/.agents/skills/wrela-specs"
 
-# Copy real Layer-1 core manifest + core/src/*.rs + docs/tcb.lock so real check-core-gate.sh runs unmodified.
+# Copy real Layer-0 core/seed + Layer-1 core manifest + core/src/*.rs + docs/tcb.lock so real check-core-gate.sh runs unmodified.
 cp "$ROOT_DIR/core/Cargo.toml" "$TMP/core/Cargo.toml"
 cp -R "$ROOT_DIR/core/src" "$TMP/core/src"
+mkdir -p "$TMP/core/seed"
+cp "$ROOT_DIR/core/seed/"*.c "$ROOT_DIR/core/seed/"*.h "$ROOT_DIR/core/seed/Makefile" "$ROOT_DIR/core/seed/.gitignore" "$TMP/core/seed/"
 cp "$ROOT_DIR/docs/tcb.lock" "$TMP/docs/tcb.lock"
 cp "$ROOT_DIR/docs/tcb.md" "$TMP/docs/tcb.md"
 cp "$ROOT_DIR/.github/CODEOWNERS" "$TMP/.github/CODEOWNERS"

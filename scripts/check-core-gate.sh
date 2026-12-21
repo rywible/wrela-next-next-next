@@ -466,42 +466,254 @@ if variants != expected_variants:
     print(f"FAIL: ProofOp variants mismatch ({len(variants)}): {variants} != {expected_variants}", file=sys.stderr)
     sys.exit(1)
 
-# 4. Layer 1 SHA-256 lockfile verification (docs/tcb.lock)
-if not os.path.isfile(tcb_lock):
-    print(f"FAIL: missing Layer 1 lockfile {tcb_lock}", file=sys.stderr)
+# 4. Layer 0 (core/seed/) C99 strictness, <= 950 logic LOC cap, and dual-family lockfile verification
+seed_dir = os.path.join(root_dir, "core", "seed")
+seed_logic_files = [
+    "core/seed/core.h",
+    "core/seed/hol.c",
+    "core/seed/vm.c",
+    "core/seed/ledger.c",
+    "core/seed/main.c",
+]
+seed_hash_files = [
+    "core/seed/hash.h",
+    "core/seed/hash.c",
+]
+seed_c_files = sorted(seed_logic_files + seed_hash_files)
+seed_locked_files = sorted(seed_c_files + ["core/seed/Makefile"])
+
+if not os.path.isdir(seed_dir):
+    print(f"FAIL: missing Layer 0 directory {seed_dir}", file=sys.stderr)
     sys.exit(1)
 
-expected_files = sorted(["core/Cargo.toml"] + [rel for rel, _ in rs_files])
-lock_entries = {}
+for rel in seed_locked_files:
+    if not os.path.isfile(os.path.join(root_dir, rel)):
+        print(f"FAIL: missing required Layer 0 file {rel}", file=sys.stderr)
+        sys.exit(1)
+
+actual_seed_ch = sorted(
+    f"core/seed/{fn}"
+    for fn in os.listdir(seed_dir)
+    if fn.endswith((".c", ".h")) and os.path.isfile(os.path.join(seed_dir, fn))
+)
+if actual_seed_ch != seed_c_files:
+    print(
+        f"FAIL: core/seed/ C/H file inventory mismatch: got {actual_seed_ch}, expected {seed_c_files}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+def strip_c_comments_and_strings(src: str) -> str:
+    out = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if c == "/" and nxt == "/":
+            while i < n and src[i] != "\n":
+                i += 1
+        elif c == "/" and nxt == "*":
+            i += 2
+            while i < n:
+                if src[i:i+2] == "*/":
+                    i += 2
+                    break
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+        elif c in ('"', "'"):
+            quote = c
+            out.append(quote + quote)
+            i += 1
+            while i < n:
+                if src[i] == "\\":
+                    if i + 1 < n and src[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                elif src[i] == quote:
+                    i += 1
+                    break
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+seed_logic_loc = 0
+for rel in seed_logic_files:
+    with open(os.path.join(root_dir, rel), "r", encoding="utf-8") as f:
+        for raw_line in f:
+            s = raw_line.strip()
+            if not s or s.startswith(("//", "/*", "*", "*/")):
+                continue
+            seed_logic_loc += 1
+
+if seed_logic_loc > 950:
+    print(
+        f"FAIL: Layer 0 core/seed/ logic LOC {seed_logic_loc} exceeds hard cap 950",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+c_banned_patterns = [
+    (r"\bmalloc\b", "malloc"),
+    (r"\bcalloc\b", "calloc"),
+    (r"\brealloc\b", "realloc"),
+    (r"\bfree\b", "free"),
+    (r"\b__int128\b", "__int128"),
+    (r"\b_Static_assert\b", "_Static_assert"),
+    (r"\bgoto\b", "goto"),
+    (r"\bunion\b", "union"),
+    (r"\bfloat\b", "float"),
+    (r"\bdouble\b", "double"),
+    (r"\brestrict\b", "restrict"),
+    (r"\b(?:__asm__|__asm|asm)\b", "inline asm"),
+    (r"\bqsort\b", "qsort"),
+]
+allowed_core_sys_headers = {"stdint.h", "stddef.h", "string.h"}
+allowed_main_sys_headers = allowed_core_sys_headers | {"stdio.h", "stdlib.h"}
+allowed_local_headers = {"core.h", "hash.h"}
+
+for rel in seed_c_files:
+    raw = open(os.path.join(root_dir, rel), "r", encoding="utf-8").read()
+    stripped_c = strip_c_comments_and_strings(raw)
+    for pat, label in c_banned_patterns:
+        m = re.search(pat, stripped_c)
+        if m:
+            lineno = stripped_c[:m.start()].count("\n") + 1
+            print(f"FAIL: forbidden C99 construct `{label}` in {rel}:{lineno}", file=sys.stderr)
+            sys.exit(1)
+    for lineno, line in enumerate(raw.splitlines(), 1):
+        m_sys = re.match(r"^\s*#\s*include\s*<([^>]+)>", line)
+        if m_sys:
+            hdr = m_sys.group(1).strip()
+            allowed_set = allowed_main_sys_headers if rel == "core/seed/main.c" else allowed_core_sys_headers
+            if hdr not in allowed_set:
+                print(f"FAIL: forbidden system header <{hdr}> in {rel}:{lineno}", file=sys.stderr)
+                sys.exit(1)
+        m_loc = re.match(r'^\s*#\s*include\s*"([^"]+)"', line)
+        if m_loc:
+            hdr = m_loc.group(1).strip()
+            if hdr not in allowed_local_headers:
+                print(f"FAIL: forbidden local header \"{hdr}\" in {rel}:{lineno}", file=sys.stderr)
+                sys.exit(1)
+
+mk_path = os.path.join(seed_dir, "Makefile")
+mk_lines = open(mk_path, "r", encoding="utf-8").read().splitlines()
+cflags_line = ""
+cur_target = None
+for lineno, raw_line in enumerate(mk_lines, 1):
+    line = raw_line.split("#", 1)[0]
+    if not line.strip():
+        continue
+    if line.startswith("\t"):
+        if cur_target != "test":
+            for flag in ("WRELA_TEST_WEAK_HASH", "WRELA_TEST_CUSTOM_PIN"):
+                if flag in line:
+                    print(
+                        f"FAIL: test-only flag `{flag}` forbidden in non-test Makefile target `{cur_target}` (line {lineno})",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+    else:
+        m_tgt = re.match(r"^([^:=\s][^:=]*):(?!=)", line)
+        if m_tgt:
+            cur_target = m_tgt.group(1).strip()
+        else:
+            cur_target = None
+            if re.match(r"^\s*CFLAGS\b", line):
+                cflags_line += " " + line
+            for flag in ("WRELA_TEST_WEAK_HASH", "WRELA_TEST_CUSTOM_PIN"):
+                if flag in line:
+                    print(
+                        f"FAIL: test-only flag `{flag}` forbidden at Makefile top level (line {lineno})",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+for req_flag in ("-std=c99", "-pedantic", "-Wall", "-Wextra", "-Werror", "-O2"):
+    if req_flag not in cflags_line:
+        print(f"FAIL: core/seed/Makefile CFLAGS missing required flag `{req_flag}`", file=sys.stderr)
+        sys.exit(1)
+
+# 5. Layer 1 (SHA-256) + Layer 0 (v2:sha512+sha3_512) lockfile verification (docs/tcb.lock)
+if not os.path.isfile(tcb_lock):
+    print(f"FAIL: missing TCB lockfile {tcb_lock}", file=sys.stderr)
+    sys.exit(1)
+
+expected_v1_files = sorted(["core/Cargo.toml"] + [rel for rel, _ in rs_files])
+lock_v1 = {}
+lock_v2 = {}
+seen_v2_header = False
 for lineno, raw_line in enumerate(open(tcb_lock, "r", encoding="utf-8"), 1):
     line = raw_line.strip()
-    if not line or line.startswith("#"):
+    if not line:
         continue
-    m = re.match(r"^([0-9a-f]{64})  (\S+)$", line)
-    if not m:
-        print(f"FAIL: malformed docs/tcb.lock line {lineno}: {line}", file=sys.stderr)
-        sys.exit(1)
-    digest, rel = m.group(1), m.group(2)
-    if rel in lock_entries:
-        print(f"FAIL: duplicate entry in docs/tcb.lock: {rel}", file=sys.stderr)
-        sys.exit(1)
-    lock_entries[rel] = digest
-
-if sorted(lock_entries.keys()) != expected_files:
-    missing = sorted(set(expected_files) - set(lock_entries.keys()))
-    extra = sorted(set(lock_entries.keys()) - set(expected_files))
-    print(f"FAIL: docs/tcb.lock inventory mismatch (missing={missing}, extra={extra})", file=sys.stderr)
+    if line == "# v2:sha512+sha3_512":
+        seen_v2_header = True
+        continue
+    if line.startswith("#"):
+        continue
+    m1 = re.match(r"^([0-9a-f]{64})  (\S+)$", line)
+    if m1:
+        digest, rel = m1.group(1), m1.group(2)
+        if rel in lock_v1 or rel in lock_v2:
+            print(f"FAIL: duplicate entry in docs/tcb.lock: {rel}", file=sys.stderr)
+            sys.exit(1)
+        lock_v1[rel] = digest
+        continue
+    m2 = re.match(r"^([0-9a-f]{128}) ([0-9a-f]{128})  (\S+)$", line)
+    if m2:
+        if not seen_v2_header:
+            print(f"FAIL: v2 digest at docs/tcb.lock:{lineno} before '# v2:sha512+sha3_512' header", file=sys.stderr)
+            sys.exit(1)
+        d512, d3_512, rel = m2.group(1), m2.group(2), m2.group(3)
+        if rel in lock_v1 or rel in lock_v2:
+            print(f"FAIL: duplicate entry in docs/tcb.lock: {rel}", file=sys.stderr)
+            sys.exit(1)
+        lock_v2[rel] = (d512, d3_512)
+        continue
+    print(f"FAIL: malformed docs/tcb.lock line {lineno}: {line}", file=sys.stderr)
     sys.exit(1)
 
-for rel in expected_files:
+if sorted(lock_v1.keys()) != expected_v1_files:
+    missing = sorted(set(expected_v1_files) - set(lock_v1.keys()))
+    extra = sorted(set(lock_v1.keys()) - set(expected_v1_files))
+    print(f"FAIL: docs/tcb.lock Layer 1 inventory mismatch (missing={missing}, extra={extra})", file=sys.stderr)
+    sys.exit(1)
+
+if sorted(lock_v2.keys()) != seed_locked_files:
+    missing = sorted(set(seed_locked_files) - set(lock_v2.keys()))
+    extra = sorted(set(lock_v2.keys()) - set(seed_locked_files))
+    print(f"FAIL: docs/tcb.lock Layer 0 inventory mismatch (missing={missing}, extra={extra})", file=sys.stderr)
+    sys.exit(1)
+
+for rel in expected_v1_files:
     data = open(os.path.join(root_dir, rel), "rb").read()
     actual = hashlib.sha256(data).hexdigest()
-    expected = lock_entries[rel]
+    expected = lock_v1[rel]
     if actual != expected:
         print(f"FAIL: Layer 1 lockfile hash mismatch for {rel}: expected {expected}, got {actual}", file=sys.stderr)
         sys.exit(1)
 
-# 5. CODEOWNERS coverage check
+for rel in seed_locked_files:
+    data = open(os.path.join(root_dir, rel), "rb").read()
+    actual_512 = hashlib.sha512(data).hexdigest()
+    actual_3_512 = hashlib.sha3_512(data).hexdigest()
+    exp_512, exp_3_512 = lock_v2[rel]
+    if actual_512 != exp_512 or actual_3_512 != exp_3_512:
+        print(
+            f"FAIL: Layer 0 lockfile dual-digest mismatch for {rel}: "
+            f"sha512 got {actual_512} (expected {exp_512}), sha3_512 got {actual_3_512} (expected {exp_3_512})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+# 6. CODEOWNERS coverage check
 if not os.path.isfile(codeowners):
     print(f"FAIL: missing {codeowners}", file=sys.stderr)
     sys.exit(1)
@@ -527,8 +739,14 @@ for req in required_paths:
         print(f"FAIL: .github/CODEOWNERS missing required TCB ownership entry for {req}", file=sys.stderr)
         sys.exit(1)
 
-print(f"PASS: Layer 1 TCB gate verified ({len(expected_files)} locked files, 6 axioms, 18 ProofOps, 0 panic paths, 0 escape hatches).")
+print(
+    f"PASS: Layer 0 + Layer 1 TCB gate verified "
+    f"({len(seed_locked_files)} Layer-0 v2 files, {seed_logic_loc}/950 logic LOC; "
+    f"{len(expected_v1_files)} Layer-1 files, 6 axioms, 18 ProofOps, 0 panic paths, 0 escape hatches)."
+)
 PY
+
+env -u CFLAGS make -s -C "$ROOT_DIR/core/seed"
 
 if [[ -n "$BASE_REF" ]]; then
   "$ROOT_DIR/scripts/check-scope-isolation.sh" "$BASE_REF"
