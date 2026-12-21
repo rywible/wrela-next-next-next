@@ -17,6 +17,9 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
+      - name: Fetch locked Cargo dependencies for offline checks
+        run: cargo fetch --locked
+
       - name: Provision WABT (wat2wasm / wasm-validate)
         run: |
           sudo apt-get update
@@ -32,27 +35,29 @@ jobs:
       - name: Verify Node.js runtime
         run: node --version
 
-      - name: Run zero-dependency core gate and write-zone isolation
-        run: |
-          ./scripts/test-scope-isolation.sh
-          if [ -n "${GITHUB_BASE_REF:-}" ]; then
-            ./scripts/check-core-gate.sh --base "origin/${GITHUB_BASE_REF}"
-          else
-            ./scripts/check-core-gate.sh
-          fi
-
-      - name: Verify single TCB specification and build workspace
+      - name: Verify gate self-tests (scope isolation and architecture gate)
         run: |
           test -f docs/tcb.md
           test -f docs/tcb.lock
-          cargo build --locked --workspace
+          ./scripts/test-scope-isolation.sh
+          ./scripts/test-arch-gate.sh
 
-      - name: Validate theorem catalog and post-build write-zone isolation
+      - name: Run unified architecture gate (full, proof-assistant-free)
+        env:
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
         run: |
-          cargo run --offline --locked -p wrela-cli -- catalog validate --catalog archive/catalog
-          if [ -n "${GITHUB_BASE_REF:-}" ]; then
-            WRELA_CLI_BIN=target/debug/wrela ./scripts/check-scope-isolation.sh --base "origin/${GITHUB_BASE_REF}"
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
+            BASE_REF="origin/${GITHUB_BASE_REF}"
+          else
+            BEFORE="${GITHUB_EVENT_BEFORE:-}"
+            if [ -n "$BEFORE" ] && [[ "$BEFORE" =~ [^0] ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              BASE_REF="$BEFORE"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              BASE_REF="HEAD~1"
+            else
+              BASE_REF="$(git hash-object -t tree /dev/null)"
+            fi
           fi
-
-      - name: Run workspace tests
-        run: cargo test --locked --workspace
+          echo "Running scripts/check-arch-gate.sh --base ${BASE_REF} --full (event=${GITHUB_EVENT_NAME:-local})"
+          ./scripts/check-arch-gate.sh --base "$BASE_REF" --full

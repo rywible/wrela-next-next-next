@@ -508,11 +508,19 @@ if not os.path.isfile(codeowners):
 co_lines = [l.strip() for l in open(codeowners, "r", encoding="utf-8") if l.strip() and not l.strip().startswith("#")]
 required_paths = [
     "/core/",
+    "/specs/",
+    "/AGENTS.md",
+    "/.agents/",
+    "/.githooks/",
     "/scripts/check-core-gate.sh",
     "/scripts/check-scope-isolation.sh",
+    "/scripts/test-scope-isolation.sh",
+    "/scripts/check-arch-gate.sh",
+    "/scripts/test-arch-gate.sh",
+    "/scripts/merge-to-main.sh",
     "/docs/tcb.lock",
-    "/specs/",
     "/.github/workflows/",
+    "/.github/CODEOWNERS",
 ]
 for req in required_paths:
     if not any(l.split()[0] in (req, req.lstrip("/")) and len(l.split()) >= 2 for l in co_lines):

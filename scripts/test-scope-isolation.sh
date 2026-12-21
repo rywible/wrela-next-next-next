@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unit & performance fixture tests for scripts/check-scope-isolation.sh (PR-43).
+# Unit & performance fixture tests for scripts/check-scope-isolation.sh (PR-43 + PR-46c).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,7 +13,7 @@ git -C "$TMP" config user.name "Test"
 git -C "$TMP" config user.email "test@example.com"
 
 mkdir -p "$TMP/core/src" "$TMP/specs/contracts" "$TMP/specs/policy/src" "$TMP/archive/theories/src" \
-         "$TMP/archive/catalog/curated/arith" "$TMP/docs" "$TMP/scripts"
+         "$TMP/archive/catalog/curated/arith" "$TMP/docs" "$TMP/scripts" "$TMP/.agents/skills/wrela-rsi" "$TMP/.githooks"
 cp "$SCRIPT" "$TMP/scripts/check-scope-isolation.sh"
 chmod +x "$TMP/scripts/check-scope-isolation.sh"
 
@@ -33,6 +33,11 @@ echo "// spec" > "$TMP/specs/contracts/seats.wrela"
 echo "// policy a" > "$TMP/specs/policy/src/a.rs"
 echo "// theory" > "$TMP/archive/theories/src/lib.rs"
 echo "# doc" > "$TMP/docs/notes.md"
+echo "# agents" > "$TMP/AGENTS.md"
+echo "# rsi skill" > "$TMP/.agents/skills/wrela-rsi/SKILL.md"
+echo "#!/bin/sh" > "$TMP/.githooks/pre-commit"
+echo "#!/usr/bin/env bash" > "$TMP/scripts/check-arch-gate.sh"
+echo "#!/usr/bin/env bash" > "$TMP/scripts/merge-to-main.sh"
 printf '[toolchain]\nchannel = "stable"\n' > "$TMP/rust-toolchain.toml"
 
 git -C "$TMP" add .
@@ -41,6 +46,10 @@ BASE="$(git -C "$TMP" rev-parse HEAD)"
 
 run_gate() {
   env -u WRELA_CLI_BIN "$TMP/scripts/check-scope-isolation.sh" "$BASE"
+}
+
+run_gate_args() {
+  env -u WRELA_CLI_BIN "$TMP/scripts/check-scope-isolation.sh" "$@"
 }
 
 reset_base() {
@@ -246,7 +255,73 @@ echo "// proof" >> "$TMP/archive/theories/src/lib.rs"
 git -C "$TMP" commit -am "mix rust-toolchain + archive-proofs" -q
 assert_fail "mixed rust-toolchain.toml (kernel) + archive-proofs"
 
-# 18. Perf gate: 500-file synthetic diff must finish in <= 500 ms
+# 18. PR-46c governance paths strictly in kernel zone (never neutral!)
+for gov_file in \
+  "AGENTS.md" \
+  ".agents/skills/wrela-rsi/SKILL.md" \
+  ".githooks/pre-commit" \
+  "scripts/check-arch-gate.sh" \
+  "scripts/merge-to-main.sh"
+do
+  reset_base
+  echo "# governance edit" >> "$TMP/$gov_file"
+  git -C "$TMP" commit -am "gov $gov_file" -q
+  out="$(run_gate 2>&1)"
+  if [[ "$out" != *"zone=kernel"* ]]; then
+    echo "FAIL ($gov_file kernel zone): expected zone=kernel, got: $out" >&2
+    exit 1
+  fi
+  echo "OK (pass): $gov_file classified as kernel -> $out"
+
+  reset_base
+  echo "# governance edit" >> "$TMP/$gov_file"
+  echo "// proof" >> "$TMP/archive/theories/src/lib.rs"
+  git -C "$TMP" commit -am "mix $gov_file + archive" -q
+  assert_fail "mixed $gov_file (kernel) + archive-proofs"
+done
+
+# 19. --head <ref> pure read-only per-commit auditing across multi-commit branch
+reset_base
+echo "// spec step" >> "$TMP/specs/contracts/seats.wrela"
+git -C "$TMP" commit -am "c1 specs" -q
+C1="$(git -C "$TMP" rev-parse HEAD)"
+echo "// archive step" >> "$TMP/archive/theories/src/lib.rs"
+git -C "$TMP" commit -am "c2 archive" -q
+C2="$(git -C "$TMP" rev-parse HEAD)"
+echo "// mixed step" >> "$TMP/core/src/lib.rs"
+echo "// mixed archive" >> "$TMP/archive/theories/src/lib.rs"
+git -C "$TMP" commit -am "c3 mixed" -q
+C3="$(git -C "$TMP" rev-parse HEAD)"
+
+out1="$(run_gate_args --base "$BASE" --head "$C1" 2>&1)"
+[[ "$out1" == *"zone=specs"* ]] || { echo "FAIL (--head C1): $out1" >&2; exit 1; }
+echo "OK (pass): --head C1 -> $out1"
+out2="$(run_gate_args --base "$C1" --head "$C2" 2>&1)"
+[[ "$out2" == *"zone=archive-proofs"* ]] || { echo "FAIL (--head C2): $out2" >&2; exit 1; }
+echo "OK (pass): --head C2 -> $out2"
+if out3="$(run_gate_args --base "$C2" --head "$C3" 2>&1)"; then
+  echo "FAIL (--head C3): expected FAIL, got PASS: $out3" >&2
+  exit 1
+fi
+echo "OK (fail): --head C3 mixed -> $(echo "$out3" | head -n 1)"
+
+# 20. --staged mode checks index directly without committing
+reset_base
+echo "// staged archive" >> "$TMP/archive/theories/src/lib.rs"
+git -C "$TMP" add archive/theories/src/lib.rs
+out_s="$(run_gate_args --staged 2>&1)"
+[[ "$out_s" == *"zone=archive-proofs"* ]] || { echo "FAIL (--staged single zone): $out_s" >&2; exit 1; }
+echo "OK (pass): --staged single zone -> $out_s"
+
+echo "# staged agents" >> "$TMP/AGENTS.md"
+git -C "$TMP" add AGENTS.md
+if out_sm="$(run_gate_args --staged 2>&1)"; then
+  echo "FAIL (--staged mixed): expected FAIL, got PASS: $out_sm" >&2
+  exit 1
+fi
+echo "OK (fail): --staged mixed kernel+archive -> $(echo "$out_sm" | head -n 1)"
+
+# 21. Perf gate: 500-file synthetic diff must finish in <= 500 ms
 reset_base
 mkdir -p "$TMP/archive/theories/src/synth"
 python3 - "$TMP" <<'PY'
@@ -269,4 +344,4 @@ if dt_ms > 500.0:
     raise SystemExit(f"FAIL: exceeded 500 ms perf gate ({dt_ms:.2f} ms)")
 PY
 
-echo "PASS: all PR-43 scope-isolation unit and perf tests passed."
+echo "PASS: all PR-43 + PR-46c scope-isolation unit and perf tests passed."

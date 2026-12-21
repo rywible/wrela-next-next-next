@@ -1,0 +1,109 @@
+#!/bin/sh
+# Stage 4 (PR-46c): Pure-sh reference-transaction guardrail on refs/heads/main.
+# Fast path (< 20 ms, zero subprocesses): exits 0 immediately when $1 != "prepared"
+# or when no ref update targets refs/heads/main.
+# When updating refs/heads/main to a non-zero commit OID, enforces in pure read-only Git:
+#   1. A valid full-gate receipt exists at <git-common-dir>/wrela-gate-pass/<new-tree-oid>
+#      recording tree=<new-tree-oid> and mode=full.
+#   2. Every non-merge commit in <old-oid>..<new-oid> passes per-commit write-zone isolation
+#      (and any merge commit combined-diff passes single-zone checks).
+# Blocks unverified `git merge --ff-only`, direct `git commit` on main, and `git reset` on main.
+set -eu
+
+if [ "${1:-}" != "prepared" ]; then
+  exit 0
+fi
+
+main_old=""
+main_new=""
+while IFS=' ' read -r old_oid new_oid refname || [ -n "${refname:-}" ]; do
+  if [ "$refname" = "refs/heads/main" ]; then
+    main_old="$old_oid"
+    main_new="$new_oid"
+  fi
+done
+
+if [ -z "$main_new" ]; then
+  exit 0
+fi
+
+# Allow ref deletion (all-zero new OID) without blocking cleanup.
+case "$main_new" in
+  *[!0]*) ;;
+  *) exit 0 ;;
+esac
+
+# Resolve shared git common dir (works identically in main repo and linked worktrees).
+raw_common_dir="$(git rev-parse --git-common-dir)"
+common_dir="$(CDPATH= cd -- "$raw_common_dir" && pwd)"
+
+new_tree="$(git rev-parse --verify "${main_new}^{tree}" 2>/dev/null || true)"
+if [ -z "$new_tree" ]; then
+  echo "FAIL [.githooks/reference-transaction]: cannot resolve tree OID for refs/heads/main target ${main_new}." >&2
+  exit 1
+fi
+
+receipt="${common_dir}/wrela-gate-pass/${new_tree}"
+if [ ! -f "$receipt" ]; then
+  echo "FAIL [.githooks/reference-transaction]: refusing to advance refs/heads/main to unverified tree ${new_tree} (commit ${main_new})." >&2
+  echo "Missing full-gate receipt: ${receipt}" >&2
+  echo "Run: ./scripts/merge-to-main.sh <branch>" >&2
+  echo "  (or on your branch: ./scripts/check-arch-gate.sh --base main --full --stamp-tree)" >&2
+  exit 1
+fi
+
+receipt_tree=""
+receipt_mode=""
+while IFS='=' read -r k v; do
+  case "$k" in
+    tree) receipt_tree="$v" ;;
+    mode) receipt_mode="$v" ;;
+  esac
+done < "$receipt"
+
+if [ "$receipt_tree" != "$new_tree" ] || [ "$receipt_mode" != "full" ]; then
+  echo "FAIL [.githooks/reference-transaction]: invalid receipt ${receipt} (expected tree=${new_tree} mode=full, got tree=${receipt_tree} mode=${receipt_mode})." >&2
+  echo "Run: ./scripts/merge-to-main.sh <branch>" >&2
+  exit 1
+fi
+
+# Verify per-commit write-zone isolation on <old-oid>..<new-oid> in pure read-only Git.
+case "$main_old" in
+  *[!0]*)
+    hook_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+    repo_root="$(CDPATH= cd -- "$hook_dir/.." && pwd)"
+    scope_script="${repo_root}/scripts/check-scope-isolation.sh"
+    if [ ! -x "$scope_script" ]; then
+      echo "FAIL [.githooks/reference-transaction]: missing executable ${scope_script}." >&2
+      exit 1
+    fi
+    empty_tree="$(git hash-object -t tree /dev/null)"
+    non_merges="$(git rev-list --no-merges --reverse "${main_old}..${main_new}")"
+    if [ -n "$non_merges" ]; then
+      for c in $non_merges; do
+        parent="$(git rev-parse --verify --quiet "${c}^1" 2>/dev/null || printf '%s' "$empty_tree")"
+        if ! out="$("$scope_script" --base "$parent" --head "$c" 2>&1)"; then
+          echo "FAIL [.githooks/reference-transaction]: commit ${c} failed write-zone isolation:" >&2
+          echo "$out" >&2
+          echo "Run: ./scripts/merge-to-main.sh <branch>" >&2
+          exit 1
+        fi
+      done
+    fi
+    merges="$(git rev-list --merges --reverse "${main_old}..${main_new}")"
+    if [ -n "$merges" ]; then
+      for m in $merges; do
+        cc_nonempty="$(git -c core.quotepath=false diff-tree --cc --no-commit-id --name-only -r -z "$m" | tr -d '\0')"
+        if [ -n "$cc_nonempty" ]; then
+          if ! git -c core.quotepath=false diff-tree --cc --no-commit-id --name-only -r -z "$m" \
+            | "$scope_script" --check-paths-z --forbid-curation >/dev/null 2>&1; then
+            echo "FAIL [.githooks/reference-transaction]: merge commit ${m} has forbidden cross-zone/curation combined diff." >&2
+            exit 1
+          fi
+        fi
+      done
+    fi
+    ;;
+esac
+
+exit 0

@@ -1,10 +1,20 @@
-# Trusted Computing Base (Layer 1, Layer 2, and Layer 4) code ownership
+# Trusted Computing Base (Layer 1, Layer 2, Layer 4) and repository governance ownership.
 # Any change to Layer 1 core/src/ also requires updating docs/tcb.lock
 # and re-running ./scripts/check-core-gate.sh.
+# All paths listed here belong to the protected `kernel` or `specs` write zones.
 
-/core/ @ryanwible
-/scripts/check-core-gate.sh @ryanwible
-/scripts/check-scope-isolation.sh @ryanwible
-/docs/tcb.lock @ryanwible
-/specs/ @ryanwible
-/.github/workflows/ @ryanwible
+/core/ @rywible
+/specs/ @rywible
+/AGENTS.md @rywible
+/.agents/ @rywible
+/.githooks/ @rywible
+/scripts/check-core-gate.sh @rywible
+/scripts/check-scope-isolation.sh @rywible
+/scripts/test-scope-isolation.sh @rywible
+/scripts/check-arch-gate.sh @rywible
+/scripts/test-arch-gate.sh @rywible
+/scripts/merge-to-main.sh @rywible
+/docs/tcb.lock @rywible
+/docs/tcb.md @rywible
+/.github/workflows/ @rywible
+/.github/CODEOWNERS @rywible
