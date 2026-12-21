@@ -234,8 +234,8 @@ def test_launcher_atomic_swap() -> None:
 
         h_policy = bytes((i * 13 + 1) & 0xFF for i in range(128))
         h_contract = bytes((i * 29 + 7) & 0xFF for i in range(128))
-        s_cur = b"WRELAPV2" + struct.pack("<Q", 0) + bytes(1264 - 16)
-        s_new = b"WRELAPV2" + struct.pack("<Q", 1) + bytes([0x5A]) + bytes(1264 - 17)
+        s_cur = b"WRELAPV2" + struct.pack("<Q", 0) + bytes(816 - 16)
+        s_new = b"WRELAPV2" + struct.pack("<Q", 1) + bytes([0x5A]) + bytes(816 - 17)
 
         # Cross-check expected §4.3 canonical term bytes and v2:sha512+sha3_512 digest via hol_v2.py + hashlib!
         term = H.TmApp(
@@ -282,7 +282,7 @@ def test_launcher_atomic_swap() -> None:
         )
 
         # Negative test 1: 1-bit mutated s_new (unadmitted) -> exit 1, pointer UNCHANGED!
-        s_bad = b"WRELAPV2" + struct.pack("<Q", 2) + bytes([0x5A]) + bytes(1264 - 17)
+        s_bad = b"WRELAPV2" + struct.pack("<Q", 2) + bytes([0x5A]) + bytes(816 - 17)
         proc_rej = subprocess.run(
             [
                 launcher_bin,
