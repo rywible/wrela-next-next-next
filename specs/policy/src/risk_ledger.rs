@@ -22,7 +22,7 @@ pub const CANONICAL_FREIVALDS_CHECKER_WASM_SHA256: &str =
 use archive_theories::godel_switch::{
     C_NAT_ADD, C_NAT_BIT0, C_NAT_BIT1, C_NAT_LE, C_NAT_MOD, C_NAT_MUL,
 };
-use archive_theories::logic::C_NOT;
+use archive_theories::logic::{C_FORALL, C_NOT};
 use archive_theories::nat_list::{
     C_CONS, C_NAT_SUC, C_NAT_ZERO, C_NIL, TY_LIST, TY_NAT,
 };
@@ -1006,8 +1006,14 @@ impl ChallengeReceipt {
         sha256(&buf)
     }
 
-    /// Validates that `raw_host_entropy` is non-zero, non-constant, not trivially derived
-    /// from the candidate/commitment/prev-audit hash, and not previously replayed.
+    /// Validates that `raw_host_entropy` is non-zero, non-constant, non-periodic, not trivially
+    /// derived from the candidate/commitment/prev-audit hash, passes basic statistical entropy
+    /// bounds (`distinct >= 16`, `max_byte_freq <= 5`, `popcount in 88..=168`), and was not
+    /// previously replayed.
+    ///
+    /// Note: production unpredictability comes from [`OsHostEntropy`] (`getrandom` / `/dev/urandom`);
+    /// these checks provide deterministic defense-in-depth against degenerate, periodic, skewed, or
+    /// trivially derived challenge buffers.
     pub fn validate_entropy(
         commitment: &CandidateCommitment,
         raw_host_entropy: &[u8; 32],
@@ -1054,30 +1060,74 @@ impl ChallengeReceipt {
                 "challenge entropy equals sha256(prev_audit_hash)".to_owned(),
             ));
         }
+        for (label, seed) in [
+            ("candidate_hash", &commitment.candidate_hash),
+            ("commitment_digest", &commitment.commitment_digest),
+            ("prev_audit_hash", &commitment.prev_audit_hash),
+        ] {
+            let mut tagged1 = [0u8; 33];
+            tagged1[..32].copy_from_slice(seed);
+            for tag in [0u8, 1u8, b'0', b'1'] {
+                tagged1[32] = tag;
+                if *raw_host_entropy == sha256(&tagged1) {
+                    return Err(RiskLedgerError::PredictableOrReplayedEntropy(format!(
+                        "challenge entropy equals sha256({label} || 0x{tag:02x})"
+                    )));
+                }
+            }
+            let mut tagged4 = [0u8; 36];
+            tagged4[..32].copy_from_slice(seed);
+            for tag_u32 in [0u32, 1u32] {
+                tagged4[32..36].copy_from_slice(&tag_u32.to_le_bytes());
+                if *raw_host_entropy == sha256(&tagged4) {
+                    return Err(RiskLedgerError::PredictableOrReplayedEntropy(format!(
+                        "challenge entropy equals sha256({label} || {tag_u32}u32_le)"
+                    )));
+                }
+            }
+        }
         if used_nonces.contains(raw_host_entropy) {
             return Err(RiskLedgerError::PredictableOrReplayedEntropy(format!(
                 "challenge entropy nonce {} was already used",
                 to_hex(raw_host_entropy)
             )));
         }
-        let mut seen = [false; 256];
+        for period in [4usize, 8, 16] {
+            let unit = &raw_host_entropy[..period];
+            if raw_host_entropy.chunks_exact(period).all(|chunk| chunk == unit) {
+                return Err(RiskLedgerError::PredictableOrReplayedEntropy(format!(
+                    "periodic ({period}-byte repeat) challenge entropy rejected"
+                )));
+            }
+        }
+        let mut counts = [0u8; 256];
         let mut distinct = 0u32;
+        let mut max_freq = 0u8;
         let mut popcount = 0u32;
         for &b in raw_host_entropy {
-            if !seen[usize::from(b)] {
-                seen[usize::from(b)] = true;
+            let slot = &mut counts[usize::from(b)];
+            if *slot == 0 {
                 distinct += 1;
+            }
+            *slot = slot.saturating_add(1);
+            if *slot > max_freq {
+                max_freq = *slot;
             }
             popcount += b.count_ones();
         }
-        if distinct < 8 {
+        if distinct < 16 {
             return Err(RiskLedgerError::PredictableOrReplayedEntropy(format!(
-                "low-entropy challenge buffer rejected: only {distinct} distinct bytes (minimum 8)"
+                "low-entropy challenge buffer rejected: only {distinct} distinct bytes (minimum 16)"
             )));
         }
-        if !(64..=192).contains(&popcount) {
+        if max_freq > 5 {
             return Err(RiskLedgerError::PredictableOrReplayedEntropy(format!(
-                "degenerate challenge bit-weight rejected: {popcount}/256 set bits (expected 64..=192)"
+                "skewed challenge entropy rejected: byte repeated {max_freq}/32 times (maximum 5)"
+            )));
+        }
+        if !(88..=168).contains(&popcount) {
+            return Err(RiskLedgerError::PredictableOrReplayedEntropy(format!(
+                "degenerate challenge bit-weight rejected: {popcount}/256 set bits (expected 88..=168)"
             )));
         }
         Ok(())
@@ -3455,15 +3505,117 @@ pub fn verify_probabilistic_checker_binding(
     Ok(())
 }
 
-fn term_mentions_candidate_eval_ok(
-    arena: &HolArena,
+const PROBABILISTIC_CANDIDATE_PROBE_DOMAIN: &[u8] = b"WRELA-PROB-PROBE-V1";
+
+/// Derives 16 unpredictable 4-byte post-commit candidate probes deterministically
+/// from a `ChallengeReceipt::challenge_digest`:
+/// `sha256(b"WRELA-PROB-PROBE-V1" || challenge_digest || (i as u32).to_le_bytes())[0..4]`.
+pub fn derive_probabilistic_candidate_probes(challenge_digest: &Hash) -> [[u8; 4]; 16] {
+    let mut probes = [[0u8; 4]; 16];
+    let mut buf = Vec::with_capacity(PROBABILISTIC_CANDIDATE_PROBE_DOMAIN.len() + 36);
+    buf.extend_from_slice(PROBABILISTIC_CANDIDATE_PROBE_DOMAIN);
+    buf.extend_from_slice(challenge_digest);
+    let idx_offset = buf.len();
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    for (i, slot) in probes.iter_mut().enumerate() {
+        buf[idx_offset..idx_offset + 4].copy_from_slice(&(i as u32).to_le_bytes());
+        let digest = sha256(&buf);
+        slot.copy_from_slice(&digest[..4]);
+    }
+    probes
+}
+
+fn is_candidate_eval_app(arena: &HolArena, t: TermId, candidate_module_hash: &Hash) -> bool {
+    let Some((ty_args, args)) = strip_const_app(arena, t, CONST_EVAL_WASM, 3) else {
+        return false;
+    };
+    if !ty_args.is_empty() {
+        return false;
+    }
+    matches!(
+        arena.terms.get(args[0]),
+        Ok(TermKind::HashLit(h)) if h == candidate_module_hash
+    )
+}
+
+fn is_ok_outcome_term(arena: &HolArena, t: TermId) -> bool {
+    if matches!(arena.terms.get(t), Ok(TermKind::OutcomeLit(VmOutcome::Ok(_)))) {
+        return true;
+    }
+    matches!(
+        strip_const_app(arena, t, CONST_OUTCOME_OK_I32, 1),
+        Some((ty_args, _)) if ty_args.is_empty()
+    )
+}
+
+fn has_canonical_logic_def(core: &Core, cid: u32) -> bool {
+    let expected = expected_pr35_closure();
+    if let Some(&exp_hash) = expected.const_defs.get(&cid) {
+        let Some(rhs) = core.kernel().const_def(cid) else {
+            return false;
+        };
+        return hash_thm_concl(core.kernel().arena(), rhs).ok() == Some(exp_hash);
+    }
+    if let Some(&exp_def_thm_hash) = expected.poly_const_defs.get(&cid) {
+        let Some(thm) = core.kernel().get_thm(&exp_def_thm_hash) else {
+            return false;
+        };
+        return thm.hyps.is_empty() && thm.used_axioms.0 == 0;
+    }
+    false
+}
+
+/// Exact structural check that a closed HOL-W conclusion proves an equality equating
+/// `EVAL_WASM(candidate_module_hash, _, _)` directly to an `Ok` outcome (`OutcomeLit(Ok(_))`
+/// or `App(CONST_OUTCOME_OK_I32, _)`), either at top-level or inside canonical conjunction
+/// (`C_AND`) / universal quantifier (`C_FORALL`) bodies.
+///
+/// Never treats `EVAL_WASM(cand)` and `Ok(_)` as independent booleans across unrelated
+/// conjuncts, and never descends into implications (`C_IMP`) or negations (`C_NOT`).
+fn term_proves_candidate_eval_ok(
+    core: &Core,
     root: TermId,
     candidate_module_hash: &Hash,
 ) -> bool {
+    let arena = core.kernel().arena();
     let mut stack = vec![root];
     let mut seen = BTreeSet::new();
-    let mut saw_eval_of_candidate = false;
-    let mut saw_ok_outcome = false;
+    while let Some(t) = stack.pop() {
+        if !seen.insert(t) {
+            continue;
+        }
+        if let Some((_, lhs, rhs)) = strip_eq(arena, t) {
+            if (is_candidate_eval_app(arena, lhs, candidate_module_hash)
+                && is_ok_outcome_term(arena, rhs))
+                || (is_candidate_eval_app(arena, rhs, candidate_module_hash)
+                    && is_ok_outcome_term(arena, lhs))
+            {
+                return true;
+            }
+            continue;
+        }
+        if let Some((ty_args, args)) = strip_const_app(arena, t, C_AND, 2) {
+            if ty_args.is_empty() && has_canonical_logic_def(core, C_AND) {
+                stack.push(args[0]);
+                stack.push(args[1]);
+            }
+            continue;
+        }
+        if let Some((ty_args, args)) = strip_const_app(arena, t, C_FORALL, 1) {
+            if ty_args.len() == 1 && has_canonical_logic_def(core, C_FORALL) {
+                if let Ok(TermKind::Abs(_, body)) = arena.terms.get(args[0]) {
+                    stack.push(*body);
+                }
+            }
+            continue;
+        }
+    }
+    false
+}
+
+fn term_mentions_target_hash(arena: &HolArena, root: TermId, target_hash: &Hash) -> bool {
+    let mut stack = vec![root];
+    let mut seen = BTreeSet::new();
     while let Some(t) = stack.pop() {
         if !seen.insert(t) {
             continue;
@@ -3472,53 +3624,50 @@ fn term_mentions_candidate_eval_ok(
             continue;
         };
         match kind {
+            TermKind::HashLit(h) if h == target_hash => return true,
+            TermKind::BytesLit(b) if b.as_slice() == target_hash.as_slice() => return true,
             TermKind::App(f, a) => {
-                // Check for `CONST_EVAL_WASM HashLit(cand) ...` or `CONST_WASM_IS_OK`
-                let mut cur = t;
-                let mut args = Vec::new();
-                while let Ok(TermKind::App(ff, aa)) = arena.terms.get(cur) {
-                    args.push(*aa);
-                    cur = *ff;
-                }
-                if let Ok(TermKind::Const(cid, _)) = arena.terms.get(cur) {
-                    if *cid == CONST_EVAL_WASM {
-                        if let Some(&mod_arg) = args.last() {
-                            if matches!(
-                                arena.terms.get(mod_arg),
-                                Ok(TermKind::HashLit(h)) if h == candidate_module_hash
-                            ) {
-                                saw_eval_of_candidate = true;
-                            }
-                        }
-                    } else if *cid == CONST_OUTCOME_OK_I32 || *cid == CONST_WASM_IS_OK {
-                        saw_ok_outcome = true;
-                    }
-                }
                 stack.push(*f);
                 stack.push(*a);
             }
             TermKind::Abs(_, body) => stack.push(*body),
-            TermKind::OutcomeLit(VmOutcome::Ok(_)) => {
-                saw_ok_outcome = true;
-            }
-            TermKind::Const(cid, _) if *cid == CONST_OUTCOME_OK_I32 || *cid == CONST_WASM_IS_OK => {
-                saw_ok_outcome = true;
-            }
             _ => {}
         }
     }
-    saw_eval_of_candidate && saw_ok_outcome
+    false
+}
+
+fn entry_binds_target_bound(
+    core: &Core,
+    entry: &holw_core::relation::AdmitEntry,
+    concl: TermId,
+    target_bound_thm_hash: Hash,
+) -> bool {
+    entry.thm_hash == target_bound_thm_hash
+        || entry.used_thms.contains(&target_bound_thm_hash)
+        || thm_depends_on(core, entry.thm_hash, target_bound_thm_hash)
+        || term_mentions_target_hash(core.kernel().arena(), concl, &target_bound_thm_hash)
 }
 
 /// Verifies that `candidate_module_hash` is a valid, non-trapping DetWasm binary in CAS
-/// and is explicitly bound by an admitted, closed, foundational HOL-W theorem in `Core`
-/// (rejecting unbound binaries or always-trapping modules masquerading behind an unrelated
-/// polynomial or matrix proof).
+/// (across canonical probes `[0; 4]`, `[1, 0, 0, 0]` AND 16 unpredictable post-commit probes
+/// derived from `challenge_digest`) AND is explicitly bound by an admitted, closed,
+/// foundational HOL-W theorem in `Core` that BOTH structurally proves
+/// `EVAL_WASM(candidate_module_hash, _, _) = Ok(_)` AND is cryptographically linked in the
+/// proof DAG or conclusion to `target_bound_thm_hash`.
 pub fn verify_candidate_module_binding(
     core: &Core,
     candidate_module_hash: Hash,
+    target_bound_thm_hash: Hash,
     wasm_eval_thm_hash: Hash,
+    challenge_digest: &Hash,
 ) -> Result<(), RiskLedgerError> {
+    if core.by_thm(&target_bound_thm_hash).is_none() {
+        return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
+            "target_bound_thm {} is not admitted in Core",
+            to_hex(&target_bound_thm_hash)
+        )));
+    }
     let wasm = core.get_wasm(&candidate_module_hash).map_err(|_| {
         RiskLedgerError::ChallengeBindingMismatch(format!(
             "candidate module {} is not registered in CAS",
@@ -3531,25 +3680,29 @@ pub fn verify_candidate_module_binding(
             to_hex(&candidate_module_hash)
         ))
     })?;
-    for probe in [[0u8; 4], [1, 0, 0, 0]] {
+    let post_commit_probes = derive_probabilistic_candidate_probes(challenge_digest);
+    for probe in [[0u8; 4], [1, 0, 0, 0]]
+        .into_iter()
+        .chain(post_commit_probes)
+    {
         let run = eval_module_bytes(&parsed, &probe, 100_000);
         if let VmOutcome::Trap(trap) = run.outcome {
             return Err(RiskLedgerError::ChallengeBindingMismatch(format!(
-                "candidate module {} trapped ({trap:?}) on canonical probe {probe:?}",
+                "candidate module {} trapped ({trap:?}) on probe {probe:?}",
                 to_hex(&candidate_module_hash)
             )));
         }
     }
 
-    let arena = core.kernel().arena();
-    // If `wasm_eval_thm_hash` itself evaluates `candidate_module_hash` cleanly, accept immediately.
+    // If `wasm_eval_thm_hash` itself proves `EVAL_WASM(cand) = Ok(_)` and binds `target_bound_thm_hash`, accept.
     if let Some(entry) = core.by_thm(&wasm_eval_thm_hash) {
         if entry.used_modules.contains(&candidate_module_hash)
             && (entry.used_axioms & !ALLOWED_FOUNDATIONAL_AXIOMS) == 0
         {
             if let Some(thm) = core.kernel().get_thm(&wasm_eval_thm_hash) {
                 if thm.hyps.is_empty()
-                    && term_mentions_candidate_eval_ok(arena, thm.concl, &candidate_module_hash)
+                    && term_proves_candidate_eval_ok(core, thm.concl, &candidate_module_hash)
+                    && entry_binds_target_bound(core, entry, thm.concl, target_bound_thm_hash)
                 {
                     return Ok(());
                 }
@@ -3558,8 +3711,9 @@ pub fn verify_candidate_module_binding(
     }
 
     // Otherwise require a distinct admitted closed foundational theorem in `Core`
-    // whose `used_modules` includes `candidate_module_hash` and whose conclusion proves
-    // a non-trapping `CONST_EVAL_WASM` / `Ok` binding for `candidate_module_hash`.
+    // whose `used_modules` includes `candidate_module_hash`, whose conclusion structurally
+    // proves `EVAL_WASM(candidate_module_hash, _, _) = Ok(_)`, AND which cites or embeds
+    // `target_bound_thm_hash`.
     for entry in core.entries() {
         if !entry.used_modules.contains(&candidate_module_hash) {
             continue;
@@ -3573,14 +3727,17 @@ pub fn verify_candidate_module_binding(
         if !thm.hyps.is_empty() {
             continue;
         }
-        if term_mentions_candidate_eval_ok(arena, thm.concl, &candidate_module_hash) {
+        if term_proves_candidate_eval_ok(core, thm.concl, &candidate_module_hash)
+            && entry_binds_target_bound(core, entry, thm.concl, target_bound_thm_hash)
+        {
             return Ok(());
         }
     }
 
     Err(RiskLedgerError::ChallengeBindingMismatch(format!(
-        "candidate module {} has no admitted closed foundational HOL-W evaluation/bridge binding theorem in Core",
-        to_hex(&candidate_module_hash)
+        "candidate module {} has no admitted closed foundational HOL-W Ok-evaluation theorem bound to target_bound_thm {} in Core",
+        to_hex(&candidate_module_hash),
+        to_hex(&target_bound_thm_hash),
     )))
 }
 
@@ -3606,7 +3763,13 @@ pub fn verify_probabilistic_claim_binding_for_candidate(
         challenge_digest,
         required_max_eps_neg_log2,
     )?;
-    verify_candidate_module_binding(core, candidate_module_hash, wasm_eval_thm_hash)
+    verify_candidate_module_binding(
+        core,
+        candidate_module_hash,
+        target_bound_thm_hash,
+        wasm_eval_thm_hash,
+        challenge_digest,
+    )
 }
 
 /// Shared structural probabilistic claim verifier invoked by `Obligation::verify`
@@ -4598,5 +4761,365 @@ impl RiskLedgerReplaySummary {
         } else {
             format!("eps<={eps}")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use archive_prelude::admit_prelude;
+    use holw_core::core::Core;
+    use holw_core::hol::{FoundationalAxiomKind, HolArena, TermKind};
+    use holw_core::relation::Relationship;
+    use holw_core::sha256::sha256;
+    use holw_core::wasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
+    use holw_sdk::{mk_eval_eq_term, ProofBuilder, WasmBuilder};
+
+    use super::{
+        verify_candidate_module_binding, CandidateCommitment, ChallengeReceipt, HostEntropySource,
+        OsHostEntropy, RiskLedgerError,
+    };
+
+    fn emit_const_wasm(ret: i32) -> Vec<u8> {
+        let mut wb = WasmBuilder::with_export("check");
+        wb.i32_const(ret);
+        wb.finish_narrow_verified().expect("valid narrow wasm")
+    }
+
+    fn admit_dummy_target_bound(core: &mut Core, tag: &[u8]) -> [u8; 32] {
+        let holb = {
+            let mut arena = HolArena::new();
+            let b = arena.intern_bytes(tag);
+            let mut pb = ProofBuilder::new(&mut arena);
+            let _ = pb.refl(b);
+            pb.encode_holb().expect("encode dummy target bound")
+        };
+        core.admit(&holb, Relationship::Theorem)
+            .expect("admit dummy target bound")
+            .thm_hash
+    }
+
+    #[test]
+    fn interrogate_rejects_ast_conjunction_trap_and_ok_bypass() {
+        let mut core = Core::in_memory();
+        let prelude = admit_prelude(&mut core).expect("admit prelude");
+
+        // Build a non-trapping candidate that requires > 1 fuel (so fuel=1 traps OutOfFuel!)
+        let cand_wasm = {
+            let mut wb = WasmBuilder::with_export("check");
+            wb.i32_const(1).i32_const(0).i32_add().i32_const(0).i32_add();
+            wb.finish_narrow_verified().expect("valid narrow wasm")
+        };
+        let cand_h = core.put_wasm(&cand_wasm).expect("put cand");
+        let parsed = parse_det_wasm(&cand_wasm).expect("parse cand");
+        assert_eq!(
+            eval_module_bytes(&parsed, &[0u8; 4], 1).outcome,
+            VmOutcome::Trap(Trap::OutOfFuel)
+        );
+
+        let target_bound_thm = admit_dummy_target_bound(&mut core, b"target_bound_ast_bypass");
+        let challenge_digest = sha256(b"challenge_ast_bypass");
+
+        // Attack 1: `(EVAL_WASM(cand, [0;4], 1) = Trap(OutOfFuel)) /\ (Ok(1) = Ok(1))`
+        // EVEN WITH DAG linkage to `target_bound_thm`!
+        let bypass_holb = {
+            let mut arena = HolArena::new();
+            let h_lit = arena.intern_term(TermKind::HashLit(cand_h));
+            let inp = arena.intern_bytes(&[0u8; 4]);
+            let f_lit = arena.intern_term(TermKind::U64Lit(1));
+            let lhs_tm = mk_eval_eq_term(
+                &mut arena,
+                h_lit,
+                inp,
+                f_lit,
+                VmOutcome::Trap(Trap::OutOfFuel),
+            );
+            let ok_lit = arena.intern_term(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))));
+            let ty_out = arena.ty_outcome();
+            let rhs_tm = arena.mk_eq_typed(ty_out, ok_lit, ok_lit);
+            let mut pb = ProofBuilder::new(&mut arena);
+            let truth = pb.ref_thm(prelude.refs.truth);
+            let and_def = pb.ref_thm(prelude.refs.and_def);
+            let tb = pb.ref_thm(target_bound_thm);
+            let ev_trap = pb.wasm_eval(cand_h, vec![0u8; 4], 1);
+            let ok_refl = pb.refl(ok_lit);
+            let conj = pb.conj(ev_trap, lhs_tm, ok_refl, rhs_tm, truth, and_def);
+            let eq = pb.deduct(tb, conj);
+            let _ = pb.eq_mp(eq, tb);
+            pb.encode_holb().expect("encode ast conjunction bypass")
+        };
+        let bypass_entry = core
+            .admit(&bypass_holb, Relationship::Theorem)
+            .expect("admit ast conjunction bypass");
+
+        let err = verify_candidate_module_binding(
+            &core,
+            cand_h,
+            target_bound_thm,
+            bypass_entry.thm_hash,
+            &challenge_digest,
+        )
+        .expect_err("(EVAL_WASM(cand)=Trap) /\\ (Ok(1)=Ok(1)) bypass must be rejected");
+        assert!(
+            matches!(err, RiskLedgerError::ChallengeBindingMismatch(_)),
+            "expected ChallengeBindingMismatch, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn interrogate_rejects_almost_always_trapping_divzero_candidate() {
+        // Binary that returns 0 ONLY on {0, 1, 7, 15} and traps DivByZero on all other
+        // 4,294,967,292 u32 inputs!
+        let trap_wasm = {
+            let mut wb = WasmBuilder::with_export("check");
+            // if (x == 0 || x == 1 || x == 7 || x == 15) return 0; else return 1 / 0;
+            wb.local_get(0)
+                .i32_eqz()
+                .local_get(0)
+                .i32_const(1)
+                .i32_eq()
+                .i32_or()
+                .local_get(0)
+                .i32_const(7)
+                .i32_eq()
+                .i32_or()
+                .local_get(0)
+                .i32_const(15)
+                .i32_eq()
+                .i32_or();
+            wb.if_i32();
+            wb.i32_const(0);
+            wb.else_();
+            wb.i32_const(1).i32_const(0).i32_div_s();
+            wb.end();
+            wb.finish_narrow_verified()
+                .expect("valid narrow trapping wasm")
+        };
+
+        let parsed = parse_det_wasm(&trap_wasm).expect("parse trap wasm");
+        for good in [0u32, 1, 7, 15] {
+            assert_eq!(
+                eval_module_bytes(&parsed, &good.to_le_bytes(), 1000).outcome,
+                VmOutcome::Ok(Some(Val::I32(0)))
+            );
+        }
+        assert_eq!(
+            eval_module_bytes(&parsed, &2u32.to_le_bytes(), 1000).outcome,
+            VmOutcome::Trap(Trap::DivByZero)
+        );
+
+        let mut core = Core::in_memory();
+        let cand_h = core.put_wasm(&trap_wasm).expect("put trap wasm");
+        let target_bound_thm = admit_dummy_target_bound(&mut core, b"target_bound_divzero_999999");
+        let challenge_digest = sha256(b"post_commit_challenge_divzero_999999");
+
+        // Even with a genuine DAG-linked WasmEval Ok theorem on [0; 4]:
+        let bind_holb = {
+            let mut arena = HolArena::new();
+            let mut pb = ProofBuilder::new(&mut arena);
+            let tb = pb.ref_thm(target_bound_thm);
+            let ev = pb.wasm_eval(cand_h, vec![0u8; 4], 1000);
+            let eq = pb.deduct(tb, ev);
+            let _ = pb.eq_mp(eq, tb);
+            pb.encode_holb().expect("encode bind holb")
+        };
+        let bind_entry = core
+            .admit(&bind_holb, Relationship::Theorem)
+            .expect("admit bind thm");
+
+        let err = verify_candidate_module_binding(
+            &core,
+            cand_h,
+            target_bound_thm,
+            bind_entry.thm_hash,
+            &challenge_digest,
+        )
+        .expect_err("99.99999991%-trapping DivByZero candidate must be rejected");
+        assert!(
+            matches!(err, RiskLedgerError::ChallengeBindingMismatch(ref m) if m.contains("trapped")),
+            "expected trapped ChallengeBindingMismatch, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn interrogate_rejects_unlinked_standalone_wasm_eval_and_requires_target_bound_dag() {
+        let mut core = Core::in_memory();
+        let prelude = admit_prelude(&mut core).expect("admit prelude");
+        let ok_h = core.put_wasm(&emit_const_wasm(7)).expect("put ok");
+        let target_bound_thm = admit_dummy_target_bound(&mut core, b"target_bound_dag_a");
+        let other_target_bound_thm = admit_dummy_target_bound(&mut core, b"target_bound_dag_b");
+        let challenge_digest = sha256(b"challenge_dag_binding");
+
+        // 1. Standalone 1-op WasmEval without citing `target_bound_thm` -> REJECTED!
+        let standalone_holb = {
+            let mut arena = HolArena::new();
+            let mut pb = ProofBuilder::new(&mut arena);
+            let _ = pb.wasm_eval(ok_h, vec![0u8; 4], 64);
+            pb.encode_holb().expect("encode standalone holb")
+        };
+        let standalone_entry = core
+            .admit(&standalone_holb, Relationship::Theorem)
+            .expect("admit standalone");
+        let err_unlinked = verify_candidate_module_binding(
+            &core,
+            ok_h,
+            target_bound_thm,
+            standalone_entry.thm_hash,
+            &challenge_digest,
+        )
+        .expect_err("standalone WasmEval missing DAG link to target_bound_thm must be rejected");
+        assert!(matches!(
+            err_unlinked,
+            RiskLedgerError::ChallengeBindingMismatch(_)
+        ));
+
+        // 2. Theorem citing `target_bound_thm` via RefThm -> ACCEPTED for `target_bound_thm`,
+        //    but REJECTED for unrelated `other_target_bound_thm`!
+        let linked_holb = {
+            let mut arena = HolArena::new();
+            let mut pb = ProofBuilder::new(&mut arena);
+            let tb = pb.ref_thm(target_bound_thm);
+            let ev = pb.wasm_eval(ok_h, vec![1, 0, 0, 0], 64);
+            let eq = pb.deduct(tb, ev);
+            let _ = pb.eq_mp(eq, tb);
+            pb.encode_holb().expect("encode linked holb")
+        };
+        let linked_entry = core
+            .admit(&linked_holb, Relationship::Theorem)
+            .expect("admit linked");
+        assert!(verify_candidate_module_binding(
+            &core,
+            ok_h,
+            target_bound_thm,
+            linked_entry.thm_hash,
+            &challenge_digest,
+        )
+        .is_ok());
+        assert!(verify_candidate_module_binding(
+            &core,
+            ok_h,
+            other_target_bound_thm,
+            linked_entry.thm_hash,
+            &challenge_digest,
+        )
+        .is_err());
+
+        // 3. Conclusion embedding `HashLit(other_target_bound_thm)` inside a canonical conjunction
+        //    with `EVAL_WASM(ok_h, [0;4], 64) = Ok(7)` -> ACCEPTED for `other_target_bound_thm`!
+        let hash_embed_holb = {
+            let mut arena = HolArena::new();
+            let h_lit = arena.intern_term(TermKind::HashLit(ok_h));
+            let inp = arena.intern_bytes(&[0u8; 4]);
+            let f_lit = arena.intern_term(TermKind::U64Lit(64));
+            let lhs_tm = mk_eval_eq_term(
+                &mut arena,
+                h_lit,
+                inp,
+                f_lit,
+                VmOutcome::Ok(Some(Val::I32(7))),
+            );
+            let tb_lit = arena.intern_term(TermKind::HashLit(other_target_bound_thm));
+            let ty_h = arena.ty_hash();
+            let rhs_tm = arena.mk_eq_typed(ty_h, tb_lit, tb_lit);
+            let mut pb = ProofBuilder::new(&mut arena);
+            let truth = pb.ref_thm(prelude.refs.truth);
+            let and_def = pb.ref_thm(prelude.refs.and_def);
+            let ev = pb.wasm_eval(ok_h, vec![0u8; 4], 64);
+            let r_tb = pb.refl(tb_lit);
+            let _ = pb.conj(ev, lhs_tm, r_tb, rhs_tm, truth, and_def);
+            pb.encode_holb().expect("encode hash embed holb")
+        };
+        let hash_embed_entry = core
+            .admit(&hash_embed_holb, Relationship::Theorem)
+            .expect("admit hash embed");
+        assert!(verify_candidate_module_binding(
+            &core,
+            ok_h,
+            other_target_bound_thm,
+            hash_embed_entry.thm_hash,
+            &challenge_digest,
+        )
+        .is_ok());
+        let _ = FoundationalAxiomKind::HolEta;
+    }
+
+    #[test]
+    fn interrogate_validate_entropy_rejects_skewed_periodic_and_derived_buffers() {
+        let cand_h = sha256(b"entropy_test_candidate");
+        let prev_tip = sha256(b"entropy_test_prev_tip");
+        let commit = CandidateCommitment::new(cand_h, 1, prev_tip);
+        let empty = BTreeSet::new();
+
+        // 1. 23/32-zero buffer + 9 non-zero bytes (even tuned so popcount == 64 and distinct == 10!)
+        let mut skewed_zeros = [0u8; 32];
+        skewed_zeros[23..32].copy_from_slice(&[0xff, 0xfe, 0xfd, 0xfb, 0xf7, 0xef, 0xdf, 0xbf, 0x7f]);
+        let err_zero = ChallengeReceipt::validate_entropy(&commit, &skewed_zeros, &empty)
+            .expect_err("23/32-zero entropy buffer must be rejected");
+        assert!(matches!(
+            err_zero,
+            RiskLedgerError::PredictableOrReplayedEntropy(_)
+        ));
+
+        // 2. 4x-periodic 8-byte pattern (had 8 distinct bytes and popcount 136!)
+        let unit8 = [0x13u8, 0x27, 0x4b, 0x6d, 0x8e, 0xa5, 0xc9, 0xf1];
+        let mut periodic8 = [0u8; 32];
+        for chunk in periodic8.as_chunks_mut::<8>().0 {
+            chunk.copy_from_slice(&unit8);
+        }
+        let err_p8 = ChallengeReceipt::validate_entropy(&commit, &periodic8, &empty)
+            .expect_err("4x-periodic 8-byte pattern must be rejected");
+        assert!(matches!(
+            err_p8,
+            RiskLedgerError::PredictableOrReplayedEntropy(_)
+        ));
+
+        // 3. 2x-periodic 16-byte pattern (16 distinct bytes, balanced popcount, max_freq == 2!)
+        let unit16 = [
+            0x13u8, 0x27, 0x3b, 0x4d, 0x5e, 0x69, 0x75, 0x8a, 0x96, 0xa3, 0xb5, 0xc6, 0xd9, 0xe4,
+            0xf1, 0x0f,
+        ];
+        let mut periodic16 = [0u8; 32];
+        periodic16[..16].copy_from_slice(&unit16);
+        periodic16[16..].copy_from_slice(&unit16);
+        let err_p16 = ChallengeReceipt::validate_entropy(&commit, &periodic16, &empty)
+            .expect_err("2x-periodic 16-byte pattern must be rejected");
+        assert!(matches!(
+            err_p16,
+            RiskLedgerError::PredictableOrReplayedEntropy(_)
+        ));
+
+        // 4. 8x-periodic 4-byte pattern
+        let unit4 = [0x3cu8, 0x5a, 0x96, 0xc3];
+        let mut periodic4 = [0u8; 32];
+        for chunk in periodic4.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&unit4);
+        }
+        assert!(matches!(
+            ChallengeReceipt::validate_entropy(&commit, &periodic4, &empty),
+            Err(RiskLedgerError::PredictableOrReplayedEntropy(_))
+        ));
+
+        // 5. Simple suffix derivations `sha256(candidate_hash || [1])` and `sha256(candidate_hash || [0])`
+        for suffix in [0u8, 1u8] {
+            let mut derived_in = [0u8; 33];
+            derived_in[..32].copy_from_slice(&cand_h);
+            derived_in[32] = suffix;
+            let derived = sha256(&derived_in);
+            assert!(
+                matches!(
+                    ChallengeReceipt::validate_entropy(&commit, &derived, &empty),
+                    Err(RiskLedgerError::PredictableOrReplayedEntropy(_))
+                ),
+                "sha256(candidate_hash || [{suffix}]) must be rejected"
+            );
+        }
+
+        // 6. Legitimate uniform SHA-256 and OsHostEntropy buffers pass!
+        let good_sha = sha256(b"legitimate_uniform_host_entropy_sample_v2");
+        assert!(ChallengeReceipt::validate_entropy(&commit, &good_sha, &empty).is_ok());
+        let mut os_ent = OsHostEntropy;
+        let os_buf = os_ent.draw_32_bytes().expect("draw os entropy");
+        assert!(ChallengeReceipt::validate_entropy(&commit, &os_buf, &empty).is_ok());
     }
 }
