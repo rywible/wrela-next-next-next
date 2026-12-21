@@ -1016,7 +1016,7 @@ mod tests {
     #[test]
     fn normalizer_producer_works_on_wrapping_i32_machine_and_rejects_q16() {
         let machine_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../machines/wrapping_i32.wrela");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/contracts/wrapping_i32.wrela");
         let prog = compile_wrela_file(&machine_path).expect("compile wrapping_i32.wrela");
         let machine = prog.machines.values().next().expect("machine");
         let cm = CostModel::throughput_x86();

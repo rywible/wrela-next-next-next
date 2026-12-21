@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "c2d635a72f1d7eb5f6be60d47e3964d54fb374a215cfb175c59c14c0f97640b5",
+  "statement_digest": "ee502d3bc3612af92ebd81ecdf818da80453b6975fc4f54a11b1e522853c63ed",
+  "canonical_name": "logic.prop.and_eq_left_eq_imp",
+  "aliases": ["imp_def_sym_applied", "imp_fold"],
+  "meaning": "Equates the conjunction-absorption equality ((v0 /\\ v1) = v0) with the implication (v0 ==> v1) for free boolean variables v0 and v1.",
+  "tags": ["and", "bool", "imp", "logic", "rewrite"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

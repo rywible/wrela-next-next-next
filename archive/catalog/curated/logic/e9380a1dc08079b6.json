@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "e9380a1dc08079b6d8b489e978ebbacf82fb17900fd4a8ae6242abe5c1bb39e0",
+  "statement_digest": "89c9ea9eb37cad276972911e2e2ab450caa1ba025cdedc258e17e3f252fc3751",
+  "canonical_name": "logic.quant.exists_unfold",
+  "aliases": ["exists_app_def", "exists_beta"],
+  "meaning": "Unfolds exists['a] applied to a free predicate v0 as the impredicative formula forall x0:bool. (forall x1:'a. v0 x1 ==> x0) ==> x0.",
+  "tags": ["exists", "logic", "polymorphic", "quantifier", "unfold"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

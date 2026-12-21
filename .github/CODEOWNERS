@@ -1,9 +1,10 @@
-# Trusted Computing Base (Layer 1 & Layer 2) code ownership
+# Trusted Computing Base (Layer 1, Layer 2, and Layer 4) code ownership
 # Any change to Layer 1 core/src/ also requires updating docs/tcb.lock
 # and re-running ./scripts/check-core-gate.sh.
 
 /core/ @ryanwible
 /scripts/check-core-gate.sh @ryanwible
+/scripts/check-scope-isolation.sh @ryanwible
 /docs/tcb.lock @ryanwible
-/archive/policy/src/activate.rs @ryanwible
-/tcb-targets/ @ryanwible
+/specs/ @ryanwible
+/.github/workflows/ @ryanwible

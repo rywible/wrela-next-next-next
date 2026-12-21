@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "69b5a4790e18435c7514d07ebc63f7da81237ec1ad7c5e24b22323a60442ac45",
+  "statement_digest": "3c33c0511c6f12da391487a6eb34908cb6b7ae3d7046b47d45a57084c6d9d19f",
+  "canonical_name": "nat.rep.is_nat_rep_unfold",
+  "aliases": ["is_nat_rep_app_def", "is_nat_rep_beta"],
+  "meaning": "Unfolds is_nat_rep applied to a free v0:ind into the second-order inductive membership formula over ind_zero and ind_suc.",
+  "tags": ["ind", "induction", "nat", "representation", "unfold"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

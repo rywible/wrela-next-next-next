@@ -118,7 +118,7 @@ mod tests {
     }
 
     fn seats_wrela_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/machines/seats.wrela")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/contracts/seats.wrela")
     }
 
     fn trap_tag(t: Trap) -> &'static str {
@@ -564,7 +564,7 @@ mod tests {
 
     fn machine_path(file: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../archive/machines")
+            .join("../../specs/contracts")
             .join(file)
     }
 

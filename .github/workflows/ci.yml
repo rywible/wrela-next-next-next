@@ -9,6 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -30,14 +32,27 @@ jobs:
       - name: Verify Node.js runtime
         run: node --version
 
-      - name: Run zero-dependency core gate
-        run: ./scripts/check-core-gate.sh
+      - name: Run zero-dependency core gate and write-zone isolation
+        run: |
+          ./scripts/test-scope-isolation.sh
+          if [ -n "${GITHUB_BASE_REF:-}" ]; then
+            ./scripts/check-core-gate.sh --base "origin/${GITHUB_BASE_REF}"
+          else
+            ./scripts/check-core-gate.sh
+          fi
 
       - name: Verify single TCB specification and build workspace
         run: |
           test -f docs/tcb.md
           test -f docs/tcb.lock
           cargo build --locked --workspace
+
+      - name: Validate theorem catalog and post-build write-zone isolation
+        run: |
+          cargo run --offline --locked -p wrela-cli -- catalog validate --catalog archive/catalog
+          if [ -n "${GITHUB_BASE_REF:-}" ]; then
+            WRELA_CLI_BIN=target/debug/wrela ./scripts/check-scope-isolation.sh --base "origin/${GITHUB_BASE_REF}"
+          fi
 
       - name: Run workspace tests
         run: cargo test --locked --workspace

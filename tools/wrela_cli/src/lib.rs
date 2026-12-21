@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 pub mod cas_admit;
+pub mod catalog_cli;
 pub mod effects_host;
 pub mod explain_json;
+pub mod rsi_cli;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -240,6 +242,8 @@ pub enum CliCommand {
         write_only_on_drift: bool,
     },
     Theory(TheoryAction),
+    Catalog(catalog_cli::CatalogAction),
+    Rsi(rsi_cli::RsiCommand),
     Evolve {
         cas_dir: PathBuf,
         generations: u32,
@@ -249,7 +253,7 @@ pub enum CliCommand {
 
 pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let sub = args.get(1).map(String::as_str).ok_or_else(|| {
-        "usage: wrela <check|compile|mine|search|explain|deploy|replay|run-effects|calibrate|calibrate-band|theory|evolve> [options]"
+        "usage: wrela <check|compile|mine|search|explain|deploy|replay|run-effects|calibrate|calibrate-band|theory|catalog|evolve|submit|profile-archive|diagnose-proof|checker-bench> [options]"
             .to_owned()
     })?;
 
@@ -875,6 +879,19 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 )),
             }
         }
+        "catalog" => Ok(CliCommand::Catalog(catalog_cli::parse_catalog_args(
+            &args[2..],
+        )?)),
+        "submit" => Ok(CliCommand::Rsi(rsi_cli::parse_submit_args(&args[2..])?)),
+        "profile-archive" => Ok(CliCommand::Rsi(rsi_cli::parse_profile_archive_args(
+            &args[2..],
+        )?)),
+        "diagnose-proof" => Ok(CliCommand::Rsi(rsi_cli::parse_diagnose_proof_args(
+            &args[2..],
+        )?)),
+        "checker-bench" => Ok(CliCommand::Rsi(rsi_cli::parse_checker_bench_args(
+            &args[2..],
+        )?)),
         "evolve" => {
             let mut cas_dir = None;
             let mut generations = 2u32;
@@ -986,12 +1003,12 @@ pub(crate) fn utility_from_deploy(
 
 fn resolve_repo_machine(name: &str) -> Result<PathBuf, String> {
     let fname = format!("{name}.wrela");
-    let cwd_rel = PathBuf::from("archive/machines").join(&fname);
+    let cwd_rel = PathBuf::from("specs/contracts").join(&fname);
     if cwd_rel.is_file() {
         return Ok(cwd_rel);
     }
     let manifest_rel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../archive/machines")
+        .join("../../specs/contracts")
         .join(&fname);
     if manifest_rel.is_file() {
         return Ok(manifest_rel);
@@ -1000,15 +1017,18 @@ fn resolve_repo_machine(name: &str) -> Result<PathBuf, String> {
 }
 
 fn repo_eq_checker_spec_path() -> PathBuf {
-    let cwd_rel = PathBuf::from("archive/specs/eq_checker.rs");
+    let cwd_rel = PathBuf::from("specs/contracts/eq_checker.rs");
     if cwd_rel.is_file() {
         cwd_rel
     } else {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/specs/eq_checker.rs")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/contracts/eq_checker.rs")
     }
 }
 
 pub fn execute_command_with_status(cmd: &CliCommand) -> Result<(String, i32), String> {
+    if let CliCommand::Rsi(rsi_cmd) = cmd {
+        return rsi_cli::execute_rsi_command_with_status(rsi_cmd);
+    }
     if let CliCommand::Check {
         machine_path,
         json,
@@ -1246,6 +1266,8 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             *write_only_on_drift,
         ),
         CliCommand::Theory(action) => cmd_theory(action),
+        CliCommand::Catalog(action) => catalog_cli::execute_catalog_action(action),
+        CliCommand::Rsi(rsi_cmd) => rsi_cli::execute_rsi_command_with_status(rsi_cmd).map(|(out, _)| out),
         CliCommand::Evolve {
             cas_dir,
             generations,
@@ -3655,7 +3677,7 @@ fn cmd_deploy(
             relationship: upgrade_ob.expected_relationship(),
         };
         if let Some(ref m) = explicit_manifest {
-            let gh_check = GoodhartSanityCheck::from_manifest(m, Some(opt_id.as_str()));
+            let gh_check = GoodhartSanityCheck::from_violations(&m.goodhart_violations, Some(opt_id.as_str()));
             activator
                 .activate_with_goodhart_check(
                     &mut core,
@@ -4516,7 +4538,7 @@ mod tests {
 
     fn machine_file(name: &str) -> String {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../archive/machines")
+            .join("../../specs/contracts")
             .join(format!("{name}.wrela"))
             .to_string_lossy()
             .into_owned()
@@ -5624,7 +5646,7 @@ mod tests {
         let cas_dm = temp_dir("pr30_cli_dm");
         let w32_path = super::resolve_repo_machine("wrapping_i32").expect("wrapping_i32.wrela");
 
-        // 1. Live CLI `wrela compile archive/machines/wrapping_i32.wrela --joint --budget 1450 --cas <tmp>`
+        // 1. Live CLI `wrela compile specs/contracts/wrapping_i32.wrela --joint --budget 1450 --cas <tmp>`
         //    Joint (~1333) succeeds while decoupled (~1501) stalls under budget=1450!
         let cmd_w32 = parse_cli_args(&[
             "wrela".to_owned(),
@@ -5779,13 +5801,15 @@ mod tests {
             rounds: 7,
             entries: vec![
                 mk_entry("seats_reference", "seats", 1_000, vec![10.0; 7]),
-                mk_entry("seats_bitset", "seats", 500, vec![7.2; 7]), // distortion=1.44 -> alpha=0.2000
+                mk_entry("seats_bitset", "seats", 500, vec![7.2; 7]),
                 mk_entry(
                     "seats_noisy_outlier",
                     "seats",
                     500,
-                    vec![1.0, 3.0, 5.0, 10.0, 15.0, 18.0, 22.0], // IQR=12/10=120% > 5% -> discarded
+                    vec![1.0, 3.0, 5.0, 10.0, 15.0, 18.0, 22.0],
                 ),
+                mk_entry("alu_ref", "alu", 1_000, vec![10.0; 7]),
+                mk_entry("alu_opt", "alu", 500, vec![5.0; 7]),
             ],
             total_parity_errors: 0,
             pearson_r: 1.0,
@@ -6005,6 +6029,8 @@ mod tests {
                         let mut entries = vec![
                             mk_entry("seats_reference", "seats", 1_000, vec![10.0; 7]),
                             mk_entry("seats_bitset", "seats", 500, vec![5.0 * mult; 7]),
+                            mk_entry("store_full_scan", "store", 2_000, vec![20.0; 7]),
+                            mk_entry("store_ivm_indexed", "store", 1_000, vec![10.0 * mult; 7]),
                         ];
                         if add_noisy && ci == 1 && ji == 0 && mi == 1 {
                             entries.push(mk_entry(
@@ -6230,7 +6256,7 @@ mod tests {
             "renderer.wrela",
         ] {
             let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../archive/machines")
+                .join("../../specs/contracts")
                 .join(fname);
             let cmd = parse_cli_args(&[
                 "wrela".to_owned(),
@@ -6455,7 +6481,9 @@ deploy DurableStore on wasm.mem {
         };
         use archive_provers::{build_fresh_sz_target_5var_deg4, prove_schwartz_zippel_certified};
         use holw_core::core::Core;
-        use holw_sdk::WasmBuilder;
+        use holw_core::hol::HolArena;
+        use holw_core::relation::Relationship;
+        use holw_sdk::{ProofBuilder, WasmBuilder};
 
         let work_dir = temp_dir("pr36_cli");
         let cas_dir = work_dir.join("cas");
@@ -6463,7 +6491,7 @@ deploy DurableStore on wasm.mem {
 
         // Deploy Seats first to establish a real eps=0 deductive ColdInstall in fresh CAS!
         let seats_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../archive/machines/seats.wrela");
+            .join("../../specs/contracts/seats.wrela");
         let deploy_cmd = parse_cli_args(&[
             "wrela".to_owned(),
             "deploy".to_owned(),
@@ -6484,9 +6512,113 @@ deploy DurableStore on wasm.mem {
         let inc_hash = cold.new_module_hash;
         let pol_hash = cold.new_policy_hash;
 
+        let seats_prog = wrela_ir::compile_wrela_file(&seats_path).expect("compile seats.wrela");
+        let seats_ir = seats_prog.machines.values().next().expect("seats machine");
+        let booked_tag = seats_ir.reply_tag("Booked").expect("Booked tag") as i32;
+        let busy_tag = seats_ir.reply_tag("Busy").expect("Busy tag") as i32;
+        let released_tag = seats_ir.reply_tag("Released").expect("Released tag") as i32;
+        let step_fuel = wrela_lower::DEFAULT_STEP_FUEL;
+        // O(1) unrolled version of `seats_reference` with identical 4-nibble ABI across all inputs!
         let cand_wasm = {
             let mut wb = WasmBuilder::with_export("check");
-            wb.local_get(0).i32_const(1).i32_add();
+            wb.local_i32s(5);
+            wb.local_get(0).i32_const(0xFFFF).i32_and().local_set(1);
+            wb.local_get(0)
+                .i32_const(17)
+                .i32_shr_u()
+                .i32_const(3)
+                .i32_and()
+                .i32_const(2)
+                .i32_shl()
+                .local_set(2);
+            wb.local_get(0)
+                .i32_const(16)
+                .i32_shr_u()
+                .i32_const(1)
+                .i32_and()
+                .i32_eqz()
+                .if_void();
+            {
+                wb.local_get(1)
+                    .local_get(2)
+                    .i32_shr_u()
+                    .i32_const(1)
+                    .i32_and()
+                    .if_void();
+                {
+                    wb.local_get(1).local_set(3);
+                    wb.i32_const(busy_tag).local_set(4);
+                }
+                wb.else_();
+                {
+                    wb.local_get(1)
+                        .i32_const(0x1111)
+                        .i32_and()
+                        .i32_const(1)
+                        .local_get(2)
+                        .i32_shl()
+                        .i32_or()
+                        .local_set(3);
+                    wb.i32_const(booked_tag).local_set(4);
+                }
+                wb.end();
+            }
+            wb.else_();
+            {
+                wb.local_get(1)
+                    .i32_const(0x1111)
+                    .i32_and()
+                    .i32_const(1)
+                    .local_get(2)
+                    .i32_shl()
+                    .i32_const(-1)
+                    .i32_xor()
+                    .i32_and()
+                    .local_set(3);
+                wb.i32_const(released_tag).local_set(4);
+            }
+            wb.end();
+            wb.local_get(3).i32_const(1).i32_and().i32_const(1).i32_xor();
+            wb.local_get(3)
+                .i32_const(4)
+                .i32_shr_u()
+                .i32_const(1)
+                .i32_and()
+                .i32_const(1)
+                .i32_xor()
+                .i32_const(1)
+                .i32_shl()
+                .i32_or();
+            wb.local_get(3)
+                .i32_const(8)
+                .i32_shr_u()
+                .i32_const(1)
+                .i32_and()
+                .i32_const(1)
+                .i32_xor()
+                .i32_const(2)
+                .i32_shl()
+                .i32_or();
+            wb.local_get(3)
+                .i32_const(12)
+                .i32_shr_u()
+                .i32_const(1)
+                .i32_and()
+                .i32_const(1)
+                .i32_xor()
+                .i32_const(3)
+                .i32_shl()
+                .i32_or()
+                .local_set(5);
+            wb.local_get(3)
+                .local_get(4)
+                .i32_const(16)
+                .i32_shl()
+                .i32_or()
+                .local_get(5)
+                .i32_const(20)
+                .i32_shl()
+                .i32_or();
             wb.finish_narrow_verified().expect("cand wasm")
         };
         let cand_hash = core.put_wasm(&cand_wasm).expect("put cand wasm");
@@ -6525,14 +6657,37 @@ deploy DurableStore on wasm.mem {
         let bnd_thm = sz_cert.target_bound_thm_hash;
         let eval_thm = sz_cert.wasm_eval_thm_hash;
         let chk_hash = sz_cert.wasm_hash;
+        let prelude = archive_prelude::admit_prelude(&mut core).expect("admit prelude");
+        let parsed_cand = holw_core::wasm::parse_det_wasm(&cand_wasm).expect("parse cand wasm");
+        let cand_outcome =
+            holw_core::wasm::eval_module_bytes(&parsed_cand, &[0u8; 4], step_fuel).outcome;
+        let bind_holb = {
+            let mut arena = HolArena::new();
+            let ty_h = arena.ty_hash();
+            let m_lit = arena.intern_term(holw_core::hol::TermKind::HashLit(cand_hash));
+            let inp = arena.intern_bytes(&[0u8; 4]);
+            let f_lit = arena.intern_term(holw_core::hol::TermKind::U64Lit(step_fuel));
+            let ev_tm = holw_sdk::mk_eval_eq_term(&mut arena, m_lit, inp, f_lit, cand_outcome);
+            let tgt_lit = arena.intern_term(holw_core::hol::TermKind::HashLit(bnd_thm));
+            let tag_tm = arena.mk_eq_typed(ty_h, tgt_lit, tgt_lit);
+            let mut pb = ProofBuilder::new(&mut arena);
+            let truth_step = pb.ref_thm(prelude.refs.truth);
+            let and_def_step = pb.ref_thm(prelude.refs.and_def);
+            let ev_step = pb.wasm_eval(cand_hash, vec![0u8; 4], step_fuel);
+            let tag_step = pb.refl(tgt_lit);
+            let _ = pb.conj(ev_step, ev_tm, tag_step, tag_tm, truth_step, and_def_step);
+            pb.encode_holb().expect("encode cand binding holb")
+        };
+        core.admit(&bind_holb, Relationship::Theorem)
+            .expect("admit cand binding theorem");
 
         let prob_ob = Obligation::for_probabilistic_bound(
             "seats".to_owned(),
             128,
             WasmAbi::Narrow,
             cand_hash,
-            64,
-            64,
+            step_fuel,
+            step_fuel,
             snd_thm,
             bnd_thm,
             eval_thm,

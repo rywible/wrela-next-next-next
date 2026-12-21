@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "288547d253baa01aae2b460196d8119e435746e1fa473c8ac20557afadd1a7e8",
+  "statement_digest": "9428369a6b7b94e000dacd5525805d1a467f96dc981ab719a8efe20e89f3fcd1",
+  "canonical_name": "u32.endomap.abs_rep",
+  "aliases": ["u32_endomap_abs_rep"],
+  "meaning": "Proves pointwise that abs_u32_endomap (rep_u32_endomap v0) = v0 for any free v0:u32_endomap.",
+  "tags": ["bijection", "endomap", "left_inverse", "pointwise", "u32"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

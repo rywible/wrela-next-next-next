@@ -41,7 +41,7 @@ impl SubmitConfig {
     pub fn with_defaults(cas_dir: PathBuf) -> Self {
         Self {
             cas_dir,
-            spec_path: resolve_repo_file("archive/specs/eq_checker.rs"),
+            spec_path: resolve_repo_file("specs/contracts/eq_checker.rs"),
             checker_v0_path: resolve_repo_file("archive/checkers/eq_checker_v0.rs"),
             h_short: DEFAULT_H_SHORT,
             h_long: DEFAULT_H_LONG,
@@ -782,7 +782,7 @@ impl MineConfig {
     pub fn with_defaults(cas_dir: PathBuf) -> Self {
         Self {
             cas_dir,
-            spec_path: resolve_repo_file("archive/specs/eq_checker.rs"),
+            spec_path: resolve_repo_file("specs/contracts/eq_checker.rs"),
             checker_v0_path: resolve_repo_file("archive/checkers/eq_checker_v0.rs"),
             bench_sweeps_per_round: if cfg!(debug_assertions) { 4 } else { 200 },
         }

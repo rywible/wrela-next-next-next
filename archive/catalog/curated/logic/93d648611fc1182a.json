@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "93d648611fc1182ae5c7e95a238c9f64ba885db3b1692a6e0bd3aad6fc7cb7a3",
+  "statement_digest": "532df45ae88f0a0f7411fc8bfa63eca65e36c4d889eff23be166d85da3a738e5",
+  "canonical_name": "logic.prop.true_imp_eq",
+  "aliases": ["imp_true_left", "true_imp"],
+  "meaning": "Proves that (true ==> v0) equals v0 for any free boolean variable v0.",
+  "tags": ["bool", "imp", "logic", "rewrite", "true"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

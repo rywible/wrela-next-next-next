@@ -17,14 +17,17 @@ const MAX_CALL_DEPTH: usize = 256;
 const MAX_TABLE_ELEMS: u32 = 16_384;
 const MAX_LOCALS: usize = 4096;
 
+pub use specs_policy::cost_band::{
+    cost_interval_bounds, CacheMode, CalibratedErrorBand, CostInterval, GoodhartCellObservation,
+    GoodhartSanityCheck, GoodhartViolation, ALPHA_BPS_SCALE, CALIBRATION_MANIFEST_SCHEMA_VERSION,
+    DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+};
+
 pub const L1_CACHE_BYTES: u64 = 32 * 1024;
 pub const L2_CACHE_BYTES: u64 = 256 * 1024;
 pub const L1_CACHE_LINES: u64 = 512;
 pub const L2_CACHE_LINES: u64 = 4_096;
-pub const ALPHA_BPS_SCALE: u64 = 10_000;
-pub const CALIBRATION_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_IQR_CUTOFF_BPS: u32 = 500;
-pub const DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS: u32 = 5_000;
 pub const DEFAULT_DRIFT_THRESHOLD_BPS: u32 = 250;
 pub const COLD_SCRATCH_FLUSH_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_COLD_BATCHES_PER_ROUND: usize = 64;
@@ -352,166 +355,6 @@ impl CostScoreBreakdown {
 
     pub fn cost_interval(&self, band: &CalibratedErrorBand) -> CostInterval {
         band.interval_for(self.total_cost)
-    }
-}
-
-/// Conservative integer fixed-point interval bounds `[lower, upper]` for a cost score
-/// under calibrated multiplicative distortion `alpha = alpha_bps / 10_000`:
-/// `lower = max(1, floor(point * 10_000 / (10_000 + alpha_bps)))` (0 when point == 0),
-/// `upper = ceil(point * (10_000 + alpha_bps) / 10_000)`.
-pub const fn cost_interval_bounds(point: u64, alpha_bps: u32) -> (u64, u64) {
-    if point == 0 {
-        return (0, 0);
-    }
-    if alpha_bps == 0 {
-        return (point, point);
-    }
-    let scale = ALPHA_BPS_SCALE as u128;
-    let factor = scale + (alpha_bps as u128);
-    let p = point as u128;
-    let lo_raw = (p * scale) / factor;
-    let lower = if lo_raw == 0 { 1 } else { lo_raw as u64 };
-    let hi_raw = (p * factor).div_ceil(scale);
-    let upper = if hi_raw > u64::MAX as u128 {
-        u64::MAX
-    } else {
-        hi_raw as u64
-    };
-    (lower, upper)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CostInterval {
-    pub point: u64,
-    pub lower: u64,
-    pub upper: u64,
-    pub alpha_bps: u32,
-    pub snapshot_hash: Hash,
-}
-
-impl CostInterval {
-    pub const fn from_point(point: u64, alpha_bps: u32, snapshot_hash: Hash) -> Self {
-        let (lower, upper) = cost_interval_bounds(point, alpha_bps);
-        Self {
-            point,
-            lower,
-            upper,
-            alpha_bps,
-            snapshot_hash,
-        }
-    }
-
-    pub const fn exact(point: u64) -> Self {
-        Self {
-            point,
-            lower: point,
-            upper: point,
-            alpha_bps: 0,
-            snapshot_hash: [0u8; 32],
-        }
-    }
-
-    /// Strict lower-cost interval dominance: worst-case cost of `self` is strictly
-    /// lower than best-case cost of `incumbent`.
-    pub const fn strictly_dominates_cost(&self, incumbent: &Self) -> bool {
-        self.upper < incumbent.lower
-    }
-
-    pub fn alpha_f64(&self) -> f64 {
-        f64::from(self.alpha_bps) / (ALPHA_BPS_SCALE as f64)
-    }
-
-    pub fn min_speedup_ratio(&self) -> f64 {
-        let one_plus = 1.0 + self.alpha_f64();
-        one_plus * one_plus
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CalibratedErrorBand {
-    pub schema_version: u32,
-    pub cost_model_name: String,
-    pub alpha_bps: u32,
-    pub snapshot_hash: Hash,
-}
-
-impl CalibratedErrorBand {
-    pub fn new(cost_model_name: impl Into<String>, alpha_bps: u32, snapshot_hash: Hash) -> Self {
-        Self {
-            schema_version: CALIBRATION_MANIFEST_SCHEMA_VERSION,
-            cost_model_name: cost_model_name.into(),
-            alpha_bps,
-            snapshot_hash,
-        }
-    }
-
-    pub fn pinned_synthetic(cost_model_name: impl Into<String>, alpha_bps: u32) -> Self {
-        let cost_model_name = cost_model_name.into();
-        let mut buf = Vec::with_capacity(64 + cost_model_name.len());
-        buf.extend_from_slice(b"wrela.calibrated_error_band.v1");
-        buf.extend_from_slice(&CALIBRATION_MANIFEST_SCHEMA_VERSION.to_le_bytes());
-        buf.extend_from_slice(&(cost_model_name.len() as u64).to_le_bytes());
-        buf.extend_from_slice(cost_model_name.as_bytes());
-        buf.extend_from_slice(&alpha_bps.to_le_bytes());
-        let snapshot_hash = sha256(&buf);
-        Self {
-            schema_version: CALIBRATION_MANIFEST_SCHEMA_VERSION,
-            cost_model_name,
-            alpha_bps,
-            snapshot_hash,
-        }
-    }
-
-    pub const fn interval_for(&self, point_cost: u64) -> CostInterval {
-        CostInterval::from_point(point_cost, self.alpha_bps, self.snapshot_hash)
-    }
-
-    pub const fn cost_lower(&self, point_cost: u64) -> u64 {
-        cost_interval_bounds(point_cost, self.alpha_bps).0
-    }
-
-    pub const fn cost_upper(&self, point_cost: u64) -> u64 {
-        cost_interval_bounds(point_cost, self.alpha_bps).1
-    }
-
-    pub fn alpha_f64(&self) -> f64 {
-        f64::from(self.alpha_bps) / (ALPHA_BPS_SCALE as f64)
-    }
-
-    pub fn min_speedup_ratio(&self) -> f64 {
-        let one_plus = 1.0 + self.alpha_f64();
-        one_plus * one_plus
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CacheMode {
-    Warm,
-    ColdFlush,
-}
-
-impl CacheMode {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Warm => "warm",
-            Self::ColdFlush => "cold_flush",
-        }
-    }
-
-    pub fn parse(s: &str) -> Result<Self, String> {
-        match s {
-            "warm" => Ok(Self::Warm),
-            "cold" | "cold_flush" | "cold-flush" => Ok(Self::ColdFlush),
-            other => Err(format!(
-                "unknown cache mode `{other}` (expected warm|cold|cold_flush)"
-            )),
-        }
-    }
-}
-
-impl fmt::Display for CacheMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -3462,9 +3305,12 @@ impl JsonValue {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -3472,6 +3318,7 @@ impl<'a> JsonParser<'a> {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -3499,6 +3346,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_owned());
+        }
         self.skip_ws();
         match self.peek() {
             Some(b'{') => self.parse_object(),
@@ -3625,6 +3475,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_owned());
+        }
+        self.depth += 1;
+        let res = self.parse_array_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_array_inner(&mut self) -> Result<JsonValue, String> {
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -3654,6 +3514,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_owned());
+        }
+        self.depth += 1;
+        let res = self.parse_object_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_object_inner(&mut self) -> Result<JsonValue, String> {
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
@@ -4054,123 +3924,6 @@ pub struct CalibrationCellSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoodhartViolation {
-    pub cpu: String,
-    pub jit: String,
-    pub cache_mode: CacheMode,
-    pub family: String,
-    pub baseline_name: String,
-    pub candidate_name: String,
-    pub baseline_model_cost: u64,
-    pub candidate_model_cost: u64,
-    pub predicted_speedup_bps: u64,
-    pub baseline_native_ns_x1000: u64,
-    pub candidate_native_ns_x1000: u64,
-}
-
-impl fmt::Display for GoodhartViolation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Goodhart regression on ({}/{}/{}) family={}: `{}` vs baseline `{}` predicted {:.2}x speedup (cost {} -> {}), but real native time regressed ({:.3}ns -> {:.3}ns)",
-            self.cpu,
-            self.jit,
-            self.cache_mode,
-            self.family,
-            self.candidate_name,
-            self.baseline_name,
-            (self.predicted_speedup_bps as f64) / (ALPHA_BPS_SCALE as f64),
-            self.baseline_model_cost,
-            self.candidate_model_cost,
-            (self.baseline_native_ns_x1000 as f64) / 1000.0,
-            (self.candidate_native_ns_x1000 as f64) / 1000.0,
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoodhartCellObservation {
-    pub cpu: String,
-    pub jit: String,
-    pub cache_mode: CacheMode,
-    pub baseline_native_ns_x1000: u64,
-    pub candidate_native_ns_x1000: u64,
-}
-
-/// Optional promotion-time sanity check that rejects out-of-band Goodhart candidates
-/// (candidates predicted to beat baseline by > 50% while regressing on any real calibration cell).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoodhartSanityCheck {
-    pub violations: Vec<GoodhartViolation>,
-}
-
-impl GoodhartSanityCheck {
-    pub fn from_manifest(
-        manifest: &CalibrationBandManifest,
-        candidate_name: Option<&str>,
-    ) -> Self {
-        let violations = manifest
-            .goodhart_violations
-            .iter()
-            .filter(|v| candidate_name.is_none_or(|name| v.candidate_name == name))
-            .cloned()
-            .collect();
-        Self { violations }
-    }
-
-    pub fn from_observations(
-        family: impl Into<String>,
-        baseline_name: impl Into<String>,
-        candidate_name: impl Into<String>,
-        baseline_model_cost: u64,
-        candidate_model_cost: u64,
-        observations: &[GoodhartCellObservation],
-        min_predicted_gain_bps: u32,
-    ) -> Self {
-        let family = family.into();
-        let baseline_name = baseline_name.into();
-        let candidate_name = candidate_name.into();
-        let mut violations = Vec::new();
-        if candidate_model_cost > 0
-            && u128::from(baseline_model_cost) * u128::from(ALPHA_BPS_SCALE)
-                > u128::from(candidate_model_cost)
-                    * (u128::from(ALPHA_BPS_SCALE) + u128::from(min_predicted_gain_bps))
-        {
-            let predicted_speedup_bps = ((u128::from(baseline_model_cost)
-                * u128::from(ALPHA_BPS_SCALE))
-                / u128::from(candidate_model_cost))
-            .min(u128::from(u64::MAX)) as u64;
-            for obs in observations {
-                if obs.candidate_native_ns_x1000 > obs.baseline_native_ns_x1000 {
-                    violations.push(GoodhartViolation {
-                        cpu: obs.cpu.clone(),
-                        jit: obs.jit.clone(),
-                        cache_mode: obs.cache_mode,
-                        family: family.clone(),
-                        baseline_name: baseline_name.clone(),
-                        candidate_name: candidate_name.clone(),
-                        baseline_model_cost,
-                        candidate_model_cost,
-                        predicted_speedup_bps,
-                        baseline_native_ns_x1000: obs.baseline_native_ns_x1000,
-                        candidate_native_ns_x1000: obs.candidate_native_ns_x1000,
-                    });
-                }
-            }
-        }
-        Self { violations }
-    }
-
-    pub fn verify(&self) -> Result<(), Box<GoodhartViolation>> {
-        if let Some(first) = self.violations.first() {
-            Err(Box::new(first.clone()))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalibrationBandManifest {
     pub schema_version: u32,
     pub cost_model_name: String,
@@ -4374,6 +4127,12 @@ impl CalibrationBandManifest {
                 }
             }
 
+            if cell_pairs_discarded_iqr > cell_pairs_evaluated {
+                return Err(format!(
+                    "calibration cell ({}/{}/{}) discarded >50% of pairs as noisy (pairs_discarded_iqr={cell_pairs_discarded_iqr} > pairs_evaluated={cell_pairs_evaluated})",
+                    rep.cpu, rep.backend, rep.cache_mode
+                ));
+            }
             cell_pair_alphas.sort_unstable();
             let cell_p99_alpha_bps = nearest_rank_p99(&cell_pair_alphas);
             cells.push(CalibrationCellSummary {
@@ -4398,7 +4157,12 @@ impl CalibrationBandManifest {
         }
 
         all_pair_alphas.sort_unstable();
-        let alpha_bps = nearest_rank_p99(&all_pair_alphas);
+        let max_cell_p99_alpha_bps = cells
+            .iter()
+            .map(|c| c.cell_p99_alpha_bps)
+            .max()
+            .unwrap_or(0);
+        let alpha_bps = nearest_rank_p99(&all_pair_alphas).max(max_cell_p99_alpha_bps);
 
         let mut manifest = Self {
             schema_version: CALIBRATION_MANIFEST_SCHEMA_VERSION,
@@ -4471,6 +4235,36 @@ impl CalibrationBandManifest {
                 self.total_cells,
                 self.cells.len()
             ));
+        }
+        let sum_pairs_evaluated = self
+            .cells
+            .iter()
+            .try_fold(0usize, |acc, c| acc.checked_add(c.pairs_evaluated))
+            .ok_or_else(|| "calibration manifest pairs_evaluated sum overflow".to_owned())?;
+        if self.total_pairs_evaluated != sum_pairs_evaluated {
+            return Err(format!(
+                "calibration manifest total_pairs_evaluated ({}) != sum(cells.pairs_evaluated) ({sum_pairs_evaluated})",
+                self.total_pairs_evaluated
+            ));
+        }
+        let sum_discarded_noisy_pairs = self
+            .cells
+            .iter()
+            .try_fold(0usize, |acc, c| acc.checked_add(c.pairs_discarded_iqr))
+            .ok_or_else(|| "calibration manifest pairs_discarded_iqr sum overflow".to_owned())?;
+        if self.discarded_noisy_pairs != sum_discarded_noisy_pairs {
+            return Err(format!(
+                "calibration manifest discarded_noisy_pairs ({}) != sum(cells.pairs_discarded_iqr) ({sum_discarded_noisy_pairs})",
+                self.discarded_noisy_pairs
+            ));
+        }
+        if let Some(max_cell_alpha_bps) = self.cells.iter().map(|c| c.cell_p99_alpha_bps).max() {
+            if self.alpha_bps < max_cell_alpha_bps {
+                return Err(format!(
+                    "calibration manifest alpha_bps ({}) < max(cells.cell_p99_alpha_bps) ({max_cell_alpha_bps})",
+                    self.alpha_bps
+                ));
+            }
         }
         let expected = self.compute_snapshot_hash();
         if self.snapshot_hash != expected {
@@ -4827,8 +4621,12 @@ pub fn default_calibration_band_manifest() -> Result<CalibrationBandManifest, St
 /// Returns the pinned `CalibratedErrorBand` for `cost_model` backed by `archive/policy/calibration/default_band.json`.
 pub fn default_calibrated_band_for(cost_model: &CostModel) -> CalibratedErrorBand {
     match default_calibration_band_manifest() {
-        Ok(manifest) => manifest.band(),
-        Err(_) => CalibratedErrorBand::pinned_synthetic(cost_model.name.clone(), 2_500),
+        Ok(manifest) if manifest.cost_model_name == cost_model.name => manifest.band(),
+        Ok(manifest) => CalibratedErrorBand::pinned_synthetic(
+            cost_model.name.clone(),
+            manifest.alpha_bps.max(3_035),
+        ),
+        Err(_) => CalibratedErrorBand::pinned_synthetic(cost_model.name.clone(), 3_035),
     }
 }
 
@@ -6953,7 +6751,7 @@ mod tests {
     fn cost_model_switches_never_invalidate_cached_correctness_proofs() {
         let train = training_pairs();
         let spec_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/specs/eq_checker.rs");
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/contracts/eq_checker.rs");
         let spec = load_eq_checker_spec(&spec_path).expect("load spec");
 
         let cas_dir = temp_cas("proof_cache_invariance");
@@ -7241,13 +7039,15 @@ mod tests {
             rounds: 7,
             entries: vec![
                 mk_entry("seats_ref", "seats", 1_000, vec![10.0; 7]),
-                mk_entry("seats_opt", "seats", 500, vec![7.2; 7]), // rate_opt/rate_ref = (7.2/500)/(10/1000) = 1.44 -> alpha=0.20
+                mk_entry("seats_opt", "seats", 500, vec![7.2; 7]),
                 mk_entry(
                     "seats_noisy",
                     "seats",
                     500,
-                    vec![1.0, 2.0, 5.0, 10.0, 15.0, 18.0, 25.0], // IQR = 13 / 10 = 130% > 5% -> discarded!
+                    vec![1.0, 2.0, 5.0, 10.0, 15.0, 18.0, 25.0],
                 ),
+                mk_entry("alu_ref", "alu", 1_000, vec![10.0; 7]),
+                mk_entry("alu_opt", "alu", 500, vec![5.0; 7]),
             ],
             total_parity_errors: 0,
             pearson_r: 1.0,
@@ -7284,8 +7084,8 @@ mod tests {
         .expect("aggregate [2, 1]");
         assert_eq!(m_ab, m_ba, "aggregation must be deterministic and order-independent");
         assert_eq!(m_ab.alpha_bps, 2_500);
-        assert_eq!(m_ab.total_pairs_evaluated, 2);
-        assert_eq!(m_ab.discarded_noisy_pairs, 2); // (ref, noisy) and (opt, noisy)
+        assert_eq!(m_ab.total_pairs_evaluated, 3);
+        assert_eq!(m_ab.discarded_noisy_pairs, 2);
         assert!(!m_ab.has_goodhart_violation());
 
         // JSON round-trip & snapshot_hash tamper rejection
@@ -7629,11 +7429,145 @@ mod tests {
             None,
         )
         .expect("run __wrela_mem_batch");
-        // Each rep returns 0 + 0x1234_5678 + 1 = 0x1234_5679 because [4096..4100) is reset to 0 before each rep
         let mut exp_mb = 0u32;
         for _ in 0..3 {
             exp_mb = exp_mb.rotate_left(1) ^ 0x1234_5679u32;
         }
         assert_eq!(mb_out, Some(Val::I32(exp_mb)));
+    }
+
+    #[test]
+    fn default_calibrated_band_respects_cost_model_name_and_manifest_floor() {
+        use super::{default_calibrated_band_for, default_calibration_band_manifest};
+
+        let manifest = default_calibration_band_manifest().expect("default manifest valid");
+        let max_cell = manifest
+            .cells
+            .iter()
+            .map(|c| c.cell_p99_alpha_bps)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(manifest.alpha_bps, 3_035);
+        assert!(manifest.alpha_bps >= max_cell);
+
+        let x86_band = default_calibrated_band_for(&CostModel::throughput_x86());
+        assert_eq!(x86_band, manifest.band());
+        assert_eq!(x86_band.cost_model_name, "throughput_x86");
+
+        let unit_band = default_calibrated_band_for(&CostModel::unit_fuel());
+        assert_eq!(unit_band.cost_model_name, "unit_fuel");
+        assert!(unit_band.alpha_bps >= 3_035);
+
+        let simd_band = default_calibrated_band_for(&CostModel::simd_weighted());
+        assert_eq!(simd_band.cost_model_name, "simd_weighted");
+        assert!(simd_band.alpha_bps >= 3_035);
+    }
+
+    #[test]
+    fn calibration_aggregate_enforces_max_cell_p99_and_rejects_over_50pct_discarded_cell() {
+        use super::{
+            compute_round_stats, CacheMode, CalibrationBandManifest, CalibrationEntry,
+            CalibrationReport, CostScoreBreakdown, DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+            DEFAULT_IQR_CUTOFF_BPS,
+        };
+
+        let mk_entry = |name: &str, family: &str, cost: u64, rounds: Vec<f64>| {
+            let (med, min_v, max_v, iqr, iqr_bps) = compute_round_stats(&rounds);
+            CalibrationEntry {
+                name: name.to_owned(),
+                family: family.to_owned(),
+                code_size_bytes: 128,
+                unit_fuel: cost,
+                cost_model_score: cost,
+                breakdown: CostScoreBreakdown {
+                    total_cost: cost,
+                    unit_fuel: cost,
+                    ..CostScoreBreakdown::default()
+                },
+                native_median_ms: med,
+                native_min_ms: min_v,
+                native_max_ms: max_v,
+                native_iqr_ms: iqr,
+                iqr_ratio_bps: iqr_bps,
+                native_ns_per_workload: med * 1e6,
+                native_iters_per_round: 1,
+                round_ms: rounds,
+                parity_errors: 0,
+            }
+        };
+
+        // 15 clean entries in one family yield C(15,2) = 105 zero-distortion pairs so global
+        // nearest-rank p99 across 106 pairs would ignore a single 3500 bps outlier cell unless
+        // global alpha_bps is clamped to max(cell_p99_alpha_bps).
+        let low_entries: Vec<CalibrationEntry> = (0..15)
+            .map(|i| mk_entry(&format!("low_{i:02}"), "low", 1_000, vec![10.0; 7]))
+            .collect();
+        let low_cell = CalibrationReport {
+            cpu: "c3-standard-4".to_owned(),
+            backend: "wasmtime-cranelift".to_owned(),
+            cache_mode: CacheMode::Warm,
+            cost_model_name: "throughput_x86".to_owned(),
+            rounds: 7,
+            entries: low_entries,
+            total_parity_errors: 0,
+            pearson_r: 1.0,
+            spearman_rho: 1.0,
+        };
+        let high_cell = CalibrationReport {
+            cpu: "c3d-standard-4".to_owned(),
+            backend: "node-v8-wasm-jit".to_owned(),
+            cache_mode: CacheMode::Warm,
+            cost_model_name: "throughput_x86".to_owned(),
+            rounds: 7,
+            entries: vec![
+                mk_entry("high_ref", "high", 1_000, vec![10.0; 7]),
+                mk_entry("high_opt", "high", 500, vec![5.0 * 1.375 * 1.375; 7]),
+            ],
+            total_parity_errors: 0,
+            pearson_r: 1.0,
+            spearman_rho: 1.0,
+        };
+        let manifest = CalibrationBandManifest::aggregate(
+            &[low_cell, high_cell],
+            DEFAULT_IQR_CUTOFF_BPS,
+            DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+        )
+        .expect("aggregate clean cells");
+        let max_cell_p99 = manifest
+            .cells
+            .iter()
+            .map(|c| c.cell_p99_alpha_bps)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(max_cell_p99, 3_750);
+        assert!(manifest.alpha_bps >= max_cell_p99);
+        assert_eq!(manifest.alpha_bps, 3_750);
+
+        // 2 clean + 1 noisy entry in a single family => 1 evaluated pair vs 2 discarded (>50%).
+        let noisy_cell = CalibrationReport {
+            cpu: "c4a-standard-4".to_owned(),
+            backend: "node-v8-wasm-jit".to_owned(),
+            cache_mode: CacheMode::ColdFlush,
+            cost_model_name: "throughput_x86".to_owned(),
+            rounds: 7,
+            entries: vec![
+                mk_entry("s_ref", "seats", 1_000, vec![10.0; 7]),
+                mk_entry("s_opt", "seats", 500, vec![5.5; 7]),
+                mk_entry("s_noisy", "seats", 500, vec![1.0, 2.0, 4.0, 10.0, 18.0, 22.0, 30.0]),
+            ],
+            total_parity_errors: 0,
+            pearson_r: 1.0,
+            spearman_rho: 1.0,
+        };
+        let err = CalibrationBandManifest::aggregate(
+            &[noisy_cell],
+            DEFAULT_IQR_CUTOFF_BPS,
+            DEFAULT_GOODHART_MIN_PREDICTED_GAIN_BPS,
+        )
+        .expect_err("cell with >50% discarded noisy pairs must be rejected");
+        assert!(
+            err.contains(">50%") || err.contains("pairs_discarded_iqr"),
+            "unexpected rejection error: {err}"
+        );
     }
 }

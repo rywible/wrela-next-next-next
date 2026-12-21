@@ -333,17 +333,58 @@ impl CheckerStack {
         challenger_wasm: Vec<u8>,
         override_sound_holb: Option<Vec<u8>>,
     ) -> Result<&VerifiedChecker, String> {
+        let jobs = ctx.prepared.check_specs.len() as u64;
+        if jobs == 0 {
+            return Err("cannot promote checker on empty prepared check_specs".to_owned());
+        }
+        let inc_mod = parse_det_wasm(&self.active.wasm)
+            .map_err(|e| format!("parse active checker wasm: {e:?}"))?;
+        let cand_mod = parse_det_wasm(&challenger_wasm)
+            .map_err(|e| format!("parse challenger checker wasm: {e:?}"))?;
+
+        let mut inc_fuel = 0u64;
+        let mut cand_fuel = 0u64;
+        for &(_, _, _, inp, _) in &ctx.prepared.check_specs {
+            let inc_run = eval_module_bytes(&inc_mod, &inp, CHECKER_FUEL);
+            let cand_run = eval_module_bytes(&cand_mod, &inp, CHECKER_FUEL);
+            if !matches!(inc_run.outcome, VmOutcome::Ok(_)) {
+                return Err(format!(
+                    "active checker failed during fuel measurement: {:?}",
+                    inc_run.outcome
+                ));
+            }
+            if !matches!(cand_run.outcome, VmOutcome::Ok(_)) {
+                return Err(format!(
+                    "challenger checker failed during fuel measurement: {:?}",
+                    cand_run.outcome
+                ));
+            }
+            inc_fuel = inc_fuel.saturating_add(inc_run.fuel_used);
+            cand_fuel = cand_fuel.saturating_add(cand_run.fuel_used);
+        }
+        if inc_fuel == 0 || cand_fuel == 0 {
+            return Err(format!(
+                "measured zero checker fuel (inc_fuel={inc_fuel}, cand_fuel={cand_fuel})"
+            ));
+        }
+        if cand_fuel >= inc_fuel {
+            return Err(format!(
+                "challenger is not faster than active checker (cand_fuel={cand_fuel} >= inc_fuel={inc_fuel})"
+            ));
+        }
+
         let deployment = RolloutDeployment {
             check_overhead_fuel: 1,
             search_step_fuel: 0,
             cert_check_fuel: 0,
             migration_fuel: 0,
             install_fuel: 0,
-            workload_cost_per_job: 2,
+            workload_cost_per_job: inc_fuel,
             job_reward: 1,
         };
-        let rollout = ContinuationRollout::for_worker_upgrade(2, 1, 1, 0, 0, 0);
+        let rollout = ContinuationRollout::for_worker_upgrade(inc_fuel, cand_fuel, jobs, 0, 0, 0);
         let cursor = self.activator.snapshot().search_cursor;
+        let horizon = inc_fuel.saturating_mul(100).max(100_000);
         let (active, _) = self
             .try_promote_gated(
                 core,
@@ -354,7 +395,7 @@ impl CheckerStack {
                 &deployment,
                 &rollout,
                 cursor,
-                100_000,
+                horizon,
             )
             .map_err(|e| e.to_string())?;
         Ok(active)
@@ -948,7 +989,7 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        let spec = load_eq_checker_spec(&root.join("archive/specs/eq_checker.rs")).expect("spec");
+        let spec = load_eq_checker_spec(&root.join("specs/contracts/eq_checker.rs")).expect("spec");
         let v0_wasm =
             compile_file_to_wasm(&root.join("archive/checkers/eq_checker_v0.rs")).expect("compile v0");
         let train = training_pairs();
@@ -966,25 +1007,29 @@ mod tests {
 
         let v0 = certify_and_admit_checker(&mut core, &ctx, "eq_checker_v0".into(), v0_wasm, None)
             .expect("certify v0");
+        let search = search_best_challenger(&v0.wasm, &train).expect("search");
+        let inc_sweep_fuel = search.baseline_train.total_fuel;
+        let cand_sweep_fuel = search.winner.train_eval.total_fuel;
+        let jobs = train.len() as u64;
+        let horizon = inc_sweep_fuel.saturating_mul(20);
         let (mut stack, cold_rec) =
-            CheckerStack::cold_install(&mut core, &ctx, v0.clone(), 100_000)
+            CheckerStack::cold_install(&mut core, &ctx, v0.clone(), horizon)
                 .expect("cold_install v0");
         assert_eq!(cold_rec.activation_mode, ActivationMode::ColdInstall);
         assert_eq!(cold_rec.switch_thm_hash, None);
 
-        let search = search_best_challenger(&v0.wasm, &train).expect("search");
         let deploy = RolloutDeployment {
             check_overhead_fuel: 10,
             search_step_fuel: 5,
             cert_check_fuel: 5,
             migration_fuel: 0,
             install_fuel: 5,
-            workload_cost_per_job: 20,
+            workload_cost_per_job: inc_sweep_fuel,
             job_reward: 1,
         };
 
-        // Tie / short-horizon rollout MUST be rejected WITHOUT mutating Core ledger or active checker!
-        let tie_rollout = ContinuationRollout::for_worker_upgrade(10, 10, 1, 0, 0, 0);
+        let tie_rollout =
+            ContinuationRollout::for_worker_upgrade(inc_sweep_fuel, inc_sweep_fuel, jobs, 0, 0, 0);
         let (tie_dec, _) = decide_switch_from_rollout(&deploy, &tie_rollout, stack.snapshot());
         assert_eq!(tie_dec, HorizonDecision::ContinueIncumbent);
         let entries_before = core.entries().len();
@@ -998,7 +1043,7 @@ mod tests {
                 &deploy,
                 &tie_rollout,
                 1,
-                100_000,
+                horizon,
             )
             .expect_err("tie rollout must be rejected");
         assert!(matches!(
@@ -1008,8 +1053,8 @@ mod tests {
         assert_eq!(core.entries().len(), entries_before);
         assert_eq!(stack.active().module_hash, v0.module_hash);
 
-        // Positive rollout MUST succeed with ActivationMode::ProvedUpgrade + verified switch_thm_hash!
-        let win_rollout = ContinuationRollout::for_worker_upgrade(20, 5, 1, 5, 0, 5);
+        let win_rollout =
+            ContinuationRollout::for_worker_upgrade(inc_sweep_fuel, cand_sweep_fuel, jobs, 5, 0, 5);
         let (win_dec, _) = decide_switch_from_rollout(&deploy, &win_rollout, stack.snapshot());
         assert_eq!(win_dec, HorizonDecision::Switch);
         let (promoted, up_rec) = stack
@@ -1022,7 +1067,7 @@ mod tests {
                 &deploy,
                 &win_rollout,
                 1,
-                100_000,
+                horizon,
             )
             .expect("positive upgrade must succeed");
         assert_ne!(promoted.module_hash, v0.module_hash);
@@ -1036,5 +1081,58 @@ mod tests {
         assert_eq!(verified[1], up_rec);
 
         let _ = fs::remove_dir_all(&cas_dir);
+    }
+
+    #[test]
+    fn try_promote_rejects_slower_challenger_cleanly() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let spec = load_eq_checker_spec(&root.join("specs/contracts/eq_checker.rs")).expect("spec");
+        let v0_wasm =
+            compile_file_to_wasm(&root.join("archive/checkers/eq_checker_v0.rs")).expect("compile v0");
+        let train = training_pairs();
+
+        let mut core = Core::in_memory();
+        let prelude = admit_prelude(&mut core).expect("admit prelude");
+        admit_eq_checker_spec(&mut core, &spec).expect("admit spec");
+        let prepared = prepare_verification_domain(&mut core, &train).expect("prepare domain");
+        let ctx = CertContext {
+            prelude: &prelude,
+            spec: &spec,
+            prepared: &prepared,
+        };
+
+        let search = search_best_challenger(&v0_wasm, &train).expect("search");
+        let fast = certify_and_admit_checker(
+            &mut core,
+            &ctx,
+            search.winner.label.clone(),
+            search.winner.wasm.clone(),
+            None,
+        )
+        .expect("certify fast winner");
+        let mut stack = CheckerStack::new(fast.clone());
+
+        let entries_before = core.entries().len();
+        let err = stack
+            .try_promote(
+                &mut core,
+                &ctx,
+                "slower_v0".to_owned(),
+                v0_wasm,
+                None,
+            )
+            .expect_err("slower challenger must be rejected by try_promote");
+        assert!(
+            err.contains("not faster"),
+            "expected slower-challenger rejection message, got: {err}"
+        );
+        assert_eq!(stack.active().module_hash, fast.module_hash);
+        assert!(stack.fallbacks().is_empty());
+        assert_eq!(core.entries().len(), entries_before);
     }
 }

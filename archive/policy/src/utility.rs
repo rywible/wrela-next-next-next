@@ -1143,7 +1143,7 @@ mod tests {
 
         let train = training_pairs();
         let spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../archive/specs/eq_checker.rs");
+            .join("../../specs/contracts/eq_checker.rs");
         let v0_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../archive/checkers/eq_checker_v0.rs");
         let spec = load_eq_checker_spec(&spec_path).expect("load spec");

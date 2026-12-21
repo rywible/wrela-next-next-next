@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "b7f21efdb6fde1582b9c6baf8de5c50013378c91c6b85bbe90b5b4607912600c",
+  "statement_digest": "8057e182a574383a841e16ed0ccd437e358b133a3d60582fbdcccd4ea1f1702c",
+  "canonical_name": "nat.rep.is_nat_rep_def",
+  "aliases": ["is_nat_rep_def"],
+  "meaning": "Defines the predicate is_nat_rep on ind as the intersection of all predicates containing ind_zero and closed under ind_suc.",
+  "tags": ["definition", "ind", "induction", "nat", "representation"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

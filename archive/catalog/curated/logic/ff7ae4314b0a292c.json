@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "ff7ae4314b0a292c54c05e72278f0283afaab4a4e225bb5a95ca10dc0fd4f6ce",
+  "statement_digest": "ea1f3a15ce0c86fb23c4b97cfac5a6bf79993b48c610297a1ca3ce8dc160b082",
+  "canonical_name": "logic.bool.true_intro",
+  "aliases": ["true_thm", "truth"],
+  "meaning": "Proves unconditionally that the boolean constant true holds.",
+  "tags": ["bool", "intro", "logic", "true"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

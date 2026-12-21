@@ -89,7 +89,7 @@ mod tests {
     };
 
     fn seats_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/machines/seats.wrela")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/contracts/seats.wrela")
     }
 
     #[test]
@@ -259,7 +259,7 @@ mod tests {
             compose_machine, eval_composite_init, eval_composite_step, eval_composite_view,
         };
 
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/machines");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/contracts");
         let store_prog = compile_wrela_file(&dir.join("store.wrela")).expect("compile store.wrela");
         let universe_prog =
             compile_wrela_file(&dir.join("universe.wrela")).expect("compile universe.wrela");
@@ -395,7 +395,7 @@ mod tests {
     fn compiles_explains_and_interprets_durable_store_and_renderer_with_effects_and_buffers() {
         use crate::{BufferElemType, EffectEquivContract, EmittedEffect, ProofObligation};
 
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/machines");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/contracts");
 
         // All existing .wrela machines remain 100% parsing and typechecking.
         for fname in [

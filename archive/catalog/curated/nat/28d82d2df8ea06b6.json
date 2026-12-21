@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "28d82d2df8ea06b6d57e9388037251c9e78ffd0df0dfd884ba5a51d2c13aa99c",
+  "statement_digest": "6f2b4edf6f8ebf5e7605754a113aa51b4519c83f6900275c977d547cbf9fb825",
+  "canonical_name": "nat.rep.is_nat_rep_zero",
+  "aliases": ["is_nat_rep_ind_zero", "nat_rep_nonempty_witness"],
+  "meaning": "Proves that ind_zero satisfies the inductive natural-number representation predicate is_nat_rep.",
+  "tags": ["base_case", "ind", "nat", "representation", "zero"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}

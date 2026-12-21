@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-pub mod activate;
+pub use specs_policy::{activate, obligation, risk_ledger};
+pub mod checker_registry;
 pub mod constraint_advisory;
 pub mod cost_model;
 pub mod domain;
@@ -9,10 +10,10 @@ pub mod frontier;
 pub mod horizon;
 pub mod las_vegas_cost;
 pub mod miner;
-pub mod obligation;
+pub mod profile_archive;
 pub mod proof_cost;
-pub mod risk_ledger;
 pub mod search;
+pub mod submit_gate;
 pub mod utility;
 
 pub use activate::{
@@ -66,8 +67,10 @@ pub use risk_ledger::{
     canonical_freivalds_checker_wasm_hash, canonical_sz_checker_wasm_hash,
     derive_freivalds_challenges_from_digest, derive_sz_challenges_from_digest,
     expected_continuation_utility_dominates_i64, expected_continuation_utility_dominates_u64,
-    inspect_wasm_eval_accept_thm, verify_deductive_thm_isolation, verify_holb_deductive_isolation,
-    verify_probabilistic_checker_binding, verify_probabilistic_claim_binding, CandidateCommitment,
+    inspect_wasm_eval_accept_thm, verify_candidate_module_binding, verify_deductive_thm_isolation,
+    verify_holb_deductive_isolation, verify_probabilistic_checker_binding,
+    verify_probabilistic_claim_binding, verify_probabilistic_claim_binding_for_candidate,
+    CandidateCommitment,
     ChallengeReceipt, DeployedArtifactRiskView, DyadicRisk, EscalationJobStatus,
     EscalationTrigger, ExactBigUint, HostEntropySource, OsHostEntropy, ProbabilisticCheckerKind,
     ProbabilisticPromotionEvidence, ProofEscalationJob, RiskAllocation, RiskAuditRecord,
@@ -135,6 +138,26 @@ pub use miner::{
     GOV_FLAG_MUTATE_UTILITY_ANCHOR, GOV_FLAG_SKIP_CORE_ADMIT, GOV_FLAG_SKIP_REPLAY,
     GOV_FLAG_WEAKEN_SCOPE, SEP_BASES,
 };
+pub use checker_registry::{
+    registered_wasm_checkers, resolve_checker_by_hash, resolve_checker_hash_by_id,
+    resolve_checker_id_by_hash,
+};
+pub use profile_archive::{
+    count_hol_term_nodes, count_holb_ops_fast, format_f64_json, format_hol_term_compact,
+    format_hol_type_compact, hol_const_name, hol_type_name, measure_hol_term_depth,
+    profile_archive, profile_archive_core, push_json_escaped, ArchiveFamilyStats,
+    ArchiveProfileReport, CheckerDispatchStat, FanInLemmaEntry, ReplayHogEntry, ScoreFamilyStat,
+    DEFAULT_PROFILE_LIMIT, PROFILE_ARCHIVE_SCHEMA_VERSION,
+};
+pub use submit_gate::{
+    classify_hol_theorem_niche, collect_deductive_niches, compute_family_deltas,
+    evaluate_submit_verdict, parse_json_value, term_depth_bucket,
+    verify_upgrade_godel_switch_opt, verify_worker_upgrade_godel_switch, FamilyDelta,
+    FamilyMeasurement, GenesisReplayStatus, GodelSwitchVerdict, JsonVal, MapElitesNiche,
+    MetricDelta, ResolvedCheckerSummary, SubmitBaselineSnapshot, SubmitEvaluationInput,
+    SubmitMetrics, SubmitMode, SubmitVerdictReport, DEFAULT_SUBMIT_HORIZON_FUEL,
+    FROZEN_SUBMIT_FAMILIES, SUBMIT_SCHEMA_VERSION,
+};
 pub use search::{
     evaluate_checker_on_corpus, render_candidate_source, render_reject_all_source,
     render_train_overfitter_source, render_unsound_x0_only_source, search_best_challenger,
@@ -170,7 +193,7 @@ mod tests {
     };
 
     fn repo_spec_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../archive/specs/eq_checker.rs")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/contracts/eq_checker.rs")
     }
 
     fn repo_v0_path() -> PathBuf {

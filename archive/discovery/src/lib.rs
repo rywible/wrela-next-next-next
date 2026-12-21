@@ -11,6 +11,7 @@
 //! - Empirical agreement generates conjectures only — NEVER admissions or
 //!   `RefThm` authority.
 
+pub mod catalog;
 pub mod constraint_profiler;
 pub mod decider_discovery;
 pub mod expr;
@@ -21,9 +22,23 @@ pub mod machine_check;
 pub mod mining;
 pub mod policy;
 pub mod probes;
+pub mod rsi_submit;
 pub mod separating;
 pub mod store;
 
+pub use catalog::{
+    build_curation_queue, build_mechanical_catalog, build_seeded_catalog_cas,
+    compute_statement_digest, const_display_name, count_term_nodes, format_canonical_term,
+    format_canonical_type, format_curated_card_json, is_valid_canonical_name, is_valid_digest_hex,
+    load_curated_cards, parse_curated_card_json, parse_mechanical_jsonl, query_catalog,
+    serialize_mechanical_jsonl, show_catalog_entry, sync_mechanical_catalog, type_display_name,
+    validate_catalog, BlindCurationDossier, CatalogProofScope, CatalogQuery, CatalogQueryHit,
+    CatalogQueryReport, CatalogRelationshipFilter, CatalogStatusFilter, CatalogSyncReport,
+    CatalogValidationDiagnostic, CatalogValidationReport, CuratedCard, CuratedCardStatus,
+    CurationQueueReport, DirectDepStatement, MechanicalCatalogRow, UnfoldedConstDef,
+    CATALOG_SCHEMA_VERSION, DEFAULT_CURATION_QUEUE_LIMIT, DEFAULT_DIGEST_ALG,
+    STATEMENT_DIGEST_DOMAIN,
+};
 pub use constraint_profiler::{
     apply_unified_diff, build_unified_diff, evaluate_relaxation_proposal,
     profile_machine_constraints, profile_wrela_constraints, profile_wrela_file, BindingConstraint,
@@ -63,10 +78,10 @@ pub use machine_check::{
     SourceSpan, CHECK_SCHEMA_VERSION,
 };
 pub use mining::{
-    benchmark_mining_before_vs_after, classify_lemma_niche, conjecture_to_proof_goal,
-    downstream_benchmark_wrapping_i32_expr, run_autonomous_lemma_mining,
-    seed_fresh_store_with_theories, DownstreamReuseComparison, MinedLemmaRecord, MiningConfig,
-    MiningPerfReport, MiningReport,
+    benchmark_catalog_preloaded_reuse, benchmark_mining_before_vs_after, classify_lemma_niche,
+    conjecture_to_proof_goal, downstream_benchmark_wrapping_i32_expr, run_autonomous_lemma_mining,
+    seed_fresh_store_with_theories, CatalogPreloadedReuseReport, DownstreamReuseComparison,
+    MinedLemmaRecord, MiningConfig, MiningPerfReport, MiningReport,
 };
 pub use policy::{
     adversarial_tamper_policy_wasm, assert_disjoint_suites, benchmark_recursive_policy_perf,
@@ -90,6 +105,10 @@ pub use probes::{
     check_equivalence_probes, compare_output_vectors, eval_expr_outputs, eval_expr_probe,
     falling_product_expr, fingerprint_outputs, Counterexample, ProbeCheck, ProbeSuite, SplitMix64,
     BOUNDARY_WORDS,
+};
+pub use rsi_submit::{
+    parse_hex_hash_arg, run_rsi_submit, run_rsi_submit_on_core, RsiSubmitConfig, RsiSuiteSpec,
+    DEFAULT_RSI_SUITE_NAME,
 };
 pub use separating::{
     discover_minimal_separating_set, discover_small_domain_separating_sets,

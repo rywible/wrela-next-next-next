@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v1:sha256",
+  "thm_hash": "6b89cb8c48c1e0cf7537dbef7f05cabc0b96319493c81f683ba17f056bb7ecba",
+  "statement_digest": "2e3e7f293f8a3001a738de1b23167f7a4d1d4937f171d2132ed588f42c449bfd",
+  "canonical_name": "logic.quant.forall_unfold",
+  "aliases": ["forall_app_def", "forall_beta"],
+  "meaning": "Unfolds forall['a] applied to a free predicate v0 as the equality v0 = (\\x0:'a. true).",
+  "tags": ["forall", "logic", "polymorphic", "quantifier", "unfold"],
+  "status": "curated",
+  "superseded_by": null,
+  "curated_by": "blind-curator",
+  "curated_commit": ""
+}
