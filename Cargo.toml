@@ -16,6 +16,8 @@ members = [
     "archive/discovery",
     "archive/experiment",
     "archive/compilers/mini_rust_to_wasm",
+    "archive/compilers/checker_forge",
+    "archive/checkers",
     "archive/policy",
     "archive/submit",
 ]

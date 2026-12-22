@@ -1,0 +1,11 @@
+[package]
+name = "archive-checkers"
+version = "0.1.0"
+edition = "2021"
+description = "Stage 4 PR-49 unconditionally proved ChkISA checkers (K_1, K_2 Poly34 ring checkers)"
+
+[dependencies]
+checker-forge = { path = "../compilers/checker_forge" }
+holw-core = { path = "../../core" }
+holw_sdk = { path = "../sdk/holw_sdk" }
+archive-theories = { path = "../theories" }

@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "archive-checkers"
+version = "0.1.0"
+dependencies = [
+ "archive-theories",
+ "checker-forge",
+ "holw-core",
+ "holw_sdk",
+]
+
+[[package]]
 name = "archive-discovery"
 version = "0.1.0"
 dependencies = [
@@ -90,6 +100,15 @@ dependencies = [
  "holw-core",
  "holw_sdk",
  "specs-bridges",
+]
+
+[[package]]
+name = "checker-forge"
+version = "0.1.0"
+dependencies = [
+ "archive-theories",
+ "holw-core",
+ "holw_sdk",
 ]
 
 [[package]]
