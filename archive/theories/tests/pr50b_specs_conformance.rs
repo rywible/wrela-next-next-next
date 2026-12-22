@@ -1103,7 +1103,7 @@ fn write_cas_entry(cas_dir: &Path, rec: &[u8; 272], blob: &[u8]) {
 }
 
 #[test]
-fn test_launcher_live_seed_atomic_swap_and_negative_controls() {
+fn test_launcher_rejects_substituted_policy_even_with_seed_admitted_theorems() {
     let root = repo_root();
     let tmp = TempDir::new("launcher_live_seed");
     let launcher_bin = tmp.path().join("launcher");
@@ -1214,49 +1214,24 @@ fn test_launcher_live_seed_atomic_swap_and_negative_controls() {
             .unwrap_or(-1)
     };
 
-    // Positive 1: Cold install (S_cur = 00..00 -> S_1)
-    let rc_cold = run_launcher(&cas_dir, &ptr_path, &hp_hex, &hc_hex, &s0_hex, &s1_hex, &s1_hex);
-    assert_eq!(rc_cold, 0, "cold install should succeed");
+    // The seed admits these theorems under the fixture's constant-true definition.
+    // Even an exact digest match must not authorize activation under that definition.
+    let present = Command::new(&seed_bin)
+        .args(["has-thm", "--cas", cas_dir.to_str().unwrap(), &bytes_to_hex(&thm_01)])
+        .status().expect("has-thm on fixture CAS");
+    assert!(present.success());
+    assert_eq!(run_launcher(&cas_dir, &ptr_path, &hp_hex, &hc_hex, &s0_hex, &s1_hex, &s1_hex), 1);
+    assert!(!ptr_path.exists());
+    assert!(!ptr_tmp.exists());
+    fs::write(&ptr_path, &s1_hex).unwrap();
+    assert_eq!(run_launcher(&cas_dir, &ptr_path, &hp_hex, &hc_hex, &s1_hex, &s2_hex, &s2_hex), 1);
     assert_eq!(fs::read_to_string(&ptr_path).unwrap(), s1_hex);
-    assert!(!ptr_tmp.exists(), "stray .tmp file after cold install");
+    assert!(!ptr_tmp.exists());
 
-    // Positive 2: Authorized upgrade (S_1 -> S_2)
-    let rc_upg = run_launcher(&cas_dir, &ptr_path, &hp_hex, &hc_hex, &s1_hex, &s2_hex, &s2_hex);
-    assert_eq!(rc_upg, 0, "authorized upgrade should succeed");
-    assert_eq!(fs::read_to_string(&ptr_path).unwrap(), s2_hex);
-    assert!(!ptr_tmp.exists(), "stray .tmp file after upgrade");
-
-    // Positive 3: Relative pointer path (exercises dir_path = ".")
-    let rc_rel = Command::new(&launcher_bin)
-        .current_dir(tmp.path())
-        .args([
-            "--cas",
-            cas_dir.to_str().unwrap(),
-            "--pointer",
-            "rel.ptr",
-            "--holw-seed",
-            seed_bin.to_str().unwrap(),
-            "--policy",
-            &hp_hex,
-            "--contract",
-            &hc_hex,
-            "--cur",
-            &s1_hex,
-            "--new",
-            &s2_hex,
-            "--target",
-            "rel_ok",
-        ])
-        .status()
-        .expect("spawn launcher relative")
-        .code()
-        .unwrap_or(-1);
-    assert_eq!(rc_rel, 0);
-    assert_eq!(fs::read_to_string(tmp.path().join("rel.ptr")).unwrap(), "rel_ok");
-
+    fs::write(&ptr_path, &s2_hex).unwrap();
     // Negative 1: Unadmitted ActivateAuthorized (S_2 -> S_3)
     assert_eq!(
-        run_launcher(&cas_dir, &ptr_path, &hp_hex, &hc_hex, &s2_hex, &s3_hex, "evil_unadmitted"),
+        run_launcher(&cas_dir, &ptr_path, &hp_hex, &hc_hex, &s2_hex, &s3_hex, &s3_hex),
         1
     );
     assert_eq!(fs::read_to_string(&ptr_path).unwrap(), s2_hex);
@@ -1266,7 +1241,7 @@ fn test_launcher_live_seed_atomic_swap_and_negative_controls() {
     let mut bad_pol = h_policy.clone();
     bad_pol[0] ^= 0x01;
     assert_eq!(
-        run_launcher(&cas_dir, &ptr_path, &bytes_to_hex(&bad_pol), &hc_hex, &s1_hex, &s2_hex, "evil_pol"),
+        run_launcher(&cas_dir, &ptr_path, &bytes_to_hex(&bad_pol), &hc_hex, &s1_hex, &s2_hex, &s2_hex),
         1
     );
     assert_eq!(fs::read_to_string(&ptr_path).unwrap(), s2_hex);
@@ -1275,14 +1250,14 @@ fn test_launcher_live_seed_atomic_swap_and_negative_controls() {
     let mut bad_con = h_contract.clone();
     bad_con[127] ^= 0x80;
     assert_eq!(
-        run_launcher(&cas_dir, &ptr_path, &hp_hex, &bytes_to_hex(&bad_con), &s1_hex, &s2_hex, "evil_con"),
+        run_launcher(&cas_dir, &ptr_path, &hp_hex, &bytes_to_hex(&bad_con), &s1_hex, &s2_hex, &s2_hex),
         1
     );
     assert_eq!(fs::read_to_string(&ptr_path).unwrap(), s2_hex);
 
     // Negative 4: Stale S_cur mismatch (S_0 -> S_2 is not admitted)
     assert_eq!(
-        run_launcher(&cas_dir, &ptr_path, &hp_hex, &hc_hex, &s0_hex, &s2_hex, "evil_stale"),
+        run_launcher(&cas_dir, &ptr_path, &hp_hex, &hc_hex, &s0_hex, &s2_hex, &s2_hex),
         1
     );
     assert_eq!(fs::read_to_string(&ptr_path).unwrap(), s2_hex);
@@ -1291,21 +1266,21 @@ fn test_launcher_live_seed_atomic_swap_and_negative_controls() {
     let mut bad_new = s_2.clone();
     bad_new[64] ^= 0x01;
     assert_eq!(
-        run_launcher(&cas_dir, &ptr_path, &hp_hex, &hc_hex, &s1_hex, &bytes_to_hex(&bad_new), "evil_new"),
+        run_launcher(&cas_dir, &ptr_path, &hp_hex, &hc_hex, &s1_hex, &bytes_to_hex(&bad_new), &bytes_to_hex(&bad_new)),
         1
     );
     assert_eq!(fs::read_to_string(&ptr_path).unwrap(), s2_hex);
 
     // Negative 6: Malformed odd-length hex -> exit 2, untouched
     assert_eq!(
-        run_launcher(&cas_dir, &ptr_path, "abc", &hc_hex, &s1_hex, &s2_hex, "evil_odd"),
+        run_launcher(&cas_dir, &ptr_path, "abc", &hc_hex, &s1_hex, &s2_hex, &s2_hex),
         2
     );
     assert_eq!(fs::read_to_string(&ptr_path).unwrap(), s2_hex);
 
     // Negative 7: Non-hex chars -> exit 2, untouched
     assert_eq!(
-        run_launcher(&cas_dir, &ptr_path, "zzzz", &hc_hex, &s1_hex, &s2_hex, "evil_hex"),
+        run_launcher(&cas_dir, &ptr_path, "zzzz", &hc_hex, &s1_hex, &s2_hex, &s2_hex),
         2
     );
     assert_eq!(fs::read_to_string(&ptr_path).unwrap(), s2_hex);
@@ -1313,7 +1288,7 @@ fn test_launcher_live_seed_atomic_swap_and_negative_controls() {
     // Negative 8: Oversized hex (> 2048 bytes) -> exit 2, untouched
     let huge_hex = "aa".repeat(2049);
     assert_eq!(
-        run_launcher(&cas_dir, &ptr_path, &huge_hex, &hc_hex, &s1_hex, &s2_hex, "evil_big"),
+        run_launcher(&cas_dir, &ptr_path, &huge_hex, &hc_hex, &s1_hex, &s2_hex, &s2_hex),
         2
     );
     assert_eq!(fs::read_to_string(&ptr_path).unwrap(), s2_hex);
@@ -1330,7 +1305,7 @@ fn test_launcher_live_seed_atomic_swap_and_negative_controls() {
 
     // Negative 10: Failing holw-seed (non-existent CAS causes holw-seed exit 2) -> exit 1, untouched
     assert_eq!(
-        run_launcher(&tmp.path().join("no_such_cas"), &ptr_path, &hp_hex, &hc_hex, &s1_hex, &s2_hex, "evil_err"),
+        run_launcher(&tmp.path().join("no_such_cas"), &ptr_path, &hp_hex, &hc_hex, &s1_hex, &s2_hex, &s2_hex),
         1
     );
     assert_eq!(fs::read_to_string(&ptr_path).unwrap(), s2_hex);
@@ -1338,7 +1313,7 @@ fn test_launcher_live_seed_atomic_swap_and_negative_controls() {
     // Negative 11: Tampered active.ptr content stays untouched on rejected activation
     fs::write(&ptr_path, "TAMPERED_SENTINEL").expect("write sentinel");
     assert_eq!(
-        run_launcher(&cas_dir, &ptr_path, &hp_hex, &hc_hex, &s2_hex, &s3_hex, "evil_overwrite"),
+        run_launcher(&cas_dir, &ptr_path, &hp_hex, &hc_hex, &s2_hex, &s3_hex, &s3_hex),
         1
     );
     assert_eq!(fs::read_to_string(&ptr_path).unwrap(), "TAMPERED_SENTINEL");
