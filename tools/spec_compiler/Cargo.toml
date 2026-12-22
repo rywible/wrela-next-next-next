@@ -4,6 +4,5 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-holw-core = { path = "../../core" }
 holw_sdk = { path = "../../archive/sdk/holw_sdk" }
 syn = { version = "2", features = ["full", "parsing"] }

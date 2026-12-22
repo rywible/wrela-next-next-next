@@ -20,9 +20,9 @@ use archive_provers::{
     ProofSearchOutcome, WrappingI32Expr, K1_POLY34_DEFAULT_FUEL,
 };
 use archive_theories::prov_holw::admit_prov_holw;
-use holw_core::core::Core;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{from_hex, sha256, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{from_hex, sha256, Hash};
 use holw_sdk::detwasm::{Val, VmOutcome};
 
 use crate::mining::downstream_benchmark_wrapping_i32_expr;

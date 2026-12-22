@@ -6,8 +6,8 @@
 //! (`detvm_exec_fuel`) are maintained in distinct structs so proof compression
 //! and `RefThm` reuse are tracked independently of runtime execution fuel.
 
-use holw_core::relation::ScoreRecord;
-use holw_core::sha256::Hash;
+use holw_sdk::relation::ScoreRecord;
+use holw_sdk::sha256::Hash;
 
 /// Split label recorded in `scores.jsonl` for PR-19 proof-vs-execution accounting records.
 pub const PROOF_COST_SPLIT: &str = "pr19_proof_cost";

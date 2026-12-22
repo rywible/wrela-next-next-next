@@ -18,11 +18,11 @@ use archive_theories::detvm_sem::admit_detvm_sem;
 use archive_theories::prov_holw::{
     admit_checker_eval_rollout_switch_dominance, admit_prov_holw,
 };
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, ProofOp, TermKind, MAX_AST_DEPTH};
-use holw_core::holb::{encode_holb, encode_wchk};
-use holw_core::relation::Relationship;
-use holw_core::sha256::{sha256, to_hex};
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, ProofOp, TermKind, MAX_AST_DEPTH};
+use holw_sdk::holb::{encode_holb, encode_wchk};
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::{sha256, to_hex};
 use holw_sdk::{C_AND, C_TRUE};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -302,8 +302,8 @@ fn dynamic_checker_hash_order_independence_for_unconditional_k1_and_k2() {
     );
     let mut fa = HolArena::new();
     let tr = fa.mk_true();
-    let fb_bytes = holw_core::holb::encode_term_canonical(&fa, tr).expect("fb bytes");
-    let fb_hash = holw_core::holb::hash_thm_concl(&fa, tr).expect("fb hash");
+    let fb_bytes = holw_sdk::holb::encode_term_canonical(&fa, tr).expect("fb bytes");
+    let fb_hash = holw_sdk::holb::hash_thm_concl(&fa, tr).expect("fb hash");
     let fallback_input = build_checker_vm_input(&fb_hash, &fb_bytes, &valid_cert);
 
     let register_direct = |core: &mut Core, wasm: &[u8]| -> (u32, [u8; 32]) {
@@ -399,8 +399,8 @@ fn checker_bench_catches_k_evil_and_validates_fast_k2_speedup_and_fallbacks() {
     // Add a non-polynomial claim that triggers Fallback (2) on K_2
     let mut fa = HolArena::new();
     let tr = fa.mk_true();
-    let fb_cb = holw_core::holb::encode_term_canonical(&fa, tr).expect("fb bytes");
-    let fb_ch = holw_core::holb::hash_thm_concl(&fa, tr).expect("fb hash");
+    let fb_cb = holw_sdk::holb::encode_term_canonical(&fa, tr).expect("fb bytes");
+    let fb_ch = holw_sdk::holb::hash_thm_concl(&fa, tr).expect("fb hash");
     let fb_inp = build_checker_vm_input(&fb_ch, &fb_cb, &[0u8; 4]);
     cases.push(CheckerBenchCase {
         id: "fb_00".to_owned(),

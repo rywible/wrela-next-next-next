@@ -4,7 +4,7 @@ mod fmt;
 mod lower;
 
 use std::{fmt as stdfmt, fmt::Write as _, path::Path};
-use holw_core::{hol::{AxiomSet, Kernel}, holb::{encode_holb, hash_thm_concl}, sha256::{sha256, to_hex, Hash}};
+use holw_sdk::{hol::{AxiomSet, Kernel}, holb::{encode_holb, hash_thm_concl}, sha256::{sha256, to_hex, Hash}};
 
 pub const SPEC_CONST_BASE: u32 = 0x1000_0000;
 

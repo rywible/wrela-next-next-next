@@ -7,7 +7,7 @@
 //! - NEVER invokes `Activator::activate` or mutates any active contract.
 //! - Every `C_strict ==> C_weak` (`generalization_thm_hash`) and
 //!   `C_weak ==> UserInvariants` (`safety_thm_hash`) theorem is proved and
-//!   validated strictly inside an isolated ephemeral `holw_core::Core::in_memory()`
+//!   validated strictly inside an isolated ephemeral `holw_sdk::core::Core::in_memory()`
 //!   and gated by Layer 2 `archive_policy::validate_advisory_relaxation`.
 
 use std::fmt::Write as _;
@@ -24,7 +24,7 @@ use archive_provers::{
     invalid_forged_proof_claim, prove_conjunct_guard_relaxation, prove_dirty_rect_relaxation,
     prove_durable_before_reply_relaxation, prove_numeric_bound_relaxation,
 };
-use holw_core::sha256::{to_hex, Hash};
+use holw_sdk::sha256::{to_hex, Hash};
 use wrela_ir::{
     compile_wrela_source, eval_machine_step_allowed, format_expr, initial_state,
     EffectEquivContract, EventCall, IrBinaryOp, IrExpr, IrExprKind, IrType, MachineIr, ProgramIr,

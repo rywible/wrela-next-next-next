@@ -19,15 +19,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, TypeId, CONST_WASM_STEP,
 };
-use holw_core::holb::{decode_holb, hash_thm_concl};
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
+use holw_sdk::holb::{decode_holb, hash_thm_concl};
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, VmOutcome};
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 use holw_sdk::{mk_c_imp, ProofBuilder};
 
 use crate::logic::{
@@ -2732,9 +2732,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use holw_core::core::Core;
-    use holw_core::hol::HolArena;
-    use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+    use holw_sdk::core::Core;
+    use holw_sdk::hol::HolArena;
+    use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
     use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
     use holw_sdk::{ProofBuilder, WasmBuilder};
 
@@ -2801,14 +2801,14 @@ mod tests {
         // Positive separating-set probe certification (freshly admitting via `sep_soundness_elim`!):
         // Prove `(\x. x - x) = (\x. 0)` ONLY via checked separation theorem + checked membership + probe agreement!
         let sub_self = TheoryAluExpr::bin(
-            holw_core::wasm_axioms::SymbolicAluOp::I32Sub,
+            holw_sdk::wasm_axioms::SymbolicAluOp::I32Sub,
             TheoryAluExpr::var(0),
             TheoryAluExpr::var(0),
         );
         let (sub_self_mem, sub_self_ag0) = {
             use crate::logic::{mk_c_forall, mk_lam, TheoryArena, TheoryProof};
-            use holw_core::hol::TermKind;
-            use holw_core::relation::Relationship;
+            use holw_sdk::hol::TermKind;
+            use holw_sdk::relation::Relationship;
 
             let mem_hash = {
                 let mut a = TheoryArena::new();
@@ -2834,7 +2834,7 @@ mod tests {
                 };
                 let mut tp = TheoryProof::new(&mut a);
                 let b_sf = tp.beta(sf_lam, vx);
-                let s_sub = super::alu_id_step(&mut tp, holw_core::wasm_axioms::SymbolicAluOp::I32Sub, vx);
+                let s_sub = super::alu_id_step(&mut tp, holw_sdk::wasm_axioms::SymbolicAluOp::I32Sub, vx);
                 let fx_eq_0 = tp.trans(b_sf, s_sub);
                 let all_x = tp.forall_intro(&h.logic, 0, u, fx_eq_0);
                 let ex = tp.exists_intro(&h.logic, u, pred_c, z, all_x);
@@ -2865,7 +2865,7 @@ mod tests {
                 };
                 let mut tp = TheoryProof::new(&mut a);
                 let b_l = tp.beta(sf_lam, z);
-                let ev = super::alu_eval_step(&mut tp, holw_core::wasm_axioms::SymbolicAluOp::I32Sub, 0, 0);
+                let ev = super::alu_eval_step(&mut tp, holw_sdk::wasm_axioms::SymbolicAluOp::I32Sub, 0, 0);
                 let b_r = tp.beta(cz_lam, z);
                 let b_r_s = tp.sym(b_r);
                 let f0_eq_g0 = tp.trans_chain(&[b_l, ev, b_r_s]);
@@ -3034,7 +3034,7 @@ mod tests {
         // 2b: Valid main proof (`Refl(0)`) with an UNPROVED side condition rejected
         let valid_refl = {
             let mut a = HolArena::new();
-            let z = a.intern_term(holw_core::hol::TermKind::U32Lit(0));
+            let z = a.intern_term(holw_sdk::hol::TermKind::U32Lit(0));
             let mut pb = ProofBuilder::new(&mut a);
             pb.refl(z);
             pb.encode_holb().expect("encode refl")

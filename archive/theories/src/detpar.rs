@@ -11,9 +11,9 @@
 //! 4. Sequential loop equivalence for `par_map`, `par_reduce`, `par_scan`, and
 //!    deterministic `par_scatter_reduce`.
 
-use holw_core::core::Core;
-use holw_core::hol::{ConstSig, HolArena, TermId, TypeId};
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{ConstSig, HolArena, TermId, TypeId};
+use holw_sdk::sha256::Hash;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
 use crate::bv::{admit_bv_theory, BvTheoryHashes};

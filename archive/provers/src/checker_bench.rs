@@ -6,8 +6,8 @@ use archive_policy::{
     format_f64_json, parse_json_value, push_json_escaped, registered_wasm_checkers,
     resolve_checker_by_hash, JsonVal,
 };
-use holw_core::core::Core;
-use holw_core::sha256::{sha256, to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::sha256::{sha256, to_hex, Hash};
 use holw_sdk::detwasm::{
     eval_into_scratch, parse_det_wasm, DetModule, Val, VmMemoryConfig, VmOutcome, VmScratch,
 };

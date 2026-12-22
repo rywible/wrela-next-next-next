@@ -21,9 +21,9 @@ pub use archive_theories::effects::{
     expected_durable_before_reply_preserves_crash_safety_hash,
     expected_exact_effect_refines_preserves_pred_hash, EffectsTheoryHashes,
 };
-use holw_core::core::Core;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{to_hex, Hash};
 
 use crate::obligation::{
     expected_encoded_trace_spec_def_hash, expected_named_spec_implements_thm_hash,

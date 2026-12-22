@@ -39,14 +39,14 @@
 //!    - `lv_omitting_fallback_soundness_unsound`: omitting `Spec x (P_verified x)`
 //!      is refutable in HOL-W with zero hypotheses.
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, TypeId, CONST_WASM_STEP,
 };
-use holw_core::holb::hash_thm_concl;
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
 use crate::logic::{
@@ -1869,9 +1869,9 @@ fn prove_and_admit_broken_fallback_violates_spec(
 
 #[cfg(test)]
 mod tests {
-    use holw_core::core::Core;
-    use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
-    use holw_core::sha256::to_hex;
+    use holw_sdk::core::Core;
+    use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+    use holw_sdk::sha256::to_hex;
 
     use super::*;
 

@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
-use holw_core::core::Core;
-use holw_core::sha256::{to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::sha256::{to_hex, Hash};
 
 use crate::cost_model::{
     default_calibrated_band_for, CalibratedErrorBand, CostInterval, CostModel, CostScoreBreakdown,
@@ -820,7 +820,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use holw_core::sha256::sha256;
+    use holw_sdk::sha256::sha256;
 
     use super::{select_for_deployment, DeploymentUtility};
     use crate::cost_model::{score_module_trace, CostModel};
@@ -1130,8 +1130,8 @@ mod tests {
         use std::path::PathBuf;
 
         use archive_prelude::admit_prelude;
-        use holw_core::core::Core;
-        use holw_core::relation::Relationship;
+        use holw_sdk::core::Core;
+        use holw_sdk::relation::Relationship;
         use mini_rust_to_wasm::{
             admit_eq_checker_spec, compile_file_to_wasm, load_eq_checker_spec,
             prove_single_eq_checker_obligation,
@@ -1362,7 +1362,7 @@ mod tests {
 
     #[test]
     fn calibrated_utility_interval_rejects_15pct_at_alpha_25pct_and_displays_explain_band() {
-        use holw_core::sha256::to_hex;
+        use holw_sdk::sha256::to_hex;
 
         use crate::cost_model::{CalibratedErrorBand, CostScoreBreakdown};
 

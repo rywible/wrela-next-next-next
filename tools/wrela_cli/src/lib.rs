@@ -50,9 +50,9 @@ use archive_provers::{
     discover_admitted_theory_library, pr10_lean_only_inventory,
     prove_and_admit_rewrite_with_reuse, prove_seats_refines, CompressionContext,
 };
-use holw_core::core::Core;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{sha256, to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{sha256, to_hex, Hash};
 use mini_rust_to_wasm::{admit_eq_checker_spec, load_eq_checker_spec};
 use wrela_ir::{compile_wrela_file, explain_program, DeploySpec, DeployTarget, MachineIr, ProgramIr};
 use wrela_lower::cas_proofs::admit_seats_reference_baseline;
@@ -4715,9 +4715,9 @@ mod tests {
             SeatsObligationSpec, SwitchCertificate, WasmAbi,
         };
         use archive_prelude::admit_prelude;
-        use holw_core::core::Core;
-        use holw_core::relation::Relationship;
-        use holw_core::sha256::sha256;
+        use holw_sdk::core::Core;
+        use holw_sdk::relation::Relationship;
+        use holw_sdk::sha256::sha256;
         use wrela_ir::compile_wrela_file;
         use wrela_lower::{
             admit_seats_refinement_and_migration, all_128_cases, all_16_migration_cases,
@@ -4787,7 +4787,7 @@ mod tests {
         assert!(core_unproved.scores().unwrap().is_empty());
 
         let singleton_spec_holb = {
-            let mut arena = holw_core::hol::HolArena::new();
+            let mut arena = holw_sdk::hol::HolArena::new();
             let ty_h = arena.ty_hash();
             let ty_u64 = arena.ty_u64();
             let m = arena.mk_bvar(1, ty_h);
@@ -5113,7 +5113,7 @@ mod tests {
     fn noop_optimizer_compiles_via_baseline_and_replays_prior_egraph_cas_artifacts() {
         use archive_optimizers::{read_candidate_recipe_records, RecipeId};
         use archive_policy::verify_activation_audit_log;
-        use holw_core::core::Core;
+        use holw_sdk::core::Core;
 
         for (short, machine_name, expected_egraph_champ, expected_baseline_champ) in [
             ("seats", "Seats", "seats_bitset", "seats_reference"),
@@ -5244,10 +5244,10 @@ mod tests {
             WrappingI32CostModel,
         };
         use archive_provers::prove_io_table_implements;
-        use holw_core::core::Core;
-        use holw_core::hol::{FoundationalAxiomKind, HolArena};
-        use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-        use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+        use holw_sdk::core::Core;
+        use holw_sdk::hol::{FoundationalAxiomKind, HolArena};
+        use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+        use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
         use holw_sdk::ProofBuilder;
         use wrela_lower::{
             admit_wrapping_i32_rewrite, expected_symbolic_rewrite_thm_hash,
@@ -5324,7 +5324,7 @@ mod tests {
             .filter(|e| {
                 e.relationship == Relationship::Theorem
                     && e.used_modules.is_empty()
-                    && (e.used_axioms & holw_core::hol::AxiomSet::WASM_SMALL_STEP.0) != 0
+                    && (e.used_axioms & holw_sdk::hol::AxiomSet::WASM_SMALL_STEP.0) != 0
             })
             .collect();
         assert_eq!(sym_entries.len(), 1);
@@ -5414,7 +5414,7 @@ mod tests {
             let mut arena = HolArena::new();
             let tu32 = arena.ty_u32();
             let xv = arena.mk_fvar(0, tu32);
-            let two = arena.intern_term(holw_core::hol::TermKind::U32Lit(2));
+            let two = arena.intern_term(holw_sdk::hol::TermKind::U32Lit(2));
             let mul2 = wrela_lower::mk_wasm_step_term(
                 &mut arena,
                 SymbolicAluOp::I32Mul.opcode_byte(),
@@ -5822,7 +5822,7 @@ mod tests {
             compute_round_stats, default_calibration_band_manifest, CacheMode,
             CalibrationBandManifest, CalibrationEntry, CalibrationReport, CostScoreBreakdown,
         };
-        use holw_core::sha256::to_hex;
+        use holw_sdk::sha256::to_hex;
 
         let work_dir = temp_dir("pr32_cli_band");
         fs::create_dir_all(&work_dir).expect("create work dir");
@@ -6299,7 +6299,7 @@ mod tests {
     fn pr41_check_and_explain_json_live_patch_deploy_replay_and_cas_immutability() {
         use archive_discovery::apply_unified_diff;
         use archive_policy::CasStoreIntegritySnapshot;
-        use holw_core::core::Core;
+        use holw_sdk::core::Core;
 
         use super::execute_command_with_status;
 
@@ -6539,9 +6539,9 @@ deploy DurableStore on wasm.mem {
             ScriptedHostEntropy, SwitchCertificate, WasmAbi,
         };
         use archive_provers::{build_fresh_sz_target_5var_deg4, prove_schwartz_zippel_certified};
-        use holw_core::core::Core;
-        use holw_core::hol::HolArena;
-        use holw_core::relation::Relationship;
+        use holw_sdk::core::Core;
+        use holw_sdk::hol::HolArena;
+        use holw_sdk::relation::Relationship;
         use holw_sdk::{ProofBuilder, WasmBuilder};
 
         let work_dir = temp_dir("pr36_cli");
@@ -6723,11 +6723,11 @@ deploy DurableStore on wasm.mem {
         let bind_holb = {
             let mut arena = HolArena::new();
             let ty_h = arena.ty_hash();
-            let m_lit = arena.intern_term(holw_core::hol::TermKind::HashLit(cand_hash));
+            let m_lit = arena.intern_term(holw_sdk::hol::TermKind::HashLit(cand_hash));
             let inp = arena.intern_bytes(&[0u8; 4]);
-            let f_lit = arena.intern_term(holw_core::hol::TermKind::U64Lit(step_fuel));
+            let f_lit = arena.intern_term(holw_sdk::hol::TermKind::U64Lit(step_fuel));
             let ev_tm = holw_sdk::mk_eval_eq_term(&mut arena, m_lit, inp, f_lit, cand_outcome);
-            let tgt_lit = arena.intern_term(holw_core::hol::TermKind::HashLit(bnd_thm));
+            let tgt_lit = arena.intern_term(holw_sdk::hol::TermKind::HashLit(bnd_thm));
             let tag_tm = arena.mk_eq_typed(ty_h, tgt_lit, tgt_lit);
             let mut pb = ProofBuilder::new(&mut arena);
             let truth_step = pb.ref_thm(prelude.refs.truth);

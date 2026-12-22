@@ -20,9 +20,9 @@ use std::fs;
 use std::path::Path;
 
 use archive_theories::effects::admit_effects_theory;
-use holw_core::core::Core;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{sha256, to_hex, Hash, Sha256};
+use holw_sdk::core::Core;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{sha256, to_hex, Hash, Sha256};
 
 /// Explicit boundary attestation emitted with every constraint-profiler report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,6 +1,6 @@
 use archive_prelude::PreludeHashes;
-use holw_core::hol::{HolArena, HolError, TermId, TermKind};
-use holw_core::sha256::Hash;
+use holw_sdk::hol::{HolArena, HolError, TermId, TermKind};
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{Trap, Val, VmOutcome};
 use holw_sdk::{
     mk_c_and, mk_c_imp, mk_c_true, mk_conj_list, mk_eval_eq_term, mk_le32_input, PreludeRefs,

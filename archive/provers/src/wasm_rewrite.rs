@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use holw_core::hol::{
+use holw_sdk::hol::{
     FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, CONST_WASM_STEP,
 };
-use holw_core::holb::hash_thm_concl;
-use holw_core::sha256::Hash;
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::sha256::Hash;
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 use holw_sdk::{PreludeRefs, ProofBuilder};
 
 use crate::trace::prove_trace_refines;
@@ -557,7 +557,7 @@ impl<'a> BudgetedPb<'a> {
         Ok(self.pb.mk_comb(f, a))
     }
 
-    fn abs(&mut self, fvar_id: u32, ty: holw_core::hol::TypeId, thm: u32) -> Result<u32, ReconstructErr> {
+    fn abs(&mut self, fvar_id: u32, ty: holw_sdk::hol::TypeId, thm: u32) -> Result<u32, ReconstructErr> {
         self.ensure_room(1)?;
         Ok(self.pb.abs(fvar_id, ty, thm))
     }
@@ -570,7 +570,7 @@ impl<'a> BudgetedPb<'a> {
     fn inst_term(
         &mut self,
         thm: u32,
-        subst: Vec<(u32, holw_core::hol::TypeId, TermId)>,
+        subst: Vec<(u32, holw_sdk::hol::TypeId, TermId)>,
     ) -> Result<u32, ReconstructErr> {
         self.ensure_room(1)?;
         Ok(self.pb.inst_term(thm, subst))
@@ -591,7 +591,7 @@ impl<'a> BudgetedPb<'a> {
         Ok(id)
     }
 
-    fn sym(&mut self, eq_thm: u32, lhs: TermId, ty: holw_core::hol::TypeId) -> Result<u32, ReconstructErr> {
+    fn sym(&mut self, eq_thm: u32, lhs: TermId, ty: holw_sdk::hol::TypeId) -> Result<u32, ReconstructErr> {
         // ProofBuilder::sym emits 5 ProofOps: Refl, MkComb, Refl, MkComb, EqMp.
         self.ensure_room(5)?;
         Ok(self.pb.sym(eq_thm, lhs, ty))
@@ -1219,10 +1219,10 @@ pub fn prove_io_table_refines(
 
 #[cfg(test)]
 mod tests {
-    use holw_core::core::Core;
-    use holw_core::hol::{AxiomSet, FoundationalAxiomKind, HolArena};
-    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-    use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+    use holw_sdk::core::Core;
+    use holw_sdk::hol::{AxiomSet, FoundationalAxiomKind, HolArena};
+    use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+    use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
     use holw_sdk::ProofBuilder;
 
     use super::{
@@ -1441,7 +1441,7 @@ mod tests {
             let mut arena = HolArena::new();
             let tu32 = arena.ty_u32();
             let xv = arena.mk_fvar(0, tu32);
-            let two = arena.intern_term(holw_core::hol::TermKind::U32Lit(2));
+            let two = arena.intern_term(holw_sdk::hol::TermKind::U32Lit(2));
             let mul2 = super::mk_wasm_step_term(&mut arena, SymbolicAluOp::I32Mul.opcode_byte(), xv, two);
             let mut pb = ProofBuilder::new(&mut arena);
             let ax_add = pb.foundational_axiom(FoundationalAxiomKind::Wasm(

@@ -1,8 +1,8 @@
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{AxiomSet, HolArena, HolError, TermKind};
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
+use holw_sdk::core::{Core, CoreError};
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
+use holw_sdk::hol::{AxiomSet, HolArena, HolError, TermId, TermKind};
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::Hash;
 use holw_sdk::{
     checker_spec_formula, mk_and_rhs, mk_c_and, mk_c_imp, mk_c_true, mk_imp_rhs,
     policy_surjective_formula, prove_policy_refines, prove_policy_surjective, prove_resource_bound,
@@ -88,7 +88,7 @@ fn admit_test_prelude(core: &mut Core) -> PreludeRefs {
     }
 }
 
-fn admit_spec_from_formula(core: &mut Core, imp_true: Hash, formula_builder: impl FnOnce(&mut HolArena) -> holw_core::hol::TermId) -> Hash {
+fn admit_spec_from_formula(core: &mut Core, imp_true: Hash, formula_builder: impl FnOnce(&mut HolArena) -> TermId) -> Hash {
     let mut a = HolArena::new();
     let b = a.ty_bool();
     let formula = formula_builder(&mut a);

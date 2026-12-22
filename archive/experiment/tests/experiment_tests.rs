@@ -18,9 +18,9 @@ use archive_experiment::search::{
     evaluate_tasks_budgeted, Proposal,
 };
 use archive_prelude::{admit_prelude, admit_truth_table_spec};
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{AxiomSet, HolError};
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{AxiomSet, HolError};
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
 use holw_sdk::{
     prove_policy_surjective, prove_truth_table_implements, WasmBuilder,

@@ -5,9 +5,9 @@ use archive_theories::godel_switch::{
     admit_eval_rollout_and_gate_claim, admit_switch_gate_base, admit_switch_gate_instance,
     verify_switch_gate_claim, SwitchGateInstanceParams, SwitchRolloutProofSpec,
 };
-use holw_core::core::Core;
-use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{from_hex, sha256, to_hex, Hash};
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, VmOutcome};
 
 use crate::cost_band::{cost_interval_bounds, CalibratedErrorBand, GoodhartSanityCheck};
@@ -6609,8 +6609,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use archive_prelude::admit_prelude;
-    use holw_core::core::Core;
-    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+    use holw_sdk::core::Core;
+    use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
     use holw_sdk::WasmBuilder;
 
     use super::{
@@ -7213,8 +7213,8 @@ mod tests {
 
     #[test]
     fn historical_v1_activation_replay_fixture_remains_green() {
-        use holw_core::relation::ScoreRecord;
-        use holw_core::sha256::to_hex;
+        use holw_sdk::relation::ScoreRecord;
+        use holw_sdk::sha256::to_hex;
 
         let cas_dir = temp_cas("legacy_v1_fixture");
         let mut core = Core::open(&cas_dir).expect("open cas");
@@ -7287,7 +7287,7 @@ mod tests {
 
     #[test]
     fn v2_activation_enforces_exact_obligation_migration_and_tamper_resistance() {
-        use holw_core::hol::{HolArena, TermKind};
+        use holw_sdk::hol::{HolArena, TermKind};
         use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
         use holw_sdk::{mk_eval_eq_term, ProofBuilder};
 
@@ -7640,8 +7640,8 @@ mod tests {
     #[test]
     fn activation_audit_log_rejects_reordering_truncation_duplication_forgery_and_field_tampering()
     {
-        use holw_core::relation::ScoreRecord;
-        use holw_core::sha256::to_hex;
+        use holw_sdk::relation::ScoreRecord;
+        use holw_sdk::sha256::to_hex;
 
         let cas_dir = temp_cas("chain_adversarial");
         let mut core = Core::open(&cas_dir).expect("open cas");
@@ -7804,10 +7804,10 @@ mod tests {
         // Stale archive root detection in Activator::activate when core advances without sync_observation
         fs::write(&scores_path, &orig).expect("restore valid scores");
         let mut stale_core = Core::open(&cas_dir).expect("reopen cas");
-        let extra_holb = holw_core::holb::encode_holb(
-            &holw_core::hol::HolArena::new(),
-            &[holw_core::hol::ProofOp::FoundationalAxiom(
-                holw_core::hol::FoundationalAxiomKind::HolEta,
+        let extra_holb = holw_sdk::holb::encode_holb(
+            &holw_sdk::hol::HolArena::new(),
+            &[holw_sdk::hol::ProofOp::FoundationalAxiom(
+                holw_sdk::hol::FoundationalAxiomKind::HolEta,
             )],
         )
         .unwrap();
@@ -7878,7 +7878,7 @@ mod tests {
         use archive_theories::godel_switch::{
             admit_switch_gate_base, prove_switch_gate_instance, SwitchGateInstanceParams,
         };
-        use holw_core::hol::HolArena;
+        use holw_sdk::hol::HolArena;
         use holw_sdk::ProofBuilder;
 
         let cas_dir = temp_cas("pr21_concrete_witness_rejected");
@@ -8041,8 +8041,8 @@ mod tests {
 
     #[test]
     fn pr21_cold_install_vs_proved_upgrade_separation_and_impersonation_controls() {
-        use holw_core::hol::{HolArena, TermKind};
-        use holw_core::sha256::Hash;
+        use holw_sdk::hol::{HolArena, TermKind};
+        use holw_sdk::sha256::Hash;
         use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
         use holw_sdk::{mk_eval_eq_term, ProofBuilder};
 
@@ -8681,7 +8681,7 @@ mod tests {
 
     #[test]
     fn pr43b_rejects_slow_worker_with_fabricated_rollout_and_enables_default_anchor_band() {
-        use holw_core::sha256::sha256;
+        use holw_sdk::sha256::sha256;
         use holw_sdk::WasmBuilder;
 
         use crate::cost_band::CalibratedErrorBand;
@@ -8760,7 +8760,7 @@ mod tests {
     fn pr43b_rejects_degenerate_entropy_and_divzero_or_unbound_probabilistic_candidate() {
         use std::collections::BTreeSet;
 
-        use holw_core::sha256::sha256;
+        use holw_sdk::sha256::sha256;
         use holw_sdk::detwasm::VmOutcome;
         use holw_sdk::{mk_eval_eq_term, ProofBuilder, WasmBuilder};
 
@@ -8786,9 +8786,9 @@ mod tests {
         assert!(ChallengeReceipt::validate_entropy(&commit, &good_ent, &BTreeSet::new()).is_ok());
 
         let target_bound_holb = {
-            let mut arena = holw_core::hol::HolArena::new();
+            let mut arena = holw_sdk::hol::HolArena::new();
             let mut pb = ProofBuilder::new(&mut arena);
-            pb.foundational_axiom(holw_core::hol::FoundationalAxiomKind::HolEta);
+            pb.foundational_axiom(holw_sdk::hol::FoundationalAxiomKind::HolEta);
             pb.encode_holb().expect("encode target bound")
         };
         let target_bound_thm = core
@@ -8834,10 +8834,10 @@ mod tests {
         // 4. Non-trapping Wasm binary WITH an admitted WasmEval Ok theorem DAG-linked to
         //    target_bound_thm accepted
         let bind_holb = {
-            let mut arena = holw_core::hol::HolArena::new();
-            let h_lit = arena.intern_term(holw_core::hol::TermKind::HashLit(ok_h));
+            let mut arena = holw_sdk::hol::HolArena::new();
+            let h_lit = arena.intern_term(holw_sdk::hol::TermKind::HashLit(ok_h));
             let inp = arena.intern_bytes(&[0u8; 4]);
-            let f_lit = arena.intern_term(holw_core::hol::TermKind::U64Lit(64));
+            let f_lit = arena.intern_term(holw_sdk::hol::TermKind::U64Lit(64));
             let _ = mk_eval_eq_term(
                 &mut arena,
                 h_lit,
@@ -8867,7 +8867,7 @@ mod tests {
 
     #[test]
     fn grounded_rollout_uses_encoded_trace_workload_inputs() {
-        use holw_core::hol::{HolArena, TermKind};
+        use holw_sdk::hol::{HolArena, TermKind};
         use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
         use holw_sdk::{mk_eval_eq_term, ProofBuilder, WasmBuilder};
 
@@ -9713,7 +9713,7 @@ mod tests {
             mk_mpoly_var, mk_nat_pow, mk_pr_le, mk_trial_space, prove_bignat_add, prove_bignat_lt,
             prove_bignat_suc, prove_sz_pow2_error_bound, BigNat, C_ALL_PASS, C_IS_MPOLY_DEG_LE,
         };
-        use holw_core::hol::HolArena;
+        use holw_sdk::hol::HolArena;
         use holw_sdk::{mk_c_imp, ProofBuilder};
 
         use crate::obligation::{Obligation, WasmAbi};
@@ -9806,9 +9806,9 @@ mod tests {
                 let one_tm = one_bn.to_nat_term(tp.arena_mut());
                 let prove_bin = |tp: &mut archive_theories::logic::TheoryProof<'_>,
                                  is_add: bool,
-                                 fa: holw_core::hol::TermId,
-                                 fb: holw_core::hol::TermId,
-                                 d_bin: holw_core::hol::TermId,
+                                 fa: holw_sdk::hol::TermId,
+                                 fb: holw_sdk::hol::TermId,
+                                 d_bin: holw_sdk::hol::TermId,
                                  sa: archive_theories::logic::Step,
                                  sb: archive_theories::logic::Step| {
                     let comb_c = if is_add {
@@ -9848,8 +9848,8 @@ mod tests {
                     (comb_c, tp.mp_many(l, inst, &[q_pos, sa, sb]))
                 };
                 let prove_mul = |tp: &mut archive_theories::logic::TheoryProof<'_>,
-                                 fa: holw_core::hol::TermId,
-                                 fb: holw_core::hol::TermId,
+                                 fa: holw_sdk::hol::TermId,
+                                 fb: holw_sdk::hol::TermId,
                                  sa: archive_theories::logic::Step,
                                  sb: archive_theories::logic::Step| {
                     let f_tm = mk_mpoly_mul(tp.arena_mut(), q_tm, fa, fb);

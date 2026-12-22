@@ -27,12 +27,12 @@ use archive_theories::logic::{
     register_logic_sigs, LogicHashes, Step, TheoryArena, TheoryProof, C_COND,
 };
 use archive_theories::nat_list::ty_list;
-use holw_core::core::Core;
-use holw_core::hol::{FoundationalAxiomKind, HolArena, TermId, TermKind, CONST_WASM_STEP};
-use holw_core::holb::decode_holb;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{to_hex, Hash};
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_sdk::core::Core;
+use holw_sdk::hol::{FoundationalAxiomKind, HolArena, TermId, TermKind, CONST_WASM_STEP};
+use holw_sdk::holb::decode_holb;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{to_hex, Hash};
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

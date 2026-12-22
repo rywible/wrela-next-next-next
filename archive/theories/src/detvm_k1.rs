@@ -16,15 +16,15 @@
 //!    applies `prov.prov_poly34_of_valid` to conclude `C_PROV_HOLW phi`, closing
 //!    `C_CHECKER_SOUND (HashLit k1_hash)` unconditionally!
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     HolArena, HolError, TermId, TermKind, CONST_EVAL_WASM, CONST_PACK_WCHK_INPUT, CONST_VM_GLOBAL,
     CONST_VM_MEM32, CONST_VM_MEM8, CONST_WASM_STEP,
 };
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{parse_det_wasm, DetModule, Trap, Val, VmOutcome};
-use holw_core::wasm_axioms::{BlockAluOp, WasmBridgeAxiomKind};
+use holw_sdk::wasm_axioms::{BlockAluOp, WasmBridgeAxiomKind};
 use holw_sdk::{mk_c_and, mk_c_imp};
 
 use crate::detvm_sem::{
@@ -1815,7 +1815,7 @@ fn admit_k1_eval_sound(
             // ret.val_eq : VM_RET_VAL (VM_RUN k1 st_ret) = VM_MEM32 se_t 49152
             let val_fx = tp.trans(ret.val_eq, ie[10]); // VM_RET_VAL (VM_RUN k1 st_ret) = f x
             let r_s0_eq_r_ret = st_ret.run_eq;
-            let rv_head = tp.arena_mut().mk_const0(holw_core::hol::CONST_VM_RET_VAL);
+            let rv_head = tp.arena_mut().mk_const0(holw_sdk::hol::CONST_VM_RET_VAL);
             let rv_rw = tp.app_eq(rv_head, r_s0_eq_r_ret);
             let val_s0_fx = tp.trans(rv_rw, val_fx);
 
@@ -4022,7 +4022,7 @@ pub fn admit_k1_unconditional_soundness(
         let ok1 = holw_sdk::intern_outcome_lit(&mut a, VmOutcome::Ok(Some(Val::I32(1))));
         let to = a.ty_outcome();
         let eq1 = a.mk_eq_typed(to, ev, ok1);
-        let is_ok_c = a.mk_const0(holw_core::hol::CONST_WASM_IS_OK);
+        let is_ok_c = a.mk_const0(holw_sdk::hol::CONST_WASM_IS_OK);
         let is_ok = a.mk_app(is_ok_c, ev);
         let rhs = mk_c_and(&mut a, eq1, is_ok);
         a.mk_eq_typed(b, lhs, rhs)
@@ -4290,7 +4290,7 @@ pub fn admit_k1_unconditional_soundness(
                                             let eq_11d = ctx.alu_eval(tp, BlockAluOp::I32Add, 11, d);
                                             let g8_phi = {
                                                 let a = tp.arena_mut();
-                                                let c = a.mk_const0(holw_core::hol::CONST_BYTES_GET8);
+                                                let c = a.mk_const0(holw_sdk::hol::CONST_BYTES_GET8);
                                                 a.mk_app(c, vphi)
                                             };
                                             let rw_g8 = tp.app_eq(g8_phi, eq_11d);
@@ -4325,7 +4325,7 @@ pub fn admit_k1_unconditional_soundness(
                                         let eq_11d = ctx.alu_eval(tp, BlockAluOp::I32Add, 11, d);
                                         let g32_phi = {
                                             let a = tp.arena_mut();
-                                            let c = a.mk_const0(holw_core::hol::CONST_BYTES_GET32);
+                                            let c = a.mk_const0(holw_sdk::hol::CONST_BYTES_GET32);
                                             a.mk_app(c, vphi)
                                         };
                                         let rw_g32 = tp.app_eq(g32_phi, eq_11d);
@@ -5022,8 +5022,8 @@ mod tests {
         admit_checker_eval_rollout_switch_dominance, admit_prov_holw, mk_poly34_agrees_app,
         register_prov_holw_sigs,
     };
-    use holw_core::holb::encode_term_canonical;
-    use holw_core::sha256::sha256;
+    use holw_sdk::holb::encode_term_canonical;
+    use holw_sdk::sha256::sha256;
 
     fn hash_claim(b: &[u8]) -> Hash {
         let mut buf = Vec::with_capacity(12 + b.len());

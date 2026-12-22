@@ -13,11 +13,11 @@ use archive_discovery::{
 };
 use archive_policy::obligation::{tag_probabilistic_theorem_in_core, PROBABILISTIC_THM_TAG_SPLIT};
 use archive_prelude::admit_prelude;
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, ProofOp, TermKind, CONST_WASM_STEP};
-use holw_core::holb::encode_holb;
-use holw_core::relation::{Relationship, ScoreRecord};
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, ProofOp, TermKind, CONST_WASM_STEP};
+use holw_sdk::holb::encode_holb;
+use holw_sdk::relation::{Relationship, ScoreRecord};
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{Trap, Val, VmOutcome};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true, ProofBuilder};
 

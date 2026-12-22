@@ -71,10 +71,10 @@ use checker_forge::{
     CheckerForgeBundle, CompiledChecker, IrBuilder, LoopInvHol, MemWidth, PkgHeaderVars,
     ProgTreeNode, ReturnCode, VarId,
 };
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, ProofOp, TermId, TypeId, CONST_EQ};
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, ProofOp, TermId, TypeId, CONST_EQ};
 use holw_core::seed::{SeedCore, SeedError};
-use holw_core::sha256::Hash;
+use holw_sdk::sha256::Hash;
 use holw_sdk::v2::{
     canon_term_from_legacy, encode_holb_v2_from_legacy, encode_pkg_from_arena,
     hash_v2_thm_from_legacy, Digest128, ALLOWED_AXIOMS_V2, MAX_CHK_ENV, VM_MEM_BYTES,

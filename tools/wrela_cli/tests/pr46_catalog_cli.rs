@@ -9,7 +9,7 @@ use archive_discovery::{
     benchmark_catalog_preloaded_reuse, format_curated_card_json, parse_mechanical_jsonl,
     CuratedCard, CuratedCardStatus, MiningConfig, CATALOG_SCHEMA_VERSION,
 };
-use holw_core::sha256::to_hex;
+use holw_sdk::sha256::to_hex;
 use wrela_cli::{execute_command_with_status, parse_cli_args};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);

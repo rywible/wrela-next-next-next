@@ -6,12 +6,12 @@ use archive_provers::{
     expected_io_table_spec_thm_hash, prove_io_table_implements, prove_io_table_resource_bound,
     prove_io_table_spec_def,
 };
-use holw_core::core::Core;
+use holw_sdk::core::Core;
 use holw_sdk::detwasm::{decode_alu, AluOp, ALU_TABLE};
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{sha256, Hash};
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{sha256, Hash};
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
-use holw_core::wasm_axioms::SymbolicAluOp;
+use holw_sdk::wasm_axioms::SymbolicAluOp;
 use holw_sdk::WasmBuilder;
 use wrela_ir::{IrBinaryOp, IrExpr, IrExprKind, IrType, IrUnaryOp, MachineIr, TransitionUpdate};
 
@@ -1002,10 +1002,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use archive_provers::prove_io_table_implements;
-    use holw_core::core::Core;
+    use holw_sdk::core::Core;
     use holw_sdk::detwasm::AluOp;
-    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-    use holw_core::wasm_axioms::SymbolicAluOp;
+    use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+    use holw_sdk::wasm_axioms::SymbolicAluOp;
 
     use super::{
         admit_wrapping_i32_rewrite, lower_wrapping_i32_expr, validate_emitted_wrapping_i32_bytes,

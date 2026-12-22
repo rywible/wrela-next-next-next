@@ -25,9 +25,9 @@ use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, ParseError, VmOutcome
 
 /// Constant ID of `archive_theories::prov_holw::C_POLY34_AGREES`.
 pub const POLY34_AGREES_CONST_ID: u32 = 0x300B_0060;
-/// Built-in constant ID of `holw_core::hol::CONST_WASM_STEP`.
+/// Built-in constant ID of `holw_sdk::hol::CONST_WASM_STEP`.
 pub const WASM_STEP_CONST_ID: u32 = 4;
-/// Built-in type ID of `holw_core::hol::TY_U32`.
+/// Built-in type ID of `holw_sdk::hol::TY_U32`.
 pub const TY_U32_ID: u32 = 6;
 /// Certificate magic header (`b"P34\x01"` little-endian `u32`).
 pub const POLY34_CERT_MAGIC: [u8; 4] = *b"P34\x01";

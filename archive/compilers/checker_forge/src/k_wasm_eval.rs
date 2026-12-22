@@ -46,9 +46,9 @@ use archive_theories::prov_holw_v2::{
     C_LIST_TAIL, C_NAT_ADD, C_NAT_BITOP_N, C_NAT_DIV, C_NAT_LE, C_NAT_LT, C_NAT_MOD, C_NAT_MUL,
     C_NIB_BASE, C_POW2_32, C_PROV_HOLW_V2, C_TM_IN_RANGE, C_TY_IN_RANGE, C_TY_MAX_VAR_LT, C_TY_WF,
 };
-use holw_core::core::Core;
-use holw_core::hol::{ConstSig, HolArena, TermId, TermKind, TypeId, TypeKind, TY_BOOL, TY_FUN};
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{ConstSig, HolArena, TermId, TermKind, TypeId, TypeKind, TY_BOOL, TY_FUN};
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{eval_export, parse_det_wasm, Trap, Val, VmOutcome};
 use holw_sdk::v2::MAX_CHK_ENV;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
@@ -1863,7 +1863,7 @@ pub fn admit_kwasm_theory(
         let step_id = {
             let d_stat = ref_core(core, &mut tp, status_def)?;
             let stat_eq = unfold_def_app(&mut tp, d_stat, &[vst])?;
-            let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+            let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
             let r_n0 = tp.refl(n0);
             let rw_eq = tp.app2_eq(eq_c, stat_eq, r_n0);
             let not_c = tp.arena_mut().mk_const0(C_NOT);
@@ -1947,7 +1947,7 @@ pub fn admit_kwasm_theory(
         let d1 = ref_core(core, &mut tp, out_trap_div0_def)?;
         let d3 = ref_core(core, &mut tp, out_oof_def)?;
         let neq = prove_cf_neq(&mut tp, prov, num, 1, 3)?;
-        let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+        let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
         let rw = tp.app2_eq(eq_c, d1, d3);
         let not_c = tp.arena_mut().mk_const0(C_NOT);
         let rw_not = tp.app_eq(not_c, rw);
@@ -2614,7 +2614,7 @@ fn prove_case_outcome_0x07(
                 prove_st_projections(&mut tp, l, pc_tm, stk_tm, loc_tm, mem_tm, fuel_tm, status_tm, res_tm);
 
             let n0 = mk_cf_num(tp.arena_mut(), 0);
-            let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+            let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
             let not_c = tp.arena_mut().mk_const0(C_NOT);
 
             // Outer `status = 0` -> TRUE
@@ -3174,7 +3174,7 @@ fn prove_case_outcome_0x07(
     let (_, _, _, _, _, e_stat, e_res) =
         prove_st_projections(&mut tp, l, pc_tm, stk_tm, loc_tm, mem_tm, f_tm, s_tm, r_tm);
 
-    let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+    let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
     let not_c = tp.arena_mut().mk_const0(C_NOT);
     let n0 = mk_cf_num(tp.arena_mut(), 0);
     let n1 = mk_cf_num(tp.arena_mut(), 1);
@@ -4359,7 +4359,7 @@ fn reflect_tm(src: &HolArena, tm: TermId, dst: &mut HolArena) -> Result<TermId, 
             for &ra in r_args.iter().rev() {
                 list_tm = mk_cons(dst, hty, ra, list_tm);
             }
-            let cid = if *id == holw_core::hol::CONST_EQ {
+            let cid = if *id == holw_sdk::hol::CONST_EQ {
                 mk_nat_lit(dst, *id)
             } else {
                 mk_cf_num(dst, u64::from(*id))
@@ -4783,7 +4783,7 @@ fn prove_nat_bit_cf(
     let div_c = tp.arena_mut().mk_const0(C_NAT_DIV);
     let mod_c = tp.arena_mut().mk_const0(C_NAT_MOD);
     let nat = ty_nat(tp.arena_mut());
-    let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+    let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
     let r_v = tp.refl(v_tm);
     let ap_div = tp.app2_eq(div_c, r_v, p_eq);
     let div_s = tp.trans(ap_div, d_eq);
@@ -5022,7 +5022,7 @@ fn prove_list_lookup_nat_key(
 
         let fst_h = tp.fst_pair_step(l, nat, val_ty, k_i_tm, v_i_tm);
         let snd_h = tp.snd_pair_step(l, nat, val_ty, k_i_tm, v_i_tm);
-        let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+        let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
         let r_key = tp.refl(key_tm);
         let g_eq = tp.app2_eq(eq_c, fst_h, r_key);
 
@@ -5075,7 +5075,7 @@ fn prove_sig_ctor_arity(
     let cid_tm = mk_cf_num(tp.arena_mut(), u64::from(ctor));
     let mut eq = unfold_def_app(tp, d, &[sig_tm, cid_tm])?;
 
-    let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+    let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
     let not_c = tp.arena_mut().mk_const0(C_NOT);
     let n2_eq = prove_c_n2_eq_num(core, tp, bundle)?;
     for b_id in 0u64..3u64 {
@@ -5141,7 +5141,7 @@ fn prove_sig_const_sig(
     let cid_tm = mk_cf_num(tp.arena_mut(), u64::from(cid));
     let mut eq = unfold_def_app(tp, d, &[sig_tm, cid_tm])?;
 
-    let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+    let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
     let not_c = tp.arena_mut().mk_const0(C_NOT);
     for b_id in 0u64..2u64 {
         let (_, _, rhs) = dest_eq_res(tp, eq.concl, "scs rhs")?;
@@ -6155,7 +6155,7 @@ fn prove_htm_typed_and_in_range(
 
     let res = match src.terms.get(tm).map_err(|e| format!("htm_ty: {e:?}"))? {
         TermKind::Const(id, ty_args) => {
-            if *id == holw_core::hol::CONST_EQ && ty_args.len() == 1 {
+            if *id == holw_sdk::hol::CONST_EQ && ty_args.len() == 1 {
                 let r_a = reflect_ty(src, ty_args[0], tp.arena_mut())?;
                 let (wf_a, rng_a, _) = prove_hty_wf_range_maxvar(
                     core, tp, bundle, rhol, sig_tm, tyc_entries, src, ty_args[0], 0, r_a, ty_cache,
@@ -6729,7 +6729,7 @@ fn prove_canon_term_0x07(
                 arg_eqs.push(aeq);
                 arg_bs.push(abs);
             }
-            let cid_is_unary = *id == holw_core::hol::CONST_EQ;
+            let cid_is_unary = *id == holw_sdk::hol::CONST_EQ;
             let cid_tm = if cid_is_unary {
                 mk_nat_lit(tp.arena_mut(), *id)
             } else {
@@ -7714,7 +7714,7 @@ fn reduce_ctrl_to_op_kw(
     let l = &prov.nat_list.logic;
     let nat = ty_nat(tp.arena_mut());
     let cr = archive_theories::chkvm::ty_ctrl_res(tp.arena_mut());
-    let eq_nat_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+    let eq_nat_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
 
     let mut cur_eq = ctrl_unf;
     for &code in &NONSTORE_OPS {
@@ -8058,7 +8058,7 @@ fn admit_kwasm_guarded_steps(
         let a_op = tp.assume(h_op);
         let a_ng = tp.assume(not_guard);
 
-        let eq_nat_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+        let eq_nat_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
         let n17 = mk_cf_num(tp.arena_mut(), 17);
         let n18 = mk_cf_num(tp.arena_mut(), 18);
         let n19 = mk_cf_num(tp.arena_mut(), 19);
@@ -8961,7 +8961,7 @@ fn prove_vm_step_pure_fast(
             let r_regs = tp.refl(regs);
             let reg_fb_eq = tp.mk_comb(r_regs, fb_eq);
             let rb_eq = tp.app_eq(rep_c, reg_fb_eq);
-            let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+            let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
             let nz = mk_nat_zero(tp.arena_mut());
             let r_nz = tp.refl(nz);
             let eq0_rw = tp.app2_eq(eq_c, rb_eq, r_nz);
@@ -9156,7 +9156,7 @@ fn prove_vm_step_trap_at_pc(
             let idx = if op == OP_DIVU { 0 } else { 1 };
             let reg_fb_eq = tp.mk_comb(r_regs, fb_eq);
             let rb_eq = tp.app_eq(rep_c, reg_fb_eq);
-            let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+            let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
             let nz = mk_nat_zero(tp.arena_mut());
             let r_nz = tp.refl(nz);
             let eq0_rw = tp.app2_eq(eq_c, rb_eq, r_nz);
@@ -10893,7 +10893,7 @@ fn prove_pkg_prov_from_prefix_and_tail(
                 {
                     let add_c = tp.arena_mut().mk_const0(C_NAT_ADD);
                     let suc_c = tp.arena_mut().mk_const0(C_NAT_SUC);
-                    let eq_nat_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+                    let eq_nat_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
                     let az_r = ref_core(core, &mut tp, prov.nat_add_zero)?;
                     let as_r = ref_core(core, &mut tp, prov.nat_add_suc)?;
                     let mut u_n = mk_nat_zero(tp.arena_mut());
@@ -11363,7 +11363,7 @@ fn admit_kwasm_ci_lemmas(
             let prev_lt_hi = tp.eq_mp_rev(rw_lt, prev_lt_hi_n);
             let hi_nz_n = prove_cf_neq(tp, prov, num, sp_hi_val, 0)?;
             let not_c = tp.arena_mut().mk_const0(C_NOT);
-            let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+            let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
             let r_z = tp.refl(nz);
             let eq_rw = tp.app2_eq(eq_c, sp_hi_eq, r_z);
             let rw_nz = tp.app_eq(not_c, eq_rw);
@@ -11605,7 +11605,7 @@ fn admit_kwasm_ci_lemmas(
                 let p_ib = tp.conj_l(l, iae_b);
                 let p_rc = tp.conj_r(l, iae_b);
                 let not_c = tp.arena_mut().mk_const0(C_NOT);
-                let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+                let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
                 let ap_nc = tp.app_eq(not_c, bt_c);
                 let nz_raw = tp.eq_mp(ap_nc, a_nc);
                 let r_nz = tp.refl(nz);
@@ -12307,7 +12307,7 @@ fn admit_kwasm_ci_lemmas(
             let eq01 = aa.mk_eq_typed(nn, x0, x1);
             let imp2 = mk_c_imp(&mut aa, le10, eq01);
             let c = mk_c_imp(&mut aa, le01, imp2);
-            holw_core::holb::hash_thm_concl(&aa, c).map_err(|err| format!("ant2: {err:?}"))?
+            holw_sdk::holb::hash_thm_concl(&aa, c).map_err(|err| format!("ant2: {err:?}"))?
         };
         let ant_r = ref_core(core, &mut tp, nat_le_antisym_h)?;
         let lsi_r = ref_core(core, &mut tp, prov.nat_lt_suc_iff)?;
@@ -13797,7 +13797,7 @@ fn admit_kwasm_copy_loop_lemmas(
         let eq = a.mk_eq_typed(nat, vm_v, vn_v);
         let i1 = mk_c_imp(&mut a, h2, eq);
         let concl = mk_c_imp(&mut a, h1, i1);
-        holw_core::holb::hash_thm_concl(&a, concl).map_err(|e| format!("nat_le_antisym hash: {e:?}"))?
+        holw_sdk::holb::hash_thm_concl(&a, concl).map_err(|e| format!("nat_le_antisym hash: {e:?}"))?
     };
 
     // 2. `sub1_step` by `nat_induction` on `r`
@@ -13933,7 +13933,7 @@ fn admit_kwasm_copy_loop_lemmas(
             // Rewrite `m` -> `dec(SUC m)` in `m < n`, `m <= n`, and `∀j. dec <= j ==> j < n ==> j = dec \/ SUC m <= j`!
             let lt_c = tp.arena_mut().mk_const0(C_NAT_LT);
             let le_c = tp.arena_mut().mk_const0(C_NAT_LE);
-            let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+            let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
             let r_n = tp.refl(vn);
             let rw_lt = tp.app2_eq(lt_c, dec_eq_m, r_n);
             let d_lt_n = tp.eq_mp_rev(rw_lt, m_lt_n);
@@ -14706,7 +14706,7 @@ fn prove_kwasm_copy_eq_loop(
 
                 let rep_c = tp.arena_mut().mk_const0(C_REP_BV64);
                 let not_c = tp.arena_mut().mk_const0(C_NOT);
-                let eq_nat_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+                let eq_nat_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
                 let n_bt = tp.app_eq(not_c, bt_c);
                 let nz_raw = tp.eq_mp(n_bt, a_nc);
                 let ap_rep = tp.app_eq(rep_c, p_t1);
@@ -14813,13 +14813,13 @@ fn prove_kwasm_copy_eq_loop(
                         let eq01 = aa.mk_eq_typed(nn, x0, x1);
                         let imp2 = mk_c_imp(&mut aa, le10, eq01);
                         let c = mk_c_imp(&mut aa, le01, imp2);
-                        holw_core::holb::hash_thm_concl(&aa, c).map_err(|err| format!("ant: {err:?}"))?
+                        holw_sdk::holb::hash_thm_concl(&aa, c).map_err(|err| format!("ant: {err:?}"))?
                     };
                     let ant_r = ref_core(core, &mut tp, nat_le_antisym_h)?;
                     let ant_i = tp.inst_term(ant_r, vec![(0, nat, e.vj), (1, nat, rb_val)]);
                     let j_eq_rb = tp.mp_many(l, ant_i, &[j_le_rb, a_jge]);
                     let add_c = tp.arena_mut().mk_const0(C_NAT_ADD);
-                    let eq_b_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![byte]);
+                    let eq_b_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![byte]);
                     let r_o1 = tp.refl(e.off1_tm);
                     let ja1_eq = tp.app2_eq(add_c, j_eq_rb, r_o1);
                     let r_o2 = tp.refl(e.off2_tm);
@@ -16706,7 +16706,7 @@ pub fn forge_kwasm_eval_checker(
                 let p_iro = tp.conj_l(l, b_app);
                 let p_r2 = tp.conj_r(l, b_app);
                 let not_c = tp.arena_mut().mk_const0(C_NOT);
-                let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+                let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
                 let ap_nc = tp.app_eq(not_c, bt_c);
                 let nz_raw = tp.eq_mp(ap_nc, a_nc);
                 let ap_r2 = tp.app_eq(rep_c, p_r2);
@@ -17296,7 +17296,7 @@ pub fn forge_kwasm_eval_checker(
     };
 
     crate::step_synth::verify_soundness_template_exact(core, soundness_thm, code)?;
-    let checker_hash = holw_core::sha256::sha256(code);
+    let checker_hash = holw_sdk::sha256::sha256(code);
 
     Ok(KwasmForgedChecker {
         checker_hash,

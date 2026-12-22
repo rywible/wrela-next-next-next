@@ -10,9 +10,9 @@ use std::fmt;
 use archive_theories::las_vegas::{
     expected_lv_wrap_safe_sound_hash, expected_lv_wrap_sound_hash,
 };
-use holw_core::core::Core;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{to_hex, Hash};
 
 use crate::cost_model::{score_module_bytes, CostModel, CostScoreBreakdown};
 
@@ -551,7 +551,7 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 #[cfg(test)]
 mod tests {
     use archive_theories::las_vegas::admit_las_vegas_theory;
-    use holw_core::core::Core;
+    use holw_sdk::core::Core;
 
     use super::*;
 

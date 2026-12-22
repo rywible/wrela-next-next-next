@@ -14,10 +14,10 @@ use archive_policy::{
 };
 use archive_prelude::admit_prelude;
 use archive_provers::{build_fresh_sz_target_5var_deg4, prove_schwartz_zippel_certified};
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, TermKind};
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, TermKind};
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{
     mk_c_and, mk_conj_list, mk_eval_eq_term, mk_le32_input, ProofBuilder, WasmBuilder,
@@ -81,7 +81,7 @@ fn admit_candidate_module_binding(
     };
     match core.admit(&bind_holb, Relationship::Theorem) {
         Ok(e) => e.thm_hash,
-        Err(holw_core::core::CoreError::DuplicateEntry(h)) => h,
+        Err(holw_sdk::core::CoreError::DuplicateEntry(h)) => h,
         Err(e) => panic!("admit candidate binding theorem: {e}"),
     }
 }

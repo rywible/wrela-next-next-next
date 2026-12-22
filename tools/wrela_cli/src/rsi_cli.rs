@@ -7,7 +7,7 @@ use archive_policy::{
 use archive_provers::{
     bench_checker_file, diagnose_proof_file, DEFAULT_CHECKER_BENCH_FUEL,
 };
-use holw_core::sha256::Hash;
+use holw_sdk::sha256::Hash;
 
 pub const DEFAULT_WORKTREE_CAS_DIR: &str = "./cas";
 

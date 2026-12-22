@@ -27,9 +27,9 @@ use archive_theories::prov_holw_v2::{
     C_NAT_LE, C_NAT_LT, C_PKG_WF, C_SIG_CONST_SIG, C_SIG_CTOR_ARITY, C_SIG_EXTENDS, C_SIG_WF,
     C_TM_ABSTRACT, C_TM_HAS_TY, C_TM_INST_BVAR, C_TY_SUBST_LIST, C_TY_WF,
 };
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, TermId, TypeId};
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, TermId, TypeId};
+use holw_sdk::sha256::Hash;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
 use crate::num_lemmas::{lookup_const_def_thm, lookup_thm_concl};
@@ -234,7 +234,7 @@ fn beta_app(tp: &mut TheoryProof<'_>, app_tm: TermId) -> Result<Step, String> {
     if let Ok((f, x)) = dest_app_res(tp, app_tm, "beta_app") {
         if matches!(
             tp.arena().terms.get(f),
-            Ok(holw_core::hol::TermKind::Abs(_, _))
+            Ok(holw_sdk::hol::TermKind::Abs(_, _))
         ) {
             return Ok(tp.beta(f, x));
         }

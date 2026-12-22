@@ -13,7 +13,7 @@
 //!    procedures, or caller-supplied shorter derivations.
 //!
 //! Every compressed derivation is verified by `verify_compressed_proof` against
-//! a pre-entry `holw_core::hol::Kernel`, strictly enforcing:
+//! a pre-entry `holw_sdk::hol::Kernel`, strictly enforcing:
 //! - bit-identical canonical `thm_hash`,
 //! - zero added hypotheses (`hyps.is_empty()`),
 //! - zero axiom widening (`(compressed_axioms & !original_axioms) == 0` AND
@@ -31,15 +31,15 @@ use std::time::Instant;
 use archive_policy::ProofCostMetrics;
 use archive_prelude::admit_prelude;
 use archive_theories::deciders::DeciderTheoryHashes;
-use holw_core::core::Core;
-use holw_core::hol::{
+use holw_sdk::core::Core;
+use holw_sdk::hol::{
     AxiomSet, FoundationalAxiomKind, HolArena, HolError, Kernel, ProofOp, TermId, TermKind,
     TypeId, CONST_WASM_STEP, MAX_AST_DEPTH,
 };
-use holw_core::holb::{decode_holb, encode_holb};
-use holw_core::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{sha256, to_hex, Hash};
-use holw_core::wasm_axioms::SymbolicAluOp;
+use holw_sdk::holb::{decode_holb, encode_holb};
+use holw_sdk::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{sha256, to_hex, Hash};
+use holw_sdk::wasm_axioms::SymbolicAluOp;
 
 use crate::deciders::{
     prove_mask_xor_bv8_equiv_certified, prove_quad_poly_mod32_equiv_certified,
@@ -915,7 +915,7 @@ fn static_used_axioms_of_ops(
         .ok_or_else(|| CompressionError::DecodeError("empty proof".to_owned()))
 }
 
-/// Strictly verifies a compressed `.holb` proof against a pre-entry `holw_core::hol::Kernel`.
+/// Strictly verifies a compressed `.holb` proof against a pre-entry `holw_sdk::hol::Kernel`.
 ///
 /// Enforces ALL PR-30 compression safety invariants:
 /// 1. Valid `.holb` encoding with zero forbidden/unknown axiom tags,
@@ -1770,7 +1770,7 @@ pub fn admit_io_table_certified(
     };
     let impl_entry = match core.admit(&impl_holb, impl_rel.clone()) {
         Ok(e) => e,
-        Err(holw_core::core::CoreError::DuplicateEntry(h)) => core
+        Err(holw_sdk::core::CoreError::DuplicateEntry(h)) => core
             .entries_by_thm(&h)
             .into_iter()
             .find(|e| e.relationship == impl_rel)
@@ -1785,7 +1785,7 @@ pub fn admit_io_table_certified(
     };
     let rb_entry = match core.admit(&rb_holb, rb_rel.clone()) {
         Ok(e) => e,
-        Err(holw_core::core::CoreError::DuplicateEntry(h)) => core
+        Err(holw_sdk::core::CoreError::DuplicateEntry(h)) => core
             .entries_by_thm(&h)
             .into_iter()
             .find(|e| e.relationship == rb_rel)
@@ -1808,9 +1808,9 @@ pub fn admit_io_table_certified(
 mod tests {
     use super::*;
     use archive_theories::deciders::admit_decider_theories;
-    use holw_core::hol::TermKind;
-    use holw_core::holb::hash_thm_concl;
-    use holw_core::wasm_axioms::WasmAxiomKind;
+    use holw_sdk::hol::TermKind;
+    use holw_sdk::holb::hash_thm_concl;
+    use holw_sdk::wasm_axioms::WasmAxiomKind;
     use holw_sdk::ProofBuilder;
 
     use crate::deciders::{

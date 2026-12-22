@@ -3,11 +3,11 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, HolError, TermId, TermKind, CONST_EVAL_WASM};
-use holw_core::holb::hash_thm_concl;
-use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, HolError, TermId, TermKind, CONST_EVAL_WASM};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{from_hex, sha256, to_hex, Hash};
 use holw_sdk::detwasm::{parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{
     mk_and_rhs, mk_c_and, mk_c_imp, mk_c_true, mk_conj_list, mk_eval_eq_term, mk_imp_rhs,

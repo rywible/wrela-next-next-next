@@ -3,9 +3,9 @@ use std::time::Instant;
 
 use archive_policy::activate::{ActivationError, ActivationRecord, ActivationSnapshot, Activator};
 use archive_prelude::{admit_checker_spec, admit_prelude, admit_truth_table_spec, PreludeHashes};
-use holw_core::core::{Core, CoreError};
-use holw_core::relation::{Relationship, ScoreRecord};
-use holw_core::sha256::{to_hex, Hash};
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::relation::{Relationship, ScoreRecord};
+use holw_sdk::sha256::{to_hex, Hash};
 use holw_sdk::{
     prove_policy_refines, prove_policy_surjective, prove_resource_bound, prove_sound_checker,
 };

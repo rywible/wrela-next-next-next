@@ -31,16 +31,16 @@
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, TypeId,
     CONST_WASM_DECODE_OK, CONST_WASM_IS_OK, CONST_WASM_STEP,
 };
-use holw_core::holb::decode_holb;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
+use holw_sdk::holb::decode_holb;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 use holw_sdk::{
     mk_c_and, mk_c_imp, mk_conj_list, mk_eval_eq_term, mk_eval_wasm_term, mk_le32_input,
     ProofBuilder, WasmBuilder, C_AND, C_IMP,
@@ -2366,7 +2366,7 @@ fn cas_holb_totals(dir: &Path, core: &Core) -> Result<(usize, usize), Productive
         if !seen.insert(entry.proof_hash) {
             continue;
         }
-        let hex = holw_core::sha256::to_hex(&entry.proof_hash);
+        let hex = holw_sdk::sha256::to_hex(&entry.proof_hash);
         let blob_path = dir.join("blobs").join(format!("{hex}.holb"));
         let bytes = std::fs::read(&blob_path)
             .map_err(|e| ProductiveEquivError::Core(format!("read holb blob: {e}")))?;
@@ -2606,9 +2606,9 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use archive_prelude::admit_prelude;
-    use holw_core::core::{Core, CoreError};
-    use holw_core::hol::{AxiomSet, HolError};
-    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+    use holw_sdk::core::{Core, CoreError};
+    use holw_sdk::hol::{AxiomSet, HolError};
+    use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
     use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
 
     use super::{
@@ -3050,8 +3050,8 @@ mod tests {
 
     #[test]
     fn model_theoretic_countermodels_satisfy_all_five_axioms_and_refute_universal_claim() {
-        use holw_core::sha256::sha256;
-        use holw_core::wasm_axioms::SymbolicAluOp;
+        use holw_sdk::sha256::sha256;
+        use holw_sdk::wasm_axioms::SymbolicAluOp;
 
         let eqz_bytes = wasm_eqz();
         let eq0_bytes = wasm_eq0();

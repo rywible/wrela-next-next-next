@@ -29,12 +29,12 @@ use archive_theories::prov_holw_v2::{
     C_N16, C_N64, C_NAT_ADD, C_NAT_LE, C_NAT_LT, C_NAT_SUB, C_POW2_16, C_POW2_32,
     C_POW2_64, C_POW2_8,
 };
-use holw_core::cas::CasStore;
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, TermId};
-use holw_core::holb::decode_holb;
+use holw_sdk::cas::CasStore;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, TermId};
+use holw_sdk::holb::decode_holb;
 use holw_core::seed::{LedgerRec, SeedCore};
-use holw_core::sha256::Hash;
+use holw_sdk::sha256::Hash;
 use holw_sdk::v2::{
     build_prog_tree, encode_chk_v2, encode_holb_v2_from_legacy, encode_reg_v2,
     hash_v2_thm_from_legacy, Digest128, V2Chk, V2Error, V2Reg, V2StreamBuilder,
@@ -117,7 +117,7 @@ fn reduce_ctrl_to_op(
     let l = &prov.nat_list.logic;
     let nat = ty_nat(tp.arena_mut());
     let cr = ty_ctrl_res(tp.arena_mut());
-    let eq_nat_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+    let eq_nat_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
     let cond_c = tp.arena_mut().mk_const(C_COND, vec![cr]);
 
     let mut cur_eq = ctrl_unf;
@@ -440,7 +440,7 @@ pub fn admit_cf_step_theorems(
         let fst_bb = tp.arena_mut().mk_const(C_FST, vec![bb, bb]);
         let fst_b = tp.arena_mut().mk_const(C_FST, vec![byte, byte]);
         let btn_c = tp.arena_mut().mk_const0(C_BYTE_TO_NAT);
-        let eq_nat_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+        let eq_nat_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
         let or_c = tp.arena_mut().mk_const0(C_OR);
         let st_c = tp.arena_mut().mk_const0(C_VM_STEP_STORE);
         let ns_c = tp.arena_mut().mk_const0(C_VM_STEP_NONSTORE);
@@ -577,7 +577,7 @@ pub fn admit_cf_step_theorems(
         let fst_bb = tp.arena_mut().mk_const(C_FST, vec![bb, bb]);
         let fst_b = tp.arena_mut().mk_const(C_FST, vec![byte, byte]);
         let btn_c = tp.arena_mut().mk_const0(C_BYTE_TO_NAT);
-        let eq_nat_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+        let eq_nat_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
         let or_c = tp.arena_mut().mk_const0(C_OR);
         let st_c = tp.arena_mut().mk_const0(C_VM_STEP_STORE);
 
@@ -775,7 +775,7 @@ pub fn admit_cf_step_theorems(
         let (fn2, shifted_tm) = dest_app_res(&tp, fn1, "op0 shifted")?;
         let (_, is_movz_tm) = dest_app_res(&tp, fn2, "op0 is_movz")?;
 
-        let eq_nat_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+        let eq_nat_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
         let mul_c = tp.arena_mut().mk_const0(archive_theories::prov_holw_v2::C_NAT_MUL);
         let add_c = tp.arena_mut().mk_const0(C_NAT_ADD);
         let div_c = tp.arena_mut().mk_const0(archive_theories::prov_holw_v2::C_NAT_DIV);
@@ -1359,7 +1359,7 @@ pub fn admit_cf_step_theorems(
         };
 
         // Evaluate `op17 = (op_tm = 17_u)` and `op18 = (op_tm = 18_u)`
-        let eq_nat_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+        let eq_nat_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
         let u17 = prove_cf_unary_eq_num(&mut tp, prov, num, 17);
         let u18 = prove_cf_unary_eq_num(&mut tp, prov, num, 18);
         let op17_tm = {
@@ -2710,7 +2710,7 @@ pub fn prove_vm_step_at_pc_norm(
             let reg_fb_eq = tp.mk_comb(r_regs, fb_eq);
             let rb_eq = tp.app_eq(rep_c, reg_fb_eq);
             let nat = ty_nat(tp.arena_mut());
-            let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+            let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
             let nz = mk_nat_zero(tp.arena_mut());
             let r_nz = tp.refl(nz);
             let eq0_rw = tp.app2_eq(eq_c, rb_eq, r_nz);

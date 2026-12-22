@@ -6,10 +6,10 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use archive_provers::{expected_symbolic_rewrite_thm_hash, WrappingI32Expr};
-use holw_core::hol::{HolArena, HolError};
-use holw_core::holb::hash_thm_concl;
-use holw_core::sha256::Hash;
-use holw_core::wasm_axioms::SymbolicAluOp;
+use holw_sdk::hol::{HolArena, HolError};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::sha256::Hash;
+use holw_sdk::wasm_axioms::SymbolicAluOp;
 
 /// All 13 binary `SymbolicAluOp`s (excluding unary `I32Eqz`).
 pub const BINARY_ALU_OPS: [SymbolicAluOp; 13] = [

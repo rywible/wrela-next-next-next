@@ -11,7 +11,7 @@ use archive_theories::chkvm::{
 };
 use archive_theories::logic::TheoryArena;
 use archive_theories::{admit_seats_theory, prov_holw};
-use holw_core::core::Core;
+use holw_sdk::core::Core;
 use holw_sdk::v2::{
     build_prog_tree, canon_type_from_legacy, encode_pkg_from_arena, hash_v2_thm_from_legacy,
     soundness_template_with, Digest128, ALLOWED_AXIOMS_V2, MAX_CHK_ENV, REFLECT_PIN_ROOTS,

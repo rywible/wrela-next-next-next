@@ -18,15 +18,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     FoundationalAxiomKind, HolArena, HolError, ProofOp, TermId, TermKind, TypeId, CONST_EQ,
     CONST_WASM_STEP,
 };
-use holw_core::holb::{decode_holb, hash_thm_concl};
-use holw_core::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{to_hex, Hash};
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_sdk::holb::{decode_holb, hash_thm_concl};
+use holw_sdk::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{to_hex, Hash};
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true, PreludeRefs, ProofBuilder};
 
 use crate::theory_reuse::AdmittedTheoryLibrary;
@@ -642,7 +642,7 @@ pub fn admit_proved_theorem(
                 .map_err(|e| AdmissionRejection::InvalidProof(format!("{e:?}")))?;
             if ops.iter().any(|op| matches!(op, ProofOp::Assume(_))) {
                 // Fall through to full kernel check on a scratch kernel to reject unclosed Assume.
-                let mut scratch = holw_core::hol::Kernel::new();
+                let mut scratch = holw_sdk::hol::Kernel::new();
                 // Cannot check RefThm on empty scratch; if no RefThm, verify directly.
                 if direct_deps.is_empty() {
                     match scratch.verify_holb(holb) {
@@ -2232,11 +2232,11 @@ pub fn prove_finite_domain_case_split(
 #[cfg(test)]
 mod tests {
     use archive_prelude::admit_prelude;
-    use holw_core::core::Core;
-    use holw_core::hol::{FoundationalAxiomKind, HolArena, ProofOp};
-    use holw_core::holb::encode_holb;
-    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-    use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+    use holw_sdk::core::Core;
+    use holw_sdk::hol::{FoundationalAxiomKind, HolArena, ProofOp};
+    use holw_sdk::holb::encode_holb;
+    use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+    use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
     use holw_sdk::ProofBuilder;
 
     use crate::theory_reuse::admit_wrapping_i32_theory_library;

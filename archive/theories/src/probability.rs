@@ -9,11 +9,11 @@
 //! zero new `ProofOp`s, zero new axiom bits, zero floating point, and zero
 //! dependency on `archive-optimizers` or `archive-discovery`.
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{ConstSig, HolArena, TermId, TypeId};
-use holw_core::holb::hash_thm_concl;
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{ConstSig, HolArena, TermId, TypeId};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true, C_AND};
 
 use crate::godel_switch::{
@@ -1547,8 +1547,7 @@ impl BigNat {
         let n = self.bits.len();
         let mut out = Vec::with_capacity(n);
         let mut borrow = false;
-        for i in 0..n {
-            let a = self.bits[i];
+        for (i, &a) in self.bits.iter().enumerate() {
             let b = other.bits.get(i).copied().unwrap_or(false);
             let d = a ^ b ^ borrow;
             borrow = (!a && (b || borrow)) || (b && borrow);
@@ -15781,7 +15780,7 @@ fn prove_eta(tp: &mut TheoryProof<'_>, dom: TypeId, cod: TypeId, f: TermId) -> S
     let fx = tp.arena_mut().mk_app(vf, vx);
     let lhs = tp.arena_mut().mk_abs(ta, fx);
     let schema = tp.arena_mut().mk_eq_typed(ab, lhs, vf);
-    let ax = tp.foundational_axiom(holw_core::hol::FoundationalAxiomKind::HolEta, schema);
+    let ax = tp.foundational_axiom(holw_sdk::hol::FoundationalAxiomKind::HolEta, schema);
     let it = tp.inst_type(ax, vec![(0, dom), (1, cod)]);
     let fty = tp.arena_mut().ty_fun(dom, cod);
     tp.inst_term(it, vec![(0, fty, f)])
@@ -29608,7 +29607,7 @@ pub fn prove_freivalds_pow2_error_bound(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+    use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 
     #[test]
     fn probability_theories_and_error_bounds_admit_cleanly() {

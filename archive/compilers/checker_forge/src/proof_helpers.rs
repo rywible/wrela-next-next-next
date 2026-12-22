@@ -9,10 +9,10 @@ use archive_theories::nat_list::{
     mk_nat_pred, mk_nat_suc, mk_nat_zero, not_to_eq_false as nl_not_to_eq_false, ty_nat,
     NatListHashes,
 };
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{HolArena, TermId, TypeId};
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{HolArena, TermId, TypeId};
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
 /// Admits (or reuses an identical already-admitted) `DefConst` in `core`.
@@ -282,7 +282,7 @@ pub fn rewrite_subterms(
         .map_err(|e| format!("rewrite_subterms: {e:?}"))?
         .clone();
     match kind {
-        holw_core::hol::TermKind::App(f, x) => {
+        holw_sdk::hol::TermKind::App(f, x) => {
             let sf = rewrite_subterms(tp, f, rules)?;
             let sx = rewrite_subterms(tp, x, rules)?;
             let (_, _, f2) = dest_eq_res(tp, sf.concl, "rewrite_subterms f")?;

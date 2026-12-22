@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use holw_core::core::Core;
-use holw_core::sha256::{sha256, to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::sha256::{sha256, to_hex, Hash};
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
 
 /// Default deterministic DetWasm fuel budget for querying all 6 discovery policy slots.

@@ -27,9 +27,9 @@ use archive_theories::prov_holw_v2::{
     C_BCONS, C_BNIL, C_BYTE_TO_NAT, C_ENC_LE32, C_LIST_LEN, C_LIST_NTH, C_NAT_ADD, C_NAT_LE,
     C_NAT_LT, C_NAT_MOD, C_NAT_MUL, C_POW2_16, C_POW2_24, C_POW2_32, C_POW2_64, C_POW2_8,
 };
-use holw_core::core::Core;
-use holw_core::hol::{ConstSig, HolArena, TermId, TypeId};
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{ConstSig, HolArena, TermId, TypeId};
+use holw_sdk::sha256::Hash;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
 use crate::num_lemmas::{
@@ -4565,7 +4565,7 @@ pub fn admit_cf_vm_theorems(
             let vy = al.mk_fvar(1, nat);
             let vz = al.mk_fvar(2, nat);
             let concl = { let _u560 = mk_nat_lt(&mut al, vx, vy); let _u561 = { let _u858 = mk_nat_add(&mut al, vz, vx); let _u859 = mk_nat_add(&mut al, vz, vy); mk_nat_lt(&mut al, _u858, _u859) }; mk_c_imp(&mut al, _u560, _u561) };
-            holw_core::holb::hash_thm_concl(&al, concl).map_err(|e| format!("lt_add_l hash: {e:?}"))?
+            holw_sdk::holb::hash_thm_concl(&al, concl).map_err(|e| format!("lt_add_l hash: {e:?}"))?
         };
         let lt_add_l = ref_core_thm(core, &mut tp, lt_add_l_h)?;
         let add_c = tp.arena_mut().mk_const0(C_NAT_ADD);
@@ -4887,7 +4887,7 @@ pub fn admit_cf_vm_theorems(
             let vy = am.mk_fvar(1, nat);
             let vz = am.mk_fvar(2, nat);
             let concl = { let _u658 = { let _u912 = mk_nat_mul(&mut am, vx, vy); mk_nat_mul(&mut am, _u912, vz) }; let _u659 = { let _u913 = mk_nat_mul(&mut am, vy, vz); mk_nat_mul(&mut am, vx, _u913) }; am.mk_eq_typed(nat, _u658, _u659) };
-            holw_core::holb::hash_thm_concl(&am, concl).map_err(|e| format!("ma hash: {e:?}"))?
+            holw_sdk::holb::hash_thm_concl(&am, concl).map_err(|e| format!("ma hash: {e:?}"))?
         };
         let ma = ref_core_thm(core, &mut tp, mul_assoc_h)?;
 

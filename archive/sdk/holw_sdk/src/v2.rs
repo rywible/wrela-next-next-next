@@ -8,10 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
-use holw_core::hol::{
-    HolArena, Kernel, ProofOp, TermId, TermKind, TypeId, TypeKind, CONST_CHOICE as LEGACY_CHOICE,
-    CONST_EQ as LEGACY_EQ, CONST_IND_TYPE_ID as LEGACY_TY_IND, TY_BOOL as LEGACY_TY_BOOL,
-    TY_FUN as LEGACY_TY_FUN,
+use crate::hol::{
+    ConstSig, FoundationalAxiomKind, HolArena, Kernel, ProofOp, TermId, TermKind, TypeId, TypeKind,
+    CONST_CHOICE as LEGACY_CHOICE, CONST_EQ as LEGACY_EQ, CONST_IND_TYPE_ID as LEGACY_TY_IND,
+    TY_BOOL as LEGACY_TY_BOOL, TY_FUN as LEGACY_TY_FUN,
 };
 
 // ============================================================================
@@ -2215,9 +2215,9 @@ where
             },
             ProofOp::FoundationalAxiom(kind) => {
                 let k = match kind {
-                    holw_core::hol::FoundationalAxiomKind::HolEta => 0u8,
-                    holw_core::hol::FoundationalAxiomKind::HolChoice => 1u8,
-                    holw_core::hol::FoundationalAxiomKind::HolInfinity => 2u8,
+                    FoundationalAxiomKind::HolEta => 0u8,
+                    FoundationalAxiomKind::HolChoice => 1u8,
+                    FoundationalAxiomKind::HolInfinity => 2u8,
                     _ => {
                         return Err(V2Error::InvalidArg(
                             "non-0x07 Wasm axiom forbidden in .holb v2".to_string(),
@@ -2512,7 +2512,7 @@ pub fn soundness_template_with<F>(
     resolve_const: F,
 ) -> Result<TermId, V2Error>
 where
-    F: Fn(&HolArena, u32) -> Option<holw_core::hol::ConstSig>,
+    F: Fn(&HolArena, u32) -> Option<ConstSig>,
 {
     let prov_sig = resolve_const(arena, C_PROV_HOLW_V2)
         .ok_or_else(|| V2Error::MissingDef("C_PROV_HOLW (0x30100000) not in arena".to_string()))?;

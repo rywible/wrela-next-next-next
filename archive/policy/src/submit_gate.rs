@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, TermId, TermKind, CONST_EQ};
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, TermId, TermKind, CONST_EQ};
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{from_hex, sha256, to_hex, Hash};
 use holw_sdk::detwasm::parse_det_wasm;
 
 use crate::activate::{

@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use holw_sdk::detwasm::{decode_alu, eval_alu, AluOp};
-use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
+use holw_sdk::sha256::{from_hex, sha256, to_hex, Hash};
 use holw_sdk::detwasm::{
     eval_module_bytes, parse_det_wasm, ParseError, Trap, Val, ValType, VmOutcome,
     DEFAULT_MAX_MEM_PAGES, MAX_MEM_PAGES, PAGE_ALLOC_FUEL,
@@ -6470,8 +6470,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use archive_prelude::admit_prelude;
-    use holw_core::core::Core;
-    use holw_core::sha256::sha256;
+    use holw_sdk::core::Core;
+    use holw_sdk::sha256::sha256;
     use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm};
     use holw_sdk::WasmBuilder;
     use mini_rust_to_wasm::{admit_eq_checker_spec, load_eq_checker_spec};

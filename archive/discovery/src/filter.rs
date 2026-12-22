@@ -5,10 +5,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 
 use archive_provers::WrappingI32Expr;
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, HolError};
-use holw_core::holb::hash_thm_concl;
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, HolError};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::sha256::Hash;
 
 use crate::expr::{expr_cost, CanonicalEquation};
 use crate::probes::{

@@ -21,9 +21,9 @@ pub mod theory_reuse;
 pub mod trace;
 pub mod wasm_rewrite;
 
-use holw_core::hol::{HolArena, HolError, TermId, TypeId};
-use holw_core::holb::hash_thm_concl;
-use holw_core::sha256::Hash;
+use holw_sdk::hol::{HolArena, HolError, TermId, TypeId};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::sha256::Hash;
 use holw_sdk::ProofBuilder;
 
 pub use archive_policy::{

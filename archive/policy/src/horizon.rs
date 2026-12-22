@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use archive_prelude::PreludeHashes;
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::HolArena;
-use holw_core::holb::decode_holb;
-use holw_core::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{sha256, to_hex, Hash};
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::HolArena;
+use holw_sdk::holb::decode_holb;
+use holw_sdk::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{sha256, to_hex, Hash};
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use mini_rust_to_wasm::{
     expected_checker_domain_thm_hash, precheck_checker_soundness, prove_checker_refines,
@@ -953,7 +953,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use archive_prelude::admit_prelude;
-    use holw_core::core::Core;
+    use holw_sdk::core::Core;
     use mini_rust_to_wasm::{
         admit_eq_checker_spec, compile_file_to_wasm, load_eq_checker_spec,
     };

@@ -50,14 +50,14 @@
 
 use std::sync::OnceLock;
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     AxiomSet, ConstSig, FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, TypeId,
     CONST_CHOICE,
 };
-use holw_core::holb::hash_thm_concl;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::Hash;
 
 use crate::logic::{
     admit_or_reuse_def_const, admit_type_with_bijection, admit_unfold_eq, dest_app,
@@ -233,26 +233,26 @@ impl std::fmt::Display for SwitchProofError {
                 write!(
                     f,
                     "missing switch theorem {} in Core",
-                    holw_core::sha256::to_hex(h)
+                    holw_sdk::sha256::to_hex(h)
                 )
             }
             Self::OpenHypotheses(h) => {
                 write!(
                     f,
                     "switch theorem {} has open hypotheses",
-                    holw_core::sha256::to_hex(h)
+                    holw_sdk::sha256::to_hex(h)
                 )
             }
             Self::ForbiddenAxioms { thm_hash, bad_mask } => write!(
                 f,
                 "switch theorem {} uses forbidden axioms 0x{bad_mask:x}",
-                holw_core::sha256::to_hex(thm_hash)
+                holw_sdk::sha256::to_hex(thm_hash)
             ),
             Self::ConclusionMismatch { expected, got } => write!(
                 f,
                 "switch theorem conclusion mismatch: expected {}, got {}",
-                holw_core::sha256::to_hex(expected),
-                holw_core::sha256::to_hex(got)
+                holw_sdk::sha256::to_hex(expected),
+                holw_sdk::sha256::to_hex(got)
             ),
             Self::Hol(msg) => write!(f, "HOL error: {msg}"),
             Self::Core(msg) => write!(f, "Core error: {msg}"),
@@ -2449,7 +2449,7 @@ fn build_switch_gate_base_holb() -> Result<(Vec<u8>, SwitchGateBaseHashes), HolE
         let id_ty = tp.arena_mut().ty_fun(sn, sn);
         let ar_concl = tp.arena_mut().mk_eq_typed(id_ty, ar_lhs, ar_rhs);
         tp.raw_emit(
-            holw_core::hol::ProofOp::DefType {
+            holw_sdk::hol::ProofOp::DefType {
                 ty_id: TY_SW_NAT,
                 ty_arity: 0,
                 abs_id: C_SW_ABS_NAT,
@@ -19905,7 +19905,7 @@ fn prove_conc_policy_wf_bool(
     let po_tms: Vec<TermId> = pol.order.iter().map(|&v| mk_nat_numeral(tp.arena_mut(), v)).collect();
     let lo2 = prove_list_len(tp, &m.na, n, &po_tms);
     let lo_eq = tp.trans(lo1, lo2);
-    let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![n]);
+    let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![n]);
     let c2_1 = tp.app2_eq(eq_c, lw_eq, lo_eq);
     let c2_2 = prove_nat_eq_bool(tp, &m.na, pol.prior_weights.len() as u128, pol.order.len() as u128);
     let c2_eq = tp.trans(c2_1, c2_2);
@@ -20013,7 +20013,7 @@ fn prove_conc_safe_patch_bool(
     let e_pk = tp.app_many_eq(pkc_c, &[pk_proj, r_fw, r_fp]);
     let f_wu_ty = ty_fun_many(tp.arena_mut(), &[w_ty, n, op_pol], b);
     let f_psu_ty = tp.arena_mut().ty_fun(pol_ty, b);
-    let eq_n_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![n]);
+    let eq_n_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![n]);
     let and_c = tp.arena_mut().mk_const0(C_AND);
 
     match &patch.kind {
@@ -24319,8 +24319,8 @@ pub fn godel_switch_inventory(h: &GodelSwitchHashes) -> Vec<TheoremInventoryEntr
 mod tests {
     use std::time::Instant;
 
-    use holw_core::core::Core;
-    use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+    use holw_sdk::core::Core;
+    use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 
     use super::{
         admit_eval_rollout_and_gate_claim, admit_eval_rollout_switch_gate,

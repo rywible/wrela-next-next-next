@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{HolArena, HolError, TermId};
-use holw_core::holb::hash_thm_concl;
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{HolArena, HolError, TermId};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
 use holw_sdk::{
     checker_spec_formula, mk_and_rhs, mk_c_imp, mk_c_true, mk_imp_rhs, policy_surjective_formula,
     truth_table_spec_formula, CheckerCase, PreludeRefs, ProofBuilder, C_AND, C_IMP, C_TRUE,
@@ -256,8 +256,8 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use holw_core::core::Core;
-    use holw_core::hol::AxiomSet;
+    use holw_sdk::core::Core;
+    use holw_sdk::hol::AxiomSet;
     use holw_sdk::CheckerCase;
 
     use super::{

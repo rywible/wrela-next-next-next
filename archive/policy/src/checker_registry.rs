@@ -1,5 +1,5 @@
-use holw_core::core::{Core, RegisteredChecker};
-use holw_core::sha256::Hash;
+use holw_sdk::core::{Core, RegisteredChecker};
+use holw_sdk::sha256::Hash;
 
 pub fn resolve_checker_by_hash<'a>(
     core: &'a Core,

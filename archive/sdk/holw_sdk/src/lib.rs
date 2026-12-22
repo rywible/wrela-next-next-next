@@ -1,10 +1,20 @@
 #![forbid(unsafe_code)]
 
+pub mod cas;
+pub mod core;
+mod decisions;
 pub mod detwasm;
+pub mod hol;
+pub mod holb;
+mod pins;
 pub mod proof;
 pub mod proofs;
+pub mod relation;
+pub use holw_core::seed;
+pub mod sha256;
 pub mod v2;
 pub mod wasm_asm;
+pub mod wasm_axioms;
 
 pub const SDK_VERSION: u32 = 1;
 

@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use archive_provers::WrappingI32Expr;
-use holw_core::sha256::{from_hex, to_hex, Hash, Sha256};
+use holw_sdk::sha256::{from_hex, to_hex, Hash, Sha256};
 
 use crate::expr::parse_wrapping_expr;
 use crate::separating::SeparatingSetSpec;

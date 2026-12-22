@@ -20,14 +20,14 @@ use archive_theories::prov_holw::{
     admit_checker_eval_rollout_switch_dominance, mk_poly34_agrees_app, mk_poly34_agrees_body,
     register_prov_holw_sigs, ProvHolwHashes, POLY34_PROBE_COUNT,
 };
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, CONST_WASM_STEP,
 };
-use holw_core::holb::{encode_term_canonical, encode_wchk, hash_thm_concl};
-use holw_core::relation::{AdmitEntry, Relationship};
-use holw_core::sha256::Hash;
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_sdk::holb::{encode_term_canonical, encode_wchk, hash_thm_concl};
+use holw_sdk::relation::{AdmitEntry, Relationship};
+use holw_sdk::sha256::Hash;
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 
 pub use poly34_checker::{
     build_checker_vm_input, emit_k1_poly34_checker_wasm, emit_k2_fast_horner_checker_wasm,
@@ -602,10 +602,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use archive_theories::prov_holw::admit_prov_holw;
-    use holw_core::core::{Core, CoreError};
-    use holw_core::hol::HolArena;
-    use holw_core::holb::{encode_term_canonical, encode_wchk, hash_thm_concl};
-    use holw_core::relation::Relationship;
+    use holw_sdk::core::{Core, CoreError};
+    use holw_sdk::hol::HolArena;
+    use holw_sdk::holb::{encode_term_canonical, encode_wchk, hash_thm_concl};
+    use holw_sdk::relation::Relationship;
     use holw_sdk::detwasm::{Val, VmOutcome};
 
     use super::*;
@@ -711,10 +711,10 @@ mod tests {
         let (k1_hash, k2_hash, k1_poly_thm, k0_consumer_thm, k2_poly_thm, fb_thm) = {
             let mut core = Core::open(&dir).expect("open cas");
             let h = admit_prov_holw(&mut core).expect("admit Prov_HOLW");
-            let k1_expected = holw_core::sha256::sha256(
+            let k1_expected = holw_sdk::sha256::sha256(
                 &emit_k1_poly34_checker_wasm().expect("emit K_1"),
             );
-            let k2_expected = holw_core::sha256::sha256(
+            let k2_expected = holw_sdk::sha256::sha256(
                 &search_k2_schedule().expect("synthesize K_2").1,
             );
             let k1 = register_k1_poly34_checker(&mut core, &h).expect("register K_1");
@@ -850,8 +850,8 @@ mod tests {
             verify_checker_registration_audit_log, ActivationSnapshot, Activator,
             CHECKER_REGISTRATION_AUDIT_SPLIT,
         };
-        use holw_core::relation::ScoreRecord;
-        use holw_core::sha256::to_hex;
+        use holw_sdk::relation::ScoreRecord;
+        use holw_sdk::sha256::to_hex;
 
         let dump_dir = std::env::var_os("PR39_DUMP_E2E_CAS").map(PathBuf::from);
         let dir = if let Some(ref d) = dump_dir {

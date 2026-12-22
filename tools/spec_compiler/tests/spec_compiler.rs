@@ -1,10 +1,10 @@
 use std::path::Path;
 use std::process::Command;
 
-use holw_core::core::Core;
-use holw_core::hol::{AxiomSet, Kernel};
-use holw_core::relation::Relationship;
-use holw_core::sha256::to_hex;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{AxiomSet, Kernel};
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::to_hex;
 use spec_compiler::{compile_file, compile_source, spec_const_id, SpecError, SPEC_CONST_BASE};
 
 fn repo_root() -> &'static Path {
@@ -240,8 +240,8 @@ fn nested_spec(c: CheckCase, inp: Bytes) -> bool {
     let spec_entry = core.admit(&eq_spec.holb, Relationship::Theorem).expect("admit eq_checker_spec");
     assert_eq!(spec_entry.thm_hash, eq_spec.thm_hash);
 
-    let ref_ops = [holw_core::hol::ProofOp::RefThm(spec_entry.thm_hash)];
-    let ref_holb = holw_core::holb::encode_holb(core.kernel().arena(), &ref_ops).expect("encode RefThm");
+    let ref_ops = [holw_sdk::hol::ProofOp::RefThm(spec_entry.thm_hash)];
+    let ref_holb = holw_sdk::holb::encode_holb(core.kernel().arena(), &ref_ops).expect("encode RefThm");
     let mut ref_k = Kernel::new();
     let (h1, _) = ref_k.verify_holb(&eq_spec.holb).expect("seed standalone kernel");
     assert_eq!(h1, spec_entry.thm_hash);

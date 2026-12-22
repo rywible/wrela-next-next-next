@@ -19,11 +19,11 @@ use archive_provers::{
     CatalogPreloadStatusFilter, LemmaLibrary, LevinSearchBudget, ProofGoal, ProofSearchOutcome,
     WrappingI32Expr, C_SEATS_REF_SPEC,
 };
-use holw_core::core::Core;
-use holw_core::hol::{FoundationalAxiomKind, HolArena, ProofOp, TermKind, CONST_WASM_STEP};
-use holw_core::holb::encode_holb;
-use holw_core::relation::Relationship;
-use holw_core::sha256::{to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::hol::{FoundationalAxiomKind, HolArena, ProofOp, TermKind, CONST_WASM_STEP};
+use holw_sdk::holb::encode_holb;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::{to_hex, Hash};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true, ProofBuilder, WasmBuilder};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -988,7 +988,7 @@ fn perf_1000_catalog_entries_query_json_under_50ms_release() {
 
 fn splice_ref_thm_dependency(holb_bytes: &[u8], cite_thm: Hash) -> Vec<u8> {
     let mut arena = HolArena::new();
-    let mut ops = holw_core::holb::decode_holb(&mut arena, holb_bytes).expect("decode holb");
+    let mut ops = holw_sdk::holb::decode_holb(&mut arena, holb_bytes).expect("decode holb");
     let prev_idx = (ops.len() - 1) as u32;
     let ref_idx = ops.len() as u32;
     ops.push(ProofOp::RefThm(cite_thm));

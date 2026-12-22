@@ -32,16 +32,16 @@ use archive_theories::probability::{
     C_MPOLY_VAR, C_NAT_POW, C_PR_LE, C_TRIAL_SPACE,
 };
 pub use archive_theories::probability::{admit_probability_theories, ProbabilityTheoryHashes};
-use holw_core::core::Core;
-use holw_core::hol::{
+use holw_sdk::core::Core;
+use holw_sdk::hol::{
     HolArena, TermId, TermKind, TypeId, TypeKind, CONST_CHOICE, CONST_ENCODE_I32_LE, CONST_EQ,
     CONST_EVAL_WASM, CONST_IND_TYPE_ID, CONST_OUTCOME_OK_I32, CONST_WASM_DECODE_OK,
     CONST_WASM_IS_OK, CONST_WASM_STEP, TY_BOOL, TY_BYTES, TY_FUN, TY_HASH, TY_OUTCOME, TY_U32,
     TY_U64,
 };
-use holw_core::holb::hash_thm_concl;
-use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
-use holw_core::sha256::{from_hex, sha256, to_hex, Hash};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+use holw_sdk::sha256::{from_hex, sha256, to_hex, Hash};
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{C_AND, C_IMP, C_TRUE};
 
@@ -207,8 +207,8 @@ impl ExactBigUint {
         }
         let mut out = Vec::with_capacity(self.limbs.len());
         let mut borrow = 0u128;
-        for i in 0..self.limbs.len() {
-            let a = u128::from(self.limbs[i]);
+        for (i, &limb) in self.limbs.iter().enumerate() {
+            let a = u128::from(limb);
             let b = u128::from(*rhs.limbs.get(i).unwrap_or(&0)) + borrow;
             if a >= b {
                 out.push((a - b) as u64);
@@ -1356,7 +1356,7 @@ pub fn inspect_wasm_eval_accept_thm(
 
 fn extract_wasm_eval_accept_from_concl(
     arena: &HolArena,
-    concl: holw_core::hol::TermId,
+    concl: holw_sdk::hol::TermId,
 ) -> Result<(Hash, Vec<u8>, u64), RiskLedgerError> {
     // Conclusion has shape `((= (CONST_EVAL_WASM wasm_hash input_bytes fuel)) OutcomeLit(Ok(Some(I32(1)))))`
     let TermKind::App(eq_lhs, rhs) = arena
@@ -3640,7 +3640,7 @@ fn term_mentions_target_hash(arena: &HolArena, root: TermId, target_hash: &Hash)
 
 fn entry_binds_target_bound(
     core: &Core,
-    entry: &holw_core::relation::AdmitEntry,
+    entry: &holw_sdk::relation::AdmitEntry,
     concl: TermId,
     target_bound_thm_hash: Hash,
 ) -> bool {
@@ -4707,11 +4707,11 @@ pub fn verify_holb_deductive_isolation(
         return Ok(());
     }
     let mut arena = HolArena::new();
-    let ops = holw_core::holb::decode_holb(&mut arena, holb_bytes).map_err(|e| {
+    let ops = holw_sdk::holb::decode_holb(&mut arena, holb_bytes).map_err(|e| {
         RiskLedgerError::ScopeViolation(format!("failed to decode .holb for isolation check: {e:?}"))
     })?;
     for op in ops {
-        if let holw_core::hol::ProofOp::RefThm(dep_hash) = op {
+        if let holw_sdk::hol::ProofOp::RefThm(dep_hash) = op {
             verify_deductive_thm_isolation(core, dep_hash, probabilistic_thms)?;
         }
     }
@@ -4770,10 +4770,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     use archive_prelude::admit_prelude;
-    use holw_core::core::Core;
-    use holw_core::hol::{FoundationalAxiomKind, HolArena, TermKind};
-    use holw_core::relation::Relationship;
-    use holw_core::sha256::sha256;
+    use holw_sdk::core::Core;
+    use holw_sdk::hol::{FoundationalAxiomKind, HolArena, TermKind};
+    use holw_sdk::relation::Relationship;
+    use holw_sdk::sha256::sha256;
     use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
     use holw_sdk::{mk_eval_eq_term, ProofBuilder, WasmBuilder};
 

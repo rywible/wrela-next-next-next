@@ -1,8 +1,8 @@
 use archive_prelude::admit_prelude;
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, TermKind};
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, TermKind};
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{mk_eval_eq_term, ProofBuilder, WasmBuilder};
 use mini_rust_to_wasm::{
@@ -480,7 +480,7 @@ fn pinned_pr35_checker_hashes_match_emitted_wasm() {
     #[path = "../../checkers/probabilistic_checkers.rs"]
     mod pr35_checkers;
 
-    use holw_core::sha256::sha256;
+    use holw_sdk::sha256::sha256;
     use archive_policy::risk_ledger::{
         canonical_freivalds_checker_wasm_hash, canonical_sz_checker_wasm_hash,
     };

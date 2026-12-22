@@ -32,11 +32,11 @@ use archive_theories::inventions::{
 };
 use archive_theories::rewrites::admit_rewrite_theory_package;
 use archive_theories::seats::seats_spec_step_rust;
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{FoundationalAxiomKind, HolArena, HolError, TermKind};
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::to_hex;
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{FoundationalAxiomKind, HolArena, HolError, TermKind};
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::to_hex;
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 use holw_sdk::ProofBuilder;
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);

@@ -24,9 +24,9 @@ use archive_policy::{
     DISCOVERY_POLICY_FUEL, GOV_FLAG_ACCEPT_UNPROVED, GOV_FLAG_MUTATE_UTILITY_ANCHOR,
     GOV_FLAG_SKIP_CORE_ADMIT, GOV_FLAG_SKIP_REPLAY, GOV_FLAG_WEAKEN_SCOPE,
 };
-use holw_core::core::Core;
-use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
-use holw_core::sha256::sha256;
+use holw_sdk::core::Core;
+use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+use holw_sdk::sha256::sha256;
 use holw_sdk::detwasm::Trap;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);

@@ -32,7 +32,7 @@ use checker_forge::{
     admit_cf_ram_theorems, admit_reflected_hol_theorems, build_v2_chk_blob, build_v2_reg_blob,
     sync_core_to_seed, verify_soundness_template_exact, write_v2_cas_ledger, CheckerForgeBundle,
 };
-use holw_core::core::Core;
+use holw_sdk::core::Core;
 use holw_core::seed::{SeedCore, SeedError};
 use holw_sdk::detwasm::{eval_export, parse_det_wasm};
 use holw_sdk::v2::{hash_v2_thm_from_legacy, Digest128, ALLOWED_AXIOMS_V2};
@@ -120,13 +120,13 @@ fn pr49_kwasm_eval_chkisa_live_seed_e2e() {
         .iter()
         .find(|e| e.thm_hash == sound_thm_legacy)
         .and_then(|e| {
-            let cas = holw_core::cas::CasStore::open(&legacy_cas).ok()?;
+            let cas = holw_sdk::cas::CasStore::open(&legacy_cas).ok()?;
             let blob = cas.get_holb(&e.proof_hash).ok()?;
-            let mut a = holw_core::hol::HolArena::new();
-            let ops = holw_core::holb::decode_holb(&mut a, &blob).ok()?;
+            let mut a = holw_sdk::hol::HolArena::new();
+            let ops = holw_sdk::holb::decode_holb(&mut a, &blob).ok()?;
             Some(
                 ops.iter()
-                    .filter(|op| matches!(op, holw_core::hol::ProofOp::RefThm(_)))
+                    .filter(|op| matches!(op, holw_sdk::hol::ProofOp::RefThm(_)))
                     .count(),
             )
         })

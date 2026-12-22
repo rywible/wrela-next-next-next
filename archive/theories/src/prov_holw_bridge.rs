@@ -3,7 +3,7 @@
 //! All IDs in `0x300B_0000..=0x300B_00FF` and `PROV_HOLW_PIN_HEX` are audited against
 //! `core/src/pins.rs`. Derived soundness and induction proofs live in `archive/theories/`.
 
-use holw_core::hol::{HolArena, TermId, TypeId, CONST_PACK_WCHK_INPUT};
+use holw_sdk::hol::{HolArena, TermId, TypeId, CONST_PACK_WCHK_INPUT};
 
 /// Pinned `HOLW-DEFINITIONS-V1` SHA-256 digest checked by `core/src/pins.rs::prov`.
 pub const PROV_HOLW_PIN_HEX: &str =

@@ -7,16 +7,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // Real pinned definitions are built in the archive. Cargo must not make
 // the core depend on those builders, even as dev-dependencies.
 use archive_theories::prov_holw::{admit_checker_eval_rollout_switch_dominance, admit_prov_holw, C_PROV_HOLW, HOLW_REFL_WITNESS_BYTES};
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, ProofOp, TermId, TermKind, TypeId, CONST_CHOICE,
     CONST_EVAL_WASM, CONST_WASM_STEP,
 };
-use holw_core::holb::{encode_holb, encode_wchk, hash_thm_concl};
-use holw_core::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{to_hex, Hash};
+use holw_sdk::holb::{encode_holb, encode_wchk, hash_thm_concl};
+use holw_sdk::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{to_hex, Hash};
 use holw_sdk::detwasm::{Trap, Val, VmOutcome};
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1292,7 +1292,7 @@ fn setup_variant(core: &mut Core, fake_prov: bool, fake_pack: bool) -> TestTheor
         let vpi = a.mk_fvar(1, tb);
         let vphi = a.mk_fvar(2, tb);
         let vf = a.mk_fvar(3, tu64);
-        let pack = a.mk_const0(if fake_pack { C_PACK } else { holw_core::hol::CONST_PACK_WCHK_INPUT });
+        let pack = a.mk_const0(if fake_pack { C_PACK } else { holw_sdk::hol::CONST_PACK_WCHK_INPUT });
         let p1 = a.mk_app(pack, vpi);
         let inp = a.mk_app(p1, vphi);
         let ev = a.mk_const0(CONST_EVAL_WASM);

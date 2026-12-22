@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use holw_core::sha256::Hash;
-use holw_core::wasm_axioms::SymbolicAluOp;
+use holw_sdk::sha256::Hash;
+use holw_sdk::wasm_axioms::SymbolicAluOp;
 
 use crate::egraph::OptExpr;
 
@@ -1325,8 +1325,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use holw_core::core::Core;
-    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+    use holw_sdk::core::Core;
+    use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
     use wrela_lower::{
         admit_wrapping_i32_rewrite, DEFAULT_WRAPPING_I32_FUEL, DEFAULT_WRAPPING_I32_PROBES,
     };

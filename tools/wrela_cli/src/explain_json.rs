@@ -15,8 +15,8 @@ use archive_policy::{
     CostScoreBreakdown, DeploymentUtility, DyadicRisk, EscalationJobStatus, ProofEscalationJob,
     ProofScope, RiskLedgerReplaySummary, UtilityInterval,
 };
-use holw_core::core::Core;
-use holw_core::sha256::to_hex;
+use holw_sdk::core::Core;
+use holw_sdk::sha256::to_hex;
 use wrela_ir::{compile_wrela_source, EffectEquivContract, MachineIr, ProgramIr};
 use wrela_lower::{
     burst_durable_store_trace, lower_durable_store_exact, lower_durable_store_group_commit,

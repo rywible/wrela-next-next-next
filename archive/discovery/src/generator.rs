@@ -14,8 +14,8 @@ use archive_theories::rewrites::{
     C_W32_AND, C_W32_EQ, C_W32_EQZ, C_W32_GE_U, C_W32_LE_S, C_W32_LT_U, C_W32_MUL, C_W32_NE,
     C_W32_OR, C_W32_SHL, C_W32_SHR_U, C_W32_SUB, C_W32_XOR,
 };
-use holw_core::core::Core;
-use holw_core::wasm_axioms::SymbolicAluOp;
+use holw_sdk::core::Core;
+use holw_sdk::wasm_axioms::SymbolicAluOp;
 
 use crate::expr::{expr_arity_mask, expr_cost, expr_depth, expr_op_mask, BINARY_ALU_OPS};
 use crate::filter::CandidateFilter;

@@ -625,9 +625,9 @@ mod tests {
         C_ISQRT_WORKLOAD_DOM,
     };
     use archive_theories::las_vegas::admit_las_vegas_theory;
-    use holw_core::core::Core;
-    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-    use holw_core::sha256::to_hex;
+    use holw_sdk::core::Core;
+    use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+    use holw_sdk::sha256::to_hex;
 
     use super::*;
 

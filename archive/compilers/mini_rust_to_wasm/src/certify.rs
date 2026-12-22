@@ -1,9 +1,9 @@
 use std::fmt;
 use std::path::Path;
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{HolArena, HolError, TermId, TermKind};
-use holw_core::sha256::Hash;
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{HolArena, HolError, TermId, TermKind};
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
 use holw_sdk::{
     mk_c_and, mk_conj_list, mk_eval_eq_term, mk_eval_wasm_term, PreludeRefs, ProofBuilder,
@@ -153,7 +153,7 @@ fn build_eq_checker_fold_holb(
 
     let body = mk_spec_body(pb.arena_mut(), vc, vl, vr, vi, vf);
     let concl = pb.arena_mut().mk_eq_typed(tbool, body, app_tm);
-    let fold_hash = holw_core::holb::hash_thm_concl(pb.arena(), concl)?;
+    let fold_hash = holw_sdk::holb::hash_thm_concl(pb.arena(), concl)?;
     Ok((holb, fold_hash))
 }
 
@@ -183,10 +183,10 @@ pub fn load_eq_checker_spec(spec_path: &Path) -> Result<EqCheckerSpec, CertError
 
 pub fn admit_eq_checker_spec(core: &mut Core, spec: &EqCheckerSpec) -> Result<Hash, CoreError> {
     if core.kernel().get_thm(&spec.spec_thm_hash).is_none() {
-        core.admit(&spec.spec_holb, holw_core::relation::Relationship::Theorem)?;
+        core.admit(&spec.spec_holb, holw_sdk::relation::Relationship::Theorem)?;
     }
     if core.kernel().get_thm(&spec.fold_thm_hash).is_none() {
-        let entry = core.admit(&spec.fold_holb, holw_core::relation::Relationship::Theorem)?;
+        let entry = core.admit(&spec.fold_holb, holw_sdk::relation::Relationship::Theorem)?;
         debug_assert_eq!(entry.thm_hash, spec.fold_thm_hash);
     }
     Ok(spec.spec_thm_hash)
@@ -292,7 +292,7 @@ struct SharedSpecCtx {
     fuel: u64,
     truth_prim: u32,
     r_fvar: u32,
-    bbb: holw_core::hol::TypeId,
+    bbb: holw_sdk::hol::TypeId,
     fold_cf: u32,
 }
 
@@ -501,7 +501,7 @@ pub fn expected_checker_domain_thm_hash(
 ) -> Result<Hash, HolError> {
     let mut arena = HolArena::new();
     let concl = checker_domain_formula(&mut arena, spec.spec_const_id, checker_hash, domain, fuel)?;
-    holw_core::holb::hash_thm_concl(&arena, concl)
+    holw_sdk::holb::hash_thm_concl(&arena, concl)
 }
 
 pub fn prove_sound_checker_domain(

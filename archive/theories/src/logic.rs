@@ -10,13 +10,13 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
 use archive_prelude::{admit_prelude, PreludeHashes};
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, HolError, ProofOp, TermId, TermKind, TypeId,
 };
-use holw_core::holb::hash_thm_concl;
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true, ProofBuilder, C_AND, C_IMP, C_TRUE};
 
 // Dedicated constant & type ID block for `archive/theories/src/logic.rs` (`0x3000_0000..0x3000_00FF`).
@@ -1243,7 +1243,7 @@ impl<'a> TheoryProof<'a> {
         let vp = self.pb.arena_mut().mk_fvar(0, pty);
         let vx = self.pb.arena_mut().mk_fvar(1, tv0);
         let px = self.pb.arena_mut().mk_app(vp, vx);
-        let ch = self.pb.arena_mut().mk_const(holw_core::hol::CONST_CHOICE, vec![tv0]);
+        let ch = self.pb.arena_mut().mk_const(holw_sdk::hol::CONST_CHOICE, vec![tv0]);
         let cp = self.pb.arena_mut().mk_app(ch, vp);
         let pcp = self.pb.arena_mut().mk_app(vp, cp);
         let schema = mk_c_imp(self.pb.arena_mut(), px, pcp);
@@ -1788,7 +1788,7 @@ fn mk_cond_rhs(arena: &mut HolArena) -> TermId {
     let c2 = mk_c_imp(arena, nb, x_eq_e);
     let body = mk_c_and(arena, c1, c2);
     let pred = mk_lam(arena, 3, tv0, body);
-    let ch = arena.mk_const(holw_core::hol::CONST_CHOICE, vec![tv0]);
+    let ch = arena.mk_const(holw_sdk::hol::CONST_CHOICE, vec![tv0]);
     let res = arena.mk_app(ch, pred);
     let l_e = mk_lam(arena, 2, tv0, res);
     let l_t = mk_lam(arena, 1, tv0, l_e);
@@ -1852,7 +1852,7 @@ fn mk_fst_rhs(arena: &mut HolArena) -> TermId {
     let eq = arena.mk_eq_typed(tp, vp, pr);
     let ex_b = mk_c_exists(arena, 2, tv1, eq);
     let pred = mk_lam(arena, 1, tv0, ex_b);
-    let ch = arena.mk_const(holw_core::hol::CONST_CHOICE, vec![tv0]);
+    let ch = arena.mk_const(holw_sdk::hol::CONST_CHOICE, vec![tv0]);
     let body = arena.mk_app(ch, pred);
     mk_lam(arena, 0, tp, body)
 }
@@ -1868,7 +1868,7 @@ fn mk_snd_rhs(arena: &mut HolArena) -> TermId {
     let eq = arena.mk_eq_typed(tp, vp, pr);
     let ex_a = mk_c_exists(arena, 2, tv0, eq);
     let pred = mk_lam(arena, 1, tv1, ex_a);
-    let ch = arena.mk_const(holw_core::hol::CONST_CHOICE, vec![tv1]);
+    let ch = arena.mk_const(holw_sdk::hol::CONST_CHOICE, vec![tv1]);
     let body = arena.mk_app(ch, pred);
     mk_lam(arena, 0, tp, body)
 }
@@ -2409,7 +2409,7 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
         let vp = a.mk_fvar(0, pty);
         let vx = a.mk_fvar(1, tv0);
         let px = a.mk_app(vp, vx);
-        let ch = a.mk_const(holw_core::hol::CONST_CHOICE, vec![tv0]);
+        let ch = a.mk_const(holw_sdk::hol::CONST_CHOICE, vec![tv0]);
         let cp = a.mk_app(ch, vp);
         let pcp = a.mk_app(vp, cp);
         let prim_concl = a.mk_imp(px, pcp);
@@ -2456,7 +2456,7 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
             let c2 = mk_c_imp(&mut a, nb, xe);
             let body = mk_c_and(&mut a, c1, c2);
             let pred = mk_lam(&mut a, 3, tv0, body);
-            let ch = a.mk_const(holw_core::hol::CONST_CHOICE, vec![tv0]);
+            let ch = a.mk_const(holw_sdk::hol::CONST_CHOICE, vec![tv0]);
             let rhs = a.mk_app(ch, pred);
             a.mk_eq_typed(tv0, lhs, rhs)
         };
@@ -2512,7 +2512,7 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
             let c2 = mk_c_imp(&mut a, nb, xe);
             let body = mk_c_and(&mut a, c1, c2);
             let pred = mk_lam(&mut a, 3, tv0, body);
-            let ch = a.mk_const(holw_core::hol::CONST_CHOICE, vec![tv0]);
+            let ch = a.mk_const(holw_sdk::hol::CONST_CHOICE, vec![tv0]);
             let rhs = a.mk_app(ch, pred);
             a.mk_eq_typed(tv0, lhs, rhs)
         };
@@ -2561,7 +2561,7 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
         let v_body = mk_c_or(&mut a, x_eq_t, vp);
         let u_pred = mk_lam(&mut a, 1, b, u_body);
         let v_pred = mk_lam(&mut a, 1, b, v_body);
-        let ch_b = a.mk_const(holw_core::hol::CONST_CHOICE, vec![b]);
+        let ch_b = a.mk_const(holw_sdk::hol::CONST_CHOICE, vec![b]);
         let u_val = a.mk_app(ch_b, u_pred);
         let v_val = a.mk_app(ch_b, v_pred);
         let not_p = mk_c_not(&mut a, vp);
@@ -3318,7 +3318,7 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
             let eq = a.mk_eq_typed(tp_ty, vp, pr);
             let eb = mk_c_exists(&mut a, 2, t1, eq);
             let pred = mk_lam(&mut a, 1, t0, eb);
-            let ch = a.mk_const(holw_core::hol::CONST_CHOICE, vec![t0]);
+            let ch = a.mk_const(holw_sdk::hol::CONST_CHOICE, vec![t0]);
             let rhs = a.mk_app(ch, pred);
             a.mk_eq_typed(t0, lhs, rhs)
         };
@@ -3376,7 +3376,7 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
             let eq = a.mk_eq_typed(tp_ty, vp, pr);
             let ea = mk_c_exists(&mut a, 2, t0, eq);
             let pred = mk_lam(&mut a, 1, t1, ea);
-            let ch = a.mk_const(holw_core::hol::CONST_CHOICE, vec![t1]);
+            let ch = a.mk_const(holw_sdk::hol::CONST_CHOICE, vec![t1]);
             let rhs = a.mk_app(ch, pred);
             a.mk_eq_typed(t1, lhs, rhs)
         };
@@ -3586,8 +3586,8 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use holw_core::core::Core;
-    use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+    use holw_sdk::core::Core;
+    use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 
     use super::admit_logic;
 
