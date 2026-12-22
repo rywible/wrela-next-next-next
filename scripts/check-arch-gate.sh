@@ -101,7 +101,7 @@ if [[ "$STAMP_TREE" -eq 1 ]]; then
     exit 1
   fi
   untracked_zone="$(git ls-files --others --exclude-standard -- \
-    core/ specs/ archive/ tools/ tests/ scripts/ .githooks/ .github/ .agents/ AGENTS.md docs/ 2>/dev/null || true)"
+    core/ specs/ archive/ tools/ tests/ scripts/ verification/ .githooks/ .github/ .agents/ AGENTS.md docs/ 2>/dev/null || true)"
   if [[ -n "$untracked_zone" ]]; then
     echo "FAIL: --stamp-tree forbids untracked files inside governed repository paths:" >&2
     echo "$untracked_zone" >&2
@@ -269,6 +269,76 @@ if violations:
     for v in violations:
         print(f"FAIL [zone-dag]: {v}", file=sys.stderr)
     sys.exit(1)
+
+# PR-52: apply exact path and physical line caps to Git blobs, not a possibly
+# dirty checkout. The inventory itself is protected by the kernel write zone.
+inventory = "verification/source-limits.tsv"
+runtime_c = {
+    "core/seed/" + name for name in (
+        "core.h", "hash.h", "hash.c", "hol.c", "ledger.c", "main.c", "vm.c",
+        "tests/test_seed.c", "tests/test_seed_weak.c",
+    )
+} | {"specs/policy/launcher.c", "specs/policy/hash_abi.h", "specs/targets/wasm/effect_launcher.c"}
+
+def check_source_limits(tree):
+    def fail(message):
+        sys.exit(f"FAIL [source-limits] {tree}: {message}")
+
+    listing = subprocess.check_output(["git", "ls-tree", "-rz", tree], cwd=root_dir)
+    paths = {}
+    for item in listing.split(b"\0"):
+        if not item:
+            continue
+        meta, path = item.decode().split("\t", 1)
+        mode, kind, oid = meta.split()
+        if mode not in ("100644", "100755") or kind != "blob":
+            fail(f"non-regular source: {path}")
+        if path.lower().endswith((".py", ".pyc", ".pyo", ".pyw")):
+            fail(f"Python source or bytecode: {path}")
+        if path.lower().endswith((".c", ".h")) and not path.startswith("verification/") and path not in runtime_c:
+            fail(f"C outside the TCB: {path}")
+        if not path.endswith((".wrela", ".hol")):
+            paths[path] = oid
+
+    if inventory not in paths:
+        fail(f"missing {inventory}")
+    limits = {}
+    data = subprocess.check_output(["git", "cat-file", "blob", paths[inventory]], cwd=root_dir)
+    for line in data.decode().splitlines():
+        cap, pin, path = line.split("\t")
+        if path in limits or not cap.isdecimal():
+            fail(f"invalid or duplicate cap: {path}")
+        limits[path] = int(cap), pin
+    if paths.keys() != limits.keys():
+        fail(f"unlisted={sorted(paths.keys() - limits.keys())}, stale={sorted(limits.keys() - paths.keys())}")
+
+    with subprocess.Popen(["git", "cat-file", "--batch"], cwd=root_dir,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as git:
+        for path, oid in paths.items():
+            cap, pin = limits[path]
+            if pin != (oid if path.startswith("core/seed/tests/") else "-"):
+                fail(f"frozen source mismatch: {path}")
+            git.stdin.write((oid + "\n").encode())
+            git.stdin.flush()
+            actual, kind, size = git.stdout.readline().split()
+            blob = git.stdout.read(int(size))
+            if actual.decode() != oid or kind != b"blob" or len(blob) != int(size) or git.stdout.read(1) != b"\n":
+                fail(f"cannot read source: {path}")
+            lines = blob.count(b"\n") + int(bool(blob) and not blob.endswith(b"\n"))
+            if lines > cap:
+                fail(f"{path}: {lines} lines exceed cap of {cap}")
+        git.stdin.close()
+        if git.wait():
+            fail("git cat-file failed")
+    print(f"PASS: source limits ({len(paths)} pinned paths, frozen seed tests, no Python files).")
+
+limits_tree = head_oid
+if head_oid == subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root_dir, text=True).strip():
+    index_tree = subprocess.check_output(["git", "write-tree"], cwd=root_dir, text=True).strip()
+    head_tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=root_dir, text=True).strip()
+    if index_tree != head_tree:
+        limits_tree = index_tree
+check_source_limits(limits_tree)
 
 # --- (d) Zero committed Category-3b scratch check ---
 ls_proc = subprocess.run(
