@@ -185,3 +185,11 @@ dependencies = [
  "holw_sdk",
  "wrela-ir",
 ]
+
+[[package]]
+name = "wrela-self-mine"
+version = "0.1.0"
+dependencies = [
+ "holw-core",
+ "holw_sdk",
+]

@@ -1,0 +1,175 @@
+machine Mine strength non_authoritative defaults SafeDefaultsV1 {
+  type EffectTag = 0..9
+  type PartId = 0..4
+  type MineOp = 1..9
+  type CatalogSubOp = 0..4
+  type StreamId = 1..2
+
+  effect EmitJson(stream: U32, data: Bytes)
+  effect Conjecture(line: Bytes)
+  effect CatalogEntry(out: Bytes, data: Bytes)
+
+  state part_id: PartId = 4
+  state effect_mask: U32 = 896
+  state last_op: MineOp = 1
+  state last_seq: U32 = 0
+  state last_tag: EffectTag = 7
+  state seen_tags: Set<EffectTag> cap 10 = {}
+  state fuel_used: U64 = 0
+  state fuel_budget: U64 = 500_000_000
+  state peak_mem_bytes: U64 = 0
+  state reported_traces_replayed: Bool = true
+  state conjectures_emitted: U32 = 0
+  state last_catalog_out: Bytes cap 256 = "-"
+
+  view mine_mask_allowed(tag: EffectTag): Bool = tag in {7, 8, 9}
+  view authoritative_tags: Set<EffectTag> = {2, 3, 4, 5, 6}
+  view curated_prefix_paths: Set<Bytes> = {
+    "archive/catalog/curated",
+    "archive/catalog/curated/",
+    "core/seed/main.c",
+    "specs/contracts/wrela_compiler.wrela"
+  }
+  view non_authority_holds: Bool =
+    seen_tags subseteq {7, 8, 9} and
+    2 not_in seen_tags and 3 not_in seen_tags and
+    4 not_in seen_tags and 5 not_in seen_tags and 6 not_in seen_tags
+
+  invariant mine_part_id_is_four: part_id == 4
+  invariant mine_mask_is_0x0380: effect_mask == 896
+  invariant mine_non_authority_tags: seen_tags subseteq {7, 8, 9}
+  invariant mine_forbids_write_admit_register_query_activate:
+    2 not_in seen_tags and 3 not_in seen_tags and
+    4 not_in seen_tags and 5 not_in seen_tags and 6 not_in seen_tags
+  invariant mine_last_tag_allowed: mine_mask_allowed(last_tag)
+  invariant mine_forbids_curated_writes: last_catalog_out not_in curated_prefix_paths
+  invariant mine_bounded_fuel: fuel_used <= fuel_budget
+  invariant mine_bounded_mem: peak_mem_bytes <= 268_435_456
+  invariant mine_reported_traces_replay: reported_traces_replayed == true
+
+  contract c_mine_non_authority {
+    require seen_tags subseteq {7, 8, 9}
+    require 2 not_in seen_tags and 3 not_in seen_tags and 4 not_in seen_tags and 5 not_in seen_tags and 6 not_in seen_tags
+    require last_catalog_out not_in curated_prefix_paths
+  }
+
+  contract c_part_mine_spec {
+    require part_id == 4
+    require effect_mask == 896
+    require seen_tags subseteq {7, 8, 9}
+    require fuel_used <= fuel_budget
+    require peak_mem_bytes <= 268_435_456
+    require reported_traces_replayed == true
+  }
+
+  on falsify(target_bytes: Bytes, seed: U64, budget: U64, report_json: Bytes, trace_replayed: Bool) auth public within 50_000_000 fuel and 67_108_864 bytes {
+    require trace_replayed == true else Rejected
+    emit EmitJson(1, report_json)
+    next last_op = 1
+    next last_seq = last_seq + 1
+    next last_tag = 7
+    next seen_tags = seen_tags union {7}
+    next reported_traces_replayed = trace_replayed
+    reply Ok
+  }
+
+  on diff_spec(old_mir2: Bytes, new_mir2: Bytes, max_depth: U32, report_json: Bytes, trace_replayed: Bool) auth public within 50_000_000 fuel and 67_108_864 bytes {
+    require trace_replayed == true else Rejected
+    emit EmitJson(1, report_json)
+    next last_op = 2
+    next last_seq = last_seq + 1
+    next last_tag = 7
+    next seen_tags = seen_tags union {7}
+    next reported_traces_replayed = trace_replayed
+    reply Ok
+  }
+
+  on catalog_match(goal_canon: Bytes, uix2_bytes: Bytes, report_json: Bytes) auth public within 10_000_000 fuel and 33_554_432 bytes {
+    emit EmitJson(1, report_json)
+    next last_op = 3
+    next last_seq = last_seq + 1
+    next last_tag = 7
+    next seen_tags = seen_tags union {7}
+    reply Ok
+  }
+
+  on mine_conjectures(spec_mir2: Bytes, seed: U64, conjecture_line: Bytes, report_json: Bytes) auth public within 100_000_000 fuel and 134_217_728 bytes {
+    emit Conjecture(conjecture_line)
+    emit EmitJson(1, report_json)
+    next last_op = 4
+    next last_seq = last_seq + 2
+    next last_tag = 7
+    next seen_tags = seen_tags union {7, 8}
+    next conjectures_emitted = conjectures_emitted + 1
+    reply Ok
+  }
+
+  on optimize_spec(spec_mir2: Bytes, workload: Bytes, fuel: U64, candidate_conjecture: Bytes, report_json: Bytes) auth public within 100_000_000 fuel and 134_217_728 bytes {
+    emit Conjecture(candidate_conjecture)
+    emit EmitJson(1, report_json)
+    next last_op = 9
+    next last_seq = last_seq + 2
+    next last_tag = 7
+    next seen_tags = seen_tags union {7, 8}
+    next conjectures_emitted = conjectures_emitted + 1
+    reply Ok
+  }
+
+  on catalog_op(sub_op: CatalogSubOp, out_path: Bytes, payload: Bytes, report_json: Bytes) auth public within 50_000_000 fuel and 67_108_864 bytes {
+    require out_path not_in curated_prefix_paths else Rejected
+    emit CatalogEntry(out_path, payload)
+    emit EmitJson(1, report_json)
+    next last_op = 5
+    next last_seq = last_seq + 2
+    next last_tag = 7
+    next last_catalog_out = out_path
+    next seen_tags = seen_tags union {7, 9}
+    reply Ok
+  }
+
+  on profile_archive(snapshot_slice: Bytes, report_json: Bytes) auth public within 50_000_000 fuel and 67_108_864 bytes {
+    emit EmitJson(1, report_json)
+    next last_op = 6
+    next last_seq = last_seq + 1
+    next last_tag = 7
+    next seen_tags = seen_tags union {7}
+    reply Ok
+  }
+
+  on diagnose_proof(blob: Bytes, vm_out: Bytes, dossier_json: Bytes) auth public within 20_000_000 fuel and 33_554_432 bytes {
+    emit EmitJson(1, dossier_json)
+    next last_op = 7
+    next last_seq = last_seq + 1
+    next last_tag = 7
+    next seen_tags = seen_tags union {7}
+    reply Ok
+  }
+
+  on checker_bench(checker_code: Bytes, corpus: Bytes, report_json: Bytes) auth public within 200_000_000 fuel and 134_217_728 bytes {
+    emit EmitJson(1, report_json)
+    next last_op = 8
+    next last_seq = last_seq + 1
+    next last_tag = 7
+    next seen_tags = seen_tags union {7}
+    reply Ok
+  }
+
+  witness happy_mine_non_authoritative {
+    falsify("", 1, 1000, "{}", true)
+    mine_conjectures("", 1, "{}", "{}")
+    optimize_spec("", "", 5000, "{}", "{}")
+    catalog_op(0, "archive/catalog/mechanical.jsonl", "", "{}")
+    expect non_authority_holds == true and reported_traces_replayed == true
+  }
+
+  forbid mine_forbids_curated_write {
+    catalog_op(0, "archive/catalog/curated/", "", "{}")
+    forbid last_catalog_out == "archive/catalog/curated/"
+  }
+}
+
+deploy Mine on wasm.mem {
+  require code_size <= 512 KiB
+  require memory <= 256 MiB
+  minimize fuel_used over stage5_mine_workload within 500_000_000 fuel
+}
