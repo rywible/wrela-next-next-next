@@ -1,0 +1,98 @@
+machine LexParse strength exact_bijection defaults SafeDefaultsV1 {
+  type OpCode = 1..5
+  type RespStatus = 0..2
+  type CnlMode = 0..1
+
+  state last_op: OpCode = 1
+  state last_status: RespStatus = 0
+  state emitted_effects: U32 = 0
+  state total_requests: U32 = 0
+  state last_fuel_used: U64 = 0
+  state last_bijection_ok: Bool = true
+  state last_pin_exact: Bool = true
+  state last_mir_bytes: Bytes cap 4194304 = ""
+  state last_cnl_bytes: Bytes cap 4194304 = ""
+  state last_audit_json: Bytes cap 1048576 = ""
+
+  view zero_effects_invariant: Bool = emitted_effects == 0
+  view abi_version: U32 = 5
+  view is_bijection_intact: Bool = last_bijection_ok
+  view is_pin_exact: Bool = last_pin_exact
+
+  invariant zero_effects_emitted: emitted_effects == 0
+  invariant bijection_preserved: last_bijection_ok == true
+  invariant valid_last_op: last_op >= 1 and last_op <= 5
+
+  contract lex_parse_spec {
+    require emitted_effects == 0
+    require last_bijection_ok == true
+    require abi_version == 5
+  }
+
+  on parse_elaborate(src: Bytes, pdf2: Bytes, mir_out: Bytes, ok: Bool) auth public within 10_000_000 fuel and 16_777_216 bytes {
+    next last_op = 1
+    next last_status = if ok then 0 else 1
+    next last_mir_bytes = if ok then mir_out else last_mir_bytes
+    next total_requests = total_requests + 1
+    next last_fuel_used = last_fuel_used + 1
+    reply Ok
+  }
+
+  on render_cnl(mir_in: Bytes, mode: CnlMode, cnl_out: Bytes, ok: Bool) auth public within 10_000_000 fuel and 16_777_216 bytes {
+    next last_op = 2
+    next last_status = if ok then 0 else 1
+    next last_cnl_bytes = if ok then cnl_out else last_cnl_bytes
+    next total_requests = total_requests + 1
+    next last_fuel_used = last_fuel_used + 1
+    reply Ok
+  }
+
+  on parse_cnl(cnl_in: Bytes, mir_out: Bytes, roundtrip_exact: Bool) auth public within 10_000_000 fuel and 16_777_216 bytes {
+    require roundtrip_exact == true else Rejected
+    next last_op = 3
+    next last_status = 0
+    next last_mir_bytes = mir_out
+    next last_bijection_ok = true
+    next total_requests = total_requests + 1
+    next last_fuel_used = last_fuel_used + 1
+    reply Ok
+  }
+
+  on defaults_audit(pdf2: Bytes, audit_json: Bytes) auth public within 5_000_000 fuel and 16_777_216 bytes {
+    next last_op = 4
+    next last_status = 0
+    next last_audit_json = audit_json
+    next total_requests = total_requests + 1
+    next last_fuel_used = last_fuel_used + 1
+    reply Ok
+  }
+
+  on check_pinned_hol(src: Bytes, pinned_hol: Bytes, exact: Bool) auth public within 10_000_000 fuel and 16_777_216 bytes {
+    next last_op = 5
+    next last_status = if exact then 0 else 1
+    next last_pin_exact = exact
+    next total_requests = total_requests + 1
+    next last_fuel_used = last_fuel_used + 1
+    reply Ok
+  }
+
+  witness happy_roundtrip_and_pin_check {
+    parse_elaborate("", "", "", true)
+    render_cnl("", 0, "", true)
+    parse_cnl("", "", true)
+    defaults_audit("", "{}")
+    check_pinned_hol("", "", true)
+    expect emitted_effects == 0 and last_bijection_ok == true and last_pin_exact == true and total_requests == 5
+  }
+
+  forbid non_canonical_cnl_accepted {
+    parse_cnl("", "", false)
+    forbid last_bijection_ok == false or emitted_effects > 0
+  }
+}
+
+deploy LexParse on wasm.mem {
+  require code_size <= 2 MiB
+  require memory <= 64 MiB
+  minimize fuel_used over stage5_lex_parse_trace within 10_000_000 fuel
+}

@@ -1,0 +1,65 @@
+// Stage 5 showcase contract exercising §1.1 & §6.7 surface features.
+use crypto.blake3 as hash
+use privacy.mask as redact
+
+project_defaults AcmeDefaults extends SafeDefaultsV1 {
+  require privacy.mask
+}
+
+machine VaultCache strength exact_io defaults AcmeDefaults {
+  type Key = 0..255
+  type Val = 0..65535
+  type Mode = Open | Sealed
+  type Reply = Ok | Denied | Full
+
+  secret state api_key: Bytes = bytes_hex("deadbeef")
+  durable state entries: Map<Key, Val> cap 64 evict lru = empty_map<Key, Val>
+  state audit_log: List<Key> = empty_seq<List<Key>>
+  state mode: Mode = Open
+
+  effect write_wal(k: Key, v: Val)
+
+  override BoundedState with silent_eviction reason "bounded LRU cache evicts least recently used entry"
+  override ExactEffectOrder with durable_before_reply(max_batch_ticks=4) reason "batched WAL flush"
+  override NoSecretLeak with redacted_export(via=privacy.mask) reason "redacted audit export"
+
+  choose eviction_tie when len(entries) == 64 because "oldest tie-break may pick any oldest key"
+  approx latency_budget when max(1, 2) <= 4 because "bounded telemetry jitter"
+  terminal sealed_mode when mode == Sealed because "sealed vault accepts no further writes"
+  allow_behavior cache_miss_retry when len(entries) < 64 because "idempotent client retry allowed"
+
+  view count(): U32 = len(entries)
+  view has_key(k: Key): Bool = k in_keys entries
+  view missing_key(k: Key): Bool = k not_in_keys entries
+
+  invariant bounded: len(entries) <= 64
+
+  on put(k: Key, v: Val) auth mode == Open else Denied within 5000 fuel and 4096 bytes {
+    next entries[k] = v
+    emit write_wal(k, v)
+    reply Ok
+  }
+
+  on ping() auth public within 100 fuel and 256 bytes {
+    reply Ok
+  }
+
+  internal on seal() within 200 fuel and 256 bytes {
+    next mode = Sealed
+    reply Ok
+  }
+
+  witness put_stores_key {
+    put(1, 42)
+    expect has_key(1)
+  }
+
+  forbid sealed_put_succeeds {
+    seal()
+    forbid mode == Open
+  }
+}
+
+deploy VaultCache on wasm.mem {
+  require fuel <= 5000
+}
