@@ -1,0 +1,8 @@
+[package]
+name = "target-linux-arm64"
+version = "0.1.0"
+edition = "2021"
+description = "Stage 6 PR-62 Step 2 zero-libc static ELF64 linux_arm64 backend (0x303D_1xxx)"
+
+[dependencies]
+holw_sdk = { path = "../../../sdk/holw_sdk" }

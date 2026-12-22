@@ -1,0 +1,12 @@
+[package]
+name = "k-arm64-eval"
+version = "0.1.0"
+edition = "2021"
+description = "Stage 6 PR-62 Step 2 proved ChkISA checker K_arm64_eval (0x303C_xxxx)"
+
+[dependencies]
+holw-core = { path = "../../../core" }
+holw_sdk = { path = "../../sdk/holw_sdk" }
+archive-theories = { path = "../../theories" }
+checker-forge = { path = "../../compilers/checker_forge" }
+target-linux-arm64 = { path = "../../compilers/targets/linux_arm64" }
