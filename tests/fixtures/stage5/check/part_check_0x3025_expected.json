@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "digest_alg": "v2:sha512+sha3_512",
+  "part": "check",
+  "part_id": 2,
+  "part_abi_version": 5,
+  "effect_mask_hex": "0x00B8",
+  "allowed_effect_tags": [3, 4, 5, 7],
+  "id_block": "0x3025_xxxx",
+  "ops": [
+    "0x01 CHECK_CONTRACT",
+    "0x02 EXTRACT_GOALS",
+    "0x03 STITCH_PROOF",
+    "0x04 VERIFY_SALIENCE_AND_EXAMPLES",
+    "0x05 SUBMIT_CLAIM"
+  ],
+  "max_ck_fuel": 50000000,
+  "no_hole_reaches_core": true
+}

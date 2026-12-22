@@ -1,0 +1,8 @@
+[package]
+name = "wrela-self-check"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+holw-core = { path = "../../../../core" }
+holw_sdk = { path = "../../../sdk/holw_sdk" }

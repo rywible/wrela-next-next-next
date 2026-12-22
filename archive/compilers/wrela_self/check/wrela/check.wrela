@@ -1,0 +1,131 @@
+machine Check strength one_sided_sound defaults SafeDefaultsV1 {
+  type EffectTag = 0..9
+  type PartId = 0..4
+  type CkOp = 1..5
+  type IpcCmd = 1..9
+  type StreamId = 1..2
+
+  effect CoreAdmit(ipc: Bytes)
+  effect CoreRegisterChecker(ipc: Bytes)
+  effect CoreQuery(ipc: Bytes)
+  effect EmitJson(stream: U32, data: Bytes)
+
+  state last_op: CkOp = 1
+  state last_effect_tag: EffectTag = 7
+  state seen_effect_tags: Set<EffectTag> cap 10 = {}
+  state seen_admit_cmds: Set<IpcCmd> cap 10 = {}
+  state hole_reached_core: Bool = false
+  state defaults_weakened_seen: Bool = false
+  state admitted_claims: U32 = 0
+  state verified_salience_clauses: U32 = 0
+  state verified_examples: U32 = 0
+  state probe_runs: U32 = 0
+  state probe_cache_hits: U32 = 0
+  state total_fuel_used: U32 = 0
+
+  view allowed_check_tag(tag: EffectTag): Bool = tag in {3, 4, 5, 7}
+  view valid_admit_cmd(cmd: IpcCmd): Bool = cmd == 1 or cmd == 3
+  view check_mask_bits: U32 = 184
+  view within_fuel_cap: Bool = total_fuel_used <= 50_000_000
+
+  invariant mask_0x00b8_only: allowed_check_tag(last_effect_tag) and seen_effect_tags subseteq {3, 4, 5, 7}
+  invariant core_admit_cmd_only_1_or_3: seen_admit_cmds subseteq {1, 3}
+  invariant no_hole_reaches_core: hole_reached_core == false
+  invariant fuel_bounded: total_fuel_used <= 50_000_000
+
+  contract c_part_check_spec {
+    require seen_effect_tags subseteq {3, 4, 5, 7}
+    require seen_admit_cmds subseteq {1, 3}
+    require hole_reached_core == false
+    require total_fuel_used <= 50_000_000
+  }
+
+  on check_contract(mir2: Bytes, defaults_ok: Bool, override_ok: Bool, probe_cached: Bool, report_json: Bytes) auth public within 5_000_000 fuel and 16_777_216 bytes {
+    require defaults_ok == true else DefaultsWeakened
+    require override_ok == true else OverrideForbidden
+    emit CoreQuery(mir2)
+    emit EmitJson(1, report_json)
+    next last_op = 1
+    next last_effect_tag = 7
+    next seen_effect_tags = seen_effect_tags union {5, 7}
+    next probe_runs = probe_runs + 1
+    next probe_cache_hits = if probe_cached then probe_cache_hits + 1 else probe_cache_hits
+    next total_fuel_used = total_fuel_used + 100
+    reply Ok
+  }
+
+  on extract_goals(hld2: Bytes, report_json: Bytes) auth public within 2_000_000 fuel and 16_777_216 bytes {
+    emit EmitJson(1, report_json)
+    next last_op = 2
+    next last_effect_tag = 7
+    next seen_effect_tags = seen_effect_tags union {7}
+    next total_fuel_used = total_fuel_used + 50
+    reply Ok
+  }
+
+  on stitch_proof(holb_ipc: Bytes, holes_remaining: U32, admit_flag: Bool, report_json: Bytes) auth public within 5_000_000 fuel and 33_554_432 bytes {
+    require holes_remaining == 0 else MissingHole
+    emit CoreAdmit(holb_ipc)
+    emit EmitJson(1, report_json)
+    next last_op = 3
+    next last_effect_tag = 7
+    next seen_effect_tags = seen_effect_tags union {3, 7}
+    next seen_admit_cmds = if admit_flag then seen_admit_cmds union {1} else seen_admit_cmds
+    next admitted_claims = if admit_flag then admitted_claims + 1 else admitted_claims
+    next total_fuel_used = total_fuel_used + 200
+    reply Ok
+  }
+
+  on verify_salience_and_examples(entail_ipc: Bytes, trace_ipc: Bytes, report_json: Bytes) auth public within 5_000_000 fuel and 33_554_432 bytes {
+    emit CoreAdmit(entail_ipc)
+    emit CoreAdmit(trace_ipc)
+    emit EmitJson(1, report_json)
+    next last_op = 4
+    next last_effect_tag = 7
+    next seen_effect_tags = seen_effect_tags union {3, 7}
+    next seen_admit_cmds = seen_admit_cmds union {1}
+    next verified_salience_clauses = verified_salience_clauses + 1
+    next verified_examples = verified_examples + 1
+    next total_fuel_used = total_fuel_used + 150
+    reply Ok
+  }
+
+  on submit_claim(ipc_cmd: IpcCmd, is_hole_draft: Bool, blob_ipc: Bytes, report_json: Bytes) auth public within 1_000_000 fuel and 16_777_216 bytes {
+    require is_hole_draft == false else HoleReachesCore
+    require ipc_cmd == 1 or ipc_cmd == 3 else BadIpcCmd
+    emit CoreAdmit(blob_ipc)
+    emit EmitJson(1, report_json)
+    next last_op = 5
+    next last_effect_tag = 7
+    next seen_effect_tags = seen_effect_tags union {3, 7}
+    next seen_admit_cmds = seen_admit_cmds union {ipc_cmd}
+    next admitted_claims = admitted_claims + 1
+    next total_fuel_used = total_fuel_used + 25
+    reply Ok
+  }
+
+  witness happy_check_and_submit {
+    check_contract("", true, true, false, "{}")
+    extract_goals("", "{}")
+    stitch_proof("", 0, true, "{}")
+    verify_salience_and_examples("", "", "{}")
+    submit_claim(1, false, "", "{}")
+    expect admitted_claims == 2 and verified_salience_clauses == 1 and verified_examples == 1 and hole_reached_core == false
+  }
+
+  forbid hole_draft_submission {
+    submit_claim(1, true, "", "{}")
+    forbid hole_reached_core == true
+  }
+
+  forbid weakened_defaults_accepted {
+    check_contract("", false, true, false, "{}")
+    forbid defaults_weakened_seen == true
+  }
+}
+
+deploy Check on wasm.mem {
+  require code_size <= 512 KiB
+  require memory <= 64 MiB
+  minimize fuel_used over stage5_part_check_trace within 50_000_000 fuel
+}
