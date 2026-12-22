@@ -1051,7 +1051,7 @@ pub fn admit_concrete_productive_equiv(
     // 1. ResourceBound for LHS (enforced by Core::admit)
     let t0 = Instant::now();
     let (lhs_rb_holb, lhs_rb_ops) =
-        build_concrete_resource_bound_holb(&l.prelude.refs, lhs_hash, &expected_pairs, fuel)?;
+        build_concrete_resource_bound_holb(&l.prelude, lhs_hash, &expected_pairs, fuel)?;
     let lhs_rb_gen = t0.elapsed().as_nanos() as u64;
     let lhs_rb_entry = core.admit(
         &lhs_rb_holb,
@@ -1073,7 +1073,7 @@ pub fn admit_concrete_productive_equiv(
     // 2. ResourceBound for RHS (enforced by Core::admit)
     let t0 = Instant::now();
     let (rhs_rb_holb, rhs_rb_ops) =
-        build_concrete_resource_bound_holb(&l.prelude.refs, rhs_hash, &expected_pairs, fuel)?;
+        build_concrete_resource_bound_holb(&l.prelude, rhs_hash, &expected_pairs, fuel)?;
     let rhs_rb_gen = t0.elapsed().as_nanos() as u64;
     let rhs_rb_entry = core.admit(
         &rhs_rb_holb,
@@ -1095,7 +1095,7 @@ pub fn admit_concrete_productive_equiv(
     // 3. Equivalent(lhs, rhs) (non-OOF enforced by Core::admit)
     let t0 = Instant::now();
     let (eq_holb, eq_ops) =
-        build_raw_eval_equiv_holb(&l.prelude.refs, lhs_hash, rhs_hash, probes, fuel)?;
+        build_raw_eval_equiv_holb(&l.prelude, lhs_hash, rhs_hash, probes, fuel)?;
     let eq_gen = t0.elapsed().as_nanos() as u64;
     let eq_entry = core.admit(
         &eq_holb,

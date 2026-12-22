@@ -1476,7 +1476,7 @@ mod tests {
 
             // 2. Concrete shared OutOfFuel equality via WasmEval is rejected by Relationship::Equivalent
             let (raw_eq, _) =
-                build_raw_eval_equiv_holb(&logic.prelude.refs, h_a, h_b, &[0, 1], low_fuel)
+                build_raw_eval_equiv_holb(&logic.prelude, h_a, h_b, &[0, 1], low_fuel)
                     .expect("raw eq");
             assert!(matches!(
                 core.admit(

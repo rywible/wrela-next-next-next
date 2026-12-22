@@ -167,7 +167,7 @@ fn admit_or_reuse_def_const(
     Ok(entry.thm_hash)
 }
 
-pub fn admit_prelude(core: &mut Core) -> Result<PreludeHashes, CoreError> {
+pub fn admit_logic_prelude(core: &mut Core) -> Result<PreludeRefs, CoreError> {
     let true_def = admit_or_reuse_def_const(
         core,
         C_TRUE,
@@ -213,19 +213,18 @@ pub fn admit_prelude(core: &mut Core) -> Result<PreludeHashes, CoreError> {
     let imp_true_holb = build_imp_true_holb(truth, and_def, imp_def)?;
     let imp_true = core.admit(&imp_true_holb, Relationship::Theorem)?.thm_hash;
 
-    let policy_spec_holb = build_policy_surjective_spec_holb(imp_true)?;
+    Ok(PreludeRefs { true_def, truth, and_def, imp_def, imp_true })
+}
+
+pub fn admit_prelude(core: &mut Core) -> Result<PreludeHashes, CoreError> {
+    let refs = admit_logic_prelude(core)?;
+    let policy_spec_holb = build_policy_surjective_spec_holb(refs.imp_true)?;
     let policy_surjective_spec = core
         .admit(&policy_spec_holb, Relationship::Theorem)?
         .thm_hash;
 
     Ok(PreludeHashes {
-        refs: PreludeRefs {
-            true_def,
-            truth,
-            and_def,
-            imp_def,
-            imp_true,
-        },
+        refs,
         policy_surjective_spec,
     })
 }

@@ -365,7 +365,6 @@ fn pr49_detwasm_laws_live_v2_holb_admission_through_seed_core() {
     let mut legacy_to_v2: HashMap<[u8; 32], Digest128> = HashMap::new();
     let mut records = Vec::with_capacity(core.entries().len());
     let mut max_seed_axioms = 0u32;
-    let mut skipped_legacy_prelude = 0usize;
 
     for entry in core.entries() {
         let legacy_blob = cas
@@ -386,22 +385,6 @@ fn pr49_detwasm_laws_live_v2_holb_admission_through_seed_core() {
             hash_v2_thm_from_legacy(core.kernel().arena(), thm.concl)
         }) {
             Ok(b) => b,
-            Err(V2Error::LegacyBuiltinForbidden(_)) => {
-                // `archive_prelude::admit_prelude` admits a single legacy Wasm-typed
-                // `policy_surjective_spec` entry that is unreferenced by any pure `0x07`
-                // theory (`logic`, `nat_list`, `bv`, `linmem`, `abstract_vm`, `detwasm_laws`).
-                assert!(
-                    !law_hashes.contains(&entry.thm_hash),
-                    "detwasm_laws theorem {} used forbidden legacy builtin!",
-                    entry.entry_id
-                );
-                skipped_legacy_prelude += 1;
-                assert!(
-                    skipped_legacy_prelude <= 1,
-                    "unexpectedly skipped more than 1 legacy prelude entry"
-                );
-                continue;
-            }
             Err(e) => panic!(
                 "transcode legacy .holb to v2 .holb failed on entry {}: {e}",
                 entry.entry_id
@@ -452,7 +435,7 @@ fn pr49_detwasm_laws_live_v2_holb_admission_through_seed_core() {
     }
 
     let (tip1, n1) = seed.tip().expect("SeedCore tip");
-    assert_eq!(n1 as usize + skipped_legacy_prelude, core.entries().len());
+    assert_eq!(n1 as usize, core.entries().len());
     assert_ne!(tip1, [0u8; 128]);
     seed.close().expect("close SeedCore 1");
 
@@ -468,7 +451,7 @@ fn pr49_detwasm_laws_live_v2_holb_admission_through_seed_core() {
     seed2.close().expect("close SeedCore 2");
 
     println!(
-        "PR-49 live SeedCore v2 .holb admission & replay OK: admitted_entries={n1}, skipped_legacy_prelude={skipped_legacy_prelude}, detwasm_laws_verified={}, max_seed_axioms=0x{:02x}",
+        "PR-49 live SeedCore v2 .holb admission & replay OK: admitted_entries={n1}, detwasm_laws_verified={}, max_seed_axioms=0x{:02x}",
         law_hashes.len(),
         max_seed_axioms
     );

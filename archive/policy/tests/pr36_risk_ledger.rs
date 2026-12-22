@@ -2918,7 +2918,7 @@ fn pr36_negative_control_6_rejects_hash_refl_spoofed_checker_and_payload_mismatc
 fn pr36_negative_control_7_rejects_hostile_noncanonical_hol_definitions() {
     let mut core = Core::in_memory();
     let nl = admit_nat_list(&mut core).expect("admit canonical prelude + logic + nat_list");
-    let true_thm_hash = nl.logic.prelude.refs.truth;
+    let true_thm_hash = nl.logic.prelude.truth;
 
     // Helper: define a constant in `core` via ProofOp::DefConst and return its defining thm hash.
     let mut admit_def = |cid: u32,
@@ -3185,7 +3185,7 @@ fn pr36_negative_control_7_rejects_hostile_noncanonical_hol_definitions() {
         let r_hyp = pb.refl(hyp_tm);
         let imp_eq_a = pb.mk_comb(imp_1, r_hyp);
         let imp_t_p = pb.eq_mp(imp_eq_a, el_i);
-        let imp_true = pb.ref_thm(nl.logic.prelude.refs.imp_true);
+        let imp_true = pb.ref_thm(nl.logic.prelude.imp_true);
         let imp_true_p = pb.inst_term(imp_true, vec![(0, b, hyp_tm)]);
         let and_entails_p = pb.eq_mp(imp_true_p, imp_t_p);
         // 3. `|- (AND P Q = P)` => `|- C_IMP P Q`

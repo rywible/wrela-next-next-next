@@ -9,7 +9,8 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
-use archive_prelude::{admit_prelude, PreludeHashes};
+use archive_prelude::admit_logic_prelude;
+use holw_sdk::PreludeRefs;
 use holw_sdk::core::{Core, CoreError};
 use holw_sdk::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, HolError, ProofOp, TermId, TermKind, TypeId,
@@ -59,7 +60,7 @@ pub struct TypeBijectionHashes {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogicHashes {
-    pub prelude: PreludeHashes,
+    pub prelude: PreludeRefs,
     pub and_t_t: Hash,
     pub and_elim_l: Hash,
     pub and_elim_r: Hash,
@@ -950,7 +951,7 @@ impl<'a> TheoryProof<'a> {
 
     pub fn truth(&mut self, l: &LogicHashes) -> Step {
         let c = mk_c_true(self.pb.arena_mut());
-        self.ref_thm_concl(l.prelude.refs.truth, c)
+        self.ref_thm_concl(l.prelude.truth, c)
     }
 
     pub fn imp_true_thm(&mut self, l: &LogicHashes) -> Step {
@@ -959,7 +960,7 @@ impl<'a> TheoryProof<'a> {
         let ct = mk_c_true(self.pb.arena_mut());
         let lhs = mk_c_imp(self.pb.arena_mut(), ct, p);
         let concl = self.pb.arena_mut().mk_eq_typed(b, lhs, p);
-        self.ref_thm_concl(l.prelude.refs.imp_true, concl)
+        self.ref_thm_concl(l.prelude.imp_true, concl)
     }
 
     pub fn mp(&mut self, l: &LogicHashes, th_imp: Step, th_p: Step) -> Step {
@@ -1874,7 +1875,7 @@ fn mk_snd_rhs(arena: &mut HolArena) -> TermId {
 }
 
 pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
-    let prelude = admit_prelude(core)?;
+    let prelude = admit_logic_prelude(core)?;
     let z = [0u8; 32];
     let zb = TypeBijectionHashes {
         abs_rep_fn: z,
@@ -1962,8 +1963,8 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
         register_prelude_sigs(&mut a);
         let ct = mk_c_true(&mut a);
         let mut pb = ProofBuilder::new(&mut a);
-        let tr = pb.ref_thm(prelude.refs.truth);
-        let ad = pb.ref_thm(prelude.refs.and_def);
+        let tr = pb.ref_thm(prelude.truth);
+        let ad = pb.ref_thm(prelude.and_def);
         let _ = pb.conj(tr, ct, tr, ct, tr, ad);
         core.admit(&pb.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
@@ -1975,7 +1976,7 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
         let vp = a.mk_fvar(0, b);
         let vq = a.mk_fvar(1, b);
         let mut pb = ProofBuilder::new(&mut a);
-        let id = pb.ref_thm(prelude.refs.imp_def);
+        let id = pb.ref_thm(prelude.imp_def);
         let _ = pb.unfold_imp(id, vp, vq);
         core.admit(&pb.encode_holb()?, Relationship::Theorem)?.thm_hash
     };
@@ -1988,7 +1989,7 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
         let vq = a.mk_fvar(1, b);
         let imp_pq = mk_c_imp(&mut a, vp, vq);
         let mut pb = ProofBuilder::new(&mut a);
-        let id = pb.ref_thm(prelude.refs.imp_def);
+        let id = pb.ref_thm(prelude.imp_def);
         let unf = pb.unfold_imp(id, vp, vq);
         let _ = pb.sym(unf, imp_pq, b);
         core.admit(&pb.encode_holb()?, Relationship::Theorem)?.thm_hash
@@ -2002,9 +2003,9 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
         let vq = a.mk_fvar(1, b);
         let apq = mk_c_and(&mut a, vp, vq);
         let mut pb = ProofBuilder::new(&mut a);
-        let tr = pb.ref_thm(prelude.refs.truth);
-        let ad = pb.ref_thm(prelude.refs.and_def);
-        let id = pb.ref_thm(prelude.refs.imp_def);
+        let tr = pb.ref_thm(prelude.truth);
+        let ad = pb.ref_thm(prelude.and_def);
+        let id = pb.ref_thm(prelude.imp_def);
         let a_and = pb.assume(apq);
         let th_p = pb.conj_elim_l(a_and, vp, vq, tr, ad);
         let th_both = pb.conj(a_and, apq, th_p, vp, tr, ad);
@@ -2027,9 +2028,9 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
         let vq = a.mk_fvar(1, b);
         let apq = mk_c_and(&mut a, vp, vq);
         let mut pb = ProofBuilder::new(&mut a);
-        let tr = pb.ref_thm(prelude.refs.truth);
-        let ad = pb.ref_thm(prelude.refs.and_def);
-        let id = pb.ref_thm(prelude.refs.imp_def);
+        let tr = pb.ref_thm(prelude.truth);
+        let ad = pb.ref_thm(prelude.and_def);
+        let id = pb.ref_thm(prelude.imp_def);
         let a_and = pb.assume(apq);
         let th_q = pb.conj_elim_r(a_and, vp, vq, tr, ad);
         let th_both = pb.conj(a_and, apq, th_q, vq, tr, ad);
@@ -2835,7 +2836,7 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
         let true_def_concl = a.mk_eq_typed(b, ct, pt);
         let vf = a.mk_fvar(2, bbb);
         let mut tp = TheoryProof::new(&mut a);
-        let td = tp.ref_thm_concl(prelude.refs.true_def, true_def_concl);
+        let td = tp.ref_thm_concl(prelude.true_def, true_def_concl);
         let td_sym = tp.sym(td); // mk_true = C_TRUE
         let rf = tp.refl(vf);
         let c1 = tp.mk_comb(rf, td_sym);
@@ -2851,7 +2852,7 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
         let eq_c = tp.arena_mut().mk_eq_const(pty);
         let eq_l = tp.arena_mut().mk_app(eq_c, lhs_lam);
         let prim_eq_exp = tp.app_eq(eq_l, abs_rhs_eq);
-        let ad = tp.pb.ref_thm(prelude.refs.and_def);
+        let ad = tp.pb.ref_thm(prelude.and_def);
         let unf_id = tp.pb.unfold_and(ad, vp, vq);
         let and_pq = mk_c_and(tp.arena_mut(), vp, vq);
         let (_, _, exp_rhs) = tp.arena().dest_eq(prim_eq_exp.concl).expect("prim_and_eq");
@@ -2904,7 +2905,7 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
             a.mk_abs(b, bv0)
         };
         let mut tp = TheoryProof::new(&mut a);
-        let td = tp.ref_thm_concl(prelude.refs.true_def, true_def_concl);
+        let td = tp.ref_thm_concl(prelude.true_def, true_def_concl);
         let td_sym = tp.sym(td);
         let abs_t_eq = tp.abs(0, b, td_sym);
         let eq_c = tp.arena_mut().mk_eq_const(bb);
@@ -2959,7 +2960,7 @@ pub fn admit_logic(core: &mut Core) -> Result<LogicHashes, CoreError> {
         let pt = a.mk_true();
         let true_def_concl = a.mk_eq_typed(b, ct, pt);
         let mut tp = TheoryProof::new(&mut a);
-        let td = tp.ref_thm_concl(prelude.refs.true_def, true_def_concl);
+        let td = tp.ref_thm_concl(prelude.true_def, true_def_concl);
         let td_sym = tp.sym(td);
         let abs_t_eq = tp.abs(1, tv0, td_sym);
         let eq_c = tp.arena_mut().mk_eq_const(pty);

@@ -8423,9 +8423,9 @@ pub fn admit_p34_reflected_ctx(
         let vq = a.mk_fvar(1, b);
         let vf = a.mk_fvar(2, bbb);
         let mut tp = TheoryProof::new(&mut a);
-        let imp_d = ref_core(core, &mut tp, l.prelude.refs.imp_def)?;
-        let and_d = ref_core(core, &mut tp, l.prelude.refs.and_def)?;
-        let true_d = ref_core(core, &mut tp, l.prelude.refs.true_def)?;
+        let imp_d = ref_core(core, &mut tp, l.prelude.imp_def)?;
+        let and_d = ref_core(core, &mut tp, l.prelude.and_def)?;
+        let true_d = ref_core(core, &mut tp, l.prelude.true_def)?;
         let u_imp = tp.unfold_const_app(imp_d, &[vp, vq]);
         let u_and = tp.unfold_const_app(and_d, &[vp, vq]);
         // Rewrite `λf. f C_TRUE C_TRUE = λf. f T_prim T_prim` under the lambda via `tp.abs`!
@@ -8458,7 +8458,7 @@ pub fn admit_p34_reflected_ctx(
         let mut tp = TheoryProof::new(&mut a);
         let fa_d0 = ref_core(core, &mut tp, l.forall_def)?;
         let fa_d = tp.inst_type(fa_d0, vec![(0, n_to_n)]);
-        let true_d = ref_core(core, &mut tp, l.prelude.refs.true_def)?;
+        let true_d = ref_core(core, &mut tp, l.prelude.true_def)?;
         let u_fa = tp.unfold_const_app(fa_d, &[vf]);
         let lam_t = tp.abs(1, n_to_n, true_d);
         let (_, _, fa_rhs) = dest_eq_res(&tp, u_fa.concl, "fa_prim rhs")?;
