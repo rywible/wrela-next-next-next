@@ -76,6 +76,10 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, SeedError> {
     Ok(u64::from_le_bytes(arr))
 }
 
+pub fn seed_binary_path() -> Result<PathBuf, SeedError> {
+    resolve_seed_binary()
+}
+
 fn resolve_seed_binary() -> Result<PathBuf, SeedError> {
     if let Ok(explicit) = env::var("HOLW_SEED_BIN") {
         if !explicit.is_empty() {

@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Stage 4 (PR-46c): Unified repository architecture gate.
 # Enforces all structural invariants in one command across local hooks and CI:
-#   (a) Layer-1 TCB core gate (scripts/check-core-gate.sh)
+#   (a) Sole Layer-0 C99 TCB core gate (scripts/check-core-gate.sh)
 #   (b) Per-commit disjoint write-zone isolation across <base>..<head>
 #       (plus merge-commit combined-diff check and empty-range working-tree fallback)
-#   (c) cargo metadata zone dependency DAG check (core=0 deps; specs=0 archive/tools
-#       deps outside the temporary PR-50b specs-policy allowlist)
+#   (c) cargo metadata zone dependency DAG check (core=0 deps; specs=0 archive/tools deps)
 #   (d) Zero committed Category-3b scratch check + static proof-assistant call ban
 #   (e) [--full] Scrubbed proof-assistant-free PATH, wrela catalog validate,
 #       cargo clippy --offline --locked --workspace --all-targets -- -D warnings,
@@ -225,15 +224,8 @@ for pkg in meta.get("packages", []):
     pkg_dirs[name] = rel_dir
     pkg_zones[name] = dir_zone(rel_dir)
 
-# Temporary allowlist for legacy Rust specs/policy/ crate (deleted in Stage 4 PR-50b):
-#   - 3 normal runtime edges: specs-policy -> {holw_sdk, archive-theories, mini_rust_to_wasm}
-#   - 1 dev-dependency edge:  specs-policy -> archive-prelude (tests only)
-TEMPORARY_SPECS_ALLOWLIST = {
-    ("specs-policy", "holw_sdk", "normal"),
-    ("specs-policy", "archive-theories", "normal"),
-    ("specs-policy", "mini_rust_to_wasm", "normal"),
-    ("specs-policy", "archive-prelude", "dev"),
-}
+# Post-PR-50b: ZERO allowed specs/ -> archive/ or specs/ -> tools/ Cargo dependency edges.
+TEMPORARY_SPECS_ALLOWLIST = set()
 
 core_pkgs = 0
 specs_pkgs = 0
@@ -351,7 +343,7 @@ if pa_hits:
 print(f"HAS_WRELA_CLI={1 if has_wrela_cli else 0}")
 print(
     f"PASS: cargo metadata DAG verified (core_pkgs={core_pkgs}, specs_pkgs={specs_pkgs}, "
-    f"temp_pr50b_allowlist_used={allowlisted_seen}), 0 committed 3b scratch blobs, 0 proof-assistant subprocess calls."
+    f"specs_to_archive_or_tools_allowed=0), 0 committed 3b scratch blobs, 0 proof-assistant subprocess calls."
 )
 PY
 )"
