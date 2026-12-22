@@ -148,25 +148,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "specs-bridges"
-version = "0.1.0"
-dependencies = [
- "holw-core",
-]
-
-[[package]]
-name = "specs-policy"
-version = "0.1.0"
-dependencies = [
- "archive-prelude",
- "archive-theories",
- "holw-core",
- "holw_sdk",
- "mini_rust_to_wasm",
- "specs-bridges",
-]
-
-[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -60,22 +60,6 @@ Every `DetWasm` opcode (236 total: 110 core single-byte opcodes, 2 `0xFC` bulk-m
 - `0x3016_0010..0x3016_0031`: `Sum`/`Result` and fixpoint proof combinators (`proof_combinators.rs`)
 - `0x3017_0010..0x3017_0071` + `0x3017_0100..0x3017_0103`: `Trap` constructors, control primitives, typed `VmOpSem` lifts, and `VmState`/`Val`/`Trap`/`Outcome` types (strictly disjoint from `abstract_vm.rs` `0x3017_0001..0x3017_0006`)
 
-## Conformance & 4-Engine Differential Verification (`conformance/`)
+## Conformance & 4-Engine Differential Verification (`archive/theories/tests/pr50b_specs_conformance.rs`)
 
-- [`conformance/hol_v2.py`](conformance/hol_v2.py): strict `.hol` v2 S-expression parser, canonical §4.3 encoder, `v2:sha512+sha3_512` pin verifier, HOL-W closure/binder/type checker.
-- [`conformance/hol_engine.py`](conformance/hol_engine.py): **Engine 1** — table-driven decoder, static validator, and interpreter driven strictly from the parsed ASTs of `decode.hol`, `validate.hol`, and `exec_wasm_op.hol` (comments ignored).
-- [`conformance/run_conformance.py`](conformance/run_conformance.py): runs pin-tamper checks, live `.hol` table mutation checks, all 12 determinism-gate rejection checks, and the official W3C `.wast` suite (51 core integer, memory, control, and deterministic `v128` SIMD `.wast` files) from `$WASM_SPEC_DIR/test/core`, with automatic fallback to [`conformance/fixtures/detwasm_offline.wast`](conformance/fixtures/detwasm_offline.wast).
-- [`conformance/diff_fuzz.py`](conformance/diff_fuzz.py): generates 10,000+ deterministic valid `DetWasm` binaries across 8 randomized archetypes (including trap edge cases) and executes every single module across **all 4 real engines** (`specs/targets/wasm/*.hol`, W3C OCaml `wasm`, `wasmtime`, and Node V8), asserting 0 divergences plus a live negative-control mutation catch across all 3 external engines.
-
-### Running Locally
-
-```bash
-# Official W3C .wast conformance suite (defaults to /home/ryanwible/.cache/wrela-tools/wasm-spec/test/core)
-python3 specs/targets/wasm/conformance/run_conformance.py
-
-# Pinned offline DetWasm fixture bundle (requires only wat2wasm/wast2json)
-python3 specs/targets/wasm/conformance/run_conformance.py --offline
-
-# 4-engine 10,000-module differential fuzzing + negative-control self-check
-python3 specs/targets/wasm/conformance/diff_fuzz.py --count 10000 --seed 20261220
-```
+All conformance, pin-tamper, live `.hol` table mutation, determinism-gate, W3C `.wast` fixture ([`conformance/fixtures/detwasm_offline.wast`](conformance/fixtures/detwasm_offline.wast)), and 4-engine differential fuzzing checks run in zero-Python Rust (`cargo test --offline --locked --release -p archive-theories --test pr50b_specs_conformance`). Legacy Python conformance scripts (`hol_v2.py`, `hol_engine.py`, `run_conformance.py`, `diff_fuzz.py`) were retired in PR-50b.
