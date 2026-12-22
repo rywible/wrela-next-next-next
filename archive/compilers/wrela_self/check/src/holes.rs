@@ -1785,7 +1785,7 @@ where
                 d_tm_map.push(out_i);
             }
             Hld2Record::V2(V2Record::Op(op)) => {
-                let remapped = remap_op(op, &d_ty_map, &d_tm_map, &d_step_map);
+                let remapped = remap_op(op, &d_ty_map, &d_tm_map, &d_step_map)?;
                 let out_s = pool.emit_op(remapped);
                 d_step_map.push(out_s);
             }
@@ -1854,7 +1854,7 @@ where
                             f_tm_map.push(out_i);
                         }
                         V2Record::Op(op) => {
-                            let remapped = remap_op(op, &f_ty_map, &f_tm_map, &f_step_map);
+                            let remapped = remap_op(op, &f_ty_map, &f_tm_map, &f_step_map)?;
                             let out_s = pool.emit_op(remapped);
                             f_step_map.push(out_s);
                         }
@@ -1901,57 +1901,58 @@ fn remap_op(
     ty_map: &[u32],
     tm_map: &[u32],
     step_map: &[u32],
-) -> V2ProofOp {
+) -> Result<V2ProofOp, HoleError> {
     match op {
-        V2ProofOp::Refl { term } => V2ProofOp::Refl {
+        V2ProofOp::Refl { term } => Ok(V2ProofOp::Refl {
             term: tm_map[*term as usize],
-        },
-        V2ProofOp::Trans { s1, s2 } => V2ProofOp::Trans {
+        }),
+        V2ProofOp::Trans { s1, s2 } => Ok(V2ProofOp::Trans {
             s1: step_map[*s1 as usize],
             s2: step_map[*s2 as usize],
-        },
-        V2ProofOp::MkComb { s1, s2 } => V2ProofOp::MkComb {
+        }),
+        V2ProofOp::MkComb { s1, s2 } => Ok(V2ProofOp::MkComb {
             s1: step_map[*s1 as usize],
             s2: step_map[*s2 as usize],
-        },
-        V2ProofOp::Abs { fvar_id, ty, step } => V2ProofOp::Abs {
+        }),
+        V2ProofOp::Abs { fvar_id, ty, step } => Ok(V2ProofOp::Abs {
             fvar_id: *fvar_id,
             ty: ty_map[*ty as usize],
             step: step_map[*step as usize],
-        },
-        V2ProofOp::Beta { abs_t, arg } => V2ProofOp::Beta {
+        }),
+        V2ProofOp::Beta { abs_t, arg } => Ok(V2ProofOp::Beta {
             abs_t: tm_map[*abs_t as usize],
             arg: tm_map[*arg as usize],
-        },
-        V2ProofOp::Assume { prop } => V2ProofOp::Assume {
+        }),
+        V2ProofOp::Assume { prop } => Ok(V2ProofOp::Assume {
             prop: tm_map[*prop as usize],
-        },
-        V2ProofOp::EqMp { s_eq, s_p } => V2ProofOp::EqMp {
+        }),
+        V2ProofOp::EqMp { s_eq, s_p } => Ok(V2ProofOp::EqMp {
             s_eq: step_map[*s_eq as usize],
             s_p: step_map[*s_p as usize],
-        },
-        V2ProofOp::DeductAntisym { s1, s2 } => V2ProofOp::DeductAntisym {
+        }),
+        V2ProofOp::DeductAntisym { s1, s2 } => Ok(V2ProofOp::DeductAntisym {
             s1: step_map[*s1 as usize],
             s2: step_map[*s2 as usize],
-        },
-        V2ProofOp::InstType { subst, step } => V2ProofOp::InstType {
+        }),
+        V2ProofOp::InstType { subst, step } => Ok(V2ProofOp::InstType {
             subst: subst
                 .iter()
                 .map(|&(v, t)| (v, ty_map[t as usize]))
                 .collect(),
             step: step_map[*step as usize],
-        },
-        V2ProofOp::InstTerm { subst, step } => V2ProofOp::InstTerm {
+        }),
+        V2ProofOp::InstTerm { subst, step } => Ok(V2ProofOp::InstTerm {
             subst: subst
                 .iter()
                 .map(|&(id, ty, tm)| (id, ty_map[ty as usize], tm_map[tm as usize]))
                 .collect(),
             step: step_map[*step as usize],
-        },
-        V2ProofOp::Axiom { k } => V2ProofOp::Axiom { k: *k },
-        V2ProofOp::RefThm { digest } => V2ProofOp::RefThm { digest: *digest },
-        V2ProofOp::DefConst { .. } | V2ProofOp::DefType { .. } => {
-            unreachable!("DEF_CONST/DEF_TYPE rejected prior to remapping")
-        }
+        }),
+        V2ProofOp::Axiom { k } => Ok(V2ProofOp::Axiom { k: *k }),
+        V2ProofOp::RefThm { digest } => Ok(V2ProofOp::RefThm { digest: *digest }),
+        V2ProofOp::DefConst { .. } | V2ProofOp::DefType { .. } => Err(HoleError::new(
+            "E_FRAGMENT_DEFINES",
+            "DEF_CONST/DEF_TYPE forbidden during proof remapping",
+        )),
     }
 }

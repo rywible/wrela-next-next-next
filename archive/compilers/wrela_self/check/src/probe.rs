@@ -177,171 +177,92 @@ impl ProbeReport {
     }
 }
 
-/// Deterministic in-memory + optional on-disk spec-digest cache for `0 ms` unchanged-spec hits.
+/// Only locally issued reports may short-circuit a probe. Disk contents alone
+/// are not evidence that a probe ran, even when they contain the right MIR hash.
 #[derive(Debug, Default)]
 pub struct ProbeCache {
-    mem: BTreeMap<(Digest128, bool, u64), ProbeReport>,
+    mem: BTreeMap<Digest128, ProbeReport>,
 }
+
+fn cache_key(spec: &Digest128, cfg: &ProbeConfig) -> Digest128 {
+    let mut key = spec.0.to_vec();
+    key.push(u8::from(cfg.strict));
+    for value in [
+        cfg.seed,
+        cfg.max_bfs_states as u64,
+        cfg.max_bfs_depth as u64,
+        cfg.smt_step_budget,
+        cfg.dst_rounds as u64,
+        cfg.dst_steps_per_round as u64,
+    ] {
+        key.extend_from_slice(&value.to_le_bytes());
+    }
+    holw_sdk::v2::hv2_tagged(b"WRELA-PROBE-V3\0", &key)
+}
+
+static ISSUED: std::sync::Mutex<BTreeMap<Digest128, ProbeReport>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 impl ProbeCache {
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn disk_path(dir: &Path, spec_digest: &Digest128, strict: bool, seed: u64) -> PathBuf {
-        let mode = if strict { "strict" } else { "default" };
-        dir.join(format!(
-            "{}_{}_{:016x}.probe.cache",
-            spec_digest.sha512_hex(),
-            mode,
-            seed
-        ))
+    fn disk_path(dir: &Path, key: &Digest128) -> PathBuf {
+        dir.join(format!("{}.probe.cache", key.sha512_hex()))
     }
 
-    pub fn get(
-        &self,
-        spec_digest: &Digest128,
-        cfg: &ProbeConfig,
-    ) -> Option<ProbeReport> {
-        if let Some(cached) = self.mem.get(&(*spec_digest, cfg.strict, cfg.seed)) {
+    pub fn get(&self, spec_digest: &Digest128, cfg: &ProbeConfig) -> Option<ProbeReport> {
+        let key = cache_key(spec_digest, cfg);
+        if let Some(cached) = self.mem.get(&key) {
             let mut hit = cached.clone();
             hit.cache_hit = true;
             hit.elapsed_ms = 0;
             return Some(hit);
         }
-        if let Some(dir) = &cfg.cache_dir {
-            let path = Self::disk_path(dir, spec_digest, cfg.strict, cfg.seed);
-            if let Ok(raw) = fs::read_to_string(&path) {
-                if let Some(mut rep) = decode_cache_file(&raw, spec_digest, cfg.strict) {
-                    rep.cache_hit = true;
-                    rep.elapsed_ms = 0;
-                    return Some(rep);
-                }
-            }
+        let path = Self::disk_path(cfg.cache_dir.as_ref()?, &key);
+        let mut report = ISSUED.lock().ok()?.get(&key).cloned()?;
+        let expected = report.render_json();
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() != expected.len() as u64 {
+            return None;
         }
-        None
-    }
-
-    pub fn put(&mut self, cfg: &ProbeConfig, report: &ProbeReport) {
-        self.mem
-            .insert((report.spec_digest, cfg.strict, cfg.seed), report.clone());
-        if let Some(dir) = &cfg.cache_dir {
-            let _ = fs::create_dir_all(dir);
-            let path = Self::disk_path(dir, &report.spec_digest, cfg.strict, cfg.seed);
-            let tmp = dir.join(format!(
-                ".{}.tmp",
-                path.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("probe")
-            ));
-            let encoded = encode_cache_file(report);
-            if fs::write(&tmp, encoded).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            }
+        use std::io::Read;
+        let mut data = Vec::new();
+        fs::File::open(path).ok()?.take(meta.len() + 1).read_to_end(&mut data).ok()?;
+        if data != expected.as_bytes() {
+            return None;
         }
+        report.cache_hit = true;
+        report.elapsed_ms = 0;
+        Some(report)
     }
-}
 
-fn encode_cache_file(r: &ProbeReport) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "WRELA-PROBE-CACHE-V1|{}|{}|{}|{}|{}|{}\n",
-        r.spec_digest.to_hex(),
-        u8::from(r.ok),
-        u8::from(r.strict),
-        u8::from(r.smt_fallback_to_dst),
-        r.states_explored,
-        r.dst_crash_schedules_tested,
-    ));
-    for e in &r.errors {
-        out.push_str(&format!(
-            "ERR|{}|{}|{}\n",
-            e.code,
-            e.event.as_deref().unwrap_or(""),
-            e.summary.replace('\n', " ")
-        ));
-    }
-    for s in &r.surprising_behaviors {
-        out.push_str(&format!(
-            "SURP|{}|{}|{}|{}|{}\n",
-            s.behavior_id,
-            s.event,
-            u8::from(s.allowed_by_annotation),
-            s.boundary_args.join(","),
-            s.story.replace('\n', " ")
-        ));
-    }
-    out
-}
-
-fn decode_cache_file(raw: &str, expected_digest: &Digest128, strict: bool) -> Option<ProbeReport> {
-    let mut lines = raw.lines();
-    let hdr = lines.next()?;
-    let parts: Vec<&str> = hdr.split('|').collect();
-    if parts.len() != 7 || parts[0] != "WRELA-PROBE-CACHE-V1" {
-        return None;
-    }
-    if parts[1] != expected_digest.to_hex() {
-        return None;
-    }
-    let ok = parts[2] == "1";
-    let cached_strict = parts[3] == "1";
-    if cached_strict != strict {
-        return None;
-    }
-    let smt_fallback_to_dst = parts[4] == "1";
-    let states_explored = parts[5].parse::<usize>().ok()?;
-    let dst_crash_schedules_tested = parts[6].parse::<usize>().ok()?;
-
-    let mut errors = Vec::new();
-    let mut surprising_behaviors = Vec::new();
-    for line in lines {
-        if let Some(rest) = line.strip_prefix("ERR|") {
-            let ep: Vec<&str> = rest.splitn(3, '|').collect();
-            if ep.len() == 3 {
-                errors.push(ProbeFinding {
-                    code: ep[0].to_string(),
-                    event: if ep[1].is_empty() {
-                        None
-                    } else {
-                        Some(ep[1].to_string())
-                    },
-                    summary: ep[2].to_string(),
-                    counterexample: MinimalCounterexample::default(),
-                });
+    fn put(&mut self, cfg: &ProbeConfig, report: &ProbeReport) {
+        let key = cache_key(&report.spec_digest, cfg);
+        self.mem.insert(key, report.clone());
+        let Some(dir) = &cfg.cache_dir else { return };
+        let data = report.render_json();
+        if data.len() > 64 * 1024 || fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let path = Self::disk_path(dir, &key);
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        use std::io::Write;
+        let Ok(mut file) = fs::File::create_new(&tmp) else { return };
+        let wrote = file.write_all(data.as_bytes()).and_then(|()| file.sync_all());
+        drop(file);
+        if wrote.is_err() || fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(tmp);
+            return;
+        }
+        if let Ok(mut issued) = ISSUED.lock() {
+            if issued.len() >= 256 {
+                issued.pop_first();
             }
-        } else if let Some(rest) = line.strip_prefix("SURP|") {
-            let sp: Vec<&str> = rest.splitn(5, '|').collect();
-            if sp.len() == 5 {
-                let boundary_args = if sp[3].is_empty() {
-                    Vec::new()
-                } else {
-                    sp[3].split(',').map(str::to_string).collect()
-                };
-                surprising_behaviors.push(SurprisingBehavior {
-                    behavior_id: sp[0].to_string(),
-                    event: sp[1].to_string(),
-                    allowed_by_annotation: sp[2] == "1",
-                    boundary_args,
-                    story: sp[4].to_string(),
-                });
-            }
+            issued.insert(key, report.clone());
         }
     }
-
-    Some(ProbeReport {
-        spec_digest: *expected_digest,
-        ok,
-        strict,
-        cache_hit: true,
-        smt_fallback_to_dst,
-        states_explored,
-        dst_crash_schedules_tested,
-        elapsed_ms: 0,
-        errors,
-        surprising_behaviors,
-        dossier: None,
-    })
 }
 
 // ============================================================================

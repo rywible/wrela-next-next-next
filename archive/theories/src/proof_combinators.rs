@@ -703,7 +703,7 @@ impl<'a> CombProof<'a> {
 
     pub fn truth(&mut self, l: &LogicHashes) -> Step {
         let c = mk_c_true(self.pb.arena_mut());
-        self.ref_thm(l.prelude.refs.truth, c)
+        self.ref_thm(l.prelude.truth, c)
     }
 
     pub fn eq_to_true(&mut self, l: &LogicHashes, th_p: Step) -> Step {
@@ -717,7 +717,7 @@ impl<'a> CombProof<'a> {
         let ct = mk_c_true(self.pb.arena_mut());
         let lhs = mk_c_imp(self.pb.arena_mut(), ct, p);
         let concl = self.pb.arena_mut().mk_eq_typed(b, lhs, p);
-        self.ref_thm(l.prelude.refs.imp_true, concl)
+        self.ref_thm(l.prelude.imp_true, concl)
     }
 
     pub fn mp(&mut self, l: &LogicHashes, th_imp: Step, th_p: Step) -> Result<Step, CombError> {

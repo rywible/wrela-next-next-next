@@ -367,7 +367,7 @@ impl PrimLogic {
         let prim_or_eq = tp.ref_thm_concl(prim_or_eq_hash, poe_c);
         let prim_false_eq = tp.ref_thm_concl(logic.prim_false_eq, pfe_c);
         let excluded_middle = tp.ref_thm_concl(logic.excluded_middle, em_c);
-        let td = tp.ref_thm_concl(logic.prelude.refs.true_def, true_def_c);
+        let td = tp.ref_thm_concl(logic.prelude.true_def, true_def_c);
         let tr = tp.truth(&logic);
         let prim_true_thm = tp.eq_mp(td, tr);
         Self {

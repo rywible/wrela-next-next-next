@@ -29,7 +29,7 @@ use wrela_self_check::holes::{
 use wrela_self_check::mir2::{
     ChoiceDomain, ChoiceEntry, EffectEntry, EmitEntry, EventAuth, EventEntry, EvictPolicy,
     GuardEntry, InvEntry, MirBinaryOp, MirExpr, MirExprKind, MirMachine, MirRelaxation,
-    MirScenario, MirType, OverrideEntry, OverrideSpec, Param, ProjectDefaults, SafeLaw,
+    MirScenario, MirType, MirVal, OverrideEntry, OverrideSpec, Param, ProjectDefaults, SafeLaw,
     ScenarioKind, ScenarioStep, StateEntry, TransitionEntry, TransitionKind, UsePin,
 };
 use wrela_self_check::ops::{
@@ -286,6 +286,28 @@ fn test_detwasm_part_check_module_abi_mask_and_no_hole_reaches_core() {
     assert!(p1 > 0 && (p1 & 7) == 0);
     assert!(p2 > p1 && (p2 & 7) == 0);
     assert_eq!(runner.alloc(2 * 1024 * 1024).unwrap(), 0, "OOM returns 0");
+
+    let mut vm = holw_sdk::detwasm::DetWasmInstance::from_bytes(
+        &wasm,
+        holw_sdk::detwasm::VmMemoryConfig::with_max_pages(4096),
+    ).unwrap();
+    let base = vm.call_i32_1("part_alloc", 256, 10_000).unwrap();
+    let output = base + 128;
+    let mut frame = [0u8; 16];
+    frame[..4].copy_from_slice(b"W5IN");
+    frame[4] = 2;
+    vm.memory_write(base as u32, &frame).unwrap();
+    for (ptr, len, out, cap, error) in [
+        (0, 16, output, 64, -1),
+        (-4, 16, output, 64, -1),
+        (base, -1, output, 64, -1),
+        (base, 16, -4, 64, -2),
+        (base, 16, output, -1, -2),
+        (base, 16, base + 8, 64, -2),
+        (base, 16, output, 64, -1), // unsolicited reply
+    ] {
+        assert_eq!(vm.call_i32_4("part_step", ptr, len, out, cap, 100_000).unwrap(), error);
+    }
 
     // 1. Live HOLB submission through DetWasm trampoline -> SeedCore!
     let mut host = LiveSeedHost::spawn().expect("spawn live SeedCore");
@@ -783,7 +805,7 @@ fn test_op04_verify_salience_and_examples_live_seed_and_negative_controls() {
         ExampleRowCandidate {
             row_idx: 0,
             event: "inc".into(),
-            args: vec![2],
+            args: vec![MirVal::Int(2)],
             expected_reply: "Acked".into(),
             expected_effects_len: 1,
         },
@@ -908,6 +930,13 @@ fn test_wrela_probe_cache_0ms_dst_strict_and_all_negative_controls() {
     assert!(rep_disk_hit.ok);
     assert!(rep_disk_hit.cache_hit);
     assert_eq!(rep_disk_hit.elapsed_ms, 0, "disk cache hit must be 0 ms");
+    let cache_entry = fs::read_dir(&tmp_cache).unwrap().next().unwrap().unwrap().path();
+    fs::write(cache_entry, b"false 0 0\n").unwrap();
+    let repaired = run_probe(&healthy, &cfg, Some(&mut ProbeCache::new()));
+    assert!(!repaired.cache_hit);
+    assert_eq!(repaired.states_explored, rep_fresh.states_explored);
+    let reduced = ProbeConfig { max_bfs_depth: 1, ..cfg.clone() };
+    assert!(!run_probe(&healthy, &reduced, Some(&mut cache)).cache_hit);
     let _ = fs::remove_dir_all(&tmp_cache);
 
     println!(
@@ -1291,7 +1320,7 @@ fn test_live_seed_core_0x07_proofs_0x3025_and_cold_replay() {
     //    and verify `wrela/check.wrela` + `tests/fixtures/stage5/check/part_check_0x3025_expected.json`.
     let hol_txt = generate_part_check_0x3025_hol().expect("generate part_check_0x3025.hol");
     let parsed = parse_hol_v2(&hol_txt, true).expect("verify 0x3025 .hol v2 pin");
-    assert_eq!(parsed.forms.len(), 7);
+    assert_eq!(parsed.forms.len(), 10);
     let check_wrela =
         fs::read_to_string(root.join("archive/compilers/wrela_self/check/wrela/check.wrela"))
             .expect("read wrela/check.wrela");
@@ -1323,14 +1352,12 @@ fn test_live_seed_core_0x07_proofs_0x3025_and_cold_replay() {
     println!("cold_replay_tip          = {}", bundle.cold_replay_tip.to_hex());
     println!("cli_cold_replay_ok       = {}", bundle.cli_cold_replay_ok);
     println!("C_PART_CHECK_SPEC(0x30230102) = {}", bundle.c_part_check_spec_def_thm.to_hex());
-    println!("thm_ck_spec_eq           = {}", bundle.thm_ck_spec_eq.to_hex());
-    println!("thm_ck_spec_universal    = {}", bundle.thm_ck_spec_universal.to_hex());
-    println!("thm_ck_mask_00b8         = {}", bundle.thm_ck_mask_00b8.to_hex());
-    println!("thm_no_hole_guard_eq     = {}", bundle.thm_no_hole_guard_eq.to_hex());
-    println!("thm_no_hole_universal    = {}", bundle.thm_no_hole_universal.to_hex());
-    println!("thm_prov_holw_soundness  = {}", bundle.thm_prov_holw_soundness.to_hex());
-    println!("thm_fuel_bound_eq        = {}", bundle.thm_fuel_bound_eq.to_hex());
+    assert_eq!(bundle.skipped_legacy_prelude, 0);
+    assert_ne!(bundle.thm_part_mask_2_eq_00b8, bundle.thm_part_mask_2_neq_4);
+    assert_ne!(bundle.thm_no_hole_accepts_holb, bundle.thm_no_hole_rejects_hld2);
+    assert_ne!(bundle.thm_no_hole_accepts_chka, bundle.thm_no_hole_rejects_hld2);
+    assert_ne!(bundle.thm_prov_holw_concrete_valid, bundle.thm_prov_holw_rejects_malformed);
     println!("thm_salience_entailment  = {}", bundle.thm_salience_entailment.to_hex());
     println!("thm_example_trace_legal  = {}", bundle.thm_example_trace_legal.to_hex());
-    println!("thm_stitch_mp_gadget     = {}", bundle.thm_stitch_mp_gadget.to_hex());
+    println!("thm_stitch_mp_nontrivial = {}", bundle.thm_stitch_mp_nontrivial.to_hex());
 }

@@ -696,7 +696,7 @@ pub fn certify_and_admit_las_vegas_wrapper(
         .map_err(|e| LasVegasProverError::Core(e.to_string()))?;
 
     let impl_holb = prove_io_table_implements(
-        &theory.logic.prelude.refs,
+        &theory.logic.prelude,
         spec_const_id,
         spec_def_thm,
         wrapper_wasm_hash,
@@ -715,7 +715,7 @@ pub fn certify_and_admit_las_vegas_wrapper(
         .thm_hash;
 
     let rb_holb = prove_io_table_resource_bound(
-        &theory.logic.prelude.refs,
+        &theory.logic.prelude,
         wrapper_wasm_hash,
         &fallback.verified_io_cases,
         worst_case_fuel_bound,

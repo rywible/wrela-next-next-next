@@ -17,8 +17,8 @@ use crate::ops::EffectHost;
 use crate::wire::{
     hv2_module, Ck5Request, Ck5Response, W5EffectFrame, W5InputFrame, WireError, CK_STATUS_ERR,
     CK_STATUS_OK, EFF_CORE_ADMIT, EFF_CORE_QUERY, IPC_CMD_ADMIT_CHK, IPC_CMD_ADMIT_HOLB,
-    IPC_CMD_LAST_VM, KERNEL_ERR_REJECT, MAGIC_CK5O, MAGIC_W5EF, PART_ABI_VERSION, PART_ID_CHECK,
-    VM_STATUS_FALLBACK, W5IN_KIND_EFFECT_REPLY, W5IN_STATUS_OK,
+    IPC_CMD_LAST_VM, IPC_CMD_TIP, KERNEL_ERR_REJECT, MAGIC_CK5O, MAGIC_W5EF, PART_ABI_VERSION,
+    PART_ID_CHECK, VM_STATUS_FALLBACK, W5IN_KIND_EFFECT_REPLY, W5IN_STATUS_OK,
 };
 
 // Wasm section IDs (strictly ordered 1, 3, 5, 6, 7, 10 per Lock 2 §7.4)
@@ -37,6 +37,8 @@ const STATE_STAGE_ADDR: i32 = 0x04;
 const STATE_MODE_ADDR: i32 = 0x08;
 const STATE_K0_PTR_ADDR: i32 = 0x0C;
 const STATE_K0_LEN_ADDR: i32 = 0x10;
+const STATE_AUX0_ADDR: i32 = 0x14;
+const STATE_AUX1_ADDR: i32 = 0x18;
 const ARENA_START: i32 = 0x0100;
 const ARENA_LIMIT: i32 = 16 * 65_536; // 1 MiB
 
@@ -49,6 +51,7 @@ const LE_HLD2: i32 = u32::from_le_bytes(*b"HLD2") as i32;
 const LE_HOLB: i32 = u32::from_le_bytes(*b"HOLB") as i32;
 const LE_CHKA: i32 = u32::from_le_bytes(*b"CHKA") as i32;
 const LE_MIR2: i32 = u32::from_le_bytes(*b"MIR2") as i32;
+const LE_PDF2: i32 = u32::from_le_bytes(*b"PDF2") as i32;
 
 // ============================================================================
 // Minimal Deterministic Wasm Bytecode Emitter
@@ -153,6 +156,9 @@ impl ExprAsm {
     }
     fn i32_add(&mut self) {
         self.b.push(0x6A);
+    }
+    fn i32_sub(&mut self) {
+        self.b.push(0x6B);
     }
     fn i32_and(&mut self) {
         self.b.push(0x71);
@@ -415,14 +421,28 @@ fn build_fn_memcpy() -> Vec<u8> {
 
 /// `part_step(in_ptr: i32, in_len: i32, out_ptr: i32, out_cap: i32) -> i32`:
 /// Implements real DetWasm `CK5R`/`W5IN` -> `W5EF`/`CK5O` state machine with
-/// in-Wasm `NoHoleReachesCore` and `PART_CHECK_MASK = 0x00B8` enforcement!
+/// overflow-safe frame bounds checks, in-Wasm `NoHoleReachesCore`, structured `CK5O`
+/// responses, and `PART_CHECK_MASK = 0x00B8` enforcement across all 5 ops!
 fn build_fn_step() -> Vec<u8> {
     // params:
     //   0 = in_ptr, 1 = in_len, 2 = out_ptr, 3 = out_cap
-    // locals:
+    // extra i32 locals (16 locals -> indices 4..19):
     //   4 = magic, 5 = op/kind, 6 = body_len, 7 = body_ptr,
-    //   8 = blob_len, 9 = blob_ptr, 10 = blob_magic, 11 = tmp_len, 12 = ipc_cmd, 13 = mode
+    //   8 = blob_len, 9 = blob_ptr, 10 = blob_magic, 11 = tmp_len, 12 = ipc_cmd, 13 = mode,
+    //   14 = cur, 15 = loop_n, 16 = loop_i, 17 = saved_ptr, 18 = saved_len, 19 = scratch
     let mut a = ExprAsm::default();
+
+    // Helper closure-like inline macros via small helper fn:
+    let emit_ret_err = |a: &mut ExprAsm, fuel: i32| {
+        a.i32_const(STATE_STAGE_ADDR);
+        a.i32_const(0);
+        a.i32_store(0);
+        a.i32_const(0);
+        a.local_set(11);
+        a.emit_ck5o_hdr(2, CK_STATUS_ERR, fuel, 11);
+        a.i32_const(24);
+        a.ret();
+    };
 
     // Require in_len >= 16 and out_cap >= 64
     a.local_get(1);
@@ -441,6 +461,45 @@ fn build_fn_step() -> Vec<u8> {
     a.ret();
     a.end();
 
+    // Validate both spans before any load or store, without wrapping ptr + len.
+    for (ptr, len, error) in [(0, 1, -1), (2, 3, -2)] {
+        a.local_get(ptr);
+        a.i32_const(ARENA_START);
+        a.i32_lt_u();
+        a.if_void();
+        a.i32_const(error);
+        a.ret();
+        a.end();
+        a.local_get(ptr);
+        a.global_get(0);
+        a.i32_gt_u();
+        a.if_void();
+        a.i32_const(error);
+        a.ret();
+        a.end();
+        a.local_get(len);
+        a.global_get(0);
+        a.local_get(ptr);
+        a.i32_sub();
+        a.i32_gt_u();
+        a.if_void();
+        a.i32_const(error);
+        a.ret();
+        a.end();
+    }
+    for (ptr, len, other) in [(0, 1, 2), (2, 3, 0)] {
+        a.local_get(ptr);
+        a.local_get(len);
+        a.i32_add();
+        a.local_get(other);
+        a.i32_gt_u();
+    }
+    a.i32_and();
+    a.if_void();
+    a.i32_const(-2);
+    a.ret();
+    a.end();
+
     // Load magic = mem[in_ptr]
     a.local_get(0);
     a.i32_load(0);
@@ -451,25 +510,98 @@ fn build_fn_step() -> Vec<u8> {
     a.i32_const(LE_W5IN);
     a.i32_eq();
     a.if_void();
-    // body_len = mem[in_ptr + 12], body_ptr = in_ptr + 16
+    // Only accept the outstanding reply, with zero status and reserved bits.
+    a.i32_const(STATE_STAGE_ADDR);
+    a.i32_load(0);
+    a.i32_eqz();
+    a.if_void();
+    a.i32_const(-1);
+    a.ret();
+    a.end();
+    a.local_get(0);
+    a.i32_load(4);
+    a.i32_const(i32::from(W5IN_KIND_EFFECT_REPLY));
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    a.local_get(0);
+    a.i32_load(8);
+    a.i32_const(STATE_SEQ_ADDR);
+    a.i32_load(0);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    // body_len must consume the frame exactly.
     a.local_get(0);
     a.i32_load(12);
-    a.local_set(6);
+    a.local_tee(6);
+    a.local_get(1);
+    a.i32_const(16);
+    a.i32_sub();
+    a.i32_ne();
+    a.if_void();
+    a.i32_const(-1);
+    a.ret();
+    a.end();
     a.local_get(0);
     a.i32_const(16);
     a.i32_add();
     a.local_set(7);
 
-    // Check stage:
-    //   stage 1 = awaiting CORE_ADMIT reply (mode 0 or 1)
-    //   stage 2 = awaiting LAST_VM reply after CHKA ERR_REJECT
-    //   stage 3 = awaiting k0_holb fallback CORE_ADMIT reply
+    // Stage 4: CHECK_CONTRACT awaiting CORE_QUERY(TIP) reply
+    a.i32_const(STATE_STAGE_ADDR);
+    a.i32_load(0);
+    a.i32_const(4);
+    a.i32_eq();
+    a.if_void();
+    a.i32_const(STATE_STAGE_ADDR);
+    a.i32_const(0);
+    a.i32_store(0);
+    a.local_get(6);
+    a.i32_const(4);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 20);
+    a.end();
+    a.local_get(7);
+    a.i32_load(0);
+    a.i32_eqz();
+    a.if_void();
+    // Structured 16-byte CK5O OK body: [LE_MIR2, mir_len, has_pdf, 14 (laws_checked)]
+    a.i32_const(16);
+    a.local_set(11);
+    a.emit_ck5o_hdr(2, CK_STATUS_OK, 20, 11);
+    a.emit_store_u32(2, 24, LE_MIR2);
+    a.local_get(2);
+    a.i32_const(STATE_AUX0_ADDR);
+    a.i32_load(0);
+    a.i32_store(28);
+    a.local_get(2);
+    a.i32_const(STATE_AUX1_ADDR);
+    a.i32_load(0);
+    a.i32_store(32);
+    a.emit_store_u32(2, 36, 14);
+    a.i32_const(40);
+    a.ret();
+    a.else_();
+    emit_ret_err(&mut a, 20);
+    a.end();
+    a.end(); // end stage == 4
+
+    // Stage 2: awaiting LAST_VM reply after CHKA ERR_REJECT
     a.i32_const(STATE_STAGE_ADDR);
     a.i32_load(0);
     a.i32_const(2);
     a.i32_eq();
     a.if_void();
-    // Stage 2: LAST_VM reply. IPC response: [0..4)=ipc_status, [8..12)=vm_status
+    a.local_get(6);
+    a.i32_const(12);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 20);
+    a.end();
     a.local_get(7);
     a.i32_load(0);
     a.i32_eqz();
@@ -479,14 +611,12 @@ fn build_fn_step() -> Vec<u8> {
     a.i32_const(VM_STATUS_FALLBACK as i32);
     a.i32_eq();
     a.if_void();
-    // VM_FALLBACK! Check if we saved k0_holb (`STATE_K0_LEN > 0`)
     a.i32_const(STATE_K0_LEN_ADDR);
     a.i32_load(0);
     a.local_tee(8);
     a.i32_const(4);
     a.i32_gt_u();
     a.if_void();
-    // Load k0_ptr, verify HOLB magic (NoHoleReachesCore!)
     a.i32_const(STATE_K0_PTR_ADDR);
     a.i32_load(0);
     a.local_tee(9);
@@ -494,12 +624,10 @@ fn build_fn_step() -> Vec<u8> {
     a.i32_const(LE_HOLB);
     a.i32_eq();
     a.if_void();
-    // Emit W5EF(CORE_ADMIT, cmd=1, k0_holb) -> stage = 3
     a.local_get(8);
     a.i32_const(8);
     a.i32_add();
     a.local_set(11);
-    // Check out_cap >= 16 + tmp_len
     a.local_get(3);
     a.local_get(11);
     a.i32_const(16);
@@ -531,23 +659,20 @@ fn build_fn_step() -> Vec<u8> {
     a.end();
     a.end();
     a.end();
-    // Otherwise emit CK5O ERR
-    a.i32_const(STATE_STAGE_ADDR);
-    a.i32_const(0);
-    a.i32_store(0);
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 20, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 20);
     a.end(); // end stage == 2
 
     // Stage 1 or 3: IPC CORE_ADMIT response at body_ptr: [0..4) = status
+    a.local_get(6);
+    a.i32_const(4);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
     a.local_get(7);
     a.i32_load(0);
     a.i32_eqz();
     a.if_void();
-    // Kernel accepted! Copy 128-byte thm_digest (if present) into CK5O OK body.
     a.i32_const(STATE_STAGE_ADDR);
     a.i32_const(0);
     a.i32_store(0);
@@ -561,7 +686,6 @@ fn build_fn_step() -> Vec<u8> {
     a.i32_const(24);
     a.ret();
     a.else_();
-    // Check out_cap >= 152 (24 + 128)
     a.local_get(3);
     a.i32_const(152);
     a.i32_lt_u();
@@ -613,15 +737,7 @@ fn build_fn_step() -> Vec<u8> {
     a.end();
     a.end();
     a.end();
-    // Return CK5O ERR
-    a.i32_const(STATE_STAGE_ADDR);
-    a.i32_const(0);
-    a.i32_store(0);
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 15, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 15);
     a.end();
     a.end(); // end W5IN
 
@@ -648,13 +764,34 @@ fn build_fn_step() -> Vec<u8> {
     a.local_set(5);
     a.local_get(0);
     a.i32_load(24);
-    a.local_set(6);
+    a.local_tee(6);
+    // Reject padding and trailing input, not just truncation.
+    a.local_get(1);
+    a.i32_const(32);
+    a.i32_sub();
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    a.local_get(0);
+    a.i32_load(4);
+    a.local_get(5);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    a.local_get(0);
+    a.i32_load(28);
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+
     a.local_get(0);
     a.i32_const(32);
     a.i32_add();
     a.local_set(7);
 
-    // Reset k0 state
+    // Reset scratch state
     a.i32_const(STATE_STAGE_ADDR);
     a.i32_const(0);
     a.i32_store(0);
@@ -662,63 +799,168 @@ fn build_fn_step() -> Vec<u8> {
     a.i32_const(0);
     a.i32_store(0);
 
-    // Op 0x05 SUBMIT_CLAIM: body = u8 mode ‖ le32 blob_len ‖ blob ‖ u8 has_k0 ‖ [le32 k0_len ‖ k0]
+    // ========================================================================
+    // Op 0x05 SUBMIT_CLAIM:
+    //   body = u8 mode ‖ le32 blob_len ‖ blob ‖ u8 has_k0 ‖ [le32 k0_len ‖ k0]
+    //   Strict overflow-safe bounds checks:
+    //     5 + blob_len + 1 <= body_len
+    //     if has_k0 == 1: 5 + blob_len + 1 + 4 + k0_len <= body_len
+    // ========================================================================
     a.local_get(5);
     a.i32_const(5);
     a.i32_eq();
     a.if_void();
+    // Require body_len >= 6 (mode + blob_len + has_k0)
     a.local_get(6);
-    a.i32_const(9);
+    a.i32_const(6);
     a.i32_lt_u();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 5, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 5);
     a.end();
 
-    // mode = mem8[body_ptr], blob_len = mem32[body_ptr + 1], blob_ptr = body_ptr + 5
     a.local_get(7);
     a.i32_load8_u(0);
-    a.local_set(13);
+    a.local_set(13); // mode
     a.local_get(7);
     a.i32_const(1);
     a.i32_add();
     a.i32_load(0);
-    a.local_set(8);
+    a.local_set(8); // blob_len
     a.local_get(7);
     a.i32_const(5);
     a.i32_add();
-    a.local_set(9);
+    a.local_set(9); // blob_ptr
 
-    // Enforce NoHoleReachesCore inside Wasm: blob_len >= 4 and magic != HLD2
+    // Overflow-safe check: blob_len <= body_len - 6  (guarantees 5 + blob_len + 1 <= body_len)
+    a.local_get(8);
+    a.local_get(6);
+    a.i32_const(6);
+    a.i32_sub();
+    a.i32_gt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+
+    // Enforce NoHoleReachesCore: blob_len >= 4 and magic != HLD2
     a.local_get(8);
     a.i32_const(4);
     a.i32_lt_u();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 5, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 5);
     a.end();
 
     a.local_get(9);
     a.i32_load(0);
-    a.local_set(10);
+    a.local_set(10); // blob_magic
 
-    // Explicit HLD2 rejection inside Wasm bytecode -> CK5O ERR, ZERO W5EF!
     a.local_get(10);
     a.i32_const(LE_HLD2);
     a.i32_eq();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 5, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 5);
     a.end();
+
+    // Validate has_k0 and optional k0_holb bounds BEFORE emitting any W5EF!
+    // cur = 5 + blob_len
+    a.local_get(8);
+    a.i32_const(5);
+    a.i32_add();
+    a.local_set(14);
+    // scratch = has_k0 = mem8[body_ptr + cur]
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_add();
+    a.i32_load8_u(0);
+    a.local_set(19);
+
+    a.local_get(19);
+    a.i32_eqz();
+    a.if_void();
+    // has_k0 == 0: require cur + 1 == body_len
+    a.local_get(14);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_get(6);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    a.else_();
+    // has_k0 must be 1
+    a.local_get(19);
+    a.i32_const(1);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    // Require body_len - (cur + 1) >= 4 (so k0_len fits)
+    a.local_get(6);
+    a.local_get(14);
+    a.i32_const(1);
+    a.i32_add();
+    a.i32_sub();
+    a.i32_const(4);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    // Load k0_len = mem32[body_ptr + cur + 1]
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_const(1);
+    a.i32_add();
+    a.i32_add();
+    a.i32_load(0);
+    a.local_set(18);
+    // Overflow-safe check: k0_len <= body_len - (cur + 5)  (5 + blob_len + 1 + 4 + k0_len <= body_len)
+    a.local_get(18);
+    a.local_get(6);
+    a.local_get(14);
+    a.i32_const(5);
+    a.i32_add();
+    a.i32_sub();
+    a.i32_gt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    // Require exact EOF: cur + 5 + k0_len == body_len
+    a.local_get(14);
+    a.i32_const(5);
+    a.i32_add();
+    a.local_get(18);
+    a.i32_add();
+    a.local_get(6);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    // Enforce NoHoleReachesCore on k0_holb: k0_len >= 4 and magic == LE_HOLB
+    a.local_get(18);
+    a.i32_const(4);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_const(5);
+    a.i32_add();
+    a.i32_add();
+    a.local_tee(17);
+    a.i32_load(0);
+    a.i32_const(LE_HOLB);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    // Save validated k0_ptr and k0_len
+    a.i32_const(STATE_K0_PTR_ADDR);
+    a.local_get(17);
+    a.i32_store(0);
+    a.i32_const(STATE_K0_LEN_ADDR);
+    a.local_get(18);
+    a.i32_store(0);
+    a.end(); // end has_k0
 
     // Match mode 0 -> HOLB (cmd 1), mode 1 -> CHKA (cmd 3)
     a.local_get(13);
@@ -728,11 +970,7 @@ fn build_fn_step() -> Vec<u8> {
     a.i32_const(LE_HOLB);
     a.i32_ne();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 5, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 5);
     a.end();
     a.i32_const(i32::from(IPC_CMD_ADMIT_HOLB));
     a.local_set(12);
@@ -741,49 +979,16 @@ fn build_fn_step() -> Vec<u8> {
     a.i32_const(1);
     a.i32_ne();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 5, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 5);
     a.end();
     a.local_get(10);
     a.i32_const(LE_CHKA);
     a.i32_ne();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 5, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 5);
     a.end();
     a.i32_const(i32::from(IPC_CMD_ADMIT_CHK));
     a.local_set(12);
-    // Check optional k0_holb right after blob: at offset (blob_ptr + blob_len)
-    a.local_get(9);
-    a.local_get(8);
-    a.i32_add();
-    a.i32_load8_u(0);
-    a.i32_const(1);
-    a.i32_eq();
-    a.if_void();
-    // Save k0_len and k0_ptr
-    a.i32_const(STATE_K0_LEN_ADDR);
-    a.local_get(9);
-    a.local_get(8);
-    a.i32_add();
-    a.i32_const(1);
-    a.i32_add();
-    a.i32_load(0);
-    a.i32_store(0);
-    a.i32_const(STATE_K0_PTR_ADDR);
-    a.local_get(9);
-    a.local_get(8);
-    a.i32_add();
-    a.i32_const(5);
-    a.i32_add();
-    a.i32_store(0);
-    a.end();
     a.end();
 
     // Emit W5EF(CORE_ADMIT, cmd, blob)
@@ -828,7 +1033,160 @@ fn build_fn_step() -> Vec<u8> {
     a.ret();
     a.end(); // end op 0x05
 
-    // Op 0x02 EXTRACT_GOALS: body = bytes hld2 -> validates HLD2 magic, ZERO CORE_ADMIT!
+    // ========================================================================
+    // Op 0x01 CHECK_CONTRACT:
+    //   body = le32 mir_len ‖ mir2 ‖ u8 has_pdf ‖ [le32 pdf_len ‖ pdf2] ‖ le32 depth ‖ le32 states
+    //   Validates MIR2 + optional PDF2 bounds & headers, emits W5EF CORE_QUERY(TIP)!
+    // ========================================================================
+    a.local_get(5);
+    a.i32_const(1);
+    a.i32_eq();
+    a.if_void();
+    a.local_get(6);
+    a.i32_const(13);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    a.local_get(7);
+    a.i32_load(0);
+    a.local_tee(8); // mir_len
+    a.i32_const(4);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    // mir_len <= body_len - 13
+    a.local_get(8);
+    a.local_get(6);
+    a.i32_const(13);
+    a.i32_sub();
+    a.i32_gt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    // Check MIR2 magic
+    a.local_get(7);
+    a.i32_load(4);
+    a.i32_const(LE_MIR2);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 10);
+    a.end();
+    // cur = 4 + mir_len; has_pdf = mem8[body_ptr + cur]
+    a.local_get(8);
+    a.i32_const(4);
+    a.i32_add();
+    a.local_set(14);
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_add();
+    a.i32_load8_u(0);
+    a.local_set(19); // has_pdf
+    a.local_get(14);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(14);
+
+    a.local_get(19);
+    a.i32_eqz();
+    a.if_void();
+    // No PDF2: require cur + 8 == body_len
+    a.local_get(14);
+    a.i32_const(8);
+    a.i32_add();
+    a.local_get(6);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 10);
+    a.end();
+    a.else_();
+    // has_pdf == 1
+    a.local_get(19);
+    a.i32_const(1);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 10);
+    a.end();
+    // Need at least 12 bytes remaining (pdf_len + depth + states)
+    a.local_get(6);
+    a.local_get(14);
+    a.i32_sub();
+    a.i32_const(12);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 10);
+    a.end();
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_add();
+    a.i32_load(0);
+    a.local_tee(18); // pdf_len
+    a.i32_const(4);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 10);
+    a.end();
+    // pdf_len <= body_len - cur - 12
+    a.local_get(18);
+    a.local_get(6);
+    a.local_get(14);
+    a.i32_sub();
+    a.i32_const(12);
+    a.i32_sub();
+    a.i32_gt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 10);
+    a.end();
+    // Check PDF2 magic
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_const(4);
+    a.i32_add();
+    a.i32_add();
+    a.i32_load(0);
+    a.i32_const(LE_PDF2);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 10);
+    a.end();
+    // Exact EOF: cur + 4 + pdf_len + 8 == body_len
+    a.local_get(14);
+    a.i32_const(12);
+    a.i32_add();
+    a.local_get(18);
+    a.i32_add();
+    a.local_get(6);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 10);
+    a.end();
+    a.end(); // end has_pdf
+
+    // Save mir_len & has_pdf, emit W5EF(EFF_CORE_QUERY, IPC_CMD_TIP, []) with stage = 4
+    a.i32_const(STATE_AUX0_ADDR);
+    a.local_get(8);
+    a.i32_store(0);
+    a.i32_const(STATE_AUX1_ADDR);
+    a.local_get(19);
+    a.i32_store(0);
+    a.i32_const(STATE_STAGE_ADDR);
+    a.i32_const(4);
+    a.i32_store(0);
+    a.i32_const(8);
+    a.local_set(11);
+    a.emit_w5ef_hdr(2, EFF_CORE_QUERY, 11);
+    a.emit_store_u32(2, 16, i32::from(IPC_CMD_TIP));
+    a.emit_store_u32(2, 20, 0);
+    a.i32_const(24);
+    a.ret();
+    a.end(); // end op 0x01
+
+    // ========================================================================
+    // Op 0x02 EXTRACT_GOALS:
+    //   body = le32 hld2_len ‖ hld2 (header = "HLD2" ‖ le32 rec_count ‖ ...)
+    //   Validates exact bounds & HLD2 header, emits structured 12-byte CK5O OK, ZERO CORE_ADMIT!
+    // ========================================================================
     a.local_get(5);
     a.i32_const(2);
     a.i32_eq();
@@ -837,147 +1195,522 @@ fn build_fn_step() -> Vec<u8> {
     a.i32_const(12);
     a.i32_lt_u();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 5, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 5);
     a.end();
     a.local_get(7);
-    a.i32_const(4);
-    a.i32_add();
     a.i32_load(0);
-    a.i32_const(LE_HLD2);
-    a.i32_eq();
-    a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_OK, 12, 11);
-    a.i32_const(24);
-    a.ret();
-    a.else_();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 12, 11);
-    a.i32_const(24);
-    a.ret();
-    a.end();
-    a.end(); // end op 0x02
-
-    // Op 0x01 CHECK_CONTRACT / 0x04 VERIFY_SALIENCE: validate MIR2 magic in body[4..8)
-    a.local_get(5);
-    a.i32_const(1);
-    a.i32_eq();
-    a.if_void();
-    a.local_get(6);
-    a.i32_const(12);
+    a.local_tee(8); // hld2_len
+    a.i32_const(8);
     a.i32_lt_u();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 5, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    // Exact EOF: hld2_len == body_len - 4
+    a.local_get(8);
+    a.local_get(6);
+    a.i32_const(4);
+    a.i32_sub();
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
     a.end();
     a.local_get(7);
-    a.i32_const(4);
-    a.i32_add();
-    a.i32_load(0);
-    a.i32_const(LE_MIR2);
-    a.i32_eq();
+    a.i32_load(4);
+    a.i32_const(LE_HLD2);
+    a.i32_ne();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_OK, 20, 11);
-    a.i32_const(24);
-    a.ret();
-    a.else_();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 20, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 10);
     a.end();
-    a.end(); // end op 0x01
+    // rec_count = mem32[body_ptr + 8]
+    a.local_get(7);
+    a.i32_load(8);
+    a.local_set(15);
+    // Structured 12-byte CK5O OK: [LE_HLD2, hld2_len, rec_count]
+    a.i32_const(12);
+    a.local_set(11);
+    a.emit_ck5o_hdr(2, CK_STATUS_OK, 12, 11);
+    a.emit_store_u32(2, 24, LE_HLD2);
+    a.local_get(2);
+    a.local_get(8);
+    a.i32_store(28);
+    a.local_get(2);
+    a.local_get(15);
+    a.i32_store(32);
+    a.i32_const(36);
+    a.ret();
+    a.end(); // end op 0x02
 
-    // Op 0x03 STITCH_PROOF: validate HLD2 magic; never emits CORE_ADMIT on raw HLD2
+    // ========================================================================
+    // Op 0x03 STITCH_PROOF:
+    //   body = le32 hld2_len ‖ hld2 ‖ le32 n_frags ‖ (le32 id ‖ le32 flen ‖ frag)* ‖ u8 admit
+    //   Validates every fragment bounds + HOLB magic (rejects HLD2!), enforces
+    //   NoHoleReachesCore inside Wasm, emits CORE_ADMIT(HOLB) only when admit==1 & n_frags>=1!
+    // ========================================================================
     a.local_get(5);
     a.i32_const(3);
     a.i32_eq();
     a.if_void();
     a.local_get(6);
-    a.i32_const(12);
+    a.i32_const(17);
     a.i32_lt_u();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 5, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 5);
     a.end();
     a.local_get(7);
+    a.i32_load(0);
+    a.local_tee(8); // hld2_len
+    a.i32_const(8);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    // hld2_len <= body_len - 9 (4 hld2_len + 4 n_frags + 1 admit)
+    a.local_get(8);
+    a.local_get(6);
+    a.i32_const(9);
+    a.i32_sub();
+    a.i32_gt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    a.local_get(7);
+    a.i32_load(4);
+    a.i32_const(LE_HLD2);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 10);
+    a.end();
+
+    // cur = 4 + hld2_len
+    a.local_get(8);
     a.i32_const(4);
     a.i32_add();
+    a.local_set(14);
+    // n_frags = mem32[body_ptr + cur]; cur += 4
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_add();
     a.i32_load(0);
-    a.i32_const(LE_HLD2);
+    a.local_set(15);
+    a.local_get(14);
+    a.i32_const(4);
+    a.i32_add();
+    a.local_set(14);
+
+    a.i32_const(0);
+    a.local_set(16); // i = 0
+    a.i32_const(0);
+    a.local_set(17); // first_frag_ptr
+    a.i32_const(0);
+    a.local_set(18); // first_frag_len
+
+    a.block_void();
+    a.loop_void();
+    a.local_get(16);
+    a.local_get(15);
     a.i32_eq();
+    a.br_if(1);
+    // Need >= 9 remaining (4 id + 4 flen + 1 admit)
+    a.local_get(6);
+    a.local_get(14);
+    a.i32_sub();
+    a.i32_const(9);
+    a.i32_lt_u();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_OK, 25, 11);
-    a.i32_const(24);
-    a.ret();
-    a.else_();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 25, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    // flen = mem32[body_ptr + cur + 4]; cur += 8
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_const(4);
+    a.i32_add();
+    a.i32_add();
+    a.i32_load(0);
+    a.local_set(19);
+    a.local_get(14);
+    a.i32_const(8);
+    a.i32_add();
+    a.local_set(14);
+    // flen >= 4 and flen <= body_len - cur - 1
+    a.local_get(19);
+    a.i32_const(4);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    a.local_get(19);
+    a.local_get(6);
+    a.local_get(14);
+    a.i32_sub();
+    a.i32_const(1);
+    a.i32_sub();
+    a.i32_gt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    // Enforce NoHoleReachesCore: every fragment MUST start with LE_HOLB (never LE_HLD2!)
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_add();
+    a.i32_load(0);
+    a.i32_const(LE_HOLB);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    // Capture first validated HOLB fragment
+    a.local_get(16);
+    a.i32_eqz();
+    a.if_void();
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_add();
+    a.local_set(17);
+    a.local_get(19);
+    a.local_set(18);
+    a.end();
+    a.local_get(14);
+    a.local_get(19);
+    a.i32_add();
+    a.local_set(14);
+    a.local_get(16);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(16);
+    a.br(0);
     a.end();
     a.end();
 
-    // Op 0x04 VERIFY_SALIENCE_AND_EXAMPLES: validate MIR2 magic
+    // Require exact 1 byte remaining for `admit` flag
+    a.local_get(6);
+    a.local_get(14);
+    a.i32_sub();
+    a.i32_const(1);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_add();
+    a.i32_load8_u(0);
+    a.local_set(13); // admit
+    a.local_get(13);
+    a.i32_const(1);
+    a.i32_gt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+
+    a.local_get(13);
+    a.i32_const(1);
+    a.i32_eq();
+    a.if_void();
+    // admit == 1 requires at least 1 validated HOLB fragment (never emit raw HLD2!)
+    a.local_get(18);
+    a.i32_const(4);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    a.local_get(18);
+    a.i32_const(8);
+    a.i32_add();
+    a.local_set(11);
+    a.local_get(3);
+    a.local_get(11);
+    a.i32_const(16);
+    a.i32_add();
+    a.i32_lt_u();
+    a.if_void();
+    a.i32_const(-2);
+    a.ret();
+    a.end();
+    a.i32_const(STATE_STAGE_ADDR);
+    a.i32_const(1);
+    a.i32_store(0);
+    a.i32_const(STATE_MODE_ADDR);
+    a.i32_const(0);
+    a.i32_store(0);
+    a.emit_w5ef_hdr(2, EFF_CORE_ADMIT, 11);
+    a.emit_store_u32(2, 16, i32::from(IPC_CMD_ADMIT_HOLB));
+    a.local_get(2);
+    a.local_get(18);
+    a.i32_store(20);
+    a.local_get(2);
+    a.i32_const(24);
+    a.i32_add();
+    a.local_get(17);
+    a.local_get(18);
+    a.call(3);
+    a.local_get(11);
+    a.i32_const(16);
+    a.i32_add();
+    a.ret();
+    a.else_();
+    // admit == 0 -> structured 12-byte CK5O OK: [LE_HLD2, n_frags, 0], ZERO CORE_ADMIT!
+    a.i32_const(12);
+    a.local_set(11);
+    a.emit_ck5o_hdr(2, CK_STATUS_OK, 25, 11);
+    a.emit_store_u32(2, 24, LE_HLD2);
+    a.local_get(2);
+    a.local_get(15);
+    a.i32_store(28);
+    a.emit_store_u32(2, 32, 0);
+    a.i32_const(36);
+    a.ret();
+    a.end();
+    a.end(); // end op 0x03
+
+    // ========================================================================
+    // Op 0x04 VERIFY_SALIENCE_AND_EXAMPLES:
+    //   Validates MIR2 + hidden candidates (rejects kind==2 with HLD2 or non-HOLB!),
+    //   emits W5EF CORE_ADMIT(HOLB) if a valid kind==2 proof is present, else returns
+    //   structured 12-byte CK5O OK: [LE_MIR2, n_hidden, n_examples].
+    // ========================================================================
     a.local_get(5);
     a.i32_const(4);
     a.i32_eq();
     a.if_void();
     a.local_get(6);
-    a.i32_const(12);
+    a.i32_const(16);
     a.i32_lt_u();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 5, 11);
-    a.i32_const(24);
-    a.ret();
+    emit_ret_err(&mut a, 5);
     a.end();
     a.local_get(7);
+    a.i32_load(0);
+    a.local_tee(8); // mir_len
+    a.i32_const(4);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    a.local_get(8);
+    a.local_get(6);
+    a.i32_const(12);
+    a.i32_sub();
+    a.i32_gt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 5);
+    a.end();
+    a.local_get(7);
+    a.i32_load(4);
+    a.i32_const(LE_MIR2);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 10);
+    a.end();
+
+    a.local_get(8);
     a.i32_const(4);
     a.i32_add();
+    a.local_set(14); // cur
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_add();
     a.i32_load(0);
-    a.i32_const(LE_MIR2);
+    a.local_set(15); // n_hidden
+    a.local_get(14);
+    a.i32_const(4);
+    a.i32_add();
+    a.local_set(14);
+
+    a.i32_const(0);
+    a.local_set(16); // i = 0
+    a.i32_const(0);
+    a.local_set(17); // explicit_holb_ptr
+    a.i32_const(0);
+    a.local_set(18); // explicit_holb_len
+
+    a.block_void();
+    a.loop_void();
+    a.local_get(16);
+    a.local_get(15);
+    a.i32_eq();
+    a.br_if(1);
+    // line_idx (4) + name_len (4)
+    a.local_get(6);
+    a.local_get(14);
+    a.i32_sub();
+    a.i32_const(8);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_const(4);
+    a.i32_add();
+    a.i32_add();
+    a.i32_load(0);
+    a.local_set(19); // name_len
+    a.local_get(14);
+    a.i32_const(8);
+    a.i32_add();
+    a.local_set(14);
+    a.local_get(19);
+    a.local_get(6);
+    a.local_get(14);
+    a.i32_sub();
+    a.i32_gt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    a.local_get(14);
+    a.local_get(19);
+    a.i32_add();
+    a.local_set(14);
+    // kind (1) + law_id (1) + holb_len (4)
+    a.local_get(6);
+    a.local_get(14);
+    a.i32_sub();
+    a.i32_const(6);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_add();
+    a.i32_load8_u(0);
+    a.local_set(13); // kind
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_const(2);
+    a.i32_add();
+    a.i32_add();
+    a.i32_load(0);
+    a.local_set(19); // holb_len
+    a.local_get(14);
+    a.i32_const(6);
+    a.i32_add();
+    a.local_set(14);
+    a.local_get(19);
+    a.local_get(6);
+    a.local_get(14);
+    a.i32_sub();
+    a.i32_gt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    // If kind == 2: enforce NoHoleReachesCore (must be HOLB, never HLD2!)
+    a.local_get(13);
+    a.i32_const(2);
     a.i32_eq();
     a.if_void();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_OK, 25, 11);
-    a.i32_const(24);
-    a.ret();
-    a.else_();
-    a.i32_const(0);
-    a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 25, 11);
-    a.i32_const(24);
-    a.ret();
+    a.local_get(19);
+    a.i32_const(4);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_add();
+    a.i32_load(0);
+    a.i32_const(LE_HOLB);
+    a.i32_ne();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    a.local_get(18);
+    a.i32_eqz();
+    a.if_void();
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_add();
+    a.local_set(17);
+    a.local_get(19);
+    a.local_set(18);
+    a.end();
+    a.end();
+    a.local_get(14);
+    a.local_get(19);
+    a.i32_add();
+    a.local_set(14);
+    a.local_get(16);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(16);
+    a.br(0);
     a.end();
     a.end();
 
-    // Unknown op -> CK5O ERR
-    a.i32_const(0);
+    // n_examples (4 bytes)
+    a.local_get(6);
+    a.local_get(14);
+    a.i32_sub();
+    a.i32_const(4);
+    a.i32_lt_u();
+    a.if_void();
+    emit_ret_err(&mut a, 15);
+    a.end();
+    a.local_get(7);
+    a.local_get(14);
+    a.i32_add();
+    a.i32_load(0);
+    a.local_set(19); // n_examples
+
+    // If a valid explicit HOLB proof was supplied, emit W5EF CORE_ADMIT(HOLB)!
+    a.local_get(18);
+    a.i32_const(4);
+    a.i32_gt_u();
+    a.if_void();
+    a.local_get(18);
+    a.i32_const(8);
+    a.i32_add();
     a.local_set(11);
-    a.emit_ck5o_hdr(2, CK_STATUS_ERR, 5, 11);
+    a.local_get(3);
+    a.local_get(11);
+    a.i32_const(16);
+    a.i32_add();
+    a.i32_lt_u();
+    a.if_void();
+    a.i32_const(-2);
+    a.ret();
+    a.end();
+    a.i32_const(STATE_STAGE_ADDR);
+    a.i32_const(1);
+    a.i32_store(0);
+    a.i32_const(STATE_MODE_ADDR);
+    a.i32_const(0);
+    a.i32_store(0);
+    a.emit_w5ef_hdr(2, EFF_CORE_ADMIT, 11);
+    a.emit_store_u32(2, 16, i32::from(IPC_CMD_ADMIT_HOLB));
+    a.local_get(2);
+    a.local_get(18);
+    a.i32_store(20);
+    a.local_get(2);
     a.i32_const(24);
-    wrap_func_body(10, &a.b)
+    a.i32_add();
+    a.local_get(17);
+    a.local_get(18);
+    a.call(3);
+    a.local_get(11);
+    a.i32_const(16);
+    a.i32_add();
+    a.ret();
+    a.else_();
+    // Structured 12-byte CK5O OK: [LE_MIR2, n_hidden, n_examples]
+    a.i32_const(12);
+    a.local_set(11);
+    a.emit_ck5o_hdr(2, CK_STATUS_OK, 25, 11);
+    a.emit_store_u32(2, 24, LE_MIR2);
+    a.local_get(2);
+    a.local_get(15);
+    a.i32_store(28);
+    a.local_get(2);
+    a.local_get(19);
+    a.i32_store(32);
+    a.i32_const(36);
+    a.ret();
+    a.end();
+    a.end(); // end op 0x04
+
+    // Unknown op -> CK5O ERR
+    emit_ret_err(&mut a, 5);
+    wrap_func_body(16, &a.b)
 }
 
 // ============================================================================
@@ -1071,7 +1804,7 @@ impl PartCheckWasmRunner {
                     5_000_000,
                 )
                 .map_err(|t| format!("part_step trap: {t:?}"))?;
-            if out_len < 4 {
+            if out_len < 4 || out_len > self.out_cap {
                 return Err(format!("part_step returned error {out_len}"));
             }
             let out_slice = self

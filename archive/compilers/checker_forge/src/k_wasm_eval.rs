@@ -6906,7 +6906,7 @@ pub fn admit_kwasm_prov_holw_pkgs(
     let mut all_roots = vec![anc_tm];
     for (i, case) in corpus.iter().enumerate().take(5) {
         let unf_tm = lookup_thm_concl(core, theory.case_unfold_thms[i], &mut src_a)?;
-        let out_tm = lookup_thm_concl(core, l.prelude.refs.truth, &mut src_a)?;
+        let out_tm = lookup_thm_concl(core, l.prelude.truth, &mut src_a)?;
         let cl_tm = mk_dw_eval_claim(
             &mut src_a,
             &case.prog_bytes,
@@ -7630,7 +7630,7 @@ pub fn admit_kwasm_prov_holw_pkgs(
         prov_holw_thms.push(thm_h);
         ctx_hashes_all.push(vec![
             kw_sig_anchor,
-            l.prelude.refs.truth,
+            l.prelude.truth,
             theory.case_unfold_thms[i],
         ]);
     }

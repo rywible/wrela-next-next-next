@@ -473,6 +473,8 @@ impl HolArena {
     #[inline] pub fn ty_u32(&self) -> TypeId { self.ty_u32 }
     #[inline] pub fn ty_ind(&self) -> TypeId { self.ty_ind }
     #[inline] pub fn ty_vm_state(&self) -> TypeId { self.ty_vm_state }
+    pub fn type_arities(&self) -> impl Iterator<Item = (&u32, &u16)> { self.type_arities.iter() }
+    pub fn const_sigs(&self) -> impl Iterator<Item = (&u32, &ConstSig)> { self.consts.iter() }
     #[inline] pub fn has_const(&self, id: u32) -> bool { self.consts.contains_key(&id) }
     #[inline] pub fn const_sig(&self, id: u32) -> Option<ConstSig> { self.consts.get(&id).copied() }
     #[inline] pub fn const_arity(&self, id: u32) -> Option<u16> { self.consts.get(&id).map(|s| s.ty_arity) }

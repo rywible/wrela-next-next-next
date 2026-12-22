@@ -190,6 +190,7 @@ dependencies = [
 name = "wrela-self-check"
 version = "0.1.0"
 dependencies = [
+ "archive-theories",
  "holw-core",
  "holw_sdk",
 ]

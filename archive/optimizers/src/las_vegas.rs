@@ -922,7 +922,7 @@ mod tests {
             .put_wasm(&buggy_fast_broken_fb)
             .expect("put broken wrapper");
         let forged_impl = prove_io_table_implements(
-            &theory.logic.prelude.refs,
+            &theory.logic.prelude,
             C_ISQRT_IO_SPEC,
             spec_thm,
             broken_hash,

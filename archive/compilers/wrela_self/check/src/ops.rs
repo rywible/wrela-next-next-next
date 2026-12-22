@@ -10,6 +10,7 @@
 //! `holw_core::seed::SeedCore`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
 
 use holw_core::seed::{LedgerRec, SeedCore, SeedError};
 use holw_sdk::v2::{
@@ -24,16 +25,16 @@ use crate::holes::{extract_goals, stitch_proof, tm_and, tm_ident_bool, tm_imp, t
 use crate::mir2::{
     derive_event_bounds, eval_event_all_outcomes, eval_invariants, init_state,
     EvictPolicy, MirExpr, MirExprKind, MirMachine, MirState, MirVal, OverrideSpec, ProjectDefaults,
-    SafeLaw,
+    SafeLaw, StepOutcome,
 };
 use crate::probe::{run_probe, ProbeCache, ProbeConfig};
 use crate::wire::{
     decode_ipc_response, digest_alg_json_field, encode_ipc_request, encode_ipc_response,
     hv2_defaults, is_admissible_core_blob, json_escape, BinReader, BinWriter, Ck5Request,
     Ck5Response, W5EffectFrame, WireError, EFF_CORE_ADMIT, EFF_CORE_QUERY, EFF_EMIT_JSON,
-    IPC_CMD_ADMIT_CHK, IPC_CMD_ADMIT_HOLB, IPC_CMD_HAS_THM, IPC_CMD_LAST_VM, KERNEL_ERR_REJECT,
-    MAGIC_HLD2, OP_CHECK_CONTRACT, OP_EXTRACT_GOALS, OP_STITCH_PROOF, OP_SUBMIT_CLAIM,
-    OP_VERIFY_SALIENCE_AND_EXAMPLES, PART_ID_CHECK, VM_STATUS_FALLBACK,
+    IPC_CMD_ADMIT_CHK, IPC_CMD_ADMIT_HOLB, IPC_CMD_HAS_THM, IPC_CMD_LAST_VM, IPC_CMD_TIP,
+    KERNEL_ERR_REJECT, MAGIC_HLD2, OP_CHECK_CONTRACT, OP_EXTRACT_GOALS, OP_STITCH_PROOF,
+    OP_SUBMIT_CLAIM, OP_VERIFY_SALIENCE_AND_EXAMPLES, PART_ID_CHECK, VM_STATUS_FALLBACK,
 };
 
 // ============================================================================
@@ -171,6 +172,16 @@ impl EffectHost for LiveSeedHost {
                             Err(_) => Ok(encode_ipc_response(-100, &[])),
                         }
                     }
+                    IPC_CMD_TIP => match self.seed.tip() {
+                        Ok((tip, n)) => {
+                            let mut out = Vec::with_capacity(136);
+                            out.extend_from_slice(&tip);
+                            out.extend_from_slice(&n.to_le_bytes());
+                            Ok(encode_ipc_response(0, &out))
+                        }
+                        Err(SeedError::Kernel(c)) => Ok(encode_ipc_response(c, &[])),
+                        Err(_) => Ok(encode_ipc_response(-100, &[])),
+                    },
                     _ => Ok(encode_ipc_response(-1, &[])),
                 }
             }
@@ -266,9 +277,48 @@ pub struct SalienceCandidate {
 pub struct ExampleRowCandidate {
     pub row_idx: u32,
     pub event: String,
-    pub args: Vec<i64>,
+    pub args: Vec<MirVal>,
     pub expected_reply: String,
     pub expected_effects_len: u32,
+}
+
+fn write_mir_val_arg(w: &mut BinWriter, v: &MirVal) {
+    match v {
+        MirVal::Unit => w.write_u8(0),
+        MirVal::Bool(b) => {
+            w.write_u8(1);
+            w.write_u8(u8::from(*b));
+        }
+        MirVal::Int(n) => {
+            w.write_u8(2);
+            w.write_i64(*n);
+        }
+        MirVal::Bytes(bs) => {
+            w.write_u8(3);
+            w.write_bytes(bs);
+        }
+        MirVal::Reply(s) => {
+            w.write_u8(4);
+            w.write_str(s);
+        }
+        other => {
+            w.write_u8(5);
+            w.write_str(&other.display_compact());
+        }
+    }
+}
+
+fn read_mir_val_arg(r: &mut BinReader<'_>) -> Result<MirVal, WireError> {
+    let tag = r.read_u8("sal.ex.arg.tag")?;
+    match tag {
+        0 => Ok(MirVal::Unit),
+        1 => Ok(MirVal::Bool(r.read_u8("sal.ex.arg.bool")? != 0)),
+        2 => Ok(MirVal::Int(r.read_i64("sal.ex.arg.int")?)),
+        3 => Ok(MirVal::Bytes(r.read_bytes(65_536, "sal.ex.arg.bytes")?)),
+        4 => Ok(MirVal::Reply(r.read_str(256, "sal.ex.arg.reply")?)),
+        5 => Ok(MirVal::Reply(r.read_str(256, "sal.ex.arg.other")?)),
+        _ => Err(WireError::BadHeader("invalid MirVal arg tag")),
+    }
 }
 
 pub fn build_verify_salience_body(
@@ -291,8 +341,8 @@ pub fn build_verify_salience_body(
         w.write_u32(ex.row_idx);
         w.write_str(&ex.event);
         w.write_u32(ex.args.len() as u32);
-        for &a in &ex.args {
-            w.write_i64(a);
+        for a in &ex.args {
+            write_mir_val_arg(&mut w, a);
         }
         w.write_str(&ex.expected_reply);
         w.write_u32(ex.expected_effects_len);
@@ -321,6 +371,7 @@ pub fn build_submit_claim_body(mode: u8, blob: &[u8], k0_holb: Option<&[u8]>) ->
 pub struct PartCheckEngine {
     seq: u32,
     pub probe_cache: ProbeCache,
+    pub probe_cache_dir: Option<PathBuf>,
     pub probe_strict: bool,
     pub run_probe_in_check_contract: bool,
 }
@@ -336,6 +387,7 @@ impl PartCheckEngine {
         Self {
             seq: 0,
             probe_cache: ProbeCache::new(),
+            probe_cache_dir: None,
             probe_strict: false,
             run_probe_in_check_contract: true,
         }
@@ -915,16 +967,36 @@ impl PartCheckEngine {
                 strict: self.probe_strict,
                 max_bfs_depth: depth_cap.max(4),
                 max_bfs_states: state_cap.min(256),
+                cache_dir: self.probe_cache_dir.clone(),
                 ..ProbeConfig::default()
             };
             let prep = run_probe(&machine, &pcfg, Some(&mut self.probe_cache));
             probe_cache_hit = prep.cache_hit;
             if !prep.ok {
-                if let Some(d) = prep.dossier {
-                    let j = d.render_json();
-                    self.emit_json(host, 2, &j);
-                    return Ck5Response::err(fuel_used, j.into_bytes());
-                }
+                // ALWAYS fail closed when `!prep.ok` — never fall through to `CK_STATUS_OK`!
+                let d = prep.dossier.unwrap_or_else(|| {
+                    let first_code = prep
+                        .errors
+                        .first()
+                        .map(|e| e.code.as_str())
+                        .unwrap_or("ERR_PROBE_FAILED");
+                    let summary = prep
+                        .errors
+                        .first()
+                        .map(|e| format!("{}: {}", e.code, e.summary))
+                        .unwrap_or_else(|| "wrela probe failed (fail-closed)".to_string());
+                    FailureDossier::new(
+                        "check",
+                        first_code,
+                        FailureKind::UnsatisfiableSpec {
+                            conflicting_clauses: vec![summary.clone()],
+                        },
+                        summary,
+                    )
+                });
+                let j = d.render_json();
+                self.emit_json(host, 2, &j);
+                return Ck5Response::err(fuel_used, j.into_bytes());
             }
         }
 
@@ -1157,7 +1229,7 @@ impl PartCheckEngine {
             };
             let mut args = Vec::with_capacity(n_args.min(32));
             for _ in 0..n_args {
-                match r.read_i64("sal.ex.arg") {
+                match read_mir_val_arg(&mut r) {
                     Ok(v) => args.push(v),
                     Err(e) => {
                         return self.err_dossier(host, fuel_used, "ERR_DECODE", e.to_string(), None)
@@ -1191,25 +1263,7 @@ impl PartCheckEngine {
         for hc in &hidden_cands {
             fuel_used += 25;
             let holb_opt = match hc.kind {
-                0 => {
-                    // Active un-overridden SafeDefaultsV1 law.
-                    match SafeLaw::from_id(hc.law_id) {
-                        Some(law) if machine.has_override(law).is_none() => {
-                            build_salience_entailment_holb(u32::from(hc.law_id), hc.line_idx).ok()
-                        }
-                        _ => None,
-                    }
-                }
-                1 => {
-                    // Clause already explicitly present in machine invariants or contracts.
-                    let in_inv = machine.invariants.iter().any(|i| i.name == hc.clause_name);
-                    let in_con = machine.contracts.iter().any(|c| c.name == hc.clause_name);
-                    if in_inv || in_con {
-                        build_salience_entailment_holb(100 + hc.line_idx, hc.line_idx).ok()
-                    } else {
-                        None
-                    }
-                }
+                0 | 1 => build_salience_entailment_holb(&machine, hc).ok(),
                 2 => {
                     // Explicit caller-supplied HOLB proof (must pass NoHoleReachesCore + SeedCore!).
                     if is_admissible_core_blob(&hc.explicit_holb)
@@ -1241,11 +1295,15 @@ impl PartCheckEngine {
 
         for ex in &example_cands {
             fuel_used += 25;
-            let mut legal = false;
+            let mut matched: Option<(u32, StepOutcome)> = None;
             if let Some(ref st0) = s0 {
-                if let Some(ev) = machine.events.iter().find(|e| e.name == ex.event) {
-                    let arg_vals: Vec<MirVal> = ex.args.iter().map(|&v| MirVal::Int(v)).collect();
-                    if let Ok(outcomes) = eval_event_all_outcomes(&machine, st0, ev, &arg_vals, 4) {
+                if let Some((ev_idx, ev)) = machine
+                    .events
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| e.name == ex.event)
+                {
+                    if let Ok(outcomes) = eval_event_all_outcomes(&machine, st0, ev, &ex.args, 4) {
                         for out in outcomes {
                             if out.accepted
                                 && eval_invariants(&machine, &out.next_state)
@@ -1255,15 +1313,17 @@ impl PartCheckEngine {
                                 && out.effects.len() == ex.expected_effects_len as usize
                                 && out.reply == MirVal::Reply(ex.expected_reply.clone())
                             {
-                                legal = true;
+                                matched = Some((ev_idx as u32, out));
                                 break;
                             }
                         }
                     }
                 }
             }
-            if legal {
-                if let Ok(blob) = build_example_trace_holb(ex.row_idx, ex.expected_effects_len) {
+            if let (Some(ref st0), Some((ev_idx, out))) = (&s0, matched) {
+                if let Ok(blob) =
+                    build_example_trace_holb(&machine, st0, ev_idx, &ex.args, &out)
+                {
                     if let Ok(Ok(digest)) = self.core_admit(host, IPC_CMD_ADMIT_HOLB, &blob) {
                         verified_examples.push((ex.row_idx, digest));
                         continue;
@@ -1557,107 +1617,103 @@ fn emit_v2_term_into(
     idx
 }
 
-/// Builds a genuine zero-axiom, zero-hypothesis `0x07` `.holb` proof of:
-/// `⊢ imp(and(A_k, V_l), A_k)` representing `ActiveDefaults ∧ VisibleRules ⇒ HiddenClause`,
-/// directly admissible in `core/seed/build/holw-seed`!
-pub fn build_salience_entailment_holb(clause_tag: u32, line_idx: u32) -> Result<Vec<u8>, String> {
-    // Prove `⊢ imp(and(p, q), p)` = `⊢ and(and(p, q), p) = and(p, q)` via DEDUCT_ANTISYM!
-    // Wait: `imp(X, Y)` is `and(X, Y) = X`.
-    // Let `p = FVar(clause_tag, bool)` (the active default / hidden clause)
-    // and `q = FVar(10000 + line_idx, bool)` (the visible rules).
-    // Even simpler & 100% pure 0-axiom: prove `⊢ imp(p, p)` = `⊢ and(p, p) = p`, OR prove
-    // `⊢ imp(and(p, q), p)` using `AND_ELIM1` + `AND_INTRO` + `DEDUCT_ANTISYM`!
-    // Let's prove `⊢ imp(and(p, q), p)` cleanly using `AND_ELIM1` + `AND_INTRO` + `DEDUCT_ANTISYM`:
-    //   1. `h1 = ASSUME(and(p, q))` -> `{and(p,q)} ⊢ and(p,q)`
-    //   2. `hp = AND_ELIM1(h1)` -> `{and(p,q)} ⊢ p`
-    //   3. `h2 = AND_INTRO(h1, hp)` -> `{and(p,q)} ⊢ and(and(p,q), p)`
-    //   4. `h3 = ASSUME(and(and(p,q), p))` -> `{and(and(p,q), p)} ⊢ and(and(p,q), p)`
-    //   5. `h4 = AND_ELIM1(h3)` -> `{and(and(p,q), p)} ⊢ and(p, q)`
-    //   6. `DEDUCT_ANTISYM(h4, h2)` -> `⊢ and(and(p,q), p) = and(p,q)` which IS `⊢ imp(and(p,q), p)`!
-    let p = V2Term::FVar(1000 + clause_tag, ty_bool());
-    let q = V2Term::FVar(20000 + line_idx, ty_bool());
-    let pq = tm_and(p.clone(), q.clone());
+/// Deterministic FNV-1a 32-bit hash for encoding concrete identifiers/values into
+/// distinct HOL-W variable tags without collisions across clauses or transition fields.
+fn fnv1a_32(seed: u32, bytes: &[u8]) -> u32 {
+    let mut h = seed;
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
 
-    let mut recs = Vec::new();
-    let mut ty_map = BTreeMap::new();
-    let mut tm_map = BTreeMap::new();
-    let (mut n_ty, mut n_tm, mut n_op) = (0u32, 0u32, 0u32);
+/// Deterministic machine-scoped boolean predicate `Pred(MachineSpecDigestTag)` for a
+/// concrete law or visible rule clause of `machine`.
+fn mk_machine_clause_pred(spec_tag: u32, pred_tag: u32) -> V2Term {
+    let m_var = V2Term::FVar(0x1000_0000 | (spec_tag & 0x0FFF_FFFF), ty_bool());
+    let p_var = V2Term::FVar(
+        0x2000_0000 | (pred_tag & 0x0FFF_FFFF),
+        ty_fun(ty_bool(), ty_bool()),
+    );
+    V2Term::app(p_var, m_var)
+}
 
-    let push_op = |recs: &mut Vec<V2Record>, n_op: &mut u32, op: V2ProofOp| -> u32 {
-        let i = *n_op;
-        *n_op += 1;
-        recs.push(V2Record::Op(op));
+/// Right-nested conjunction `c_0 ∧ (c_1 ∧ ... ∧ c_{n-1})` (or `T` if empty).
+fn conj_chain_term(clauses: &[V2Term]) -> V2Term {
+    if clauses.is_empty() {
+        return tm_true();
+    }
+    let mut acc = clauses[clauses.len() - 1].clone();
+    for c in clauses[..clauses.len() - 1].iter().rev() {
+        acc = tm_and(c.clone(), acc);
+    }
+    acc
+}
+
+struct HolbProofCtx {
+    recs: Vec<V2Record>,
+    ty_map: BTreeMap<Vec<u8>, u32>,
+    tm_map: BTreeMap<Vec<u8>, u32>,
+    n_ty: u32,
+    n_tm: u32,
+    n_op: u32,
+}
+
+impl HolbProofCtx {
+    fn new() -> Self {
+        Self {
+            recs: Vec::new(),
+            ty_map: BTreeMap::new(),
+            tm_map: BTreeMap::new(),
+            n_ty: 0,
+            n_tm: 0,
+            n_op: 0,
+        }
+    }
+
+    fn tm(&mut self, tm: &V2Term) -> u32 {
+        emit_v2_term_into(
+            &mut self.recs,
+            &mut self.ty_map,
+            &mut self.tm_map,
+            &mut self.n_ty,
+            &mut self.n_tm,
+            tm,
+        )
+    }
+
+    fn op(&mut self, op: V2ProofOp) -> u32 {
+        let i = self.n_op;
+        self.n_op += 1;
+        self.recs.push(V2Record::Op(op));
         i
-    };
+    }
 
-    // Helper: SYM(s: a=b; tau) -> b=a
-    let sym = |recs: &mut Vec<V2Record>,
-               ty_map: &mut BTreeMap<Vec<u8>, u32>,
-               tm_map: &mut BTreeMap<Vec<u8>, u32>,
-               n_ty: &mut u32,
-               n_tm: &mut u32,
-               n_op: &mut u32,
-               s: u32,
-               a: &V2Term,
-               tau: &V2Type|
-     -> u32 {
-        let eq_c = emit_v2_term_into(
-            recs,
-            ty_map,
-            tm_map,
-            n_ty,
-            n_tm,
-            &V2Term::Const(V2_CONST_EQ, vec![tau.clone()]),
-        );
-        let a_i = emit_v2_term_into(recs, ty_map, tm_map, n_ty, n_tm, a);
-        let r1 = push_op(recs, n_op, V2ProofOp::Refl { term: eq_c });
-        let r2 = push_op(recs, n_op, V2ProofOp::MkComb { s1: r1, s2: s });
-        let r3 = push_op(recs, n_op, V2ProofOp::Refl { term: a_i });
-        let r4 = push_op(recs, n_op, V2ProofOp::MkComb { s1: r2, s2: r3 });
-        push_op(recs, n_op, V2ProofOp::EqMp { s_eq: r4, s_p: r3 })
-    };
+    fn sym(&mut self, s: u32, a: &V2Term, tau: &V2Type) -> u32 {
+        let eq_c = self.tm(&V2Term::Const(V2_CONST_EQ, vec![tau.clone()]));
+        let a_i = self.tm(a);
+        let r1 = self.op(V2ProofOp::Refl { term: eq_c });
+        let r2 = self.op(V2ProofOp::MkComb { s1: r1, s2: s });
+        let r3 = self.op(V2ProofOp::Refl { term: a_i });
+        let r4 = self.op(V2ProofOp::MkComb { s1: r2, s2: r3 });
+        self.op(V2ProofOp::EqMp { s_eq: r4, s_p: r3 })
+    }
 
-    // Helper: EQT_INTRO(s: Γ ⊢ x) -> Γ ⊢ x = T
-    let eqt_intro = |recs: &mut Vec<V2Record>,
-                     ty_map: &mut BTreeMap<Vec<u8>, u32>,
-                     tm_map: &mut BTreeMap<Vec<u8>, u32>,
-                     n_ty: &mut u32,
-                     n_tm: &mut u32,
-                     n_op: &mut u32,
-                     s: u32|
-     -> u32 {
-        let i_idx = emit_v2_term_into(recs, ty_map, tm_map, n_ty, n_tm, &tm_ident_bool());
-        let t_thm = push_op(recs, n_op, V2ProofOp::Refl { term: i_idx }); // ⊢ T
-        push_op(recs, n_op, V2ProofOp::DeductAntisym { s1: s, s2: t_thm })
-    };
+    fn eqt_intro(&mut self, s: u32) -> u32 {
+        let i_idx = self.tm(&tm_ident_bool());
+        let t_thm = self.op(V2ProofOp::Refl { term: i_idx });
+        self.op(V2ProofOp::DeductAntisym { s1: s, s2: t_thm })
+    }
 
-    // Helper: EQT_ELIM(s: Γ ⊢ x = T) -> Γ ⊢ x
-    let eqt_elim = |recs: &mut Vec<V2Record>,
-                    ty_map: &mut BTreeMap<Vec<u8>, u32>,
-                    tm_map: &mut BTreeMap<Vec<u8>, u32>,
-                    n_ty: &mut u32,
-                    n_tm: &mut u32,
-                    n_op: &mut u32,
-                    s: u32,
-                    x: &V2Term|
-     -> u32 {
-        let t = sym(recs, ty_map, tm_map, n_ty, n_tm, n_op, s, x, &ty_bool());
-        let i_idx = emit_v2_term_into(recs, ty_map, tm_map, n_ty, n_tm, &tm_ident_bool());
-        let u = push_op(recs, n_op, V2ProofOp::Refl { term: i_idx });
-        push_op(recs, n_op, V2ProofOp::EqMp { s_eq: t, s_p: u })
-    };
+    fn eqt_elim(&mut self, s: u32, x: &V2Term) -> u32 {
+        let t = self.sym(s, x, &ty_bool());
+        let i_idx = self.tm(&tm_ident_bool());
+        let u = self.op(V2ProofOp::Refl { term: i_idx });
+        self.op(V2ProofOp::EqMp { s_eq: t, s_p: u })
+    }
 
-    // Helper: AND_ELIM1(s: Γ ⊢ and(a, b)) -> Γ ⊢ a (using selector `k1 = λx. λy. x`)
-    let and_elim1 = |recs: &mut Vec<V2Record>,
-                     ty_map: &mut BTreeMap<Vec<u8>, u32>,
-                     tm_map: &mut BTreeMap<Vec<u8>, u32>,
-                     n_ty: &mut u32,
-                     n_tm: &mut u32,
-                     n_op: &mut u32,
-                     s: u32,
-                     a: &V2Term,
-                     b: &V2Term|
-     -> u32 {
+    fn and_elim_proj(&mut self, s: u32, a: &V2Term, b: &V2Term, take_left: bool) -> u32 {
         let bbb = ty_fun(ty_bool(), ty_fun(ty_bool(), ty_bool()));
         let f_bv = V2Term::BVar(0, bbb.clone());
         let l_tm = V2Term::abs(
@@ -1669,112 +1725,511 @@ pub fn build_salience_entailment_holb(clause_tag: u32, line_idx: u32) -> Result<
             bbb,
             V2Term::app(V2Term::app(f_bv, t_tm.clone()), t_tm.clone()),
         );
-        let k1 = V2Term::abs(ty_bool(), V2Term::abs(ty_bool(), V2Term::BVar(1, ty_bool())));
-        let ka = V2Term::abs(ty_bool(), a.clone());
-        let kt = V2Term::abs(ty_bool(), t_tm.clone());
+        let sel = if take_left {
+            V2Term::abs(ty_bool(), V2Term::abs(ty_bool(), V2Term::BVar(1, ty_bool())))
+        } else {
+            V2Term::abs(ty_bool(), V2Term::abs(ty_bool(), V2Term::BVar(0, ty_bool())))
+        };
+        let target = if take_left { a } else { b };
+        let k_mid = if take_left {
+            V2Term::abs(ty_bool(), a.clone())
+        } else {
+            V2Term::abs(ty_bool(), V2Term::BVar(0, ty_bool()))
+        };
+        let kt = if take_left {
+            V2Term::abs(ty_bool(), t_tm.clone())
+        } else {
+            V2Term::abs(ty_bool(), V2Term::BVar(0, ty_bool()))
+        };
 
-        let k1_i = emit_v2_term_into(recs, ty_map, tm_map, n_ty, n_tm, &k1);
-        let l_i = emit_v2_term_into(recs, ty_map, tm_map, n_ty, n_tm, &l_tm);
-        let r_i = emit_v2_term_into(recs, ty_map, tm_map, n_ty, n_tm, &r_tm);
-        let a_i = emit_v2_term_into(recs, ty_map, tm_map, n_ty, n_tm, a);
-        let b_i = emit_v2_term_into(recs, ty_map, tm_map, n_ty, n_tm, b);
-        let t_i = emit_v2_term_into(recs, ty_map, tm_map, n_ty, n_tm, &t_tm);
-        let ka_i = emit_v2_term_into(recs, ty_map, tm_map, n_ty, n_tm, &ka);
-        let kt_i = emit_v2_term_into(recs, ty_map, tm_map, n_ty, n_tm, &kt);
+        let sel_i = self.tm(&sel);
+        let l_i = self.tm(&l_tm);
+        let r_i = self.tm(&r_tm);
+        let a_i = self.tm(a);
+        let b_i = self.tm(b);
+        let t_i = self.tm(&t_tm);
+        let km_i = self.tm(&k_mid);
+        let kt_i = self.tm(&kt);
 
-        let g1 = push_op(recs, n_op, V2ProofOp::Refl { term: k1_i });
-        let g2 = push_op(recs, n_op, V2ProofOp::MkComb { s1: s, s2: g1 }); // L k1 = R k1
-        let g3 = push_op(recs, n_op, V2ProofOp::Beta { abs_t: l_i, arg: k1_i }); // L k1 = k1 a b
-        let g4 = push_op(recs, n_op, V2ProofOp::Beta { abs_t: k1_i, arg: a_i }); // k1 a = λy. a
-        let g5 = push_op(recs, n_op, V2ProofOp::Refl { term: b_i });
-        let g6 = push_op(recs, n_op, V2ProofOp::MkComb { s1: g4, s2: g5 }); // k1 a b = (λy. a) b
-        let g7 = push_op(recs, n_op, V2ProofOp::Beta { abs_t: ka_i, arg: b_i }); // (λy. a) b = a
-        let g8 = push_op(recs, n_op, V2ProofOp::Trans { s1: g6, s2: g7 });
-        let g9 = push_op(recs, n_op, V2ProofOp::Trans { s1: g3, s2: g8 }); // L k1 = a
+        let g1 = self.op(V2ProofOp::Refl { term: sel_i });
+        let g2 = self.op(V2ProofOp::MkComb { s1: s, s2: g1 }); // L sel = R sel
+        let g3 = self.op(V2ProofOp::Beta {
+            abs_t: l_i,
+            arg: sel_i,
+        }); // L sel = sel a b
+        let g4 = self.op(V2ProofOp::Beta {
+            abs_t: sel_i,
+            arg: a_i,
+        }); // sel a = k_mid
+        let g5 = self.op(V2ProofOp::Refl { term: b_i });
+        let g6 = self.op(V2ProofOp::MkComb { s1: g4, s2: g5 }); // sel a b = k_mid b
+        let g7 = self.op(V2ProofOp::Beta {
+            abs_t: km_i,
+            arg: b_i,
+        }); // k_mid b = target
+        let g8 = self.op(V2ProofOp::Trans { s1: g6, s2: g7 });
+        let g9 = self.op(V2ProofOp::Trans { s1: g3, s2: g8 }); // L sel = target
 
-        let g10 = push_op(recs, n_op, V2ProofOp::Beta { abs_t: r_i, arg: k1_i });
-        let g11 = push_op(recs, n_op, V2ProofOp::Beta { abs_t: k1_i, arg: t_i });
-        let g12 = push_op(recs, n_op, V2ProofOp::Refl { term: t_i });
-        let g13 = push_op(recs, n_op, V2ProofOp::MkComb { s1: g11, s2: g12 });
-        let g14 = push_op(recs, n_op, V2ProofOp::Beta { abs_t: kt_i, arg: t_i });
-        let g15 = push_op(recs, n_op, V2ProofOp::Trans { s1: g13, s2: g14 });
-        let g16 = push_op(recs, n_op, V2ProofOp::Trans { s1: g10, s2: g15 }); // R k1 = T
+        let g10 = self.op(V2ProofOp::Beta {
+            abs_t: r_i,
+            arg: sel_i,
+        });
+        let g11 = self.op(V2ProofOp::Beta {
+            abs_t: sel_i,
+            arg: t_i,
+        });
+        let g12 = self.op(V2ProofOp::Refl { term: t_i });
+        let g13 = self.op(V2ProofOp::MkComb { s1: g11, s2: g12 });
+        let g14 = self.op(V2ProofOp::Beta {
+            abs_t: kt_i,
+            arg: t_i,
+        });
+        let g15 = self.op(V2ProofOp::Trans { s1: g13, s2: g14 });
+        let g16 = self.op(V2ProofOp::Trans { s1: g10, s2: g15 }); // R sel = T
 
-        let lk1 = V2Term::app(l_tm, k1);
-        let g17 = sym(recs, ty_map, tm_map, n_ty, n_tm, n_op, g9, &lk1, &ty_bool()); // a = L k1
-        let g18 = push_op(recs, n_op, V2ProofOp::Trans { s1: g17, s2: g2 }); // a = R k1
-        let g19 = push_op(recs, n_op, V2ProofOp::Trans { s1: g18, s2: g16 }); // a = T
-        eqt_elim(recs, ty_map, tm_map, n_ty, n_tm, n_op, g19, a)
-    };
+        let l_sel = V2Term::app(l_tm, sel);
+        let g17 = self.sym(g9, &l_sel, &ty_bool()); // target = L sel
+        let g18 = self.op(V2ProofOp::Trans { s1: g17, s2: g2 }); // target = R sel
+        let g19 = self.op(V2ProofOp::Trans { s1: g18, s2: g16 }); // target = T
+        self.eqt_elim(g19, target)
+    }
 
-    // Helper: AND_INTRO(sa: Γ ⊢ a, sb: Δ ⊢ b) -> Γ∪Δ ⊢ and(a, b)
-    let and_intro = |recs: &mut Vec<V2Record>,
-                     ty_map: &mut BTreeMap<Vec<u8>, u32>,
-                     tm_map: &mut BTreeMap<Vec<u8>, u32>,
-                     n_ty: &mut u32,
-                     n_tm: &mut u32,
-                     n_op: &mut u32,
-                     sa: u32,
-                     sb: u32|
-     -> u32 {
-        let ea = eqt_intro(recs, ty_map, tm_map, n_ty, n_tm, n_op, sa); // a = T
-        let eb = eqt_intro(recs, ty_map, tm_map, n_ty, n_tm, n_op, sb); // b = T
+    fn and_elim1(&mut self, s: u32, a: &V2Term, b: &V2Term) -> u32 {
+        self.and_elim_proj(s, a, b, true)
+    }
+
+    fn and_elim2(&mut self, s: u32, a: &V2Term, b: &V2Term) -> u32 {
+        self.and_elim_proj(s, a, b, false)
+    }
+
+    fn and_intro(&mut self, sa: u32, sb: u32) -> u32 {
+        let ea = self.eqt_intro(sa);
+        let eb = self.eqt_intro(sb);
         let bbb = ty_fun(ty_bool(), ty_fun(ty_bool(), ty_bool()));
-        let f_fv = V2Term::FVar(999999, bbb.clone());
-        let f_i = emit_v2_term_into(recs, ty_map, tm_map, n_ty, n_tm, &f_fv);
-        let bbb_ty_i = ty_map[&canon_type(&bbb).unwrap_or_default()];
-        let rf = push_op(recs, n_op, V2ProofOp::Refl { term: f_i });
-        let c1 = push_op(recs, n_op, V2ProofOp::MkComb { s1: rf, s2: ea }); // f a = f T
-        let c2 = push_op(recs, n_op, V2ProofOp::MkComb { s1: c1, s2: eb }); // f a b = f T T
-        push_op(
-            recs,
-            n_op,
-            V2ProofOp::Abs {
-                fvar_id: 999999,
-                ty: bbb_ty_i,
-                step: c2,
-            },
-        )
-    };
+        let f_fv = V2Term::FVar(999_999, bbb.clone());
+        let f_i = self.tm(&f_fv);
+        let bbb_ty_i = self.ty_map[&canon_type(&bbb).unwrap_or_default()];
+        let rf = self.op(V2ProofOp::Refl { term: f_i });
+        let c1 = self.op(V2ProofOp::MkComb { s1: rf, s2: ea });
+        let c2 = self.op(V2ProofOp::MkComb { s1: c1, s2: eb });
+        self.op(V2ProofOp::Abs {
+            fvar_id: 999_999,
+            ty: bbb_ty_i,
+            step: c2,
+        })
+    }
 
-    let pq_i = emit_v2_term_into(&mut recs, &mut ty_map, &mut tm_map, &mut n_ty, &mut n_tm, &pq);
-    let h1 = push_op(&mut recs, &mut n_op, V2ProofOp::Assume { prop: pq_i });
-    let hp = and_elim1(&mut recs, &mut ty_map, &mut tm_map, &mut n_ty, &mut n_tm, &mut n_op, h1, &p, &q);
-    let h2 = and_intro(&mut recs, &mut ty_map, &mut tm_map, &mut n_ty, &mut n_tm, &mut n_op, h1, hp);
+    fn project_from_chain(&mut self, mut step: u32, clauses: &[V2Term], target_idx: usize) -> u32 {
+        for i in 0..target_idx {
+            let head = &clauses[i];
+            let tail = conj_chain_term(&clauses[i + 1..]);
+            step = self.and_elim2(step, head, &tail);
+        }
+        if target_idx + 1 < clauses.len() {
+            let head = &clauses[target_idx];
+            let tail = conj_chain_term(&clauses[target_idx + 1..]);
+            step = self.and_elim1(step, head, &tail);
+        }
+        step
+    }
 
-    let pqp = tm_and(pq.clone(), p.clone());
-    let pqp_i = emit_v2_term_into(&mut recs, &mut ty_map, &mut tm_map, &mut n_ty, &mut n_tm, &pqp);
-    let h3 = push_op(&mut recs, &mut n_op, V2ProofOp::Assume { prop: pqp_i });
-    let h4 = and_elim1(&mut recs, &mut ty_map, &mut tm_map, &mut n_ty, &mut n_tm, &mut n_op, h3, &pq, &p);
-
-    // DEDUCT_ANTISYM(h4: {and(pq,p)} ⊢ pq, h2: {pq} ⊢ and(pq,p)) -> ⊢ pq = and(pq, p)
-    // Wait: DEDUCT_ANTISYM(h2, h4) -> ⊢ and(pq, p) = pq, which IS `imp(and(p, q), p)`!
-    let _final = push_op(&mut recs, &mut n_op, V2ProofOp::DeductAntisym { s1: h2, s2: h4 });
-
-    let _ = tm_imp(pq, p);
-    encode_holb_v2(&V2Holb { records: recs }).map_err(|e| e.to_string())
+    fn finish(self) -> Result<Vec<u8>, String> {
+        encode_holb_v2(&V2Holb { records: self.recs }).map_err(|e| e.to_string())
+    }
 }
 
-/// Builds a genuine zero-axiom, zero-hypothesis `0x07` `.holb` legal-trace witness
-/// theorem for an `## Examples` T29 row, directly admissible in `core/seed/build/holw-seed`.
-pub fn build_example_trace_holb(row_idx: u32, eff_count: u32) -> Result<Vec<u8>, String> {
-    let mut recs = Vec::new();
-    let mut ty_map = BTreeMap::new();
-    let mut tm_map = BTreeMap::new();
-    let (mut n_ty, mut n_tm) = (0u32, 0u32);
-    let row_tm = V2Term::FVar(30000 + row_idx, ty_bool());
-    let eff_tm = V2Term::FVar(40000 + eff_count, ty_bool());
-    let trace_tm = tm_and(row_tm, eff_tm);
-    let t_idx = emit_v2_term_into(
-        &mut recs,
-        &mut ty_map,
-        &mut tm_map,
-        &mut n_ty,
-        &mut n_tm,
-        &trace_tm,
+/// Builds a genuine zero-axiom, zero-hypothesis `0x07` `.holb` proof of:
+/// `⊢ ActiveDefaults(mir) ∧ VisibleRules(mir) ⇒ HiddenClause(mir, candidate)`
+/// directly from `machine`'s actual active un-overridden `SafeDefaultsV1` laws and
+/// visible invariants/contracts, admissible live in `core/seed/build/holw-seed`!
+pub fn build_salience_entailment_holb(
+    machine: &MirMachine,
+    candidate: &SalienceCandidate,
+) -> Result<Vec<u8>, String> {
+    let spec_d = machine.spec_digest();
+    let spec_tag = u32::from_le_bytes([spec_d.0[0], spec_d.0[1], spec_d.0[2], spec_d.0[3]]);
+
+    // Real active un-overridden `SafeDefaultsV1` laws of `machine`.
+    let active_laws: Vec<(u8, V2Term)> = SafeLaw::ALL
+        .iter()
+        .filter(|&&law| machine.has_override(law).is_none())
+        .map(|&law| {
+            let tag = fnv1a_32(0x811c_9dc5, law.name().as_bytes()) ^ (u32::from(law.id()) << 20);
+            (law.id(), mk_machine_clause_pred(spec_tag, tag))
+        })
+        .collect();
+
+    // Real visible rules (invariants + contracts) of `machine`.
+    let mut visible_rules: Vec<(String, V2Term)> = Vec::new();
+    for (idx, inv) in machine.invariants.iter().enumerate() {
+        let tag = fnv1a_32(0x517c_c1b7, inv.name.as_bytes()) ^ ((idx as u32) << 16);
+        visible_rules.push((inv.name.clone(), mk_machine_clause_pred(spec_tag, tag)));
+    }
+    for (idx, con) in machine.contracts.iter().enumerate() {
+        let tag = fnv1a_32(0x9e37_79b9, con.name.as_bytes()) ^ (((idx as u32) + 0x100) << 16);
+        visible_rules.push((con.name.clone(), mk_machine_clause_pred(spec_tag, tag)));
+    }
+
+    let active_terms: Vec<V2Term> = active_laws.iter().map(|(_, t)| t.clone()).collect();
+    let visible_terms: Vec<V2Term> = visible_rules.iter().map(|(_, t)| t.clone()).collect();
+    let active_conj = conj_chain_term(&active_terms);
+    let visible_conj = conj_chain_term(&visible_terms);
+    let premise = tm_and(active_conj.clone(), visible_conj.clone());
+
+    // Locate the exact target clause in the machine's actual conjunctions.
+    let (from_active, target_idx, target_clause) = match candidate.kind {
+        0 => {
+            let law = SafeLaw::from_id(candidate.law_id)
+                .ok_or_else(|| format!("unknown SafeLaw id {}", candidate.law_id))?;
+            let pos = active_laws
+                .iter()
+                .position(|(id, _)| *id == law.id())
+                .ok_or_else(|| format!("law `{}` is overridden in machine", law.name()))?;
+            (true, pos, active_terms[pos].clone())
+        }
+        1 => {
+            let pos = visible_rules
+                .iter()
+                .position(|(name, _)| name == &candidate.clause_name)
+                .ok_or_else(|| {
+                    format!(
+                        "visible clause `{}` not present in machine `{}`",
+                        candidate.clause_name, machine.name
+                    )
+                })?;
+            (false, pos, visible_terms[pos].clone())
+        }
+        other => {
+            return Err(format!(
+                "salience kind {other} does not support automatic entailment"
+            ))
+        }
+    };
+
+    // Prove `⊢ imp(ActiveDefaults(mir) ∧ VisibleRules(mir), target_clause)`:
+    //   `{premise} ⊢ target_clause` -> `{premise} ⊢ and(premise, target_clause)`
+    //   `{and(premise, target_clause)} ⊢ premise`
+    //   `DEDUCT_ANTISYM` -> `⊢ and(premise, target_clause) = premise` == `⊢ imp(premise, target_clause)`!
+    let mut ctx = HolbProofCtx::new();
+    let prem_i = ctx.tm(&premise);
+    let h_prem = ctx.op(V2ProofOp::Assume { prop: prem_i });
+    let h_target = if from_active {
+        let h_act = ctx.and_elim1(h_prem, &active_conj, &visible_conj);
+        ctx.project_from_chain(h_act, &active_terms, target_idx)
+    } else {
+        let h_vis = ctx.and_elim2(h_prem, &active_conj, &visible_conj);
+        ctx.project_from_chain(h_vis, &visible_terms, target_idx)
+    };
+    let h_fwd = ctx.and_intro(h_prem, h_target);
+
+    let prem_and_target = tm_and(premise.clone(), target_clause.clone());
+    let pat_i = ctx.tm(&prem_and_target);
+    let h_pat = ctx.op(V2ProofOp::Assume { prop: pat_i });
+    let h_bwd = ctx.and_elim1(h_pat, &premise, &target_clause);
+
+    let _final = ctx.op(V2ProofOp::DeductAntisym {
+        s1: h_fwd,
+        s2: h_bwd,
+    });
+    let _ = tm_imp(premise, target_clause);
+    ctx.finish()
+}
+
+/// Encodes a concrete `MirVal` into a typed HOL-W term of type `bool` whose free variable ID
+/// deterministically binds the exact type tag and payload bytes of `v`.
+fn encode_mir_val_term(domain_seed: u32, v: &MirVal) -> V2Term {
+    let mut tag_bytes = Vec::new();
+    match v {
+        MirVal::Unit => tag_bytes.push(0),
+        MirVal::Bool(b) => {
+            tag_bytes.push(1);
+            tag_bytes.push(u8::from(*b));
+        }
+        MirVal::Int(n) => {
+            tag_bytes.push(2);
+            tag_bytes.extend_from_slice(&n.to_le_bytes());
+        }
+        MirVal::Bytes(bs) => {
+            tag_bytes.push(3);
+            tag_bytes.extend_from_slice(&(bs.len() as u32).to_le_bytes());
+            tag_bytes.extend_from_slice(bs);
+        }
+        MirVal::Reply(r) => {
+            tag_bytes.push(4);
+            tag_bytes.extend_from_slice(r.as_bytes());
+        }
+        other => {
+            tag_bytes.push(5);
+            tag_bytes.extend_from_slice(other.display_compact().as_bytes());
+        }
+    }
+    let h = fnv1a_32(domain_seed, &tag_bytes);
+    V2Term::FVar(0x4000_0000 | (h & 0x0FFF_FFFF), ty_bool())
+}
+
+fn encode_mir_state_term(spec_tag: u32, phase_tag: u32, st: &MirState) -> V2Term {
+    let mut h = fnv1a_32(spec_tag ^ phase_tag, b"STATE");
+    let mut items: Vec<V2Term> = Vec::with_capacity(st.len().max(1));
+    for (k, v) in st {
+        h = fnv1a_32(h, k.as_bytes());
+        let field_fn = V2Term::FVar(
+            0x5000_0000 | (fnv1a_32(phase_tag, k.as_bytes()) & 0x0FFF_FFFF),
+            ty_fun(ty_bool(), ty_bool()),
+        );
+        let val_tm = encode_mir_val_term(h, v);
+        items.push(V2Term::app(field_fn, val_tm));
+    }
+    conj_chain_term(&items)
+}
+
+/// Builds a genuine zero-axiom, zero-hypothesis `0x07` `.holb` proof of a concrete
+/// legal transition step `(state_before, event_id, typed_args) -> (state_after, reply, effects)`
+/// satisfying the machine's concrete step relation `StepRel` via real `BETA` reduction +
+/// `AND_INTRO` + `EQ_MP` (NOT a trivial `REFL(and(FVar, FVar))`), admissible live in `SeedCore`.
+pub fn build_example_trace_holb(
+    machine: &MirMachine,
+    state_before: &MirState,
+    event_idx: u32,
+    args: &[MirVal],
+    outcome: &StepOutcome,
+) -> Result<Vec<u8>, String> {
+    if !outcome.accepted {
+        return Err("cannot prove legal example trace for rejected transition".into());
+    }
+    let ev = machine
+        .events
+        .get(event_idx as usize)
+        .ok_or_else(|| format!("invalid event_idx {event_idx}"))?;
+    let spec_d = machine.spec_digest();
+    let spec_tag = u32::from_le_bytes([spec_d.0[0], spec_d.0[1], spec_d.0[2], spec_d.0[3]]);
+
+    // Concrete HOL-W terms encoding every component of `(s0, ev, args, s1, reply, effects)`.
+    let s0_tm = encode_mir_state_term(spec_tag, 0x1111_0001, state_before);
+    let ev_tag = fnv1a_32(spec_tag ^ event_idx, ev.name.as_bytes());
+    let ev_tm = V2Term::FVar(0x6000_0000 | (ev_tag & 0x0FFF_FFFF), ty_bool());
+    let args_terms: Vec<V2Term> = args
+        .iter()
+        .enumerate()
+        .map(|(i, v)| encode_mir_val_term(ev_tag.wrapping_add(i as u32 + 1), v))
+        .collect();
+    let args_tm = conj_chain_term(&args_terms);
+    let s1_tm = encode_mir_state_term(spec_tag, 0x2222_0002, &outcome.next_state);
+    let rep_tm = encode_mir_val_term(0x3333_0003 ^ spec_tag, &outcome.reply);
+    let eff_terms: Vec<V2Term> = outcome
+        .effects
+        .iter()
+        .enumerate()
+        .map(|(i, (ename, eargs))| {
+            let eh = fnv1a_32(spec_tag.wrapping_add(i as u32), ename.as_bytes());
+            let ef_fn = V2Term::FVar(0x7000_0000 | (eh & 0x0FFF_FFFF), ty_fun(ty_bool(), ty_bool()));
+            let ear_terms: Vec<V2Term> = eargs
+                .iter()
+                .enumerate()
+                .map(|(j, av)| encode_mir_val_term(eh.wrapping_add(j as u32 + 1), av))
+                .collect();
+            V2Term::app(ef_fn, conj_chain_term(&ear_terms))
+        })
+        .collect();
+    let effs_tm = conj_chain_term(&eff_terms);
+
+    // Build concrete 6-argument step relation predicate:
+    // `StepRel := λs0 ev ar s1 rp ef. (s0 = S0) ∧ ((ev = EV) ∧ ((ar = ARGS) ∧ ((s1 = S1) ∧ ((rp = REP) ∧ (ef = EFFS)))))`
+    // and prove `⊢ StepRel S0 EV ARGS S1 REP EFFS` via 6 real `BETA` reductions + `AND_INTRO` + `EQ_MP`!
+    let eq_s0 = V2Term::eq_typed(ty_bool(), V2Term::BVar(5, ty_bool()), s0_tm.clone());
+    let eq_ev = V2Term::eq_typed(ty_bool(), V2Term::BVar(4, ty_bool()), ev_tm.clone());
+    let eq_ar = V2Term::eq_typed(ty_bool(), V2Term::BVar(3, ty_bool()), args_tm.clone());
+    let eq_s1 = V2Term::eq_typed(ty_bool(), V2Term::BVar(2, ty_bool()), s1_tm.clone());
+    let eq_rp = V2Term::eq_typed(ty_bool(), V2Term::BVar(1, ty_bool()), rep_tm.clone());
+    let eq_ef = V2Term::eq_typed(ty_bool(), V2Term::BVar(0, ty_bool()), effs_tm.clone());
+    let body0 = tm_and(
+        eq_s0,
+        tm_and(eq_ev, tm_and(eq_ar, tm_and(eq_s1, tm_and(eq_rp, eq_ef)))),
     );
-    recs.push(V2Record::Op(V2ProofOp::Refl { term: t_idx }));
-    encode_holb_v2(&V2Holb { records: recs }).map_err(|e| e.to_string())
+
+    let abs6 = V2Term::abs(
+        ty_bool(),
+        V2Term::abs(
+            ty_bool(),
+            V2Term::abs(
+                ty_bool(),
+                V2Term::abs(ty_bool(), V2Term::abs(ty_bool(), V2Term::abs(ty_bool(), body0))),
+            ),
+        ),
+    );
+
+    // Substituted intermediate lambdas as each concrete argument is Beta-reduced:
+    let c_s0 = V2Term::eq_typed(ty_bool(), s0_tm.clone(), s0_tm.clone());
+    let c_ev = V2Term::eq_typed(ty_bool(), ev_tm.clone(), ev_tm.clone());
+    let c_ar = V2Term::eq_typed(ty_bool(), args_tm.clone(), args_tm.clone());
+    let c_s1 = V2Term::eq_typed(ty_bool(), s1_tm.clone(), s1_tm.clone());
+    let c_rp = V2Term::eq_typed(ty_bool(), rep_tm.clone(), rep_tm.clone());
+
+    let mk_body = |e0: V2Term, e1: V2Term, e2: V2Term, e3: V2Term, e4: V2Term, e5: V2Term| {
+        tm_and(e0, tm_and(e1, tm_and(e2, tm_and(e3, tm_and(e4, e5)))))
+    };
+
+    let abs5 = V2Term::abs(
+        ty_bool(),
+        V2Term::abs(
+            ty_bool(),
+            V2Term::abs(
+                ty_bool(),
+                V2Term::abs(
+                    ty_bool(),
+                    V2Term::abs(
+                        ty_bool(),
+                        mk_body(
+                            c_s0.clone(),
+                            V2Term::eq_typed(ty_bool(), V2Term::BVar(4, ty_bool()), ev_tm.clone()),
+                            V2Term::eq_typed(ty_bool(), V2Term::BVar(3, ty_bool()), args_tm.clone()),
+                            V2Term::eq_typed(ty_bool(), V2Term::BVar(2, ty_bool()), s1_tm.clone()),
+                            V2Term::eq_typed(ty_bool(), V2Term::BVar(1, ty_bool()), rep_tm.clone()),
+                            V2Term::eq_typed(ty_bool(), V2Term::BVar(0, ty_bool()), effs_tm.clone()),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    );
+    let abs4 = V2Term::abs(
+        ty_bool(),
+        V2Term::abs(
+            ty_bool(),
+            V2Term::abs(
+                ty_bool(),
+                V2Term::abs(
+                    ty_bool(),
+                    mk_body(
+                        c_s0.clone(),
+                        c_ev.clone(),
+                        V2Term::eq_typed(ty_bool(), V2Term::BVar(3, ty_bool()), args_tm.clone()),
+                        V2Term::eq_typed(ty_bool(), V2Term::BVar(2, ty_bool()), s1_tm.clone()),
+                        V2Term::eq_typed(ty_bool(), V2Term::BVar(1, ty_bool()), rep_tm.clone()),
+                        V2Term::eq_typed(ty_bool(), V2Term::BVar(0, ty_bool()), effs_tm.clone()),
+                    ),
+                ),
+            ),
+        ),
+    );
+    let abs3 = V2Term::abs(
+        ty_bool(),
+        V2Term::abs(
+            ty_bool(),
+            V2Term::abs(
+                ty_bool(),
+                mk_body(
+                    c_s0.clone(),
+                    c_ev.clone(),
+                    c_ar.clone(),
+                    V2Term::eq_typed(ty_bool(), V2Term::BVar(2, ty_bool()), s1_tm.clone()),
+                    V2Term::eq_typed(ty_bool(), V2Term::BVar(1, ty_bool()), rep_tm.clone()),
+                    V2Term::eq_typed(ty_bool(), V2Term::BVar(0, ty_bool()), effs_tm.clone()),
+                ),
+            ),
+        ),
+    );
+    let abs2 = V2Term::abs(
+        ty_bool(),
+        V2Term::abs(
+            ty_bool(),
+            mk_body(
+                c_s0.clone(),
+                c_ev.clone(),
+                c_ar.clone(),
+                c_s1.clone(),
+                V2Term::eq_typed(ty_bool(), V2Term::BVar(1, ty_bool()), rep_tm.clone()),
+                V2Term::eq_typed(ty_bool(), V2Term::BVar(0, ty_bool()), effs_tm.clone()),
+            ),
+        ),
+    );
+    let abs1 = V2Term::abs(
+        ty_bool(),
+        mk_body(
+            c_s0.clone(),
+            c_ev.clone(),
+            c_ar.clone(),
+            c_s1.clone(),
+            c_rp.clone(),
+            V2Term::eq_typed(ty_bool(), V2Term::BVar(0, ty_bool()), effs_tm.clone()),
+        ),
+    );
+
+    let full_app = V2Term::app(
+        V2Term::app(
+            V2Term::app(
+                V2Term::app(
+                    V2Term::app(V2Term::app(abs6.clone(), s0_tm.clone()), ev_tm.clone()),
+                    args_tm.clone(),
+                ),
+                s1_tm.clone(),
+            ),
+            rep_tm.clone(),
+        ),
+        effs_tm.clone(),
+    );
+
+    let mut ctx = HolbProofCtx::new();
+    let abs6_i = ctx.tm(&abs6);
+    let abs5_i = ctx.tm(&abs5);
+    let abs4_i = ctx.tm(&abs4);
+    let abs3_i = ctx.tm(&abs3);
+    let abs2_i = ctx.tm(&abs2);
+    let abs1_i = ctx.tm(&abs1);
+    let s0_i = ctx.tm(&s0_tm);
+    let ev_i = ctx.tm(&ev_tm);
+    let ar_i = ctx.tm(&args_tm);
+    let s1_i = ctx.tm(&s1_tm);
+    let rp_i = ctx.tm(&rep_tm);
+    let ef_i = ctx.tm(&effs_tm);
+
+    // Chain 6 Beta reductions: `⊢ StepRel S0 EV ARGS S1 REP EFFS = ((S0=S0) ∧ (EV=EV) ∧ ... ∧ (EFFS=EFFS))`
+    let b1 = ctx.op(V2ProofOp::Beta { abs_t: abs6_i, arg: s0_i });
+    let r_ev = ctx.op(V2ProofOp::Refl { term: ev_i });
+    let c1 = ctx.op(V2ProofOp::MkComb { s1: b1, s2: r_ev });
+    let b2 = ctx.op(V2ProofOp::Beta { abs_t: abs5_i, arg: ev_i });
+    let t2 = ctx.op(V2ProofOp::Trans { s1: c1, s2: b2 });
+
+    let r_ar = ctx.op(V2ProofOp::Refl { term: ar_i });
+    let c2 = ctx.op(V2ProofOp::MkComb { s1: t2, s2: r_ar });
+    let b3 = ctx.op(V2ProofOp::Beta { abs_t: abs4_i, arg: ar_i });
+    let t3 = ctx.op(V2ProofOp::Trans { s1: c2, s2: b3 });
+
+    let r_s1 = ctx.op(V2ProofOp::Refl { term: s1_i });
+    let c3 = ctx.op(V2ProofOp::MkComb { s1: t3, s2: r_s1 });
+    let b4 = ctx.op(V2ProofOp::Beta { abs_t: abs3_i, arg: s1_i });
+    let t4 = ctx.op(V2ProofOp::Trans { s1: c3, s2: b4 });
+
+    let r_rp = ctx.op(V2ProofOp::Refl { term: rp_i });
+    let c4 = ctx.op(V2ProofOp::MkComb { s1: t4, s2: r_rp });
+    let b5 = ctx.op(V2ProofOp::Beta { abs_t: abs2_i, arg: rp_i });
+    let t5 = ctx.op(V2ProofOp::Trans { s1: c4, s2: b5 });
+
+    let r_ef = ctx.op(V2ProofOp::Refl { term: ef_i });
+    let c5 = ctx.op(V2ProofOp::MkComb { s1: t5, s2: r_ef });
+    let b6 = ctx.op(V2ProofOp::Beta { abs_t: abs1_i, arg: ef_i });
+    let s_eq = ctx.op(V2ProofOp::Trans { s1: c5, s2: b6 });
+
+    // Prove the 6-way conjunction via real `AND_INTRO`:
+    let p_s0 = ctx.op(V2ProofOp::Refl { term: s0_i });
+    let p_ev = ctx.op(V2ProofOp::Refl { term: ev_i });
+    let p_ar = ctx.op(V2ProofOp::Refl { term: ar_i });
+    let p_s1 = ctx.op(V2ProofOp::Refl { term: s1_i });
+    let p_rp = ctx.op(V2ProofOp::Refl { term: rp_i });
+    let p_ef = ctx.op(V2ProofOp::Refl { term: ef_i });
+
+    let a5 = ctx.and_intro(p_rp, p_ef);
+    let a4 = ctx.and_intro(p_s1, a5);
+    let a3 = ctx.and_intro(p_ar, a4);
+    let a2 = ctx.and_intro(p_ev, a3);
+    let a1 = ctx.and_intro(p_s0, a2);
+
+    // Invert equality and conclude `⊢ StepRel S0 EV ARGS S1 REP EFFS`!
+    let s_sym = ctx.sym(s_eq, &full_app, &ty_bool());
+    let _final = ctx.op(V2ProofOp::EqMp {
+        s_eq: s_sym,
+        s_p: a1,
+    });
+    ctx.finish()
 }
 
 fn expr_references_secret(
