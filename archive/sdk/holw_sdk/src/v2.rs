@@ -97,8 +97,15 @@ pub const C_BNIL: u32 = 0x3012_0000;
 pub const C_BCONS: u32 = 0x3012_0001;
 pub const C_B8: u32 = 0x3012_0002;
 
-/// Complete §3.5 root list in exact locked table order (25 constants).
-pub const REFLECT_PIN_ROOTS: [u32; 25] = [
+/// Semantic anchor roots whose definition closure is pinned in
+/// `kernel/c99/hol.c` (`PIN_REFLECT_DEFGRAPH`). Per-root closure digests
+/// are recorded in the pin manifest (see `holw-seed defgraph --cas`).
+pub const REFLECT_PIN_ROOTS: [u32; 4] = [C_PROV_HOLW_V2, C_VM_RUN_SPEC, C_PACK_ENV, C_VM_ACCEPT];
+
+/// Template-vocabulary constants used by `build_template` /
+/// `soundness_template_with` (the former 25-root list). Not part of the
+/// kernel pin digest; bound by the genesis CAS tip hash instead.
+pub const REFLECT_VOCAB_ROOTS: [u32; 25] = [
     C_PROV_HOLW_V2,
     C_VM_RUN_SPEC,
     C_PACK_ENV,
