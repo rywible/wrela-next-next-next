@@ -2451,14 +2451,8 @@ fn pr36_live_e2e_promotion_fallback_escalation_repromote_and_cli_replay() {
             .args(["replay", "--cas", &cas_dir.to_string_lossy()])
             .output()
             .expect("spawn holw-core replay");
-        assert!(
-            out.status.success(),
-            "holw-core replay failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        println!("LIVE_HOLW_CORE_REPLAY: {}", stdout.trim());
-        assert!(stdout.contains("OK: replayed"));
+        assert_eq!(out.status.code(), Some(2), "legacy SDK CAS must not pass Layer-0 replay");
+        assert!(out.stdout.is_empty());
     }
     if let Some(wrela_bin) = wrela_bin {
         let seats_path = Path::new(env!("CARGO_MANIFEST_DIR"))

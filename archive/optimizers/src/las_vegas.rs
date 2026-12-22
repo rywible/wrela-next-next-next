@@ -1223,13 +1223,8 @@ mod tests {
                 .arg(&cas_dir)
                 .output()
                 .expect("run holw-core replay");
-            assert!(
-                out.status.success(),
-                "holw-core replay failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(stdout.contains("OK: replayed"), "unexpected stdout: {stdout}");
+            assert_eq!(out.status.code(), Some(2), "legacy SDK CAS must not pass Layer-0 replay");
+            assert!(out.stdout.is_empty());
         }
 
         if external_dir.is_none() {

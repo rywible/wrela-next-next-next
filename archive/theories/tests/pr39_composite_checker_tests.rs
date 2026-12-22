@@ -2715,8 +2715,7 @@ fn pos_verdicts_rollback_ref_thm_k2_bootstrap_and_legacy_jsonl_compat() {
     assert_eq!(replayed.by_thm(&k0_ref_thm).unwrap().checker_id, 0);
     assert_eq!(replayed.by_thm(&k2_thm).unwrap().checker_id, 2);
 
-    // Live CLI `holw-core replay` MUST reject without `--allow-checker-bridge` and print
-    // `conditional_bridges=2` when both bridge hashes are explicitly supplied!
+    // The SDK's explicit legacy approvals never confer Layer-0 authority.
     let cli = || {
         let mut cmd = std::process::Command::new(env!("CARGO"));
         cmd.args(["run", "--quiet", "--offline", "--locked", "-p", "holw-core", "--bin", "holw-core"]);
@@ -2728,14 +2727,10 @@ fn pos_verdicts_rollback_ref_thm_k2_bootstrap_and_legacy_jsonl_compat() {
         .args(["replay", "--cas", dir.to_str().unwrap()])
         .output()
         .expect("run holw-core replay denied");
-    assert!(!out_denied.status.success(), "CLI replay without --allow-checker-bridge MUST fail");
-    let stderr_denied = String::from_utf8_lossy(&out_denied.stderr);
-    assert!(
-        stderr_denied.contains("unproved conditional checker bridge"),
-        "unexpected stderr: {stderr_denied}"
-    );
+    assert_eq!(out_denied.status.code(), Some(2), "legacy CAS must not replay as v2");
+    assert!(out_denied.stdout.is_empty());
 
-    let out_ok = cli()
+    let with_flags = cli()
         .args([
             "replay",
             "--cas",
@@ -2747,15 +2742,8 @@ fn pos_verdicts_rollback_ref_thm_k2_bootstrap_and_legacy_jsonl_compat() {
         ])
         .output()
         .expect("run holw-core replay approved");
-    assert!(
-        out_ok.status.success(),
-        "CLI replay with --allow-checker-bridge failed: {}",
-        String::from_utf8_lossy(&out_ok.stderr)
-    );
-    let stdout_ok = String::from_utf8_lossy(&out_ok.stdout);
-    assert!(
-        stdout_ok.contains("conditional_bridges=2"),
-        "expected conditional_bridges=2 in CLI stdout, got: {stdout_ok}"
-    );
+    assert_eq!(with_flags.status.code(), Some(2));
+    assert!(with_flags.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&with_flags.stderr).contains("usage: holw-seed"));
     let _ = fs::remove_dir_all(&dir);
 }

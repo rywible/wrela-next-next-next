@@ -871,7 +871,7 @@ pub fn audit_core_seed_zero_host_io(
 /// Negative Control 4: Audit `core/src/` to confirm ZERO host I/O, network,
 /// or process imports in pure verifier modules (exempting `core/src/seed.rs` and
 /// `core/src/main.rs` which are the thin IPC/CLI host adapters per Lock 1 §5.5),
-/// ZERO filesystem/env imports inside the pure HOL-W kernel (`hol.rs`, `holb.rs`, etc.),
+/// ZERO filesystem/env imports inside the pure bridge root (`lib.rs`),
 /// and ZERO host I/O headers/calls in the Layer-0 C99 kernel (`core/seed/`).
 pub fn audit_core_zero_host_io(
     core_src_dir: &Path,
@@ -899,16 +899,7 @@ pub fn audit_core_zero_host_io(
         "sync_all",
         "sync_data",
     ];
-    let pure_files = [
-        "wasm.rs",
-        "hol.rs",
-        "holb.rs",
-        "isa.rs",
-        "wasm_axioms.rs",
-        "relation.rs",
-        "sha256.rs",
-        "lib.rs",
-    ];
+    let pure_files = ["lib.rs"];
 
     let entries = fs::read_dir(core_src_dir).map_err(|e| {
         EffectObligationError::CoreIoBoundaryViolation(format!(
@@ -934,6 +925,11 @@ pub fn audit_core_zero_host_io(
         files_audited += 1;
 
         if !host_adapter_exempt.contains(&fname) {
+            if !pure_files.contains(&fname) {
+                return Err(EffectObligationError::CoreIoBoundaryViolation(format!(
+                    "unexpected bridge module core/src/{fname}"
+                )));
+            }
             for pat in forbidden_anywhere {
                 if src.contains(pat) {
                     return Err(EffectObligationError::CoreIoBoundaryViolation(format!(
@@ -954,17 +950,14 @@ pub fn audit_core_zero_host_io(
         }
     }
 
-    if files_audited == 0 || pure_vm_kernel_files == 0 {
+    if files_audited != host_adapter_exempt.len() + pure_files.len() || pure_vm_kernel_files != pure_files.len() {
         return Err(EffectObligationError::CoreIoBoundaryViolation(format!(
             "unexpected core/src/ layout at {}",
             core_src_dir.display()
         )));
     }
 
-    let seed_kernel_files = match core_src_dir.parent().map(|p| p.join("seed")) {
-        Some(seed_dir) if seed_dir.is_dir() => audit_core_seed_zero_host_io(&seed_dir)?,
-        _ => 0,
-    };
+    let seed_kernel_files = audit_core_seed_zero_host_io(&core_src_dir.with_file_name("seed"))?;
 
     Ok(CoreIoAuditReport {
         files_audited,
@@ -1073,8 +1066,8 @@ mod tests {
         let core_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../core/src");
         let rep = audit_core_zero_host_io(&core_src)
             .expect("core/src and core/seed must stay free of host I/O");
-        assert!(rep.files_audited >= 10);
-        assert!(rep.pure_vm_kernel_files >= 5);
+        assert_eq!(rep.files_audited, 3);
+        assert_eq!(rep.pure_vm_kernel_files, 1);
         assert_eq!(rep.seed_kernel_files, 6);
     }
 }

@@ -1319,8 +1319,9 @@ mod tests {
         let core_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../core/src");
         let io_audit =
             audit_core_zero_host_io(&core_src).expect("core/src/ must remain free of host I/O");
-        assert!(io_audit.files_audited >= 10);
-        assert_eq!(io_audit.pure_vm_kernel_files, 8);
+        assert_eq!(io_audit.files_audited, 3);
+        assert_eq!(io_audit.pure_vm_kernel_files, 1);
+        assert_eq!(io_audit.seed_kernel_files, 6);
 
         // Opt-in gate: strict machine without effect_equiv MUST reject group_commit!
         let strict_src = r#"
