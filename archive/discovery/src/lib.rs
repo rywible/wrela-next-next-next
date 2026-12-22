@@ -15,6 +15,7 @@ pub mod catalog;
 pub mod constraint_profiler;
 pub mod decider_discovery;
 pub mod expr;
+pub mod falsify;
 pub mod filter;
 pub mod generator;
 pub mod invention;
@@ -25,6 +26,7 @@ pub mod probes;
 pub mod rsi_submit;
 pub mod separating;
 pub mod store;
+pub mod unify_index;
 
 pub use catalog::{
     build_curation_queue, build_mechanical_catalog, build_seeded_catalog_cas,

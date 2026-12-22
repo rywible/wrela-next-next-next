@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod accel_cli;
 pub mod cas_admit;
 pub mod catalog_cli;
 pub mod effects_host;
@@ -248,6 +249,7 @@ pub enum CliCommand {
     Theory(TheoryAction),
     Catalog(catalog_cli::CatalogAction),
     Rsi(rsi_cli::RsiCommand),
+    Accel(accel_cli::AccelCommand),
     Evolve {
         cas_dir: PathBuf,
         generations: u32,
@@ -257,7 +259,7 @@ pub enum CliCommand {
 
 pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let sub = args.get(1).map(String::as_str).ok_or_else(|| {
-        "usage: wrela <check|compile|mine|search|explain|deploy|replay|run-effects|calibrate|calibrate-band|theory|catalog|evolve|submit|profile-archive|diagnose-proof|checker-bench> [options]"
+        "usage: wrela <check|compile|mine|search|explain|deploy|replay|run-effects|calibrate|calibrate-band|theory|catalog|evolve|submit|profile-archive|diagnose-proof|checker-bench|falsify|goals|stitch|sketch> [options]"
             .to_owned()
     })?;
 
@@ -920,6 +922,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         "checker-bench" => Ok(CliCommand::Rsi(rsi_cli::parse_checker_bench_args(
             &args[2..],
         )?)),
+        "falsify" => Ok(CliCommand::Accel(accel_cli::AccelCommand::Falsify(
+            accel_cli::falsify_cli::parse_falsify_args(&args[2..])?,
+        ))),
+        "goals" => Ok(CliCommand::Accel(accel_cli::AccelCommand::Goals(
+            accel_cli::holes_cli::parse_goals_args(&args[2..])?,
+        ))),
+        "stitch" => Ok(CliCommand::Accel(accel_cli::AccelCommand::Stitch(
+            accel_cli::holes_cli::parse_stitch_args(&args[2..])?,
+        ))),
+        "sketch" => Ok(CliCommand::Accel(accel_cli::AccelCommand::Sketch(
+            accel_cli::sketch_cli::parse_sketch_args(&args[2..])?,
+        ))),
         "evolve" => {
             let mut cas_dir = None;
             let mut generations = 2u32;
@@ -1056,6 +1070,9 @@ fn repo_eq_checker_spec_path() -> PathBuf {
 pub fn execute_command_with_status(cmd: &CliCommand) -> Result<(String, i32), String> {
     if let CliCommand::Rsi(rsi_cmd) = cmd {
         return rsi_cli::execute_rsi_command_with_status(rsi_cmd);
+    }
+    if let CliCommand::Accel(accel_cmd) = cmd {
+        return accel_cli::execute_accel_command_with_status(accel_cmd);
     }
     if let CliCommand::Check {
         machine_path,
@@ -1327,6 +1344,9 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
         CliCommand::Theory(action) => cmd_theory(action),
         CliCommand::Catalog(action) => catalog_cli::execute_catalog_action(action),
         CliCommand::Rsi(rsi_cmd) => rsi_cli::execute_rsi_command_with_status(rsi_cmd).map(|(out, _)| out),
+        CliCommand::Accel(accel_cmd) => {
+            accel_cli::execute_accel_command_with_status(accel_cmd).map(|(out, _)| out)
+        }
         CliCommand::Evolve {
             cas_dir,
             generations,

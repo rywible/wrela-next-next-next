@@ -15,6 +15,8 @@ use archive_discovery::{
 use holw_sdk::core::Core;
 use holw_sdk::sha256::to_hex;
 
+use crate::accel_cli::match_cli::{parse_match_args, run_match_cli, MatchArgs};
+
 const DEFAULT_CATALOG_DIR: &str = "archive/catalog";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +56,7 @@ pub enum CatalogAction {
         name_or_hash: String,
         json: bool,
     },
+    Match(MatchArgs),
 }
 
 pub const CATALOG_HELP_TEXT: &str = "\
@@ -75,6 +78,9 @@ subcommands:
             Search mechanical.jsonl merged with curated/**/*.json at read time.
   show      <name-or-hash> [--catalog <dir>] [--json]
             Show a single catalog entry by canonical_name, alias, thm_hash, or unique prefix.
+  match     --goal <sexp|@file> [--catalog <dir>] [--cas <dir>] [--mode <all|exact|instance|rewrite|backchain>]
+            [--max-axioms <n>] [--limit <n>] [--rebuild-index] [--json]
+            Match a rigid HOL-W v2 goal against the theorem catalog using the discrimination tree.
   --help
             Show this help message.
 ";
@@ -379,8 +385,9 @@ pub fn parse_catalog_args(rest: &[String]) -> Result<CatalogAction, String> {
                 json,
             })
         }
+        "match" => Ok(CatalogAction::Match(parse_match_args(rest)?)),
         other => Err(format!(
-            "unknown catalog subcommand `{other}` (expected sync|seed|queue|validate|query|show|--help)"
+            "unknown catalog subcommand `{other}` (expected sync|seed|queue|validate|query|show|match|--help)"
         )),
     }
 }
@@ -531,5 +538,6 @@ pub fn execute_catalog_action(action: &CatalogAction) -> Result<String, String> 
                 Ok(hit.to_text())
             }
         }
+        CatalogAction::Match(args) => run_match_cli(args),
     }
 }
