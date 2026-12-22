@@ -1,5 +1,5 @@
 //! Integration, genesis-replay, zero-collision, axiom-purity (`<= 0x07`),
-//! and live v2 `.holb` `SeedCore` (`core/seed/build/holw-seed`) admission
+//! and live v2 `.holb` `SeedCore` (`kernel/c99/build/holw-seed`) admission
 //! tests for Stage 4 PR-49 Shard B1 (`archive/theories/src/detwasm_laws.rs`,
 //! ID block `0x3018_xxxx`).
 
@@ -361,7 +361,7 @@ fn pr49_detwasm_laws_live_v2_holb_admission_through_seed_core() {
     let law_hashes = laws.detwasm_law_theorem_hashes();
 
     let cas = CasStore::open(dir.path()).expect("open CasStore");
-    let mut seed = SeedCore::spawn().expect("spawn holw-seed (core/seed/build/holw-seed)");
+    let mut seed = SeedCore::spawn().expect("spawn holw-seed (kernel/c99/build/holw-seed)");
     let mut legacy_to_v2: HashMap<[u8; 32], Digest128> = HashMap::new();
     let mut records = Vec::with_capacity(core.entries().len());
     let mut max_seed_axioms = 0u32;

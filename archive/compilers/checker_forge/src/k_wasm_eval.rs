@@ -1367,7 +1367,7 @@ pub fn admit_kwasm_theory(
 
     // 4. `C_KW_STEP_LO` (op < 0x36), `C_KW_STEP_HI` (op >= 0x36), and `C_KW_STEP`:
     //    real single-step DetWasm operational semantics over `prog_bytes`, split into
-    //    two compact `DefConst`s so AST depth stays `<< 1024` for `core/seed`.
+    //    two compact `DefConst`s so AST depth stays `<< 1024` for `kernel/c99`.
     let step_lo_def = admit_kwasm_def(core, C_KW_STEP_LO, |a| {
         let bs = ty_bytes_v2(a);
         let nat = ty_nat(a);

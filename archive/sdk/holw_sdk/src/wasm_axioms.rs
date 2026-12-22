@@ -2,7 +2,7 @@
 //!
 //! Zero TCB and zero logical authority — migrated from legacy Rust Layer-1
 //! (`core/src/wasm_axioms.rs`) for PR-50 preparation. All Layer-0 logical admission
-//! goes strictly through `holw_core::seed::SeedCore` (`core/seed/holw-seed`).
+//! goes strictly through `holw_core::seed::SeedCore` (`kernel/c99/holw-seed`).
 
 use crate::hol::{
     AxiomSet, HolArena, HolError, TermId, TermKind, Thm, CONST_BYTES_GET32, CONST_BYTES_GET8,

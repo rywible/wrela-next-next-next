@@ -4862,7 +4862,7 @@ pub fn admit_k_policy_ctx(
         prov.nat_le_zero,
     ];
 
-    // Compute exact byte-invariant `sig ++ ctx` prefix matching `core/seed/ledger.c::encode_pkg_mem`
+    // Compute exact byte-invariant `sig ++ ctx` prefix matching `kernel/c99/ledger.c::encode_pkg_mem`
     let mut v2_ctx = Vec::with_capacity(ctx_hashes.len());
     for &h in &ctx_hashes {
         let thm = core
@@ -29753,7 +29753,7 @@ fn mk_p1_val_of_mask(ar: &mut HolArena, mask: u8, vb: &[TermId; 8]) -> TermId {
 
 /// Parameterized Phase-1 macro `RefThm`s admitted ONCE before Phase 1 so that proving
 /// all 18,850 bytes (2,356 words) of `sig ++ ctx` requires ZERO 64-bit arithmetic proofs
-/// per word and fits comfortably under `core/seed/` `CAP_TERMS = 4,194,304`!
+/// per word and fits comfortably under `kernel/c99/` `CAP_TERMS = 4,194,304`!
 struct KpP1Macros {
     u64_item_step: [Hash; 16],      // indices 1..=15: full LOAD64+CONST*+EQ+JZ+slice8 in ONE RefThm!
     u8_vexp_to_slice1: Hash,

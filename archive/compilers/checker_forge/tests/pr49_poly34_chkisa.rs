@@ -1,6 +1,6 @@
 //! Stage 4 PR-49 Shard A2 Live E2E Test: Genuine Non-Vacuous Phase-2-Verified
 //! ChkISA `K_1` (`Poly34` 34-probe) and `K_2` (`Poly34` Horner certificate) Checkers
-//! against live C99 `core/seed/build/holw-seed`.
+//! against live C99 `kernel/c99/build/holw-seed`.
 //!
 //! Verifies end-to-end:
 //! 1. `SeedCore::defgraph() == PIN_REFLECT_DEFGRAPH` (`used_axioms <= 0x07`, `hyps = 0`).
@@ -726,7 +726,7 @@ fn pr49_poly34_k1_k2_live_seed_e2e_and_perf_gate() {
     //    30 claims + disproof + K_1/K_2 soundness + 3 parallel CLI `holw-seed has-thm --cas` spot checks!
     write_v2_cas_ledger(&v2_cas, &all_records).expect("write_v2_cas_ledger");
     let seed_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../core/seed/build/holw-seed");
+        .join("../../../kernel/c99/build/holw-seed");
     let replay_out = Command::new(&seed_bin)
         .args(["replay", "--cas"])
         .arg(&v2_cas)

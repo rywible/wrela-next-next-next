@@ -9,7 +9,7 @@
 //!    normalized 1-step dispatch, `exec_step_cont_direct` / `exec_step_jz_guard_nonaccept`,
 //!    `prove_safe_while_ind` (`nat_strong_ind` loop induction), `prove_mem_load{32,64}_eq_lits`,
 //!    `bytes_eq_of_snd_nth`, and `prov_holw_intro` + `hol_deriv_refl`.
-//! 3. Live `SeedCore` (`core/seed/build/holw-seed`) verification:
+//! 3. Live `SeedCore` (`kernel/c99/build/holw-seed`) verification:
 //!    - Admits PR-47 reflection theories (`prov_holw_v2` + `chkvm`), verifies
 //!      `seed.defgraph() == PIN_REFLECT_DEFGRAPH` (exact 128-byte dual-family digest).
 //!    - Admits `checker-forge` + synthesized soundness `.holb` + prerequisite `ctx[0]` theorem.
@@ -22,7 +22,7 @@
 //!    - Admits a brand-new live `.chk` theorem (`(x0 = x0) = (x0 = x0)`) via `SeedCore::admit_chk`
 //!      citing `used = [thm(x0 = x0)]`.
 //!    - Writes the entire live v2 CAS ledger and replays it cleanly from genesis via the
-//!      external `core/seed/build/holw-seed replay --cas <dir>` and `has-thm` CLI commands!
+//!      external `kernel/c99/build/holw-seed replay --cas <dir>` and `has-thm` CLI commands!
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -5190,7 +5190,7 @@ fn synthesize_ctx0_loop_soundness(
 }
 
 // ============================================================================
-// Part 3: Live `SeedCore` (`core/seed/build/holw-seed`) E2E Test!
+// Part 3: Live `SeedCore` (`kernel/c99/build/holw-seed`) E2E Test!
 // ============================================================================
 
 #[test]
@@ -5295,7 +5295,7 @@ fn pr49_checker_forge_e2e_live_seed_registration_chk_and_replay() {
         core.entries().len()
     );
 
-    // 4. LIVE `SeedCore` (`core/seed/build/holw-seed`) TEST!
+    // 4. LIVE `SeedCore` (`kernel/c99/build/holw-seed`) TEST!
     let mut seed = SeedCore::spawn().expect("spawn live holw-seed");
     let sync = sync_core_to_seed(&core, &legacy_cas, &mut seed).expect("sync_core_to_seed");
     assert_eq!(sync.max_axioms & !ALLOWED_AXIOMS_V2, 0);
@@ -5519,7 +5519,7 @@ fn pr49_checker_forge_e2e_live_seed_registration_chk_and_replay() {
     // 5. Write entire v2 CAS ledger & replay cleanly from genesis via external `holw-seed replay`!
     write_v2_cas_ledger(&v2_cas, &all_records).expect("write_v2_cas_ledger");
     let seed_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../core/seed/build/holw-seed");
+        .join("../../../kernel/c99/build/holw-seed");
     assert!(
         seed_bin.is_file(),
         "expected compiled holw-seed binary at {}",

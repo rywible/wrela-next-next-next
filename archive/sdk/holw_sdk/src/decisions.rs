@@ -2,7 +2,7 @@
 //!
 //! Zero TCB and zero logical authority — migrated from legacy Rust Layer-1
 //! (`core/src/decisions.rs`) for PR-50 preparation. All Layer-0 logical admission
-//! goes strictly through `holw_core::seed::SeedCore` (`core/seed/holw-seed`).
+//! goes strictly through `holw_core::seed::SeedCore` (`kernel/c99/holw-seed`).
 
 //! Pure decisions shared by kernel admission, replay and the evaluator.
 use crate::wasm_axioms::{BlockAluOp, SymbolicAluOp};

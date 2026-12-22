@@ -8049,9 +8049,9 @@ pub struct Poly34ReflectedCtx {
     pub ctx_hashes: Vec<Hash>,
     /// Canonical `canon_term` bytes for each `ctx[j]`.
     pub ctx_canons: Vec<Vec<u8>>,
-    /// Exact Lock 1 §3.2 `sig` descriptor (sorted by `ext_id`, matching `core/seed/hol.c`).
+    /// Exact Lock 1 §3.2 `sig` descriptor (sorted by `ext_id`, matching `kernel/c99/hol.c`).
     pub sig_desc: P34SigDesc,
-    /// Exact `sig ++ ctx` prefix bytes matching `core/seed/ledger.c::encode_pkg_mem`.
+    /// Exact `sig ++ ctx` prefix bytes matching `kernel/c99/ledger.c::encode_pkg_mem`.
     pub sig_ctx_bytes: Vec<u8>,
 }
 
@@ -8527,7 +8527,7 @@ pub fn admit_p34_reflected_ctx(
         ctx_canons.push(c);
     }
 
-    // Collect constant type dependencies (mirroring `core/seed/hol.c::hol_collect_sig`)
+    // Collect constant type dependencies (mirroring `kernel/c99/hol.c::hol_collect_sig`)
     let mut sig_arena = TheoryArena::new();
     register_p34_sigs(&mut sig_arena);
     let mut const_entries = Vec::with_capacity(const_set.len());

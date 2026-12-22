@@ -2544,7 +2544,7 @@ pub struct SeedSyncState {
 }
 
 /// Transcodes every v2-compatible `.holb` entry in `core` (backed by `cas_dir`)
-/// and admits it live into `seed` (`core/seed/build/holw-seed`), asserting
+/// and admits it live into `seed` (`kernel/c99/build/holw-seed`), asserting
 /// `used_axioms <= 0x07` on every single entry.
 pub fn sync_core_to_seed(
     core: &Core,
@@ -2756,7 +2756,7 @@ pub fn prove_vm_step_at_pc_norm(
 /// Writes a sequence of `(LedgerRec, blob)` entries returned by `SeedCore` into a
 /// Lock 1 §4.5 v2 CAS directory (`<cas_dir>/v2/ledger.bin` +
 /// `<cas_dir>/v2/<hh>/<rest>.{holb,reg,chk}`) readable directly by
-/// `core/seed/build/holw-seed replay --cas <cas_dir>`.
+/// `kernel/c99/build/holw-seed replay --cas <cas_dir>`.
 pub fn write_v2_cas_ledger(
     cas_dir: &Path,
     entries: &[(LedgerRec, Vec<u8>)],

@@ -2,7 +2,7 @@
 //!
 //! Zero TCB and zero logical authority — migrated from legacy Rust Layer-1
 //! (`core/src/holb.rs`) for PR-50 preparation. All Layer-0 logical admission
-//! goes strictly through `holw_core::seed::SeedCore` (`core/seed/holw-seed`).
+//! goes strictly through `holw_core::seed::SeedCore` (`kernel/c99/holw-seed`).
 
 use crate::hol::{
     trap_from_u8, trap_to_u8, FoundationalAxiomKind, FxMap, HolArena, HolError, ProofOp, TermId,

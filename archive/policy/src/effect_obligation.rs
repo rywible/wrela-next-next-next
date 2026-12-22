@@ -823,7 +823,7 @@ pub struct CoreIoAuditReport {
     pub seed_kernel_files: usize,
 }
 
-/// Audit Layer-0 C99 kernel sources (`core/seed/{hol.c,vm.c,ledger.c,hash.c,core.h,hash.h}`)
+/// Audit Layer-0 C99 kernel sources (`kernel/c99/{hol.c,vm.c,ledger.c,hash.c,core.h,hash.h}`)
 /// to confirm ZERO host I/O headers or process/file calls.
 pub fn audit_core_seed_zero_host_io(
     core_seed_dir: &Path,
@@ -860,7 +860,7 @@ pub fn audit_core_seed_zero_host_io(
         for pat in forbidden_in_seed_kernel {
             if src.contains(pat) {
                 return Err(EffectObligationError::CoreIoBoundaryViolation(format!(
-                    "forbidden host I/O token `{pat}` found in Layer-0 kernel file core/seed/{fname}"
+                    "forbidden host I/O token `{pat}` found in Layer-0 kernel file kernel/c99/{fname}"
                 )));
             }
         }
@@ -872,7 +872,7 @@ pub fn audit_core_seed_zero_host_io(
 /// or process imports in pure verifier modules (exempting `core/src/seed.rs` and
 /// `core/src/main.rs` which are the thin IPC/CLI host adapters per Lock 1 §5.5),
 /// ZERO filesystem/env imports inside the pure bridge root (`lib.rs`),
-/// and ZERO host I/O headers/calls in the Layer-0 C99 kernel (`core/seed/`).
+/// and ZERO host I/O headers/calls in the Layer-0 C99 kernel (`kernel/c99/`).
 pub fn audit_core_zero_host_io(
     core_src_dir: &Path,
 ) -> Result<CoreIoAuditReport, EffectObligationError> {
@@ -1065,7 +1065,7 @@ mod tests {
     fn audits_core_src_zero_host_io_imports() {
         let core_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../core/src");
         let rep = audit_core_zero_host_io(&core_src)
-            .expect("core/src and core/seed must stay free of host I/O");
+            .expect("core/src and kernel/c99 must stay free of host I/O");
         assert_eq!(rep.files_audited, 3);
         assert_eq!(rep.pure_vm_kernel_files, 1);
         assert_eq!(rep.seed_kernel_files, 6);

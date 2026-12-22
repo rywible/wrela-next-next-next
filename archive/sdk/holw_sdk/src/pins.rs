@@ -2,7 +2,7 @@
 //!
 //! Zero TCB and zero logical authority — migrated from legacy Rust Layer-1
 //! (`core/src/pins.rs`) for PR-50 preparation. All Layer-0 logical admission
-//! goes strictly through `holw_core::seed::SeedCore` (`core/seed/holw-seed`).
+//! goes strictly through `holw_core::seed::SeedCore` (`kernel/c99/holw-seed`).
 
 //! Content pins for the two archive interfaces trusted at checker registration.
 //! The roots are not names for arbitrary predicates. Each digest commits to the

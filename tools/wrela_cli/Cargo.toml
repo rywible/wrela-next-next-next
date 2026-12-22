@@ -8,7 +8,7 @@ name = "wrela"
 path = "src/main.rs"
 
 [dependencies]
-holw-core = { path = "../../core" }
+holw-core = { path = "../../kernel" }
 holw_sdk = { path = "../../archive/sdk/holw_sdk" }
 archive-prelude = { path = "../../archive/prelude" }
 archive-policy = { path = "../../archive/policy" }

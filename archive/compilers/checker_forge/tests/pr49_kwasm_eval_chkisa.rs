@@ -1,7 +1,7 @@
 //! Stage 4 PR-49 Shard C: Live C99 `SeedCore` E2E test for `K_wasm_eval`
 //! (Genuine, Non-Vacuous, Phase-2-Verified `ChkISA` DetWasm evaluator checker).
 //!
-//! Verifies live against `core/seed/build/holw-seed`:
+//! Verifies live against `kernel/c99/build/holw-seed`:
 //! 1. `SeedCore::defgraph() == PIN_REFLECT_DEFGRAPH`
 //! 2. Mandatory `0x07` non-vacuity disproof `⊢ ¬(C_DW_EVAL seats_prog ... OkI32(999))`
 //!    admitted with `hyps = 0`, `used_axioms <= 0x07`, and present in `SeedCore`
@@ -142,7 +142,7 @@ fn pr49_kwasm_eval_chkisa_live_seed_e2e() {
         core.entries().len()
     );
 
-    // 3. Spawn live C99 `core/seed/build/holw-seed` and sync legacy Core
+    // 3. Spawn live C99 `kernel/c99/build/holw-seed` and sync legacy Core
     let mut seed = SeedCore::spawn().expect("spawn live holw-seed");
     let sync = sync_core_to_seed(&core, &legacy_cas, &mut seed).expect("sync_core_to_seed");
     assert_eq!(sync.max_axioms & !ALLOWED_AXIOMS_V2, 0);
@@ -456,7 +456,7 @@ fn pr49_kwasm_eval_chkisa_live_seed_e2e() {
     // 8. Cold genesis `holw-seed replay --cas` + `holw-seed has-thm --cas` (all 7 read-only CLI checks in parallel) exit 0!
     write_v2_cas_ledger(&v2_cas, &all_records).expect("write_v2_cas_ledger");
     let seed_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../core/seed/build/holw-seed");
+        .join("../../../kernel/c99/build/holw-seed");
     let has_thm_targets: Vec<(&str, String)> = std::iter::once(("non_vacuity_disproof", disproof_v2.0))
         .chain(
             forged

@@ -8,7 +8,7 @@
 //! 3. `wrela submit --cas <dir> --suite default --json` (`genesis_replay.ok == true`, `conditional_bridges == 0`)
 //! 4. `wrela catalog sync --cas <dir> --out <mechanical.jsonl> --digest-alg v2 --json` + `--check`
 //! 5. Live `holw_core::seed::SeedCore` IPC admission (`used_axioms <= 0x07`, `conditional_bridges == 0`)
-//!    followed by standalone `core/seed/build/holw-seed replay --cas <v2_cas>` and
+//!    followed by standalone `kernel/c99/build/holw-seed replay --cas <v2_cas>` and
 //!    `holw-seed has-thm --cas <v2_cas> <256-hex>` from genesis, plus a 1-byte tamper rejection control.
 
 use std::collections::{HashMap, HashSet};
@@ -93,15 +93,15 @@ fn resolve_holw_seed_bin() -> PathBuf {
             return PathBuf::from(explicit);
         }
     }
-    let seed_dir = workspace_root().join("core/seed");
+    let seed_dir = workspace_root().join("kernel/c99");
     let bin = seed_dir.join("build/holw-seed");
     if !bin.is_file() {
         let status = Command::new("make")
             .args(["-s", "-C"])
             .arg(&seed_dir)
             .status()
-            .expect("build core/seed/build/holw-seed");
-        assert!(status.success(), "make -C core/seed failed");
+            .expect("build kernel/c99/build/holw-seed");
+        assert!(status.success(), "make -C kernel/c99 failed");
     }
     bin
 }

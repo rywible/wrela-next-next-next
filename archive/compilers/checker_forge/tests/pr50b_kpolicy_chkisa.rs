@@ -1,5 +1,5 @@
 //! Stage 4 PR-50b Live End-to-End & Performance Gate:
-//! Genuine Phase-2-verified `ChkISA` `K_policy` Checker + Live `core/seed/build/holw-seed`
+//! Genuine Phase-2-verified `ChkISA` `K_policy` Checker + Live `kernel/c99/build/holw-seed`
 //! + Live Compiled `specs/policy/launcher.c` Atomic Pointer Swap + Cold `holw-seed replay`.
 //!
 //! Zero Python, zero proof assistants, zero `unsafe`, self-cleaning temporary directories.
@@ -85,7 +85,7 @@ fn mk_activate_claim_term(
 
 fn compile_launcher_c99(repo_root: &Path, out_bin: &Path) {
     let policy_dir = repo_root.join("specs/policy");
-    let seed_dir = repo_root.join("core/seed");
+    let seed_dir = repo_root.join("kernel/c99");
     let launcher_c = policy_dir.join("launcher.c");
     let hash_c = seed_dir.join("hash.c");
     let i_seed = format!("-I{}", seed_dir.display());
@@ -178,7 +178,7 @@ fn pr50b_kpolicy_chkisa_live_launcher_e2e_and_perf_gate() {
         .canonicalize()
         .expect("canonicalize repo root");
     let policy_path = repo_root.join("specs/policy/policy_laws.hol");
-    let seed_bin = repo_root.join("core/seed/build/holw-seed");
+    let seed_bin = repo_root.join("kernel/c99/build/holw-seed");
     assert!(
         seed_bin.is_file(),
         "expected compiled C99 holw-seed at {}",
@@ -191,7 +191,7 @@ fn pr50b_kpolicy_chkisa_live_launcher_e2e_and_perf_gate() {
     let launcher_bin = tmp.path().join("launcher");
     let ptr_file = tmp.path().join("active_pointer");
 
-    // 1. Compile `specs/policy/launcher.c` + `core/seed/hash.c` with strict C99 flags.
+    // 1. Compile `specs/policy/launcher.c` + `kernel/c99/hash.c` with strict C99 flags.
     compile_launcher_c99(&repo_root, &launcher_bin);
 
     // 2. Admit PR-47 reflection theories, all 105 `specs/policy/policy_laws.hol` defs,
@@ -315,7 +315,7 @@ fn pr50b_kpolicy_chkisa_live_launcher_e2e_and_perf_gate() {
         t_total.elapsed().as_secs_f64()
     );
 
-    // 3. Sync entire theory + soundness theorem into live C99 `core/seed/build/holw-seed`!
+    // 3. Sync entire theory + soundness theorem into live C99 `kernel/c99/build/holw-seed`!
     let mut seed = SeedCore::spawn_bin(&seed_bin).expect("SeedCore::spawn_bin");
     let sync = sync_core_to_seed(&core, &legacy_cas, &mut seed).expect("sync_core_to_seed");
     assert_eq!(
@@ -632,7 +632,7 @@ fn pr50b_kpolicy_chkisa_live_launcher_e2e_and_perf_gate() {
     }
     println!("Rejected malformed claims, unadmitted upgrade and non-policy claim");
 
-    // 8. Cold `core/seed/build/holw-seed replay --cas <v2_cas>` MUST exit 0 with identical ledger tip!
+    // 8. Cold `kernel/c99/build/holw-seed replay --cas <v2_cas>` MUST exit 0 with identical ledger tip!
     let (live_tip, live_entries) = seed.tip().expect("live tip");
     assert_eq!(live_entries as usize, all_records.len());
     seed.close().expect("close SeedCore");

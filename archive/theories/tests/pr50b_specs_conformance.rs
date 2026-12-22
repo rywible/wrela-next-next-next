@@ -152,7 +152,7 @@ fn find_banned_c_ident<'a>(code_only: &str, banned: &[&'a str]) -> Option<&'a st
 fn test_c99_tcb_loc_and_strict_compile() {
     let root = repo_root();
     let policy_dir = root.join("specs/policy");
-    let core_seed_dir = root.join("core/seed");
+    let core_seed_dir = root.join("kernel/c99");
     let launcher_c = policy_dir.join("launcher.c");
     let hash_abi_h = policy_dir.join("hash_abi.h");
     let effect_launcher_c = root.join("specs/targets/wasm/effect_launcher.c");
@@ -232,7 +232,7 @@ fn test_c99_tcb_loc_and_strict_compile() {
         launcher_o.to_str().unwrap(),
     ]);
 
-    // 2. Verify hash_abi.h <-> core/seed/hash.h compatibility in both include orders
+    // 2. Verify hash_abi.h <-> kernel/c99/hash.h compatibility in both include orders
     let i_seed = format!("-I{}", core_seed_dir.display());
     let i_policy = format!("-I{}", policy_dir.display());
     for (idx, snippet) in [
@@ -259,7 +259,7 @@ fn test_c99_tcb_loc_and_strict_compile() {
         ]);
     }
 
-    // 3. Full link of launcher.c + core/seed/hash.c
+    // 3. Full link of launcher.c + kernel/c99/hash.c
     compile_c99_strict(&[
         &i_seed,
         &i_policy,
@@ -1111,7 +1111,7 @@ fn test_launcher_rejects_substituted_policy_even_with_seed_admitted_theorems() {
     let cas_dir = tmp.path().join("cas");
     fs::create_dir_all(&cas_dir).expect("mkdir cas");
 
-    let core_seed_dir = root.join("core/seed");
+    let core_seed_dir = root.join("kernel/c99");
     let policy_dir = root.join("specs/policy");
     let i_seed = format!("-I{}", core_seed_dir.display());
     let i_policy = format!("-I{}", policy_dir.display());

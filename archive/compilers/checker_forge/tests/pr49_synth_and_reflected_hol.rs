@@ -5,7 +5,7 @@
 //!    Verifies all `ReflectedHolTheorems` admit in `0x07` (`hyps = 0`) and proves
 //!    a concrete multi-step reflected `C_PROV_HOLW_V2` derivation from a 3-theorem `ctx`.
 //! 2. `pr49_synth_512b_chunked_ram_while_live_seed_e2e`:
-//!    Live C99 `core/seed/` (`SeedCore::spawn()` + `sync_core_to_seed` +
+//!    Live C99 `kernel/c99/` (`SeedCore::spawn()` + `sync_core_to_seed` +
 //!    `defgraph == PIN_REFLECT_DEFGRAPH`) E2E test verifying:
 //!    - 512-byte fixed `sig ++ ctx` prefix via `emit_check_bytes_exact_chunked` +
 //!      `ProofSynth::prove_bytes_eq_chunked` (automatic `RefThm` chunking!),
@@ -2767,7 +2767,7 @@ fn pr49_synth_512b_chunked_ram_while_live_seed_e2e() {
         core.entries().len()
     );
 
-    // 5. LIVE `SeedCore` (`core/seed/build/holw-seed`) TEST!
+    // 5. LIVE `SeedCore` (`kernel/c99/build/holw-seed`) TEST!
     let mut seed = SeedCore::spawn().expect("spawn live holw-seed");
     let sync = sync_core_to_seed(&core, &legacy_cas, &mut seed).expect("sync_core_to_seed");
     assert_eq!(sync.max_axioms & !ALLOWED_AXIOMS_V2, 0);
@@ -2866,7 +2866,7 @@ fn pr49_synth_512b_chunked_ram_while_live_seed_e2e() {
     // 6. Cold `holw-seed replay --cas` + `holw-seed has-thm`!
     write_v2_cas_ledger(&v2_cas, &all_records).expect("write_v2_cas_ledger");
     let seed_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../core/seed/build/holw-seed");
+        .join("../../../kernel/c99/build/holw-seed");
     let replay_out = Command::new(&seed_bin)
         .args(["replay", "--cas"])
         .arg(&v2_cas)
