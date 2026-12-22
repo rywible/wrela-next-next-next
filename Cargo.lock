@@ -110,6 +110,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "k-x86-64-eval"
+version = "0.1.0"
+dependencies = [
+ "archive-theories",
+ "checker-forge",
+ "holw-core",
+ "holw_sdk",
+ "target-linux-x86-64",
+]
+
+[[package]]
 name = "mini_rust_to_wasm"
 version = "0.1.0"
 dependencies = [
@@ -175,6 +186,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "target-linux-x86-64"
+version = "0.1.0"
+dependencies = [
+ "holw_sdk",
 ]
 
 [[package]]

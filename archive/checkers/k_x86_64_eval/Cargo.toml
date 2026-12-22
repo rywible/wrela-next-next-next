@@ -1,0 +1,12 @@
+[package]
+name = "k-x86-64-eval"
+version = "0.1.0"
+edition = "2021"
+description = "Stage 6 PR-61 Step 2: proved ChkISA K_x86_64_eval checker (WK6C certificates, ELF64 W^X/NX, 58-op decoder, eval/CT-taint/PosixDisk durability, live SeedCore registration)"
+
+[dependencies]
+holw-core = { path = "../../../core" }
+holw_sdk = { path = "../../sdk/holw_sdk" }
+archive-theories = { path = "../../theories" }
+checker-forge = { path = "../../compilers/checker_forge" }
+target-linux-x86-64 = { path = "../../compilers/targets/linux_x86_64" }

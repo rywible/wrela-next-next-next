@@ -1,0 +1,8 @@
+[package]
+name = "target-linux-x86-64"
+version = "0.1.0"
+edition = "2021"
+description = "Stage 6 PR-61 Step 2: zero-libc static ELF64 linux_x86_64 backend, 58-op isa.hol encoder/decoder/interpreter, CT/durability verifiers, and canonical machines"
+
+[dependencies]
+holw_sdk = { path = "../../../sdk/holw_sdk" }
