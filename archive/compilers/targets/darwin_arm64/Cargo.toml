@@ -1,0 +1,11 @@
+[package]
+name = "wrela-target-darwin-arm64"
+version = "0.1.0"
+edition = "2021"
+description = "Stage 6 PR-64 darwin_arm64 Mach-O 64-bit backend, Tier-D validator, and WK6C CheckerForge checker (0x303D_2xxx)"
+
+[dependencies]
+holw-core = { path = "../../../../core" }
+holw_sdk = { path = "../../../sdk/holw_sdk" }
+archive-theories = { path = "../../../theories" }
+checker-forge = { path = "../../checker_forge" }

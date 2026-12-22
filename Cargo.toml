@@ -17,6 +17,8 @@ members = [
     "archive/experiment",
     "archive/compilers/checker_forge",
     "archive/compilers/mini_rust_to_wasm",
+    "archive/compilers/targets/darwin_arm64",
+    "archive/compilers/targets/windows_x86_64",
     "archive/policy",
     "archive/submit",
 ]

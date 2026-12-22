@@ -213,3 +213,23 @@ dependencies = [
  "holw_sdk",
  "wrela-ir",
 ]
+
+[[package]]
+name = "wrela-target-darwin-arm64"
+version = "0.1.0"
+dependencies = [
+ "archive-theories",
+ "checker-forge",
+ "holw-core",
+ "holw_sdk",
+]
+
+[[package]]
+name = "wrela-target-windows-x86-64"
+version = "0.1.0"
+dependencies = [
+ "archive-theories",
+ "checker-forge",
+ "holw-core",
+ "holw_sdk",
+]

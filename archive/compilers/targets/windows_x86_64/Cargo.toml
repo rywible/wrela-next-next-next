@@ -1,0 +1,11 @@
+[package]
+name = "wrela-target-windows-x86-64"
+version = "0.1.0"
+edition = "2021"
+description = "Stage 6 PR-64 windows_x86_64 PE32+ backend, Tier-D validator, and WK6C CheckerForge checker (0x303D_3xxx)"
+
+[dependencies]
+holw-core = { path = "../../../../core" }
+holw_sdk = { path = "../../../sdk/holw_sdk" }
+archive-theories = { path = "../../../theories" }
+checker-forge = { path = "../../checker_forge" }
