@@ -59,6 +59,7 @@ pub mod bytecode_reflection;
 pub mod chkvm;
 pub mod deciders;
 pub mod detpar;
+pub mod detwasm_laws;
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../checkers/poly34_checker.rs"]
