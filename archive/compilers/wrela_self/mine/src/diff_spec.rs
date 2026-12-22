@@ -214,12 +214,18 @@ pub fn run_diff_spec(
                 fuel_used = fuel_used
                     .saturating_add(check_old.fuel_used)
                     .saturating_add(check_new.fuel_used);
+                let check_old_replies: Vec<_> =
+                    check_old.steps.iter().map(|s| &s.reply).collect();
+                let check_new_replies: Vec<_> =
+                    check_new.steps.iter().map(|s| &s.reply).collect();
+                let check_old_effs: Vec<_> =
+                    check_old.steps.iter().map(|s| &s.effects).collect();
+                let check_new_effs: Vec<_> =
+                    check_new.steps.iter().map(|s| &s.effects).collect();
                 let verified = check_old.ok != check_new.ok
                     || check_old.final_state != check_new.final_state
-                    || check_old.steps.last().map(|s| &s.reply)
-                        != check_new.steps.last().map(|s| &s.reply)
-                    || check_old.steps.last().map(|s| &s.effects)
-                        != check_new.steps.last().map(|s| &s.effects);
+                    || check_old_replies != check_new_replies
+                    || check_old_effs != check_new_effs;
 
                 distinguishing.push(DistinguishingTrace {
                     steps: traces[idx].iter().map(fmt_call).collect(),

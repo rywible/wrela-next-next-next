@@ -948,7 +948,7 @@ fn test_detpar_lane_invariance_1_2_4_8() {
 fn test_standalone_detwasm_mn5r_mn5o_module() {
     let wasm = compile_part_mine_wasm().expect("compile standalone DetWasm");
     let parsed = parse_det_wasm(&wasm).expect("parse_det_wasm must pass");
-    assert_eq!(parsed.func_count(), 3);
+    assert_eq!(parsed.func_count(), 4, "three ABI entry points plus the private path validator");
     let mod_digest = part_mine_module_digest(&wasm);
     assert_eq!(mod_digest.to_hex().len(), 256);
 
@@ -1008,6 +1008,20 @@ fn test_standalone_detwasm_mn5r_mn5o_module() {
     // Negative control INSIDE DetWasm: `CATALOG_OP sync` targeting `archive/catalog/curated/x.json`
     // MUST fail closed inside Wasm linear memory without emitting ANY W5EF frame!
     let prev_count = gate.frames().len();
+    for sub_op in [CatalogSubOp::Sync, CatalogSubOp::Query, CatalogSubOp::Show,
+                   CatalogSubOp::Queue, CatalogSubOp::Validate] {
+        for out_path in ["../escape", "/absolute", "core/seed/hol.c", "archive/catalog/curated",
+                         "safe/../specs", "safe\\file", "bad\0path", ".git/config"] {
+            let body = CatalogOpRequest {
+                sub_op, out_path: out_path.to_owned(), filter: String::new(), max_axioms: 7,
+                limit: 5, mechanical_jsonl: Vec::new(), curated_cards: Vec::new(),
+            }.encode();
+            let req = Mn5rRequest::new(MineOp::CatalogOp, 100_000, DEFAULT_MINE_SEED, body);
+            let resp = runner.execute(&req, &mut gate).expect("reject before dispatch");
+            assert_eq!(resp.status, ResponseStatus::Err, "{sub_op:?}: {out_path:?}");
+            assert_eq!(gate.frames().len(), prev_count);
+        }
+    }
     let bad_sync = Mn5rRequest::new(
         MineOp::CatalogOp,
         100_000,

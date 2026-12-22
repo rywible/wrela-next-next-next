@@ -5,7 +5,8 @@
 //! exporting `memory`, `part_abi_version() -> 5`, `part_alloc(len) -> ptr`, and
 //! `part_step(in_ptr, in_len, out_ptr, out_cap) -> i32`.
 //!
-//! Strictly enforces `C_MINE_NON_AUTHORITY` (`part_id = 4`, `mask = 0x0380`) inside Wasm!
+//! Strictly enforces `C_MINE_NON_AUTHORITY` (`part_id = 4`, `mask = 0x0380`) AND full
+//! path-traversal / protected-zone rejection across ALL `CATALOG_OP` sub-ops inside Wasm!
 
 use holw_sdk::detwasm::{parse_det_wasm, DetWasmInstance, ParseError, VmMemoryConfig};
 use holw_sdk::v2::{hv2_tagged, Digest128};
@@ -18,22 +19,39 @@ use crate::wire::{
 pub const TAG_V2_MODULE: &[u8] = b"WRELA-V2-MODULE\0";
 
 // Static data segment offsets in linear memory (page 0: [0x0100 .. 0x3FFF], bump heap >= 0x4000)
-const DATA_CURATED_PREFIX: i32 = 0x0100; // "archive/catalog/curated" (23 bytes)
-const DATA_CONJ_PAYLOAD: i32 = 0x0140; // JSONL conjecture template
-const DATA_JSON_PAYLOAD: i32 = 0x0240; // JSON summary template
-const DATA_CAT_OUT: i32 = 0x0340; // "-" (1 byte)
-const DATA_CAT_BODY: i32 = 0x0360; // mechanical.jsonl sync payload
-const DATA_ERR_DOSSIER: i32 = 0x0400; // §5.4 14-line compact error dossier for forbidden curated path
+const DATA_CONJ_PAYLOAD: i32 = 0x0100; // JSONL conjecture template
+const DATA_JSON_PAYLOAD: i32 = 0x0200; // JSON summary template
+const DATA_CAT_OUT: i32 = 0x0300; // "-" (1 byte)
+const DATA_CAT_BODY: i32 = 0x0320; // mechanical.jsonl sync payload
+const DATA_ERR_DOSSIER: i32 = 0x0400; // §5.4 14-line compact error dossier for forbidden path
 const DATA_OOF_DOSSIER: i32 = 0x0700; // §5.4 14-line compact error dossier for OUT_OF_FUEL
+const DATA_FORBIDDEN_STRS: i32 = 0x0A00; // Packed protected prefixes table (<= 256 bytes)
 const HEAP_BASE: i32 = 0x4000;
 
-const CURATED_PREFIX_BYTES: &[u8] = b"archive/catalog/curated";
 const CONJ_PAYLOAD_BYTES: &[u8] = b"{\"schema_version\":1,\"digest_alg\":\"v2:sha512+sha3_512\",\"kind\":\"opt_candidate_impl\",\"authority\":\"non_authoritative_conjecture_only\",\"part_id\":4}";
 const JSON_PAYLOAD_BYTES: &[u8] = b"{\"schema_version\":1,\"digest_alg\":\"v2:sha512+sha3_512\",\"part\":\"mine\",\"part_id\":4,\"mask\":\"0x0380\",\"status\":\"ok\"}\n";
 const CAT_OUT_BYTES: &[u8] = b"-";
 const CAT_BODY_BYTES: &[u8] = b"{\"schema_version\":1,\"digest_alg\":\"v2:sha512+sha3_512\",\"op\":\"sync\",\"non_authoritative\":true}\n";
-const ERR_DOSSIER_BYTES: &[u8] = b"{\n\"schema_version\":1,\n\"digest_alg\":\"v2:sha512+sha3_512\",\n\"source\":\"mine\",\n\"error_code\":\"E_FORBIDDEN_CURATED_PATH\",\n\"failing_goal\":\"C_MINE_NON_AUTHORITY forbids archive/catalog/curated/ writes\",\n\"expected_vs_actual\":{\"expected\":\"path outside archive/catalog/curated/\",\"actual\":\"archive/catalog/curated/...\"},\n\"location\":{\"file\":\"wrela/mine.wrela\",\"line\":0,\"col\":0,\"op_or_pc\":5},\n\"minimal_counterexample\":{\"bindings\":[[\"part_id\",\"4\"]],\"trace\":[]},\n\"top_catalog_matches\":[],\n\"cost_delta_by_family\":[],\n\"vm\":null,\n\"repro_cmd\":\"wrela catalog sync --out - --json\"\n}\n";
+const ERR_DOSSIER_BYTES: &[u8] = b"{\n\"schema_version\":1,\n\"digest_alg\":\"v2:sha512+sha3_512\",\n\"source\":\"mine\",\n\"error_code\":\"E_FORBIDDEN_CURATED_PATH\",\n\"failing_goal\":\"C_MINE_NON_AUTHORITY forbids protected/curated/traversal catalog paths\",\n\"expected_vs_actual\":{\"expected\":\"safe relative path outside protected zones\",\"actual\":\"forbidden catalog path\"},\n\"location\":{\"file\":\"wrela/mine.wrela\",\"line\":0,\"col\":0,\"op_or_pc\":5},\n\"minimal_counterexample\":{\"bindings\":[[\"part_id\",\"4\"]],\"trace\":[]},\n\"top_catalog_matches\":[],\n\"cost_delta_by_family\":[],\n\"vm\":null,\n\"repro_cmd\":\"wrela catalog sync --out - --json\"\n}\n";
 const OOF_DOSSIER_BYTES: &[u8] = b"{\n\"schema_version\":1,\n\"digest_alg\":\"v2:sha512+sha3_512\",\n\"source\":\"mine\",\n\"error_code\":\"ERR_OUT_OF_FUEL\",\n\"failing_goal\":\"MN5R fuel_budget exhausted\",\n\"expected_vs_actual\":{\"expected\":\"fuel_budget > 0\",\"actual\":\"fuel_budget == 0\"},\n\"location\":{\"file\":\"wrela/mine.wrela\",\"line\":0,\"col\":0,\"op_or_pc\":0},\n\"minimal_counterexample\":{\"bindings\":[],\"trace\":[]},\n\"top_catalog_matches\":[],\n\"cost_delta_by_family\":[],\n\"vm\":null,\n\"repro_cmd\":\"wrela optimize --fuel 10000 --json\"\n}\n";
+
+/// Protected path rules enforced directly inside Wasm (`require_boundary`: if true, matches
+/// exact path OR prefix followed by `'/'`; if false, matches any string starting with prefix).
+const FORBIDDEN_PATH_RULES: &[(&[u8], bool)] = &[
+    (b"archive/catalog/curated", true),
+    (b"core", true),
+    (b"specs", true),
+    (b"verification", true),
+    (b".git", true),
+    (b"scripts", true),
+    (b".githooks", true),
+    (b".github", true),
+    (b".agents", true),
+    (b"AGENTS.md", true),
+    (b"docs/tcb.", false),
+    (b"rust-toolchain.toml", true),
+    (b"cas", true),
+];
 
 // Globals:
 // g0: heap_ptr (mut i32, init HEAP_BASE)
@@ -49,31 +67,48 @@ const G_OP: u32 = 3;
 const G_FUEL: u32 = 4;
 const G_HASH: u32 = 5;
 
+const FN_CHECK_FORBIDDEN_PATH: u32 = 3;
+
 /// Compute the Lock 2 §0.2 `WRELA-V2-MODULE\0` digest of the compiled `part mine` DetWasm module.
 pub fn part_mine_module_digest(wasm_bytes: &[u8]) -> Digest128 {
     hv2_tagged(TAG_V2_MODULE, wasm_bytes)
 }
 
+fn pack_forbidden_rules() -> (Vec<u8>, Vec<(i32, i32, bool)>) {
+    let mut blob = Vec::new();
+    let mut table = Vec::with_capacity(FORBIDDEN_PATH_RULES.len());
+    for &(pfx, req_boundary) in FORBIDDEN_PATH_RULES {
+        let off = DATA_FORBIDDEN_STRS + blob.len() as i32;
+        blob.extend_from_slice(pfx);
+        table.push((off, pfx.len() as i32, req_boundary));
+    }
+    (blob, table)
+}
+
 /// Compile the standalone zero-import DetWasm module for `part mine` (`MN5R`/`MN5O`).
 /// Guaranteed deterministic, minimal LEB128, exact Lock 2 §7.4 section ordering.
 pub fn compile_part_mine_wasm() -> Result<Vec<u8>, ParseError> {
-    let mut out = Vec::with_capacity(2048);
+    let (forbidden_blob, forbidden_table) = pack_forbidden_rules();
+
+    let mut out = Vec::with_capacity(3072);
     // Wasm magic + version 1
     out.extend_from_slice(b"\0asm\x01\0\0\0");
 
     // Section 1: Type section
-    // Type 0: () -> i32              (part_abi_version)
-    // Type 1: (i32) -> i32           (part_alloc)
+    // Type 0: () -> i32                   (part_abi_version)
+    // Type 1: (i32) -> i32                (part_alloc)
     // Type 2: (i32, i32, i32, i32) -> i32 (part_step)
+    // Type 3: (i32, i32) -> i32           (internal check_forbidden_path)
     let mut sec_type = Vec::new();
-    write_u32_leb(&mut sec_type, 3);
+    write_u32_leb(&mut sec_type, 4);
     sec_type.extend_from_slice(&[0x60, 0x00, 0x01, 0x7f]);
     sec_type.extend_from_slice(&[0x60, 0x01, 0x7f, 0x01, 0x7f]);
     sec_type.extend_from_slice(&[0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f]);
+    sec_type.extend_from_slice(&[0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f]);
     write_section(&mut out, 1, &sec_type);
 
-    // Section 3: Function section (3 functions: 0->type0, 1->type1, 2->type2)
-    write_section(&mut out, 3, &[0x03, 0x00, 0x01, 0x02]);
+    // Section 3: Function section (4 functions: 0->type0, 1->type1, 2->type2, 3->type3)
+    write_section(&mut out, 3, &[0x04, 0x00, 0x01, 0x02, 0x03]);
 
     // Section 5: Memory section (1 memory: min=16 pages (1 MiB), max=4096 pages (256 MiB))
     let mut sec_mem = Vec::new();
@@ -104,14 +139,15 @@ pub fn compile_part_mine_wasm() -> Result<Vec<u8>, ParseError> {
     write_export(&mut sec_exp, "part_step", 0x00, 2);
     write_section(&mut out, 7, &sec_exp);
 
-    // Section 10: Code section (3 function bodies)
+    // Section 10: Code section (4 function bodies)
     let f0 = build_fn_abi_version();
     let f1 = build_fn_part_alloc();
     let f2 = build_fn_part_step();
+    let f3 = build_fn_check_forbidden_path(&forbidden_table);
 
     let mut sec_code = Vec::new();
-    write_u32_leb(&mut sec_code, 3);
-    for body in [&f0, &f1, &f2] {
+    write_u32_leb(&mut sec_code, 4);
+    for body in [&f0, &f1, &f2, &f3] {
         write_u32_leb(&mut sec_code, body.len() as u32);
         sec_code.extend_from_slice(body);
     }
@@ -119,13 +155,13 @@ pub fn compile_part_mine_wasm() -> Result<Vec<u8>, ParseError> {
 
     // Section 11: Data section (7 active segments in page 0)
     let segments: [(i32, &[u8]); 7] = [
-        (DATA_CURATED_PREFIX, CURATED_PREFIX_BYTES),
         (DATA_CONJ_PAYLOAD, CONJ_PAYLOAD_BYTES),
         (DATA_JSON_PAYLOAD, JSON_PAYLOAD_BYTES),
         (DATA_CAT_OUT, CAT_OUT_BYTES),
         (DATA_CAT_BODY, CAT_BODY_BYTES),
         (DATA_ERR_DOSSIER, ERR_DOSSIER_BYTES),
         (DATA_OOF_DOSSIER, OOF_DOSSIER_BYTES),
+        (DATA_FORBIDDEN_STRS, &forbidden_blob),
     ];
     let mut sec_data = Vec::new();
     write_u32_leb(&mut sec_data, segments.len() as u32);
@@ -220,10 +256,207 @@ fn build_fn_part_alloc() -> Vec<u8> {
     b
 }
 
+/// Internal Wasm helper `check_forbidden_path(ptr: i32, len: i32) -> i32`.
+/// Returns `1` if the path is forbidden (traversal `..`, leading `/` or `.` or `\`, NUL, `//`,
+/// or any protected zone prefix including `archive/catalog/curated`, `core/`, `specs/`,
+/// `verification/`, `.git`, `scripts/`, `.githooks/`, `.github/`, `.agents/`, `AGENTS.md`,
+/// `docs/tcb.`, `rust-toolchain.toml`, `cas`); returns `0` if allowed (`""`, `"-"`, or safe rel path).
+fn build_fn_check_forbidden_path(rules: &[(i32, i32, bool)]) -> Vec<u8> {
+    // params: 0=ptr, 1=len
+    // locals: 2=i, 3=ch, 4=next_ch, 5=matched
+    let mut b = Vec::new();
+    write_u32_leb(&mut b, 1);
+    write_u32_leb(&mut b, 4);
+    b.push(0x7f);
+
+    // Empty path (len == 0) => allowed (0)
+    emit_local_get(&mut b, 1);
+    b.push(0x45); // eqz
+    b.extend_from_slice(&[0x04, 0x40]);
+    emit_i32_const(&mut b, 0);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    // Exact "-" (len == 1 && mem[ptr] == '-') => allowed (0)
+    emit_local_get(&mut b, 1);
+    emit_i32_const(&mut b, 1);
+    b.push(0x46); // eq
+    emit_local_get(&mut b, 0);
+    emit_i32_load8_u(&mut b, 0);
+    emit_i32_const(&mut b, i32::from(b'-'));
+    b.push(0x46); // eq
+    b.push(0x71); // and
+    b.extend_from_slice(&[0x04, 0x40]);
+    emit_i32_const(&mut b, 0);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    // Reject leading '/', '.', or '\\'
+    emit_local_get(&mut b, 0);
+    emit_i32_load8_u(&mut b, 0);
+    emit_local_tee(&mut b, 3);
+    emit_i32_const(&mut b, i32::from(b'/'));
+    b.push(0x46);
+    emit_local_get(&mut b, 3);
+    emit_i32_const(&mut b, i32::from(b'.'));
+    b.push(0x46);
+    b.push(0x72); // or
+    emit_local_get(&mut b, 3);
+    emit_i32_const(&mut b, i32::from(b'\\'));
+    b.push(0x46);
+    b.push(0x72); // or
+    b.extend_from_slice(&[0x04, 0x40]);
+    emit_i32_const(&mut b, 1);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    // Byte scan: reject NUL (0), '\\', "..", and "//"
+    emit_i32_const(&mut b, 0);
+    emit_local_set(&mut b, 2); // i = 0
+    b.extend_from_slice(&[0x02, 0x40]); // block
+    b.extend_from_slice(&[0x03, 0x40]); // loop
+    emit_local_get(&mut b, 2);
+    emit_local_get(&mut b, 1);
+    b.push(0x4f); // ge_u
+    b.extend_from_slice(&[0x0d, 0x01]); // br_if 1 (exit block)
+
+    // ch = mem[ptr + i]
+    emit_local_get(&mut b, 0);
+    emit_local_get(&mut b, 2);
+    b.push(0x6a);
+    emit_i32_load8_u(&mut b, 0);
+    emit_local_tee(&mut b, 3);
+    // if ch == 0 || ch == '\\' => return 1
+    b.push(0x45); // eqz
+    emit_local_get(&mut b, 3);
+    emit_i32_const(&mut b, i32::from(b'\\'));
+    b.push(0x46);
+    b.push(0x72); // or
+    b.extend_from_slice(&[0x04, 0x40]);
+    emit_i32_const(&mut b, 1);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    // if i + 1 < len: check ".." and "//"
+    emit_local_get(&mut b, 2);
+    emit_i32_const(&mut b, 1);
+    b.push(0x6a);
+    emit_local_get(&mut b, 1);
+    b.push(0x49); // lt_u
+    b.extend_from_slice(&[0x04, 0x40]);
+    emit_local_get(&mut b, 0);
+    emit_local_get(&mut b, 2);
+    b.push(0x6a);
+    emit_i32_load8_u(&mut b, 1);
+    emit_local_set(&mut b, 4); // next_ch = mem[ptr + i + 1]
+    // (ch == '.' && next_ch == '.') || (ch == '/' && next_ch == '/')
+    emit_local_get(&mut b, 3);
+    emit_i32_const(&mut b, i32::from(b'.'));
+    b.push(0x46);
+    emit_local_get(&mut b, 4);
+    emit_i32_const(&mut b, i32::from(b'.'));
+    b.push(0x46);
+    b.push(0x71); // and
+    emit_local_get(&mut b, 3);
+    emit_i32_const(&mut b, i32::from(b'/'));
+    b.push(0x46);
+    emit_local_get(&mut b, 4);
+    emit_i32_const(&mut b, i32::from(b'/'));
+    b.push(0x46);
+    b.push(0x71); // and
+    b.push(0x72); // or
+    b.extend_from_slice(&[0x04, 0x40]);
+    emit_i32_const(&mut b, 1);
+    b.push(0x0f);
+    b.push(0x0b);
+    b.push(0x0b); // end if i+1 < len
+
+    emit_local_get(&mut b, 2);
+    emit_i32_const(&mut b, 1);
+    b.push(0x6a);
+    emit_local_set(&mut b, 2);
+    b.extend_from_slice(&[0x0c, 0x00]); // br 0
+    b.push(0x0b); // end loop
+    b.push(0x0b); // end block
+
+    // Check every protected prefix rule in linear memory
+    for &(pfx_off, pfx_len, req_boundary) in rules {
+        // if len >= pfx_len
+        emit_local_get(&mut b, 1);
+        emit_i32_const(&mut b, pfx_len);
+        b.push(0x4f); // ge_u
+        b.extend_from_slice(&[0x04, 0x40]);
+
+        // If req_boundary: must have len == pfx_len || mem[ptr + pfx_len] == '/'
+        if req_boundary {
+            emit_local_get(&mut b, 1);
+            emit_i32_const(&mut b, pfx_len);
+            b.push(0x46); // eq
+            b.extend_from_slice(&[0x04, 0x7f]); // if -> i32
+            emit_i32_const(&mut b, 1);
+            b.push(0x05); // else
+            emit_local_get(&mut b, 0);
+            emit_i32_const(&mut b, pfx_len);
+            b.push(0x6a);
+            emit_i32_load8_u(&mut b, 0);
+            emit_i32_const(&mut b, i32::from(b'/'));
+            b.push(0x46); // eq
+            b.push(0x0b); // end if
+        } else {
+            emit_i32_const(&mut b, 1);
+        }
+
+        b.extend_from_slice(&[0x04, 0x40]); // if boundary matches
+        emit_i32_const(&mut b, 1);
+        emit_local_set(&mut b, 5); // matched = 1
+        emit_i32_const(&mut b, 0);
+        emit_local_set(&mut b, 2); // i = 0
+        b.extend_from_slice(&[0x02, 0x40]); // block
+        b.extend_from_slice(&[0x03, 0x40]); // loop
+        emit_local_get(&mut b, 2);
+        emit_i32_const(&mut b, pfx_len);
+        b.push(0x4f); // ge_u
+        b.extend_from_slice(&[0x0d, 0x01]); // br_if 1
+        emit_local_get(&mut b, 0);
+        emit_local_get(&mut b, 2);
+        b.push(0x6a);
+        emit_i32_load8_u(&mut b, 0);
+        emit_i32_const(&mut b, pfx_off);
+        emit_local_get(&mut b, 2);
+        b.push(0x6a);
+        emit_i32_load8_u(&mut b, 0);
+        b.push(0x47); // ne
+        b.extend_from_slice(&[0x04, 0x40]);
+        emit_i32_const(&mut b, 0);
+        emit_local_set(&mut b, 5); // matched = 0
+        b.extend_from_slice(&[0x0c, 0x02]); // br 2 (exit block)
+        b.push(0x0b); // end if
+        emit_local_get(&mut b, 2);
+        emit_i32_const(&mut b, 1);
+        b.push(0x6a);
+        emit_local_set(&mut b, 2);
+        b.extend_from_slice(&[0x0c, 0x00]); // br 0
+        b.push(0x0b); // end loop
+        b.push(0x0b); // end block
+
+        emit_local_get(&mut b, 5);
+        b.extend_from_slice(&[0x04, 0x40]);
+        emit_i32_const(&mut b, 1);
+        b.push(0x0f); // return 1 (FORBIDDEN!)
+        b.push(0x0b); // end if matched
+        b.push(0x0b); // end if boundary matches
+        b.push(0x0b); // end if len >= pfx_len
+    }
+
+    emit_i32_const(&mut b, 0); // safe
+    b.push(0x0b); // end fn
+    b
+}
+
 /// `part_step(in_ptr: i32, in_len: i32, out_ptr: i32, out_cap: i32) -> i32`
 fn build_fn_part_step() -> Vec<u8> {
     // params: 0=in_ptr, 1=in_len, 2=out_ptr, 3=out_cap
-    // locals: 4=op, 5=body_len, 6=i, 7=acc, 8=cur_seq, 9=tmp, 10=out_path_len, 11=matched
+    // locals: 4=op, 5=body_len, 6=i, 7=acc, 8=cur_seq, 9=tmp, 10=out_path_len, 11=sub_op
     let mut b = Vec::new();
     write_u32_leb(&mut b, 1);
     write_u32_leb(&mut b, 8);
@@ -359,7 +592,6 @@ fn build_fn_part_step() -> Vec<u8> {
     b.push(0x0b);
 
     // Deterministic body hash + fuel accounting loop inside Wasm linear memory
-    // acc = le32(in[16..20]) ^ op; for i in 0..min(body_len, 4096): acc = (acc * 16777619) ^ body[i]
     emit_local_get(&mut b, 0);
     emit_i32_load(&mut b, 16);
     emit_local_get(&mut b, 4);
@@ -370,7 +602,6 @@ fn build_fn_part_step() -> Vec<u8> {
 
     b.extend_from_slice(&[0x02, 0x40]); // block
     b.extend_from_slice(&[0x03, 0x40]); // loop
-    // break if i >= body_len || i >= 4096
     emit_local_get(&mut b, 6);
     emit_local_get(&mut b, 5);
     b.push(0x4f); // ge_u
@@ -378,9 +609,8 @@ fn build_fn_part_step() -> Vec<u8> {
     emit_i32_const(&mut b, 4096);
     b.push(0x4f); // ge_u
     b.push(0x72); // or
-    b.extend_from_slice(&[0x0d, 0x01]); // br_if 1 (exit block)
+    b.extend_from_slice(&[0x0d, 0x01]); // br_if 1
 
-    // acc = (acc * 16777619) ^ in[32 + i]
     emit_local_get(&mut b, 7);
     emit_i32_const(&mut b, 16_777_619);
     b.push(0x6c); // mul
@@ -391,12 +621,11 @@ fn build_fn_part_step() -> Vec<u8> {
     b.push(0x73); // xor
     emit_local_set(&mut b, 7);
 
-    // i += 1
     emit_local_get(&mut b, 6);
     emit_i32_const(&mut b, 1);
     b.push(0x6a);
     emit_local_set(&mut b, 6);
-    b.extend_from_slice(&[0x0c, 0x00]); // br 0 (loop)
+    b.extend_from_slice(&[0x0c, 0x00]); // br 0
     b.push(0x0b); // end loop
     b.push(0x0b); // end block
 
@@ -427,78 +656,67 @@ fn build_fn_part_step() -> Vec<u8> {
     b.push(0x0b);
 
     // =========================================================================
-    // Op 0x05 (CATALOG_OP) with sub_op == 0 (sync):
-    //   1) Guard in Wasm that out_path does NOT start with "archive/catalog/curated"!
-    //      If it does -> FAIL CLOSED (MN5O status=1 ERR, ZERO W5EF emitted!).
-    //   2) Otherwise emit W5EF 0x09 CATALOG_ENTRY (part_id = 4) -> phase = 1.
+    // Op 0x05 (CATALOG_OP) — ALL sub-ops (0..=4):
+    //   1) Validate body_len >= 5 and out_path_len <= body_len - 5.
+    //   2) Enforce `check_forbidden_path(in_ptr + 37, out_path_len)` across ALL sub-ops!
+    //      Rejects `..`, leading `/` or `.` or `\`, NUL, `//`, and all protected zones
+    //      (`archive/catalog/curated`, `core/`, `specs/`, `verification/`, `.git`, `scripts/`,
+    //       `.githooks/`, `.github/`, `.agents/`, `AGENTS.md`, `docs/tcb.`, `rust-toolchain.toml`, `cas`)!
+    //      On violation -> FAIL CLOSED (`MN5O status=1 ERR`, ZERO `W5EF` emitted!).
+    //   3) If sub_op == 0 (`sync`): emit W5EF 0x09 CATALOG_ENTRY (part_id = 4) -> phase = 1.
+    //      Otherwise (`query`/`show`/`queue`/`validate`): fall through to W5EF 0x07 EMIT_JSON.
     // =========================================================================
     emit_local_get(&mut b, 4);
     emit_i32_const(&mut b, 5);
     b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+
+    // If body_len < 5 => FAIL CLOSED (MN5O status=1)
     emit_local_get(&mut b, 5);
     emit_i32_const(&mut b, 5);
-    b.push(0x4f); // body_len >= 5
-    b.push(0x71); // and
-    b.extend_from_slice(&[0x04, 0x40]);
-    // if body[0] == 0 (CatalogSubOp::Sync)
-    emit_local_get(&mut b, 0);
-    emit_i32_load8_u(&mut b, 32);
-    b.push(0x45); // eqz
-    b.extend_from_slice(&[0x04, 0x40]);
-    // out_path_len = le32(body[1..5])
-    emit_local_get(&mut b, 0);
-    emit_i32_load(&mut b, 33);
-    emit_local_tee(&mut b, 10);
-    // Check if out_path_len >= 23 && body_len >= 5 + 23 && body[5..28] == "archive/catalog/curated"
-    emit_i32_const(&mut b, CURATED_PREFIX_BYTES.len() as i32);
-    b.push(0x4f); // ge_u
-    emit_local_get(&mut b, 5);
-    emit_i32_const(&mut b, 5 + CURATED_PREFIX_BYTES.len() as i32);
-    b.push(0x4f); // ge_u
-    b.push(0x71); // and
-    b.extend_from_slice(&[0x04, 0x40]);
-    emit_i32_const(&mut b, 1);
-    emit_local_set(&mut b, 11); // matched = 1
-    emit_i32_const(&mut b, 0);
-    emit_local_set(&mut b, 6); // i = 0
-    b.extend_from_slice(&[0x02, 0x40]); // block
-    b.extend_from_slice(&[0x03, 0x40]); // loop
-    emit_local_get(&mut b, 6);
-    emit_i32_const(&mut b, CURATED_PREFIX_BYTES.len() as i32);
-    b.push(0x4f);
-    b.extend_from_slice(&[0x0d, 0x01]); // br_if 1
-    // compare in[37 + i] vs mem[DATA_CURATED_PREFIX + i]
-    emit_local_get(&mut b, 0);
-    emit_local_get(&mut b, 6);
-    b.push(0x6a);
-    emit_i32_load8_u(&mut b, 37);
-    emit_i32_const(&mut b, DATA_CURATED_PREFIX);
-    emit_local_get(&mut b, 6);
-    b.push(0x6a);
-    emit_i32_load8_u(&mut b, 0);
-    b.push(0x47); // ne
-    b.extend_from_slice(&[0x04, 0x40]);
-    emit_i32_const(&mut b, 0);
-    emit_local_set(&mut b, 11); // matched = 0
-    b.extend_from_slice(&[0x0c, 0x02]); // br 2 (exit block)
-    b.push(0x0b); // end if
-    emit_local_get(&mut b, 6);
-    emit_i32_const(&mut b, 1);
-    b.push(0x6a);
-    emit_local_set(&mut b, 6);
-    b.extend_from_slice(&[0x0c, 0x00]); // br 0 (loop)
-    b.push(0x0b); // end loop
-    b.push(0x0b); // end block
-    // if matched == 1 -> FAIL CLOSED with MN5O status=1 ERR dossier!
-    emit_local_get(&mut b, 11);
+    b.push(0x49); // lt_u
     b.extend_from_slice(&[0x04, 0x40]);
     emit_mn5o_frame(&mut b, 1, DATA_ERR_DOSSIER, ERR_DOSSIER_BYTES.len() as i32);
     emit_i32_const(&mut b, 24 + ERR_DOSSIER_BYTES.len() as i32);
     b.push(0x0f);
-    b.push(0x0b); // end if matched
-    b.push(0x0b); // end if len >= 23
+    b.push(0x0b);
 
-    // Safe path -> emit W5EF 0x09 CATALOG_ENTRY (part_id = 4) -> phase = 1
+    // sub_op = in[32]; out_path_len = le32(in[33..37])
+    emit_local_get(&mut b, 0);
+    emit_i32_load8_u(&mut b, 32);
+    emit_local_set(&mut b, 11);
+    emit_local_get(&mut b, 0);
+    emit_i32_load(&mut b, 33);
+    emit_local_tee(&mut b, 10);
+
+    // If out_path_len > body_len - 5 => FAIL CLOSED (MN5O status=1)
+    emit_local_get(&mut b, 5);
+    emit_i32_const(&mut b, 5);
+    b.push(0x6b); // sub
+    b.push(0x4b); // gt_u
+    b.extend_from_slice(&[0x04, 0x40]);
+    emit_mn5o_frame(&mut b, 1, DATA_ERR_DOSSIER, ERR_DOSSIER_BYTES.len() as i32);
+    emit_i32_const(&mut b, 24 + ERR_DOSSIER_BYTES.len() as i32);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    // Call check_forbidden_path(in_ptr + 37, out_path_len) across ALL CATALOG_OP sub-ops!
+    emit_local_get(&mut b, 0);
+    emit_i32_const(&mut b, 37);
+    b.push(0x6a); // add
+    emit_local_get(&mut b, 10);
+    b.push(0x10); // call
+    write_u32_leb(&mut b, FN_CHECK_FORBIDDEN_PATH);
+    b.extend_from_slice(&[0x04, 0x40]); // if != 0 (FORBIDDEN!)
+    emit_mn5o_frame(&mut b, 1, DATA_ERR_DOSSIER, ERR_DOSSIER_BYTES.len() as i32);
+    emit_i32_const(&mut b, 24 + ERR_DOSSIER_BYTES.len() as i32);
+    b.push(0x0f);
+    b.push(0x0b);
+
+    // If sub_op == 0 (Sync) -> emit W5EF 0x09 CATALOG_ENTRY (part_id = 4) -> phase = 1
+    emit_local_get(&mut b, 11);
+    b.push(0x45); // eqz
+    b.extend_from_slice(&[0x04, 0x40]);
     emit_w5ef_catalog_entry(&mut b);
     emit_i32_const(&mut b, 1);
     emit_global_set(&mut b, G_PHASE);
