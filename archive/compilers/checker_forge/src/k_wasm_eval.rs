@@ -225,6 +225,8 @@ pub const C_KW_STEP_HI: u32 = 0x301E_001C;
 pub const C_KW_BIT_AND: u32 = 0x301E_001D;
 /// 32-bit bitwise OR over `0x07` `C_NAT_BITOP_N` with zero-short-circuit identities.
 pub const C_KW_BIT_OR: u32 = 0x301E_001E;
+/// 32-bit bitwise XOR over `C_NAT_BITOP_N` with zero-short-circuit identities.
+pub const C_KW_BIT_XOR: u32 = 0x301E_001F;
 
 /// Real, non-vacuous DetWasm evaluation claim predicate:
 /// `C_DW_EVAL prog_bytes init_input fuel_limit expected_outcome : Bool`
@@ -247,6 +249,8 @@ pub const SUPPORTED_DETWASM_OPCODES: &[u8] = &[
     0x0D, // br_if
     0x0F, // return
     0x20, // local.get
+    0x1B, // select
+    0x21, // local.set
     0x22, // local.tee
     0x28, // i32.load
     0x36, // i32.store
@@ -254,6 +258,11 @@ pub const SUPPORTED_DETWASM_OPCODES: &[u8] = &[
     0x45, // i32.eqz
     0x6B, // i32.sub
     0x6E, // i32.div_u
+    0x71, // i32.and
+    0x72, // i32.or
+    0x73, // i32.xor
+    0x74, // i32.shl
+    0x76, // i32.shr_u
 ];
 
 /// Encodes a `VmOutcome` into the canonical `0x301E` outcome `u64` matching `C_KW_OUT_*`.
@@ -1081,6 +1090,7 @@ pub fn register_kwasm_sigs(a: &mut TheoryArena) {
     let t_nn_n = a.ty_fun(nat, t_nat_nat);
     a.consts.insert(C_KW_BIT_AND, ConstSig { ty_arity: 0, ty: t_nn_n });
     a.consts.insert(C_KW_BIT_OR, ConstSig { ty_arity: 0, ty: t_nn_n });
+    a.consts.insert(C_KW_BIT_XOR, ConstSig { ty_arity: 0, ty: t_nn_n });
 
     let t_steps = {
         let t1 = a.ty_fun(st, st);
@@ -1365,6 +1375,34 @@ pub fn admit_kwasm_theory(
         mk_lam_many(a, &[(0, nat), (1, nat)], body)
     })?;
 
+    let bit_xor_def = admit_kwasm_def(core, C_KW_BIT_XOR, |a| {
+        let nat = ty_nat(a);
+        let b_ty = a.ty_bool();
+        let vx = a.mk_fvar(0, nat);
+        let vy = a.mk_fvar(1, nat);
+        let n0 = mk_cf_num(a, 0);
+        let n32 = mk_cf_num(a, 32);
+        let va = a.mk_fvar(60, b_ty);
+        let vb = a.mk_fvar(61, b_ty);
+        let f_xor = {
+            let na = mk_c_not(a, va);
+            let nb = mk_c_not(a, vb);
+            let t1 = mk_c_and(a, va, nb);
+            let t2 = mk_c_and(a, na, vb);
+            let nt1 = mk_c_not(a, t1);
+            let nt2 = mk_c_not(a, t2);
+            let cj = mk_c_and(a, nt1, nt2);
+            mk_lam_many(a, &[(60, b_ty), (61, b_ty)], mk_c_not(a, cj))
+        };
+        let c_bitop = a.mk_const0(C_NAT_BITOP_N);
+        let full = mk_app_many(a, c_bitop, &[f_xor, vx, vy, n32]);
+        let eq_y = a.mk_eq_typed(nat, vy, n0);
+        let eq_x = a.mk_eq_typed(nat, vx, n0);
+        let c2 = mk_c_cond(a, nat, eq_y, vx, full);
+        let body = mk_c_cond(a, nat, eq_x, vy, c2);
+        mk_lam_many(a, &[(0, nat), (1, nat)], body)
+    })?;
+
     // 4. `C_KW_STEP_LO` (op < 0x36), `C_KW_STEP_HI` (op >= 0x36), and `C_KW_STEP`:
     //    real single-step DetWasm operational semantics over `prog_bytes`, split into
     //    two compact `DefConst`s so AST depth stays `<< 1024` for `kernel/c99`.
@@ -1564,9 +1602,23 @@ pub fn admit_kwasm_theory(
         };
         let stk_shl = mk_cons(a, nat, v_shl, t2);
         let st_shl = mk_st(a, pc1, stk_shl, locals, mem, n0, result);
+        let c_bxor = a.mk_const0(C_KW_BIT_XOR);
+        let v_xor = mk_app2(a, c_bxor, s1, s0);
+        let stk_xor = mk_cons(a, nat, v_xor, t2);
+        let st_xor = mk_st(a, pc1, stk_xor, locals, mem, n0, result);
+        let v_shr = {
+            let sh = mk_nat_mod(a, s0, n32);
+            let pow = a.mk_const0(archive_theories::prov_holw_v2::C_NAT_POW2);
+            let p2 = a.mk_app(pow, sh);
+            mk_nat_div(a, s1, p2)
+        };
+        let stk_shr = mk_cons(a, nat, v_shr, t2);
+        let st_shr = mk_st(a, pc1, stk_shr, locals, mem, n0, result);
 
         let mut d = st_nop;
         let cases: &[(u64, TermId)] = &[
+            (0x76, st_shr),
+            (0x73, st_xor),
             (0x74, st_shl),
             (0x72, st_or),
             (0x71, st_and),
@@ -2082,6 +2134,7 @@ pub fn admit_kwasm_theory(
             step_hi_def,
             bit_and_def,
             bit_or_def,
+            bit_xor_def,
             outcome_def,
             kw_steps_zero,
             kw_steps_suc,
@@ -2169,6 +2222,7 @@ fn prove_case_outcome_0x07(
     step_hi_def: Hash,
     bit_and_def: Hash,
     bit_or_def: Hash,
+    bit_xor_def: Hash,
     outcome_def: Hash,
     kw_steps_zero: Hash,
     kw_steps_suc: Hash,
@@ -2579,6 +2633,22 @@ fn prove_case_outcome_0x07(
                     next.stack.remove(0);
                     next.stack.remove(0);
                     next.stack.insert(0, (a << (b & 31)) & 0xFFFF_FFFF);
+                    next.pc += 1;
+                }
+                0x73 => {
+                    let b = cur.stack[0];
+                    let a = cur.stack[1];
+                    next.stack.remove(0);
+                    next.stack.remove(0);
+                    next.stack.insert(0, a ^ b);
+                    next.pc += 1;
+                }
+                0x76 => {
+                    let b = cur.stack[0];
+                    let a = cur.stack[1];
+                    next.stack.remove(0);
+                    next.stack.remove(0);
+                    next.stack.insert(0, a >> (b & 31));
                     next.pc += 1;
                 }
                 other => {
