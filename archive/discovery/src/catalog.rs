@@ -10,8 +10,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,7 +22,7 @@ use archive_provers::admit_wrapping_i32_theory_library;
 use archive_theories::{admit_logic, admit_nat_list};
 use holw_core::core::Core;
 use holw_core::hol::{
-    HolArena, TermId, TermKind, TypeId, TypeKind, CONST_BYTES_GET32, CONST_BYTES_GET8,
+    HolArena, Kernel, TermId, TermKind, TypeId, TypeKind, CONST_BYTES_GET32, CONST_BYTES_GET8,
     CONST_BYTES_LEN, CONST_CHOICE, CONST_ENCODE_I32_LE, CONST_EQ, CONST_EVAL_WASM,
     CONST_IND_TYPE_ID, CONST_OUTCOME_OK_I32, CONST_PACK_WCHK_INPUT, CONST_U64_ADD, CONST_U64_LE,
     CONST_U64_SUB, CONST_VM_CALL_DEPTH, CONST_VM_DONE, CONST_VM_FUEL, CONST_VM_FUEL_LT,
@@ -34,19 +34,44 @@ use holw_core::hol::{
 use holw_core::relation::{AdmitEntry, Relationship};
 use holw_core::sha256::{from_hex, sha256, to_hex, Hash, Sha256};
 use holw_core::wasm::{Val, VmOutcome};
+use holw_sdk::v2::{
+    hash_v2_thm_from_legacy, hv2_file_untagged, hv2_tagged, map_legacy_const_to_v2, Digest128,
+    DIGEST_ALG_NAME_V2,
+};
 use holw_sdk::{C_AND, C_IMP, C_TRUE};
 
 use crate::machine_check::push_json_str;
 use crate::store::ensure_outside_cas_ledger;
 
 pub const CATALOG_SCHEMA_VERSION: u32 = 1;
-pub const DEFAULT_DIGEST_ALG: &str = "v1:sha256";
+pub const V1_DIGEST_ALG: &str = "v1:sha256";
+pub const V2_DIGEST_ALG: &str = DIGEST_ALG_NAME_V2;
+pub const DEFAULT_V2_DIGEST_ALG: &str = V2_DIGEST_ALG;
+/// Kept at `V1_DIGEST_ALG` for compatibility with unmodifiable Layer-1 PR-44/45/46
+/// tests (`pr44_catalog_sync`, `pr45_catalog_curation`, `pr45_catalog_cli`,
+/// `pr46_catalog_cli`), `archive/provers/src/catalog_loader.rs`, and kernel-zone
+/// `scripts/check-scope-isolation.sh` until PR-50 retires Layer-1 `Core`.
+/// Use `CatalogDigestAlg::default()` (`CatalogDigestAlg::V2Sha512Sha3_512`) or
+/// `V2_DIGEST_ALG` for v2 catalog writers.
+pub const DEFAULT_DIGEST_ALG: &str = V1_DIGEST_ALG;
 pub const DEFAULT_CURATION_QUEUE_LIMIT: usize = 20;
 
 /// Domain separation prefix hashed before `canonical_statement` UTF-8 bytes when
-/// computing `MechanicalCatalogRow::statement_digest`:
+/// computing `v1:sha256` `MechanicalCatalogRow::statement_digest`:
 /// `SHA-256(b"HOLW-STMT-V1\0" || canonical_statement.as_bytes())`.
 pub const STATEMENT_DIGEST_DOMAIN: &[u8] = b"HOLW-STMT-V1\0";
+
+/// Domain separation prefix hashed before `canonical_statement` UTF-8 bytes when
+/// computing `v2:sha512+sha3_512` `statement_digest`:
+/// `SHA-512(b"HOLW-STMT-V2\0" || stmt) || SHA3-512(b"HOLW-STMT-V2\0" || stmt)`.
+pub const STATEMENT_DIGEST_DOMAIN_V2: &[u8] = b"HOLW-STMT-V2\0";
+
+/// Domain separation prefixes used when projecting Layer-1 32-byte `Core` hashes
+/// (`thm_hash` fallback for legacy non-0x07 terms, `proof_hash`, `module_hash`)
+/// into 128-byte `v2:sha512+sha3_512` `Digest128` catalog identifiers.
+pub const CATALOG_V2_THM_DOMAIN: &[u8] = b"WRELA-CAT-V2-THM\0";
+pub const CATALOG_V2_PROOF_DOMAIN: &[u8] = b"WRELA-CAT-V2-PROOF\0";
+pub const CATALOG_V2_MODULE_DOMAIN: &[u8] = b"WRELA-CAT-V2-MODULE\0";
 
 const MAX_TERM_VISITS: usize = 500_000;
 const MAX_CANONICAL_CHARS: usize = 4 * 1024 * 1024;
@@ -86,6 +111,376 @@ impl CatalogProofScope {
     }
 }
 
+/// Cryptographic digest algorithm used for catalog snapshots (`mechanical.jsonl`,
+/// curated cards, and blind curation dossiers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum CatalogDigestAlg {
+    /// Legacy Layer-1 SHA-256 (`"v1:sha256"`, 64 lowercase hex chars).
+    V1Sha256,
+    /// Stage 4 Layer-0 dual-family FIPS SHA-512 || SHA3-512 (`"v2:sha512+sha3_512"`, 256 lowercase hex chars).
+    #[default]
+    V2Sha512Sha3_512,
+}
+
+impl CatalogDigestAlg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1Sha256 => V1_DIGEST_ALG,
+            Self::V2Sha512Sha3_512 => V2_DIGEST_ALG,
+        }
+    }
+
+    pub const fn hex_len(self) -> usize {
+        match self {
+            Self::V1Sha256 => 64,
+            Self::V2Sha512Sha3_512 => 256,
+        }
+    }
+
+    /// Parses strict canonical wire names (`"v1:sha256"` or `"v2:sha512+sha3_512"`).
+    pub fn parse_wire(s: &str) -> Result<Self, String> {
+        match s {
+            V1_DIGEST_ALG => Ok(Self::V1Sha256),
+            V2_DIGEST_ALG => Ok(Self::V2Sha512Sha3_512),
+            other => Err(format!(
+                "unsupported digest_alg `{other}` (expected `{V1_DIGEST_ALG}` or `{V2_DIGEST_ALG}`)"
+            )),
+        }
+    }
+
+    /// Parses CLI / API selectors (`"v1"`, `"v1:sha256"`, `"v2"`, `"v2:sha512+sha3_512"`).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "v1" | "v1:sha256" => Ok(Self::V1Sha256),
+            "v2" | "v2:sha512+sha3_512" => Ok(Self::V2Sha512Sha3_512),
+            other => Err(format!(
+                "unknown digest algorithm `{other}` (expected v1|v2|v1:sha256|v2:sha512+sha3_512)"
+            )),
+        }
+    }
+}
+
+/// Digest-algorithm-agile representation of a catalog row's `relationship` hashes
+/// (64-hex for `v1:sha256`, 256-hex for `v2:sha512+sha3_512`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogRelationship {
+    Theorem,
+    Implements {
+        spec_hash: String,
+        module_hash: String,
+    },
+    Refines {
+        old_module_hash: String,
+        new_module_hash: String,
+        spec_hash: String,
+    },
+    Equivalent {
+        lhs_hash: String,
+        rhs_hash: String,
+    },
+    SoundChecker {
+        checker_hash: String,
+        spec_hash: String,
+    },
+    ResourceBound {
+        module_hash: String,
+        max_fuel: u64,
+    },
+    RegisterChecker {
+        checker_id: u32,
+        checker_hash: String,
+        soundness_thm_hash: String,
+        switch_thm_hash: String,
+        parent_checker_id: u32,
+    },
+}
+
+impl CatalogRelationship {
+    fn from_legacy_v1(rel: &Relationship) -> Self {
+        match rel {
+            Relationship::Theorem => Self::Theorem,
+            Relationship::Implements {
+                spec_hash,
+                module_hash,
+            } => Self::Implements {
+                spec_hash: to_hex(spec_hash),
+                module_hash: to_hex(module_hash),
+            },
+            Relationship::Refines {
+                old_module_hash,
+                new_module_hash,
+                spec_hash,
+            } => Self::Refines {
+                old_module_hash: to_hex(old_module_hash),
+                new_module_hash: to_hex(new_module_hash),
+                spec_hash: to_hex(spec_hash),
+            },
+            Relationship::Equivalent { lhs_hash, rhs_hash } => Self::Equivalent {
+                lhs_hash: to_hex(lhs_hash),
+                rhs_hash: to_hex(rhs_hash),
+            },
+            Relationship::SoundChecker {
+                checker_hash,
+                spec_hash,
+            } => Self::SoundChecker {
+                checker_hash: to_hex(checker_hash),
+                spec_hash: to_hex(spec_hash),
+            },
+            Relationship::ResourceBound {
+                module_hash,
+                max_fuel,
+            } => Self::ResourceBound {
+                module_hash: to_hex(module_hash),
+                max_fuel: *max_fuel,
+            },
+            Relationship::RegisterChecker {
+                checker_id,
+                checker_hash,
+                soundness_thm_hash,
+                switch_thm_hash,
+                parent_checker_id,
+            } => Self::RegisterChecker {
+                checker_id: *checker_id,
+                checker_hash: to_hex(checker_hash),
+                soundness_thm_hash: to_hex(soundness_thm_hash),
+                switch_thm_hash: to_hex(switch_thm_hash),
+                parent_checker_id: *parent_checker_id,
+            },
+        }
+    }
+
+    fn from_legacy_v2(
+        rel: &Relationship,
+        kernel: &Kernel,
+        thm_cache: &mut HashMap<Hash, (Hash, String)>,
+        mod_cache: &mut HashMap<Hash, (Hash, String)>,
+    ) -> (Self, Relationship) {
+        match rel {
+            Relationship::Theorem => (Self::Theorem, Relationship::Theorem),
+            Relationship::Implements {
+                spec_hash,
+                module_hash,
+            } => {
+                let (sh_p, sh_hex) = derive_v2_thm_cached(kernel, *spec_hash, false, thm_cache);
+                let (mh_p, mh_hex) = derive_v2_module_cached(*module_hash, mod_cache);
+                (
+                    Self::Implements {
+                        spec_hash: sh_hex,
+                        module_hash: mh_hex,
+                    },
+                    Relationship::Implements {
+                        spec_hash: sh_p,
+                        module_hash: mh_p,
+                    },
+                )
+            }
+            Relationship::Refines {
+                old_module_hash,
+                new_module_hash,
+                spec_hash,
+            } => {
+                let (oh_p, oh_hex) = derive_v2_module_cached(*old_module_hash, mod_cache);
+                let (nh_p, nh_hex) = derive_v2_module_cached(*new_module_hash, mod_cache);
+                let (sh_p, sh_hex) = derive_v2_thm_cached(kernel, *spec_hash, false, thm_cache);
+                (
+                    Self::Refines {
+                        old_module_hash: oh_hex,
+                        new_module_hash: nh_hex,
+                        spec_hash: sh_hex,
+                    },
+                    Relationship::Refines {
+                        old_module_hash: oh_p,
+                        new_module_hash: nh_p,
+                        spec_hash: sh_p,
+                    },
+                )
+            }
+            Relationship::Equivalent { lhs_hash, rhs_hash } => {
+                let (lh_p, lh_hex) = derive_v2_module_cached(*lhs_hash, mod_cache);
+                let (rh_p, rh_hex) = derive_v2_module_cached(*rhs_hash, mod_cache);
+                (
+                    Self::Equivalent {
+                        lhs_hash: lh_hex,
+                        rhs_hash: rh_hex,
+                    },
+                    Relationship::Equivalent {
+                        lhs_hash: lh_p,
+                        rhs_hash: rh_p,
+                    },
+                )
+            }
+            Relationship::SoundChecker {
+                checker_hash,
+                spec_hash,
+            } => {
+                let (ch_p, ch_hex) = derive_v2_module_cached(*checker_hash, mod_cache);
+                let (sh_p, sh_hex) = derive_v2_thm_cached(kernel, *spec_hash, false, thm_cache);
+                (
+                    Self::SoundChecker {
+                        checker_hash: ch_hex,
+                        spec_hash: sh_hex,
+                    },
+                    Relationship::SoundChecker {
+                        checker_hash: ch_p,
+                        spec_hash: sh_p,
+                    },
+                )
+            }
+            Relationship::ResourceBound {
+                module_hash,
+                max_fuel,
+            } => {
+                let (mh_p, mh_hex) = derive_v2_module_cached(*module_hash, mod_cache);
+                (
+                    Self::ResourceBound {
+                        module_hash: mh_hex,
+                        max_fuel: *max_fuel,
+                    },
+                    Relationship::ResourceBound {
+                        module_hash: mh_p,
+                        max_fuel: *max_fuel,
+                    },
+                )
+            }
+            Relationship::RegisterChecker {
+                checker_id,
+                checker_hash,
+                soundness_thm_hash,
+                switch_thm_hash,
+                parent_checker_id,
+            } => {
+                let (ch_p, ch_hex) = derive_v2_module_cached(*checker_hash, mod_cache);
+                let (st_p, st_hex) =
+                    derive_v2_thm_cached(kernel, *soundness_thm_hash, false, thm_cache);
+                let (sw_p, sw_hex) =
+                    derive_v2_thm_cached(kernel, *switch_thm_hash, false, thm_cache);
+                (
+                    Self::RegisterChecker {
+                        checker_id: *checker_id,
+                        checker_hash: ch_hex,
+                        soundness_thm_hash: st_hex,
+                        switch_thm_hash: sw_hex,
+                        parent_checker_id: *parent_checker_id,
+                    },
+                    Relationship::RegisterChecker {
+                        checker_id: *checker_id,
+                        checker_hash: ch_p,
+                        soundness_thm_hash: st_p,
+                        switch_thm_hash: sw_p,
+                        parent_checker_id: *parent_checker_id,
+                    },
+                )
+            }
+        }
+    }
+
+    fn validate_digests(&self, digest_alg: &str) -> Result<(), String> {
+        let check = |field: &str, hex: &str| -> Result<(), String> {
+            if is_valid_digest_hex_for(digest_alg, hex) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "invalid relationship.{field} digest `{hex}` for digest_alg `{digest_alg}`"
+                ))
+            }
+        };
+        match self {
+            Self::Theorem => Ok(()),
+            Self::Implements {
+                spec_hash,
+                module_hash,
+            } => {
+                check("spec_hash", spec_hash)?;
+                check("module_hash", module_hash)
+            }
+            Self::Refines {
+                old_module_hash,
+                new_module_hash,
+                spec_hash,
+            } => {
+                check("old_module_hash", old_module_hash)?;
+                check("new_module_hash", new_module_hash)?;
+                check("spec_hash", spec_hash)
+            }
+            Self::Equivalent { lhs_hash, rhs_hash } => {
+                check("lhs_hash", lhs_hash)?;
+                check("rhs_hash", rhs_hash)
+            }
+            Self::SoundChecker {
+                checker_hash,
+                spec_hash,
+            } => {
+                check("checker_hash", checker_hash)?;
+                check("spec_hash", spec_hash)
+            }
+            Self::ResourceBound { module_hash, .. } => check("module_hash", module_hash),
+            Self::RegisterChecker {
+                checker_hash,
+                soundness_thm_hash,
+                switch_thm_hash,
+                ..
+            } => {
+                check("checker_hash", checker_hash)?;
+                check("soundness_thm_hash", soundness_thm_hash)?;
+                check("switch_thm_hash", switch_thm_hash)
+            }
+        }
+    }
+
+    fn to_legacy_prefix(&self) -> Result<Relationship, String> {
+        match self {
+            Self::Theorem => Ok(Relationship::Theorem),
+            Self::Implements {
+                spec_hash,
+                module_hash,
+            } => Ok(Relationship::Implements {
+                spec_hash: prefix_hash_from_validated_hex(spec_hash)?,
+                module_hash: prefix_hash_from_validated_hex(module_hash)?,
+            }),
+            Self::Refines {
+                old_module_hash,
+                new_module_hash,
+                spec_hash,
+            } => Ok(Relationship::Refines {
+                old_module_hash: prefix_hash_from_validated_hex(old_module_hash)?,
+                new_module_hash: prefix_hash_from_validated_hex(new_module_hash)?,
+                spec_hash: prefix_hash_from_validated_hex(spec_hash)?,
+            }),
+            Self::Equivalent { lhs_hash, rhs_hash } => Ok(Relationship::Equivalent {
+                lhs_hash: prefix_hash_from_validated_hex(lhs_hash)?,
+                rhs_hash: prefix_hash_from_validated_hex(rhs_hash)?,
+            }),
+            Self::SoundChecker {
+                checker_hash,
+                spec_hash,
+            } => Ok(Relationship::SoundChecker {
+                checker_hash: prefix_hash_from_validated_hex(checker_hash)?,
+                spec_hash: prefix_hash_from_validated_hex(spec_hash)?,
+            }),
+            Self::ResourceBound {
+                module_hash,
+                max_fuel,
+            } => Ok(Relationship::ResourceBound {
+                module_hash: prefix_hash_from_validated_hex(module_hash)?,
+                max_fuel: *max_fuel,
+            }),
+            Self::RegisterChecker {
+                checker_id,
+                checker_hash,
+                soundness_thm_hash,
+                switch_thm_hash,
+                parent_checker_id,
+            } => Ok(Relationship::RegisterChecker {
+                checker_id: *checker_id,
+                checker_hash: prefix_hash_from_validated_hex(checker_hash)?,
+                soundness_thm_hash: prefix_hash_from_validated_hex(soundness_thm_hash)?,
+                switch_thm_hash: prefix_hash_from_validated_hex(switch_thm_hash)?,
+                parent_checker_id: *parent_checker_id,
+            }),
+        }
+    }
+}
+
 /// One deterministic machine-extracted catalog row backed by `Core::replay`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MechanicalCatalogRow {
@@ -93,15 +488,21 @@ pub struct MechanicalCatalogRow {
     pub digest_alg: String,
     pub entry_id: u64,
     pub thm_hash: Hash,
+    pub thm_hash_hex: String,
     pub proof_hash: Hash,
+    pub proof_hash_hex: String,
     pub checker_id: u32,
     pub relationship: Relationship,
+    pub catalog_relationship: CatalogRelationship,
     pub used_axioms: u32,
     pub proof_scope: CatalogProofScope,
     pub used_thms: Vec<Hash>,
+    pub used_thms_hex: Vec<String>,
     pub used_modules: Vec<Hash>,
+    pub used_modules_hex: Vec<String>,
     pub canonical_statement: String,
     pub statement_digest: Hash,
+    pub statement_digest_hex: String,
     pub type_signature: String,
     pub head_symbols: Vec<String>,
     pub binder_arity: usize,
@@ -110,7 +511,7 @@ pub struct MechanicalCatalogRow {
     pub admitted_commit: String,
 }
 
-/// Summary report returned by `sync_mechanical_catalog`.
+/// Summary report returned by `sync_mechanical_catalog` / `sync_mechanical_catalog_with_alg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogSyncReport {
     pub out_path: PathBuf,
@@ -120,6 +521,7 @@ pub struct CatalogSyncReport {
     pub probabilistic_count: usize,
     pub digest_alg: String,
     pub file_sha256: Hash,
+    pub file_digest: String,
     pub check_only: bool,
     pub changed: bool,
     pub admitted_commit: String,
@@ -127,7 +529,7 @@ pub struct CatalogSyncReport {
 
 impl CatalogSyncReport {
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(320);
+        let mut out = String::with_capacity(512);
         let _ = write!(out, r#"{{"schema_version":{},"out_path":"#, CATALOG_SCHEMA_VERSION);
         push_json_str(&mut out, &self.out_path.to_string_lossy());
         let _ = write!(
@@ -141,8 +543,13 @@ impl CatalogSyncReport {
         push_json_str(&mut out, &self.digest_alg);
         let _ = write!(
             out,
-            r#","file_sha256":"{}","check_only":{},"changed":{},"admitted_commit":"#,
+            r#","file_sha256":"{}","file_digest":"#,
             to_hex(&self.file_sha256),
+        );
+        push_json_str(&mut out, &self.file_digest);
+        let _ = write!(
+            out,
+            r#","check_only":{},"changed":{},"admitted_commit":"#,
             if self.check_only { "true" } else { "false" },
             if self.changed { "true" } else { "false" },
         );
@@ -152,13 +559,104 @@ impl CatalogSyncReport {
     }
 }
 
-/// Computes the domain-tagged SHA-256 digest of a canonical HOL-W statement:
+/// Computes the domain-tagged SHA-256 digest of a canonical HOL-W statement (`v1:sha256`):
 /// `SHA-256(b"HOLW-STMT-V1\0" || canonical_statement.as_bytes())`.
 pub fn compute_statement_digest(canonical_statement: &str) -> Hash {
     let mut h = Sha256::new();
     h.update(STATEMENT_DIGEST_DOMAIN);
     h.update(canonical_statement.as_bytes());
     h.finalize()
+}
+
+/// Computes the domain-tagged dual-family FIPS SHA-512 || SHA3-512 digest of a canonical
+/// HOL-W statement (`v2:sha512+sha3_512`, 128 bytes / 256 lowercase hex):
+/// `SHA-512(b"HOLW-STMT-V2\0" || stmt) || SHA3-512(b"HOLW-STMT-V2\0" || stmt)`.
+pub fn compute_statement_digest_v2(canonical_statement: &str) -> Digest128 {
+    hv2_tagged(STATEMENT_DIGEST_DOMAIN_V2, canonical_statement.as_bytes())
+}
+
+/// Computes the canonical lowercase hex `statement_digest` for `alg`.
+pub fn compute_statement_digest_hex(alg: CatalogDigestAlg, canonical_statement: &str) -> String {
+    match alg {
+        CatalogDigestAlg::V1Sha256 => to_hex(&compute_statement_digest(canonical_statement)),
+        CatalogDigestAlg::V2Sha512Sha3_512 => compute_statement_digest_v2(canonical_statement).to_hex(),
+    }
+}
+
+fn prefix_hash_from_digest128(d: &Digest128) -> Hash {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d.as_bytes()[..32]);
+    out
+}
+
+fn prefix_hash_from_validated_hex(hex: &str) -> Result<Hash, String> {
+    let prefix = hex
+        .get(..64)
+        .ok_or_else(|| format!("digest hex too short: `{hex}`"))?;
+    from_hex(prefix).ok_or_else(|| format!("invalid hex digest `{hex}`"))
+}
+
+/// Computes the deterministic `v2:sha512+sha3_512` `Digest128` for a theorem admitted in `core`.
+///
+/// For pure `0x07` terms, this matches `holw-seed` Layer-0 `WRELA-V2-THM\0` canonical
+/// hashing (`holw_sdk::v2::hash_v2_thm_from_legacy`). For legacy Layer-1 terms containing
+/// Wasm/u32/bytes literals or non-0x07 built-ins, this projects the Layer-1 SHA-256 hash
+/// under the distinct domain tag `CATALOG_V2_THM_DOMAIN` (`b"WRELA-CAT-V2-THM\0"`).
+pub fn compute_catalog_v2_thm_digest(core: &Core, thm_hash: &Hash) -> Digest128 {
+    derive_v2_thm_digest_raw(core.kernel(), *thm_hash, false)
+}
+
+/// Computes the deterministic `v2:sha512+sha3_512` `Digest128` for a Layer-1 `proof_hash`.
+pub fn compute_catalog_v2_proof_digest(proof_hash: &Hash) -> Digest128 {
+    hv2_tagged(CATALOG_V2_PROOF_DOMAIN, proof_hash)
+}
+
+/// Computes the deterministic `v2:sha512+sha3_512` `Digest128` for a Layer-1 `module_hash`.
+pub fn compute_catalog_v2_module_digest(module_hash: &Hash) -> Digest128 {
+    hv2_tagged(CATALOG_V2_MODULE_DOMAIN, module_hash)
+}
+
+fn derive_v2_thm_digest_raw(
+    kernel: &Kernel,
+    thm_hash: Hash,
+    known_legacy_only: bool,
+) -> Digest128 {
+    if !known_legacy_only {
+        if let Some(thm) = kernel.get_thm(&thm_hash) {
+            if let Ok(d) = hash_v2_thm_from_legacy(kernel.arena(), thm.concl) {
+                return d;
+            }
+        }
+    }
+    hv2_tagged(CATALOG_V2_THM_DOMAIN, &thm_hash)
+}
+
+fn derive_v2_thm_cached(
+    kernel: &Kernel,
+    thm_hash: Hash,
+    known_legacy_only: bool,
+    cache: &mut HashMap<Hash, (Hash, String)>,
+) -> (Hash, String) {
+    if let Some(existing) = cache.get(&thm_hash) {
+        return existing.clone();
+    }
+    let d = derive_v2_thm_digest_raw(kernel, thm_hash, known_legacy_only);
+    let pair = (prefix_hash_from_digest128(&d), d.to_hex());
+    cache.insert(thm_hash, pair.clone());
+    pair
+}
+
+fn derive_v2_module_cached(
+    module_hash: Hash,
+    cache: &mut HashMap<Hash, (Hash, String)>,
+) -> (Hash, String) {
+    if let Some(existing) = cache.get(&module_hash) {
+        return existing.clone();
+    }
+    let d = compute_catalog_v2_module_digest(&module_hash);
+    let pair = (prefix_hash_from_digest128(&d), d.to_hex());
+    cache.insert(module_hash, pair.clone());
+    pair
 }
 
 /// Returns a deterministic canonical display name for a HOL-W type constructor ID.
