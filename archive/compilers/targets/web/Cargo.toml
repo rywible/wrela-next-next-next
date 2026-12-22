@@ -1,0 +1,11 @@
+[package]
+name = "wrela-target-web"
+version = "0.1.0"
+edition = "2021"
+description = "Stage 6 PR-65 Web target DetWasm compiler, dom_canvas.hol parser, standalone holw-seed.wasm bridge, and WK6C K_web_lower CheckerForge checker"
+
+[dependencies]
+holw-core = { path = "../../../../core" }
+holw_sdk = { path = "../../../sdk/holw_sdk" }
+archive-theories = { path = "../../../theories" }
+checker-forge = { path = "../../checker_forge" }

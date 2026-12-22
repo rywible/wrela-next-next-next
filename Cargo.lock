@@ -213,3 +213,13 @@ dependencies = [
  "holw_sdk",
  "wrela-ir",
 ]
+
+[[package]]
+name = "wrela-target-web"
+version = "0.1.0"
+dependencies = [
+ "archive-theories",
+ "checker-forge",
+ "holw-core",
+ "holw_sdk",
+]
