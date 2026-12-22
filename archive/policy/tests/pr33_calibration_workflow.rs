@@ -348,7 +348,7 @@ fn wasmtime_c_api_runner_compiles_cleanly_and_speaks_calibration_protocol() {
         return;
     }
 
-    let c_src = repo_root().join("scripts/wasmtime_calib_runner.c");
+    let c_src = repo_root().join("verification/calibration/wasmtime_calib_runner.c");
     assert!(c_src.is_file(), "missing {}", c_src.display());
 
     let dir = temp_dir("wasmtime_c_compile");

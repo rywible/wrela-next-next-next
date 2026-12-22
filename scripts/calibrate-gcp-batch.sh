@@ -384,7 +384,7 @@ WT_DIR="$WORK/tools/${WT_BASE}"
 
 cc -O3 -std=c11 -Wall -Wextra \
   -I"${WT_DIR}/include" \
-  "$WORK/src/scripts/wasmtime_calib_runner.c" \
+  "$WORK/src/verification/calibration/wasmtime_calib_runner.c" \
   -L"${WT_DIR}/lib" -Wl,-rpath,"${WT_DIR}/lib" \
   -lwasmtime -lpthread -ldl -lm \
   -o "$WORK/tools/wrela-wasmtime-runner"
