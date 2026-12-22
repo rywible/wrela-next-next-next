@@ -1,0 +1,10 @@
+[package]
+name = "checker-forge"
+version = "0.1.0"
+edition = "2021"
+description = "Stage 4 PR-49 CheckIR -> ChkISA compiler, pkg_reader, and compositional 0x07 HOL-W proof synthesizer"
+
+[dependencies]
+holw-core = { path = "../../../core" }
+holw_sdk = { path = "../../sdk/holw_sdk" }
+archive-theories = { path = "../../theories" }
