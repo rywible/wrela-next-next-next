@@ -17,6 +17,7 @@ members = [
     "archive/experiment",
     "archive/compilers/checker_forge",
     "archive/compilers/mini_rust_to_wasm",
+    "archive/compilers/targets/webgpu",
     "archive/policy",
     "archive/submit",
 ]

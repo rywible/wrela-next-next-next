@@ -1,0 +1,11 @@
+[package]
+name = "wrela-target-webgpu"
+version = "0.1.0"
+edition = "2021"
+description = "Stage 6 PR-66 Step 2: deterministic GPU-resident WebGPU compute backend, 0x07 par_map_fuse & Rep=GpuBuf laws, PCIe CostModel, and WK6C K_webgpu_lower ChkISA checker"
+
+[dependencies]
+holw-core = { path = "../../../../core" }
+holw_sdk = { path = "../../../sdk/holw_sdk" }
+archive-theories = { path = "../../../theories" }
+checker-forge = { path = "../../checker_forge" }
