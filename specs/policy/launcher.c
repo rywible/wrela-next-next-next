@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "hash_abi.h"
@@ -69,17 +70,18 @@ static int emit_bytes_lit(size_t *pos, const uint8_t *buf, size_t len) {
     return emit_const0(pos, C_BNIL_EXT);
 }
 
-static int write_all(int fd, const uint8_t *buf, size_t len) {
-    size_t off = 0u;
-    while (off < len) {
-        ssize_t w = write(fd, buf + off, len - off);
-        if (w < 0) { if (errno == EINTR) continue; return -1; }
-        off += (size_t)w;
-    }
-    return 0;
+static int matches_current(const char *path, const char *cur) {
+    char old[2u * MAX_ARG_BYTES];
+    struct stat info;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    ssize_t n;
+    if (fd < 0) return errno == ENOENT;
+    n = read(fd, old, sizeof(old));
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size != n) n = -1;
+    return close(fd) == 0 && n >= 0 && (size_t)n == strlen(cur) && memcmp(old, cur, (size_t)n) == 0;
 }
 
-static int atomic_swap(const char *pointer_path, const char *target_str) {
+static int atomic_swap(const char *pointer_path, const char *cur, const char *target_str) {
     char tmp_path[PATH_CAP], dir_path[PATH_CAP];
     size_t plen = strlen(pointer_path), tlen = strlen(target_str), dlen;
     const char *slash = strrchr(pointer_path, '/');
@@ -89,9 +91,9 @@ static int atomic_swap(const char *pointer_path, const char *target_str) {
     dlen = (slash == NULL) ? 0u : (size_t)(slash - pointer_path);
     memcpy(dir_path, dlen ? pointer_path : (slash ? "/" : "."), dlen ? dlen : 1u);
     dir_path[dlen ? dlen : 1u] = '\0';
-    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd < 0) return -1;
-    if (write_all(fd, (const uint8_t *)target_str, tlen) != 0 || fsync(fd) != 0) {
+    if (!matches_current(pointer_path, cur) || write(fd, target_str, tlen) != (ssize_t)tlen || fsync(fd) != 0) {
         close(fd); unlink(tmp_path); return -1;
     }
     if (close(fd) != 0 || rename(tmp_path, pointer_path) != 0) { unlink(tmp_path); return -1; }
@@ -102,13 +104,12 @@ static int atomic_swap(const char *pointer_path, const char *target_str) {
 }
 
 static int query_holw_seed(char *seed_bin, char *cas_dir, char *hex_digest) {
-    char cmd[] = "has-thm", flag[] = "--cas";
-    char *child_argv[6];
-    pid_t pid;
+    /* ActivateAuthorized, BNil, BCons, B8 and each nibble: bind their entire definition closure. */
+    static char roots[] = "301a0100301200003012000130120002301100203011002130110022301100233011002430110025301100263011002730110028301100293011002a3011002b3011002c3011002d3011002e3011002f";
+    static char pin[] = "ae3cc46ad946f1ace264b05183a6ccabdf4fa03861d13b652eb9f07773b302fd148d2b4844006c11bae8c6ff894635743a1ee368797faf15faf01ad496ba1639ad96ce6e70e14c439fd90482447691f15578d10e0ab8d1ace466e949363695a237b7d40ae96cd290c28e70311807b13a11c5bf46e11cdff60103ba0196c8ceae";
+    char *child_argv[] = {seed_bin, "has-thm", "--cas", cas_dir, hex_digest, "--defgraph", roots, pin, NULL};
     int st = 0;
-    child_argv[0] = seed_bin; child_argv[1] = cmd; child_argv[2] = flag;
-    child_argv[3] = cas_dir; child_argv[4] = hex_digest; child_argv[5] = NULL;
-    pid = fork();
+    pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) { execv(seed_bin, child_argv); _exit(127); }
     while (waitpid(pid, &st, 0) < 0) { if (errno != EINTR) return -1; }
@@ -153,6 +154,7 @@ int main(int argc, char **argv) {
         hex_digest[j * 2u + 1u] = hex_chars[digest[j] & 0x0Fu];
     }
     hex_digest[256] = '\0';
+    if (strcmp(target_str, hex_args[3]) != 0) return 1;
     if (query_holw_seed(seed_bin, cas_dir, hex_digest) != 0) return 1;
-    return atomic_swap(ptr_path, target_str) == 0 ? 0 : 1;
+    return atomic_swap(ptr_path, hex_args[2], hex_args[3]) == 0 ? 0 : 1;
 }
