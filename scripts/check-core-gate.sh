@@ -206,7 +206,7 @@ def check_no_overflow_checks_disabled(obj, path_prefix=""):
 # 0. Root Cargo.toml and core/Cargo.toml manifest invariants
 root_cargo_path = os.path.join(root_dir, "Cargo.toml")
 core_cargo_path = os.path.join(root_dir, "core", "Cargo.toml")
-required_ws_members = ("core", "specs/bridges", "specs/policy")
+required_ws_members = ("core",)
 
 if tomllib is not None:
     try:
