@@ -9,4 +9,16 @@ path = ".work/aeneas"
 name = "Holw"
 
 [[lean_lib]]
+name = "Decisions"
+
+[[lean_lib]]
+name = "HolKernelProofs"
+
+[[lean_lib]]
+name = "DetVmBridgeProofs"
+
+[[lean_lib]]
+name = "RegistrationCryptoProofs"
+
+[[lean_lib]]
 name = "Proofs"

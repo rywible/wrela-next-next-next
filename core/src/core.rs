@@ -1,4 +1,5 @@
 use std::{fmt, io::{Error as IoError, ErrorKind}, path::Path};
+use crate::hol::{term_kind, TermEntry};
 use crate::{cas::CasStore, hol::{CheckedCheckerSpec, FxMap, FxSet, HolArena, HolError, Kernel, ProofOp, TermId, TermKind, Thm, TypeId, TypeKind, WchkVerifyErr, CONST_ENCODE_I32_LE, CONST_EQ, CONST_EVAL_WASM, CONST_OUTCOME_OK_I32, CONST_PACK_WCHK_INPUT, CONST_WASM_IS_OK, MAX_AST_DEPTH}, holb::{encode_holb, HOLB_MAGIC, WCHK_MAGIC}, relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS}, sha256::{sha256, to_hex, Hash}, wasm::{parse_det_wasm, ParseError, Trap, Val, VmMemoryConfig, VmOutcome, DEFAULT_MAX_MEM_PAGES}};
 
 #[derive(Debug)]
@@ -83,13 +84,19 @@ pub fn build_register_checker_holb(soundness_thm_hash: Hash, switch_thm_hash: Ha
 }
 
 fn check_axioms(mask: u32) -> Result<(), CoreError> { let bad = crate::decisions::forbidden_axioms(mask, ALLOWED_FOUNDATIONAL_AXIOMS); if bad == 0 { Ok(()) } else { Err(CoreError::ForbiddenAxiomMask(bad)) } }
-fn is_bvar(a: &HolArena, t: TermId, idx: u32, ty: TypeId) -> bool { matches!(a.terms.get(t), Ok(TermKind::BVar(i, bt)) if *i == idx && *bt == ty) }
+fn is_bvar(a: &HolArena, t: TermId, idx: u32, ty: TypeId) -> bool { bvar_matches(a.terms.entries(), t, idx, ty) }
+fn bvar_matches(nodes: &[TermEntry], t: TermId, idx: u32, ty: TypeId) -> bool {
+    matches!(term_kind(nodes, t), Ok(TermKind::BVar(i, bt)) if *i == idx && *bt == ty)
+}
 fn is_prim_true(a: &HolArena, t: TermId) -> bool { let b = a.ty_bool(); matches!(a.dest_eq(t), Ok((ty, l, r)) if l == r && a.dest_fun(ty) == Ok((b, b)) && matches!(a.terms.get(l), Ok(TermKind::Abs(at, bd)) if *at == b && is_bvar(a, *bd, 0, b))) }
 fn is_true_term(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId) -> bool { is_prim_true(a, t) || matches!(a.terms.get(t), Ok(TermKind::Const(c, args)) if args.is_empty() && a.const_arity(*c) == Some(0) && defs.get(c).is_some_and(|&r| is_prim_true(a, r))) }
 fn dest_app2_const(a: &HolArena, t: TermId) -> Option<(u32, TermId, TermId)> {
-    let &TermKind::App(ap, q) = a.terms.get(t).ok()? else { return None };
-    let &TermKind::App(ac, p) = a.terms.get(ap).ok()? else { return None };
-    match a.terms.get(ac).ok()? { TermKind::Const(c, args) if args.is_empty() => Some((*c, p, q)), _ => None }
+    app2_const(a.terms.entries(), t)
+}
+fn app2_const(nodes: &[TermEntry], t: TermId) -> Option<(u32, TermId, TermId)> {
+    let Ok(&TermKind::App(ap, q)) = term_kind(nodes, t) else { return None };
+    let Ok(&TermKind::App(ac, p)) = term_kind(nodes, ap) else { return None };
+    match term_kind(nodes, ac) { Ok(TermKind::Const(c, args)) if args.is_empty() => Some((*c, p, q)), _ => None }
 }
 fn dest_app1_const0(a: &HolArena, t: TermId, expected_const: u32) -> Option<TermId> {
     let &TermKind::App(f, x) = a.terms.get(t).ok()? else { return None };
@@ -306,11 +313,10 @@ fn dest_eval_wasm_terms(a: &HolArena, t: TermId) -> Option<(TermId, TermId, Term
     let (CONST_EVAL_WASM, ht, inp) = dest_app2_const(a, a2)? else { return None };
     Some((ht, inp, ft))
 }
-fn is_exact_pack_wchk_input(a: &HolArena, inp: TermId, pi_idx: u32, phi_idx: u32) -> bool {
-    let tb = a.ty_bytes();
+fn is_exact_pack_wchk_input(nodes: &[TermEntry], tb: TypeId, inp: TermId, pi_idx: u32, phi_idx: u32) -> bool {
     matches!(
-        dest_app2_const(a, inp),
-        Some((CONST_PACK_WCHK_INPUT, pi, phi)) if is_bvar(a, pi, pi_idx, tb) && is_bvar(a, phi, phi_idx, tb)
+        app2_const(nodes, inp),
+        Some((CONST_PACK_WCHK_INPUT, pi, phi)) if bvar_matches(nodes, pi, pi_idx, tb) && bvar_matches(nodes, phi, phi_idx, tb)
     )
 }
 fn is_accept_eq_expr(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, k_tm: TermId, pi_idx: u32, phi_idx: u32, f_tm: TermId) -> bool {
@@ -321,7 +327,7 @@ fn is_accept_eq_expr(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, k_tm: T
     let Ok((ty, l, r)) = a.dest_eq(eq_tm) else { return false };
     if ty != a.ty_outcome() || !matches!(a.terms.get(r), Ok(TermKind::OutcomeLit(VmOutcome::Ok(Some(Val::I32(1)))))) { return false; }
     let Some((ht, inp, ft)) = dest_eval_wasm_terms(a, l) else { return false };
-    if ht != k_tm || ft != f_tm || !is_exact_pack_wchk_input(a, inp, pi_idx, phi_idx) { return false; }
+    if ht != k_tm || ft != f_tm || !is_exact_pack_wchk_input(a.terms.entries(), a.ty_bytes(), inp, pi_idx, phi_idx) { return false; }
     ok_opt.is_none_or(|q| dest_app1_const0(a, q, CONST_WASM_IS_OK) == Some(l))
 }
 fn is_detvm_accepts_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32) -> bool {
@@ -338,7 +344,7 @@ fn is_detvm_accepts_const(a: &HolArena, defs: &FxMap<u32, TermId>, c: u32) -> bo
     let Some((ht, inp, ft)) = dest_eval_wasm_terms(a, l) else { return false };
     is_bvar(a, ht, 3, a.ty_hash())
         && is_bvar(a, ft, 0, a.ty_u64())
-        && is_exact_pack_wchk_input(a, inp, 2, 1)
+        && is_exact_pack_wchk_input(a.terms.entries(), a.ty_bytes(), inp, 2, 1)
         && ok_opt.is_none_or(|q| dest_app1_const0(a, q, CONST_WASM_IS_OK) == Some(l))
 }
 fn is_detvm_accepts_app(a: &HolArena, defs: &FxMap<u32, TermId>, t: TermId, k_tm: TermId, pi_tm: TermId, phi_tm: TermId, f_tm: TermId) -> bool {
@@ -541,43 +547,62 @@ fn verify_soundness_thm(k: &Kernel, thm: &Thm, checker_hash: Hash, parent_hash: 
     }
     SoundnessVerdict::Invalid
 }
-fn decode_nat_numeral(a: &HolArena, mut t: TermId) -> Option<u64> {
-    let mut value = 0u64;
-    for bit in 0..=64 {
-        if matches!(a.terms.get(t).ok()?, TermKind::Const(crate::pins::ZERO, args) if args.is_empty()) {
-            return (bit == 0 || value >> (bit - 1) == 1).then_some(value);
-        }
-        if let Some(x) = dest_app1_const0(a, t, crate::pins::BIT1) {
-            value |= 1u64.checked_shl(bit)?;
-            t = x;
-        } else {
-            t = dest_app1_const0(a, t, crate::pins::BIT0)?;
-        }
-    }
-    None
+fn const0(nodes: &[TermEntry], t: TermId, id: u32) -> bool {
+    matches!(term_kind(nodes, t), Ok(TermKind::Const(c, xs)) if *c == id && xs.is_empty())
 }
-fn verify_switch_thm(k: &Kernel, thm: &Thm, checker_hash: Hash, parent: Hash) -> bool {
-    let a = k.arena();
-    if !thm.hyps.is_empty() { return false; }
-    let Some((head, args)) = unwind_apps(a, thm.concl, 21) else { return false };
-    let is_const = |t, id| matches!(a.terms.get(t), Ok(TermKind::Const(c, xs)) if *c == id && xs.is_empty());
-    if args.len() != 21 || !is_const(head, crate::pins::ROLLOUT) { return false; }
-    let hash = |i: usize| match a.terms.get(args[i]) { Ok(TermKind::HashLit(h)) => Some(*h), _ => None };
-    let bound = (0..6).all(|i| hash(i).is_some()) && hash(1) == Some(parent) && hash(3) == Some(checker_hash);
-    if !is_const(args[19], 0x3003_0001) || !is_const(args[20], 0x3003_0005) { return false; }
-    let mut ns = [0u64; 13];
-    for (v, &t) in ns.iter_mut().zip(&args[6..19]) {
-        let Some(n) = decode_nat_numeral(a, t) else { return false };
-        *v = n;
+
+#[expect(clippy::question_mark, reason = "keep failure branches explicit for source extraction")]
+fn decode_nat_numeral(nodes: &[TermEntry], t: TermId, remaining: u32) -> Option<u64> {
+    if const0(nodes, t, crate::pins::ZERO) { return Some(0); }
+    if remaining == 0 { return None; }
+    let Ok(&TermKind::App(f, x)) = term_kind(nodes, t) else { return None };
+    let one = const0(nodes, f, crate::pins::BIT1);
+    if !one && !const0(nodes, f, crate::pins::BIT0) { return None; }
+    let Some(high) = decode_nat_numeral(nodes, x, remaining - 1) else { return None };
+    // BIT0 ZERO is a leading zero; valid numerals have at most 64 bits.
+    if high == 0 && !one { return None; }
+    let Some(even) = high.checked_mul(2) else { return None };
+    even.checked_add(one as u64)
+}
+
+#[expect(clippy::question_mark, reason = "keep failure branches explicit for source extraction")]
+fn eval_rollout(hor: u64, chk: u64, apply: u64, extra: u64, jobs: u64, cost: u64, reward: u64) -> Option<u128> {
+    if chk == 0 || reward == 0 || jobs == 0 || cost == 0 { return None; }
+    let Some(rem) = hor.checked_sub(chk) else { return None };
+    let Some(rem) = rem.checked_sub(apply) else { return None };
+    let Some(rem) = rem.checked_sub(extra) else { return None };
+    let sweeps = (rem as u128 * jobs as u128) / cost as u128;
+    sweeps.checked_mul(reward as u128)
+}
+
+fn verify_switch_args(nodes: &[TermEntry], head: TermId, args: &[TermId], checker_hash: Hash, parent: Hash, pinned: bool) -> bool {
+    if args.len() != 21 || !const0(nodes, head, crate::pins::ROLLOUT) { return false; }
+    if !const0(nodes, args[19], 0x3003_0001) || !const0(nodes, args[20], 0x3003_0005) { return false; }
+    let mut i = 0;
+    while i < 6 {
+        let Ok(TermKind::HashLit(h)) = term_kind(nodes, args[i]) else { break };
+        if (i == 1 && *h != parent) || (i == 3 && *h != checker_hash) { break; }
+        i += 1;
     }
+    let bound = i == 6;
+    let mut ns = [0u64; 13];
+    i = 0;
+    while i < 13 {
+        let Some(n) = decode_nat_numeral(nodes, args[i + 6], 64) else { break };
+        ns[i] = n;
+        i += 1;
+    }
+    if i != 13 { return false; }
     let [_, hor, chk, app, extra, jobs, cost, cont, old_jobs, old_cost, reward, lower, upper] = ns;
-    if chk == 0 || reward == 0 || jobs == 0 || old_jobs == 0 { return false; }
-    let eval = |apply, extra, jobs, cost| {
-        let rem = hor.checked_sub(chk)?.checked_sub(apply)?.checked_sub(extra)?;
-        (u128::from(rem) * u128::from(jobs)).checked_div(u128::from(cost))?.checked_mul(u128::from(reward))
-    };
-    let (Some(iv), Some(cv)) = (eval(app, extra, jobs, cost), eval(0, cont, old_jobs, old_cost)) else { return false };
-    crate::decisions::dominates(crate::pins::rollout(k), bound, iv, lower, upper, cv)
+    let Some(iv) = eval_rollout(hor, chk, app, extra, jobs, cost, reward) else { return false };
+    let Some(cv) = eval_rollout(hor, chk, 0, cont, old_jobs, old_cost, reward) else { return false };
+    crate::decisions::dominates(pinned, bound, iv, lower, upper, cv)
+}
+
+fn verify_switch_thm(k: &Kernel, thm: &Thm, checker_hash: Hash, parent: Hash) -> bool {
+    if !thm.hyps.is_empty() { return false; }
+    let Some((head, args)) = unwind_apps(k.arena(), thm.concl, 21) else { return false };
+    verify_switch_args(k.arena().terms.entries(), head, &args, checker_hash, parent, crate::pins::rollout(k))
 }
 
 pub struct Core {
