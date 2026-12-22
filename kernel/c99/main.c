@@ -62,6 +62,7 @@ static int run_serve(void) {
         else if (cmd == 7u && len == 0u) { Digest128 t; uint64_t ne = 0u; core_c_tip(&g_st, &t, &ne); memcpy(g_out, t.b, 128u); le_wr64(g_out + 128u, ne); ol = 136u; }
         else if (cmd == 8u && len == 0u) { const VmOut *v = core_c_last_vm(&g_st); le_wr32(g_out, v->status); le_wr32(g_out + 4u, v->trap); le_wr32(g_out + 8u, v->pc); le_wr32(g_out + 12u, 0u); le_wr64(g_out + 16u, v->fuel_used); ol = 24u; }
         else if (cmd == 9u && len == 0u) { Digest128 d; if ((rc = core_c_defgraph(&g_st, &d)) == OK) { memcpy(g_out, d.b, 128u); ol = 128u; } }
+        else if (cmd == 10u && len == 4u) { Digest128 d; uint32_t root = le_rd32(g_buf); if ((rc = core_c_root_digest(&g_st, &root, 1u, &d)) == OK) { memcpy(g_out, d.b, 128u); ol = 128u; } }
         else rc = ERR_DECODE;
         if (send_resp((int32_t)rc, g_out, ol) != 0) return 2;
     }
@@ -87,5 +88,14 @@ int main(int argc, char **argv) {
         }
         return core_c_has_thm(&g_st, &d) ? 0 : 1;
     }
-    fprintf(stderr, "usage: holw-seed <replay --cas D | has-thm --cas D <256hex> [--defgraph <roots-hex> <256hex>] | serve>\n"); return 2;
+    if (argc == 5 && strcmp(argv[1], "defgraph") == 0 && strcmp(argv[2], "--cas") == 0) { Digest128 d; char hex[257]; uint32_t root = 0u; size_t i;
+        if (strlen(argv[4]) != 8u || replay_cas_dir(argv[3]) != OK) return 2;
+        for (i = 0u; i < 8u; i++) { int h = hex_n(argv[4][i]); if (h < 0) return 2; root = (root << 4u) | (uint32_t)h; }
+        if (core_c_root_digest(&g_st, &root, 1u, &d) != OK) return 1;
+        to_hex(d.b, 128u, hex); printf("%s\n", hex); return 0; }
+    if (argc == 4 && strcmp(argv[1], "stats") == 0 && strcmp(argv[2], "--cas") == 0) {
+        if (replay_cas_dir(argv[3]) != OK) return 2;
+        printf("entries %llu terms %u types %u consts %u ctors %u thms %u checkers %u\n", (unsigned long long)g_st.n_entries, g_st.n_terms, g_st.n_types, g_st.n_consts, g_st.n_ctors, g_st.n_thms, g_st.n_checkers); return 0;
+    }
+    fprintf(stderr, "usage: holw-seed <replay --cas D | has-thm --cas D <256hex> [--defgraph <roots-hex> <256hex>] | defgraph --cas D <root8hex> | stats --cas D | serve>\n"); return 2;
 }

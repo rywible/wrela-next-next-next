@@ -22,6 +22,7 @@ const CMD_THM_CANON: u8 = 6;
 const CMD_TIP: u8 = 7;
 const CMD_LAST_VM: u8 = 8;
 const CMD_DEFGRAPH: u8 = 9;
+const CMD_DEFGRAPH_ROOT: u8 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeedVmOut {
@@ -259,6 +260,18 @@ impl SeedCore {
 
     pub fn defgraph(&mut self) -> Result<Digest128, SeedError> {
         let resp = self.request(CMD_DEFGRAPH, &[])?;
+        if resp.len() != DIGEST128_LEN {
+            return Err(SeedError::Protocol("expected 128-byte defgraph reply"));
+        }
+        let mut out = [0u8; DIGEST128_LEN];
+        out.copy_from_slice(&resp);
+        Ok(out)
+    }
+
+    /// Defgraph digest over the closure of a single root constant
+    /// (per-root pin-manifest entries; see `holw-seed defgraph --cas D <root>`).
+    pub fn defgraph_root(&mut self, root_ext: u32) -> Result<Digest128, SeedError> {
+        let resp = self.request(CMD_DEFGRAPH_ROOT, &root_ext.to_le_bytes())?;
         if resp.len() != DIGEST128_LEN {
             return Err(SeedError::Protocol("expected 128-byte defgraph reply"));
         }
