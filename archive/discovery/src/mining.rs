@@ -26,9 +26,9 @@ use archive_provers::{
     LevinSearchBudget, ProofGoal, ProofSearchOutcome, TacticKind, WrappingI32Expr,
 };
 use archive_theories::rewrites::admit_rewrite_theory_package;
-use holw_core::core::Core;
-use holw_core::sha256::{to_hex, Hash};
-use holw_core::wasm_axioms::SymbolicAluOp;
+use holw_sdk::core::Core;
+use holw_sdk::sha256::{to_hex, Hash};
+use holw_sdk::wasm_axioms::SymbolicAluOp;
 
 use crate::catalog::{
     build_mechanical_catalog, format_curated_card_json, sync_mechanical_catalog, validate_catalog,

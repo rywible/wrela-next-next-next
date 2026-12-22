@@ -7,16 +7,16 @@
 
 use std::collections::BTreeMap;
 
-use holw_core::hol::{
+use holw_sdk::hol::{
     TermId, TermKind, CONST_PACK_WCHK_INPUT, CONST_VM_DONE, CONST_VM_GLOBAL, CONST_VM_MEM32,
     CONST_VM_MEM8, CONST_VM_RET_OK, CONST_VM_RET_VAL, CONST_VM_RUN, CONST_WASM_IS_OK,
     CONST_WASM_STEP,
 };
-use holw_core::sha256::Hash;
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{
     lift_detvm_init, CallPost, DetModule, DetVmBlockLift, VmBlockTerm, VmExprNode, VmMemoryConfig,
 };
-use holw_core::wasm_axioms::{BlockAluOp, WasmBridgeAxiomKind};
+use holw_sdk::wasm_axioms::{BlockAluOp, WasmBridgeAxiomKind};
 
 use crate::detvm_sem::{
     admit_bridge_ax, discover_func_blocks, mk_app1, mk_c_app2, mk_mem_preserved_below_app, mk_u32,

@@ -12,16 +12,16 @@
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, HolError, ProofOp, TermId, TermKind,
     CONST_WASM_IS_OK, CONST_WASM_STEP,
 };
-use holw_core::holb::decode_holb;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
+use holw_sdk::holb::decode_holb;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{lift_straight_line_i32, parse_det_wasm, Trap, VmMemoryConfig, VmOutcome};
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind, WasmBridgeAxiomKind};
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind, WasmBridgeAxiomKind};
 use holw_sdk::{
     mk_c_and, mk_c_imp, mk_encode_i32_le_term, mk_eval_wasm_term, mk_outcome_ok_i32_term,
     mk_wasm_is_ok_term, ProofBuilder, WasmBuilder, C_AND, C_IMP,
@@ -576,7 +576,7 @@ pub fn build_verifier_10_universal_spec_holb(
     register_bytecode_bridge_sigs(&mut a);
     let u = a.ty_u32();
     let x = a.mk_fvar(0, u);
-    let ok_c = a.mk_const0(holw_core::hol::CONST_OUTCOME_OK_I32);
+    let ok_c = a.mk_const0(holw_sdk::hol::CONST_OUTCOME_OK_I32);
     let spec_c = a.mk_const0(C_VERIFIER_10_SPEC);
     let spec_x = a.mk_app(spec_c, x);
     let eqz_x = mk_verifier_opt2_lifted_term(&mut a, x);
@@ -667,7 +667,7 @@ pub fn build_verifier_10_vs_opt2_universal_equiv_holb(
     register_bytecode_bridge_sigs(&mut a);
     let u = a.ty_u32();
     let x = a.mk_fvar(0, u);
-    let ok_c = a.mk_const0(holw_core::hol::CONST_OUTCOME_OK_I32);
+    let ok_c = a.mk_const0(holw_sdk::hol::CONST_OUTCOME_OK_I32);
     let d2_x = mk_verifier_opt2_lifted_term(&mut a, x);
 
     let mut tp = TheoryProof::new(&mut a);
@@ -736,7 +736,7 @@ pub fn build_verifier_10_fuel_monotonicity_universal_holb(
     let spec_x = a.mk_app(spec_c, x);
     let eqz_x = mk_verifier_opt2_lifted_term(&mut a, x);
     let spec_unfold_schema = a.mk_eq_typed(u, spec_x, eqz_x);
-    let ok_c = a.mk_const0(holw_core::hol::CONST_OUTCOME_OK_I32);
+    let ok_c = a.mk_const0(holw_sdk::hol::CONST_OUTCOME_OK_I32);
 
     let ok_neq_schema = {
         let vy = a.mk_fvar(0, u);
@@ -1044,7 +1044,7 @@ fn cas_total_ops_and_bytes(dir: &Path, core: &Core) -> Result<(usize, usize), Co
     for entry in core.entries() {
         let p = dir
             .join("blobs")
-            .join(format!("{}.holb", holw_core::sha256::to_hex(&entry.proof_hash)));
+            .join(format!("{}.holb", holw_sdk::sha256::to_hex(&entry.proof_hash)));
         let bytes = std::fs::read(&p)?;
         total_bytes += bytes.len();
         total_ops += count_holb_ops(&bytes)?;
@@ -1250,10 +1250,10 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use holw_core::core::{Core, CoreError};
-    use holw_core::hol::{AxiomSet, HolError};
-    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-    use holw_core::sha256::to_hex;
+    use holw_sdk::core::{Core, CoreError};
+    use holw_sdk::hol::{AxiomSet, HolError};
+    use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+    use holw_sdk::sha256::to_hex;
     use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
 
     use super::{

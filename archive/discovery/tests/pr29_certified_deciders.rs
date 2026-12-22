@@ -22,8 +22,8 @@ use archive_provers::deciders::{
     FragmentKind, QuadZ32Expr, WasmCheckerVerdictRequest,
 };
 use archive_theories::deciders::{admit_decider_theories, BV8_BASIS_VALUES, QUAD_Z32_PROBES};
-use holw_core::core::Core;
-use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+use holw_sdk::core::Core;
+use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 use holw_sdk::detwasm::{Val, VmOutcome};
 
 fn temp_cas_dir(tag: &str) -> PathBuf {

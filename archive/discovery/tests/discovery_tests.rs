@@ -21,11 +21,11 @@ use archive_theories::rewrites::{
     add0_mul1_lhs, admit_rewrite_theory_package, eqz_clean_lhs, falling_product_33_expr,
     indicator_eq_34_expr, one_unit_lhs, shl0_shru0_lhs, wrap_identity_5_lhs, zero_noise_lhs,
 };
-use holw_core::core::Core;
-use holw_core::hol::{FoundationalAxiomKind, HolArena};
-use holw_core::relation::{Relationship, ScoreRecord};
-use holw_core::sha256::sha256;
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_sdk::core::Core;
+use holw_sdk::hol::{FoundationalAxiomKind, HolArena};
+use holw_sdk::relation::{Relationship, ScoreRecord};
+use holw_sdk::sha256::sha256;
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 use holw_sdk::ProofBuilder;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);

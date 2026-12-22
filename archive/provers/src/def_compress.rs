@@ -11,14 +11,14 @@ use archive_theories::inventions::{
     canonical_def_rhs_hash, validate_def_const_rhs, InventionRejection, INVENTED_DEF_CONST_BASE_ID,
 };
 use archive_theories::logic::instantiate_bvar;
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, CONST_WASM_STEP,
 };
-use holw_core::holb::hash_thm_concl;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::Hash;
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 use holw_sdk::ProofBuilder;
 
 use crate::wasm_rewrite::{
@@ -1103,7 +1103,7 @@ pub fn admit_expect_core_err(core: &mut Core, holb: &[u8]) -> Result<CoreError, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use holw_core::core::Core;
+    use holw_sdk::core::Core;
 
     #[test]
     fn pr28_def_const_fold_and_compress_preserves_thm_hash() {

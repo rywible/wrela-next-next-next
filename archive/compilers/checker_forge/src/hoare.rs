@@ -23,9 +23,9 @@ use archive_theories::prov_holw_v2::{
     C_BYTE_TO_NAT, C_LIST_LEN, C_LIST_NTH, C_N16, C_NAT_ADD, C_NAT_LT, C_NAT_MUL, C_NIB_TO_NAT,
     C_POW2_16, C_POW2_24, C_POW2_32, C_POW2_8,
 };
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, TermId};
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, TermId};
+use holw_sdk::sha256::Hash;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
 use crate::num_lemmas::{
@@ -291,8 +291,8 @@ pub fn admit_cf_hoare_theorems(
             let ntn_c = tp.arena_mut().mk_const0(C_NIB_TO_NAT);
             let a_hyp = tp.assume(hyp);
             let mut ntn_thms = Vec::with_capacity(16);
-            for k in 0..16usize {
-                ntn_thms.push(ref_core(core, &mut tp, num.nib_to_nat[k])?);
+            for &h in &num.nib_to_nat {
+                ntn_thms.push(ref_core(core, &mut tp, h)?);
             }
             let eq_res = prove_for_all_nib(core, &mut tp, vn1, eq12, &mut |tp, k1, v1_eq| {
                 let s1 = {
@@ -391,7 +391,7 @@ pub fn admit_cf_hoare_theorems(
             let zy = mk_nat_add(&mut al, vz, vy);
             let c = mk_nat_lt(&mut al, zx, zy);
             let concl = mk_c_imp(&mut al, h, c);
-            holw_core::holb::hash_thm_concl(&al, concl).map_err(|e| format!("lt_add_l: {e:?}"))?
+            holw_sdk::holb::hash_thm_concl(&al, concl).map_err(|e| format!("lt_add_l: {e:?}"))?
         };
         let lt_add_l = ref_core(core, &mut tp, lt_add_l_h)?;
         let m16_hi = mk_nat_mul(tp.arena_mut(), n16, hi);
@@ -786,7 +786,7 @@ pub fn admit_cf_hoare_theorems(
             let zy = mk_nat_add(&mut al, vz, vy);
             let c = mk_nat_lt(&mut al, zx, zy);
             let concl = mk_c_imp(&mut al, h, c);
-            holw_core::holb::hash_thm_concl(&al, concl).map_err(|e| format!("lt_add_l: {e:?}"))?
+            holw_sdk::holb::hash_thm_concl(&al, concl).map_err(|e| format!("lt_add_l: {e:?}"))?
         };
         let mut tp = TheoryProof::new(&mut a);
         let lt_add_l = ref_core(core, &mut tp, lt_add_l_h)?;
@@ -825,7 +825,7 @@ pub fn admit_cf_hoare_theorems(
             let r_tm = mk_nat_mul(&mut am, v2, v1);
             let c = mk_nat_le(&mut am, l_tm, r_tm);
             let concl = mk_c_imp(&mut am, h, c);
-            holw_core::holb::hash_thm_concl(&am, concl).map_err(|e| format!("mul_le_l: {e:?}"))?
+            holw_sdk::holb::hash_thm_concl(&am, concl).map_err(|e| format!("mul_le_l: {e:?}"))?
         };
         let ltu_h = {
             let mut al = TheoryArena::new();
@@ -838,7 +838,7 @@ pub fn admit_cf_hoare_theorems(
             let s0 = mk_nat_suc(&mut al, v0);
             let r_tm = mk_nat_le(&mut al, s0, v1);
             let concl = al.mk_eq_typed(b, l_tm, r_tm);
-            holw_core::holb::hash_thm_concl(&al, concl).map_err(|e| format!("ltu_h: {e:?}"))?
+            holw_sdk::holb::hash_thm_concl(&al, concl).map_err(|e| format!("ltu_h: {e:?}"))?
         };
         let mut tp = TheoryProof::new(&mut a);
         let ltar = ref_core(core, &mut tp, nat_lt_add_r)?;
@@ -1001,7 +1001,7 @@ pub fn admit_cf_hoare_theorems(
                 mk_nat_mul(&mut am, vx, yz)
             };
             let concl = am.mk_eq_typed(nat, lhs, rhs);
-            holw_core::holb::hash_thm_concl(&am, concl).map_err(|e| format!("ma_h: {e:?}"))?
+            holw_sdk::holb::hash_thm_concl(&am, concl).map_err(|e| format!("ma_h: {e:?}"))?
         };
         let ma = ref_core(core, &mut tp, ma_h)?;
         let b3_p8 = mk_nat_mul(tp.arena_mut(), b3_tm, p8);
@@ -1108,7 +1108,7 @@ pub fn admit_cf_hoare_theorems(
                 mk_nat_mul(&mut am, vx, yz)
             };
             let concl = am.mk_eq_typed(nat, lhs, rhs);
-            holw_core::holb::hash_thm_concl(&am, concl).map_err(|e| format!("ma_h: {e:?}"))?
+            holw_sdk::holb::hash_thm_concl(&am, concl).map_err(|e| format!("ma_h: {e:?}"))?
         };
         let ma = ref_core(core, &mut tp, ma_h)?;
         let add_c = tp.arena_mut().mk_const0(C_NAT_ADD);
@@ -1452,7 +1452,7 @@ pub fn admit_cf_hoare_theorems(
             let s0 = mk_nat_suc(&mut al, v0);
             let r_tm = mk_nat_le(&mut al, s0, v1);
             let concl = al.mk_eq_typed(b, l_tm, r_tm);
-            holw_core::holb::hash_thm_concl(&al, concl).map_err(|e| format!("ltu_h: {e:?}"))?
+            holw_sdk::holb::hash_thm_concl(&al, concl).map_err(|e| format!("ltu_h: {e:?}"))?
         };
         let ltu_r = ref_core(core, &mut tp, ltu_h)?;
         let lt_c = tp.arena_mut().mk_const0(C_NAT_LT);

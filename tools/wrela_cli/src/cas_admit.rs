@@ -7,9 +7,9 @@ use archive_provers::{
     expected_trace_spec_thm_hash, prove_trace_implements, prove_trace_refines,
     prove_trace_resource_bound, prove_trace_spec_def,
 };
-use holw_core::core::Core;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{to_hex, Hash};
 
 pub use archive_provers::{C_STORE_TRACE_SPEC, C_UNIVERSE_TRACE_SPEC};
 

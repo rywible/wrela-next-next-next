@@ -14,10 +14,10 @@ use archive_provers::{
     generate_poly34_benchmark_corpus, poly34_claim_bytes_and_hash, register_k1_poly34_checker,
     search_k2_schedule, K1_POLY34_DEFAULT_FUEL,
 };
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, ProofOp, TermKind};
-use holw_core::holb::encode_holb;
-use holw_core::relation::Relationship;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, ProofOp, TermKind};
+use holw_sdk::holb::encode_holb;
+use holw_sdk::relation::Relationship;
 use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_sdk::{mk_eval_eq_term, mk_le32_input, ProofBuilder, WasmBuilder};
 use mini_rust_to_wasm::{admit_eq_checker_spec, compile_file_to_wasm, load_eq_checker_spec};

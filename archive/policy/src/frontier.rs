@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
-use holw_core::sha256::Hash;
+use holw_sdk::sha256::Hash;
 
 use crate::proof_cost::ProofCostMetrics;
 

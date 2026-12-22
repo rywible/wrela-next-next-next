@@ -11,10 +11,10 @@ use archive_theories::rewrites::{
     wrap_identity_5_lhs, zero_noise_lhs, RewriteRuleEntry, RewriteTheoryHashes, TheoremPortStatus,
     TheoryAluExpr, PR10_LEAN_ONLY_THEOREMS,
 };
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::HolError;
-use holw_core::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::HolError;
+use holw_sdk::relation::{AdmitEntry, Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::Hash;
 
 use crate::wasm_rewrite::{
     expected_symbolic_rewrite_thm_hash, prove_extracted_rewrite, ExtractedRewrite, ProverBudget,

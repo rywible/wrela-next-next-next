@@ -9,15 +9,15 @@
 //! These local forward lemmas do not assert forward completeness for all ASTs.
 //! The generation-2 registration proof uses direct soundness instead of simulation.
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     HolArena, HolError, TermId, TermKind, CONST_VM_MEM32,
     CONST_VM_MEM8, CONST_WASM_STEP,
 };
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{DetModule, VmBlockTerm, VmMemoryConfig};
-use holw_core::wasm_axioms::{BlockAluOp, WasmBridgeAxiomKind};
+use holw_sdk::wasm_axioms::{BlockAluOp, WasmBridgeAxiomKind};
 
 use crate::detvm_k1::{
     add_const_le_lit, le_q2_of_le_lit,

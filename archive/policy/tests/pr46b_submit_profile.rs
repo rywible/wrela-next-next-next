@@ -16,11 +16,11 @@ use archive_theories::prov_holw::{
     admit_checker_eval_rollout_switch_dominance, admit_prov_holw,
     build_k1_relative_soundness_holb,
 };
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, ProofOp, TermKind};
-use holw_core::holb::encode_holb;
-use holw_core::relation::{Relationship, ScoreRecord};
-use holw_core::sha256::{sha256, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, ProofOp, TermKind};
+use holw_sdk::holb::encode_holb;
+use holw_sdk::relation::{Relationship, ScoreRecord};
+use holw_sdk::sha256::{sha256, Hash};
 use holw_sdk::ProofBuilder;
 use mini_rust_to_wasm::compile_file_to_wasm;
 

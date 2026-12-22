@@ -10,16 +10,16 @@
 //! only — zero new foundational logic axioms and zero dependency on
 //! `archive-optimizers` or `archive-discovery`.
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, TypeId,
     CONST_BYTES_GET32, CONST_BYTES_GET8, CONST_BYTES_LEN, CONST_CHOICE, CONST_EVAL_WASM,
     CONST_WASM_IS_OK, CONST_WASM_STEP,
 };
-use holw_core::relation::Relationship;
-use holw_core::sha256::{sha256, Hash};
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::{sha256, Hash};
 use holw_sdk::detwasm::{Trap, Val, VmOutcome};
-use holw_core::wasm_axioms::{BlockAluOp, WasmAxiomKind, WasmBridgeAxiomKind};
+use holw_sdk::wasm_axioms::{BlockAluOp, WasmAxiomKind, WasmBridgeAxiomKind};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
 use crate::godel_switch::{
@@ -5089,10 +5089,10 @@ pub fn admit_checker_switch_dominance(
 
 #[cfg(test)]
 mod tests {
-    use holw_core::core::Core;
-    use holw_core::hol::AxiomSet;
-    use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
-    use holw_core::sha256::to_hex;
+    use holw_sdk::core::Core;
+    use holw_sdk::hol::AxiomSet;
+    use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+    use holw_sdk::sha256::to_hex;
 
     use super::admit_prov_holw;
 

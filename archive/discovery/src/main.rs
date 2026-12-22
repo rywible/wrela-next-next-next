@@ -13,8 +13,8 @@ use archive_discovery::{
 };
 use archive_prelude::admit_prelude;
 use archive_theories::rewrites::admit_rewrite_theory_package;
-use holw_core::core::Core;
-use holw_core::sha256::{sha256, to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::sha256::{sha256, to_hex, Hash};
 
 struct CliArgs {
     cas_dir: PathBuf,

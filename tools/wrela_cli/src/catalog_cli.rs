@@ -12,8 +12,8 @@ use archive_discovery::{
     CatalogProofScope, CatalogQuery, CatalogRelationshipFilter, CatalogStatusFilter,
     CATALOG_SCHEMA_VERSION, DEFAULT_CURATION_QUEUE_LIMIT,
 };
-use holw_core::core::Core;
-use holw_core::sha256::to_hex;
+use holw_sdk::core::Core;
+use holw_sdk::sha256::to_hex;
 
 const DEFAULT_CATALOG_DIR: &str = "archive/catalog";
 

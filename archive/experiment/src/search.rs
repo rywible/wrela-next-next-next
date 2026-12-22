@@ -5,11 +5,11 @@ use archive_policy::activate::{
     CoreAdmitObligation, MigrationProofStatus, PatchKind, RolloutDeployment, RolloutPatchSpec,
     RolloutSearchPolicy, RolloutWorker, SwitchCertificate,
 };
-use holw_core::core::Core;
-use holw_core::hol::HolArena;
-use holw_core::holb::decode_holb;
-use holw_core::relation::Relationship;
-use holw_core::sha256::{sha256, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::hol::HolArena;
+use holw_sdk::holb::decode_holb;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::{sha256, Hash};
 use holw_sdk::{
     prove_policy_refines, prove_policy_surjective, prove_resource_bound,
     prove_truth_table_implements, PreludeRefs,

@@ -36,12 +36,12 @@ use checker_forge::{
     admit_cf_ram_theorems, build_v2_chk_blob, build_v2_reg_blob,
     verify_soundness_template_exact, write_v2_cas_ledger, CheckerForgeBundle,
 };
-use holw_core::cas::CasStore;
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, ProofOp};
-use holw_core::holb::decode_holb;
+use holw_sdk::cas::CasStore;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, ProofOp};
+use holw_sdk::holb::decode_holb;
 use holw_core::seed::{LedgerRec, SeedCore, SeedError};
-use holw_core::sha256::Hash;
+use holw_sdk::sha256::Hash;
 use holw_sdk::v2::{
     encode_holb_v2_from_legacy, hash_v2_thm_from_legacy, Digest128, V2Error, ALLOWED_AXIOMS_V2,
 };
@@ -68,7 +68,7 @@ fn hex128(d: &[u8; 128]) -> String {
     s
 }
 
-fn build_p34_claim_arena(lhs: &PolyExpr, rhs: &PolyExpr) -> (TheoryArena, holw_core::hol::TermId) {
+fn build_p34_claim_arena(lhs: &PolyExpr, rhs: &PolyExpr) -> (TheoryArena, holw_sdk::hol::TermId) {
     let mut a = TheoryArena::new();
     register_p34_sigs(&mut a);
     let lp = lhs.to_hol_term(&mut a);

@@ -5,8 +5,8 @@ use archive_policy::{
     CostModel, CostScoreBreakdown, DeploymentSelection, DeploymentUtility, EmitterKind,
     ParetoArchive, PlanMetrics,
 };
-use holw_core::core::Core;
-use holw_core::sha256::{sha256, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::sha256::{sha256, Hash};
 use wrela_ir::MachineIr;
 use wrela_lower::{
     box_office_trace, encode_plan_state, pack_seats_input, seats_spec_step_from_ir, SeatsPlanKind,
@@ -550,8 +550,8 @@ mod tests {
         ArchivePlanEntry, CandidateFamily, CostModel, DeploymentUtility, EmitterKind,
         ParetoArchive, PlanMetrics,
     };
-    use holw_core::core::Core;
-    use holw_core::sha256::sha256;
+    use holw_sdk::core::Core;
+    use holw_sdk::sha256::sha256;
     use holw_sdk::detwasm::Trap;
     use holw_sdk::WasmBuilder;
     use wrela_ir::compile_wrela_file;

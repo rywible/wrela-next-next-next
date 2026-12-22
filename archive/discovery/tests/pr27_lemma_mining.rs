@@ -19,11 +19,11 @@ use archive_provers::{
     validate_batch_ref_thm_acyclic, AdmissionRejection, LemmaLibrary, LevinSearchBudget,
     ProofSearchOutcome, WrappingI32Expr,
 };
-use holw_core::core::Core;
-use holw_core::hol::{FoundationalAxiomKind, HolArena, ProofOp};
-use holw_core::holb::encode_holb;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::to_hex;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{FoundationalAxiomKind, HolArena, ProofOp};
+use holw_sdk::holb::encode_holb;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::to_hex;
 use holw_sdk::ProofBuilder;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);

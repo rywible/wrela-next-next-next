@@ -1,9 +1,9 @@
-use holw_core::hol::{
-    FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, CONST_WASM_DECODE_OK,
-};
-use holw_core::sha256::Hash;
 use crate::detwasm::{Trap, Val, VmOutcome};
-use holw_core::wasm_axioms::WasmAxiomKind;
+use crate::hol::{
+    FoundationalAxiomKind, HolArena, HolError, TermId, TermKind, TypeId, CONST_WASM_DECODE_OK,
+};
+use crate::sha256::Hash;
+use crate::wasm_axioms::WasmAxiomKind;
 
 use crate::proof::{
     intern_outcome_lit, mk_c_imp, mk_c_true, mk_conj_list, mk_eval_eq_term, mk_eval_wasm_term,
@@ -135,7 +135,7 @@ pub fn checker_spec_formula(
 fn bind_via_spec_imp_true(
     pb: &mut ProofBuilder<'_>,
     spec_hash: Hash,
-    subst: Vec<(u32, holw_core::hol::TypeId, TermId)>,
+    subst: Vec<(u32, TypeId, TermId)>,
     body_thm: u32,
     body_term: TermId,
 ) -> u32 {

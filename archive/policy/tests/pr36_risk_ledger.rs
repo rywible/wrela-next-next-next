@@ -40,10 +40,10 @@ use archive_theories::probability::{
     C_ALL_PASS, C_COUNT, C_EQUIV_MPOLY, C_FIN_RANGE, C_IS_MPOLY_DEG_LE, C_IS_PRIME, C_MPOLY_CONST,
     C_NAT_POW, C_PR_LE, C_TRIAL_SPACE,
 };
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, TermKind};
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{sha256, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, TermKind};
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{sha256, Hash};
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
 use holw_sdk::{
     mk_c_and, mk_c_imp, mk_c_true, mk_conj_list, mk_eval_eq_term, mk_le32_input, ProofBuilder,
@@ -109,7 +109,7 @@ fn admit_candidate_module_binding(
     };
     match core.admit(&bind_holb, Relationship::Theorem) {
         Ok(e) => e.thm_hash,
-        Err(holw_core::core::CoreError::DuplicateEntry(h)) => h,
+        Err(holw_sdk::core::CoreError::DuplicateEntry(h)) => h,
         Err(e) => panic!("admit candidate binding theorem: {e}"),
     }
 }
@@ -441,9 +441,9 @@ fn prove_real_pr35_sz_with_params(
         let one_tm = one_bn.to_nat_term(tp.arena_mut());
         let prove_bin = |tp: &mut archive_theories::logic::TheoryProof<'_>,
                          is_add: bool,
-                         fa: holw_core::hol::TermId,
-                         fb: holw_core::hol::TermId,
-                         d_bin: holw_core::hol::TermId,
+                         fa: holw_sdk::hol::TermId,
+                         fb: holw_sdk::hol::TermId,
+                         d_bin: holw_sdk::hol::TermId,
                          sa: archive_theories::logic::Step,
                          sb: archive_theories::logic::Step| {
             let comb_c = if is_add {
@@ -483,8 +483,8 @@ fn prove_real_pr35_sz_with_params(
             (comb_c, tp.mp_many(l, inst, &[q_pos, sa, sb]))
         };
         let prove_mul_1_1 = |tp: &mut archive_theories::logic::TheoryProof<'_>,
-                             fa: holw_core::hol::TermId,
-                             fb: holw_core::hol::TermId,
+                             fa: holw_sdk::hol::TermId,
+                             fb: holw_sdk::hol::TermId,
                              sa: archive_theories::logic::Step,
                              sb: archive_theories::logic::Step| {
             let f_tm = mk_mpoly_mul(tp.arena_mut(), q_tm, fa, fb);
@@ -2923,7 +2923,7 @@ fn pr36_negative_control_7_rejects_hostile_noncanonical_hol_definitions() {
     // Helper: define a constant in `core` via ProofOp::DefConst and return its defining thm hash.
     let mut admit_def = |cid: u32,
                          ty_arity: u16,
-                         build_rhs: &dyn Fn(&mut HolArena) -> holw_core::hol::TermId|
+                         build_rhs: &dyn Fn(&mut HolArena) -> holw_sdk::hol::TermId|
      -> Hash {
         let mut arena = HolArena::new();
         let mut pb = ProofBuilder::new(&mut arena);
@@ -3036,11 +3036,11 @@ fn pr36_negative_control_7_rejects_hostile_noncanonical_hol_definitions() {
     // Helper: prove `PR_LE ev sp en ed` vacuously from `canon_pr_le_def` + `hostile_nat_le_def`!
     // Then discharge arbitrary antecedents with `imp_intro` (via `C_IMP` unfold or `nl.logic`).
     let prove_vacuous_pr_le = |pb: &mut ProofBuilder<'_>,
-                               ev: holw_core::hol::TermId,
-                               sp: holw_core::hol::TermId,
-                               en: holw_core::hol::TermId,
-                               ed: holw_core::hol::TermId,
-                               elem_ty: holw_core::hol::TypeId|
+                               ev: holw_sdk::hol::TermId,
+                               sp: holw_sdk::hol::TermId,
+                               en: holw_sdk::hol::TermId,
+                               ed: holw_sdk::hol::TermId,
+                               elem_ty: holw_sdk::hol::TypeId|
      -> u32 {
         let pr_def = pb.ref_thm(canon_pr_le_def);
         let pr_inst = pb.inst_type(pr_def, vec![(0, elem_ty)]);
@@ -3157,9 +3157,9 @@ fn pr36_negative_control_7_rejects_hostile_noncanonical_hol_definitions() {
     //   Actually, `archive_theories::logic::TheoryProof::disch` is already public! Use it via
     //   `admit_thm_prob` or inline `imp_intro` from `nl.logic`.
     let imp_intro_from_true = |pb: &mut ProofBuilder<'_>,
-                               hyp_tm: holw_core::hol::TermId,
+                               hyp_tm: holw_sdk::hol::TermId,
                                concl_step: u32,
-                               concl_tm: holw_core::hol::TermId|
+                               concl_tm: holw_sdk::hol::TermId|
      -> u32 {
         let b = pb.arena_mut().ty_bool();
         let and_c = pb.arena_mut().mk_const0(holw_sdk::C_AND);

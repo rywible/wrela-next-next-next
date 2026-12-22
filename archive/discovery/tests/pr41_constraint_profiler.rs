@@ -20,8 +20,8 @@ use archive_provers::{
     prove_durable_before_reply_relaxation, verify_relaxation_proof_claim_isolated,
     RelaxationProofClaim,
 };
-use holw_core::core::Core;
-use holw_core::sha256::to_hex;
+use holw_sdk::core::Core;
+use holw_sdk::sha256::to_hex;
 use wrela_ir::{compile_wrela_source, EffectEquivContract};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);

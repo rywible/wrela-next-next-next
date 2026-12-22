@@ -123,14 +123,14 @@ impl Pr47MachineTheorems {
     /// the five PR-47 Step 1a modules (`proof_combinators`, `bv`, `linmem`,
     /// `abstract_vm`, `detpar`), excluding foundational `logic`/`nat_list`/
     /// `nat_arith` prerequisites.
-    pub fn pr47_step1a_theorem_hashes(&self) -> Vec<holw_core::sha256::Hash> {
+    pub fn pr47_step1a_theorem_hashes(&self) -> Vec<holw_sdk::sha256::Hash> {
         let mut out = Vec::new();
-        let mut push = |h: holw_core::sha256::Hash| {
+        let mut push = |h: holw_sdk::sha256::Hash| {
             if !out.contains(&h) {
                 out.push(h);
             }
         };
-        let push_bij = |push: &mut dyn FnMut(holw_core::sha256::Hash),
+        let push_bij = |push: &mut dyn FnMut(holw_sdk::sha256::Hash),
                         b: &logic::TypeBijectionHashes| {
             push(b.abs_rep_fn);
             push(b.rep_abs_fn);
@@ -139,7 +139,7 @@ impl Pr47MachineTheorems {
             push(b.rep_prop);
             push(b.rep_inj);
         };
-        let push_bv_w = |push: &mut dyn FnMut(holw_core::sha256::Hash), w: &BvWidthHashes| {
+        let push_bv_w = |push: &mut dyn FnMut(holw_sdk::sha256::Hash), w: &BvWidthHashes| {
             push(w.mod_def);
             push(w.mod_pos);
             push(w.is_rep_def);
@@ -448,7 +448,7 @@ impl Pr47MachineTheorems {
 /// Admits the complete Stage 4 PR-47 Step 1a pure `0x07` mathematical machine
 /// and `DetParVm` bulk-parallel theorem library into `core`.
 pub fn admit_pr47_machine_theories(
-    core: &mut holw_core::core::Core,
+    core: &mut holw_sdk::core::Core,
 ) -> Result<Pr47MachineTheorems, String> {
     let proof_combinators =
         admit_proof_combinators(core).map_err(|e| format!("proof_combinators: {e}"))?;

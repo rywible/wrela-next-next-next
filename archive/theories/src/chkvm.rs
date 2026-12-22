@@ -10,9 +10,9 @@
 //! `0x3013..0x301B`), and zero `unwrap()`, `expect()`, `panic!()`, `todo!()`,
 //! `unimplemented!()`, `unreachable!()`, or `unsafe` in production code.
 
-use holw_core::core::Core;
-use holw_core::hol::{ConstSig, HolArena, TermId, TypeId, CONST_CHOICE};
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{ConstSig, HolArena, TermId, TypeId, CONST_CHOICE};
+use holw_sdk::sha256::Hash;
 use holw_sdk::v2::{
     compute_defgraph_digest_from_kernel, Digest128, MAX_CHK_ENV, MAX_CHK_FUEL, MAX_CHK_INSTRS,
     REFLECT_PIN_ROOTS, VM_MEM_BYTES,

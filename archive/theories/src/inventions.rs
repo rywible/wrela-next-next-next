@@ -10,11 +10,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{ConstSig, HolArena, HolError, ProofOp, TermId, TermKind, TypeId};
-use holw_core::holb::{decode_holb, encode_term_canonical};
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{sha256, Hash};
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{ConstSig, HolArena, HolError, ProofOp, TermId, TermKind, TypeId};
+use holw_sdk::holb::{decode_holb, encode_term_canonical};
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{sha256, Hash};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true, C_AND, C_TRUE};
 
 use crate::logic::{
@@ -4238,7 +4238,7 @@ pub fn audit_seats_free_mask_invention(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use holw_core::hol::HolArena;
+    use holw_sdk::hol::HolArena;
 
     #[test]
     fn pr28_seats_free_mask_invention_admits_and_audits() {

@@ -5,10 +5,10 @@ use archive_provers::{
     expected_io_table_spec_thm_hash, expected_or_def_thm_hash, expected_seats_shared_spec_thm_hash,
     prove_io_table_spec_def, prove_or_def, prove_seats_shared_spec_def, ConstDefProof,
 };
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::HolError;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::HolError;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::Hash;
 use wrela_ir::{DeploySpec, MachineIr};
 
 pub use archive_provers::{

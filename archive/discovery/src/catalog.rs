@@ -20,8 +20,8 @@ use archive_policy::verify_deductive_thm_isolation;
 use archive_prelude::admit_prelude;
 use archive_provers::admit_wrapping_i32_theory_library;
 use archive_theories::{admit_logic, admit_nat_list};
-use holw_core::core::Core;
-use holw_core::hol::{
+use holw_sdk::core::Core;
+use holw_sdk::hol::{
     HolArena, Kernel, TermId, TermKind, TypeId, TypeKind, CONST_BYTES_GET32, CONST_BYTES_GET8,
     CONST_BYTES_LEN, CONST_CHOICE, CONST_ENCODE_I32_LE, CONST_EQ, CONST_EVAL_WASM,
     CONST_IND_TYPE_ID, CONST_OUTCOME_OK_I32, CONST_PACK_WCHK_INPUT, CONST_U64_ADD, CONST_U64_LE,
@@ -31,8 +31,8 @@ use holw_core::hol::{
     CONST_VM_RUN, CONST_WASM_BYTES, CONST_WASM_DECODE_OK, CONST_WASM_IS_OK, CONST_WASM_STEP,
     MAX_AST_DEPTH, TY_BOOL, TY_BYTES, TY_FUN, TY_HASH, TY_OUTCOME, TY_U32, TY_U64, TY_VM_STATE,
 };
-use holw_core::relation::{AdmitEntry, Relationship};
-use holw_core::sha256::{from_hex, sha256, to_hex, Hash, Sha256};
+use holw_sdk::relation::{AdmitEntry, Relationship};
+use holw_sdk::sha256::{from_hex, sha256, to_hex, Hash, Sha256};
 use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_sdk::v2::{
     hash_v2_thm_from_legacy, hv2_file_untagged, hv2_tagged, map_legacy_const_to_v2, Digest128,

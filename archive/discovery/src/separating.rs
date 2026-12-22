@@ -8,10 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use archive_theories::rewrites::{C_AGREES_AT_0, C_FRAG_CONST_U32, C_IS_SEPARATING_PRED};
-use holw_core::hol::{HolArena, HolError, TermKind};
-use holw_core::holb::hash_thm_concl;
-use holw_core::sha256::Hash;
-use holw_core::wasm_axioms::SymbolicAluOp;
+use holw_sdk::hol::{HolArena, HolError, TermKind};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::sha256::Hash;
+use holw_sdk::wasm_axioms::SymbolicAluOp;
 
 /// Specification of a discovered minimal separating set for a small-domain fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]

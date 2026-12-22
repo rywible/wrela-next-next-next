@@ -18,9 +18,9 @@ use archive_policy::{
     VerifiedChecker, CHECKER_FUEL,
 };
 use archive_prelude::admit_prelude;
-use holw_core::core::Core;
-use holw_core::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{sha256, to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::relation::{AdmitEntry, Relationship, ScoreRecord, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{sha256, to_hex, Hash};
 use mini_rust_to_wasm::{
     admit_eq_checker_spec, compile_file_to_wasm, compile_source_to_wasm, load_eq_checker_spec,
 };
@@ -1181,8 +1181,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use archive_policy::HorizonDecision;
-    use holw_core::core::Core;
-    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+    use holw_sdk::core::Core;
+    use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
 
     use crate::{format_report, run_for_cas, run_submit_pipeline, SubmitConfig};
 

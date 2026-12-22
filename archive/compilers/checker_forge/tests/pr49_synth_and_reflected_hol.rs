@@ -60,10 +60,10 @@ use checker_forge::{
     MemWidth, ProgTreeNode, ProofSynth, ReflectedHolTheorems, ReturnCode, VarId, OFF_CERT_LEN,
     OFF_CLAIM_LEN, OFF_PKG_START, SCRATCH_REGION_0,
 };
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, ProofOp, TermId, CONST_EQ};
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, ProofOp, TermId, CONST_EQ};
 use holw_core::seed::{SeedCore, SeedError};
-use holw_core::sha256::Hash;
+use holw_sdk::sha256::Hash;
 use holw_sdk::v2::{
     encode_holb_v2_from_legacy, encode_pkg_from_arena, hash_v2_thm_from_legacy, Digest128,
     ALLOWED_AXIOMS_V2, VM_MEM_BYTES,
@@ -93,7 +93,7 @@ fn unfold_const_app(
     core: &Core,
     tp: &mut TheoryProof<'_>,
     cid: u32,
-    ty_inst: &[(u16, holw_core::hol::TypeId)],
+    ty_inst: &[(u16, holw_sdk::hol::TypeId)],
     args: &[TermId],
 ) -> Result<Step, String> {
     let (dh, dc, _) = lookup_const_def_thm(core, cid, tp.arena_mut())?;

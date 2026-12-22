@@ -19,9 +19,9 @@ use archive_policy::{
     C_DURABLE_STORE_EXACT_SPEC, C_DURABLE_STORE_QUOTIENT_SPEC, C_RENDERER_DIRTY_RECT_SPEC,
     C_RENDERER_EXACT_SPEC,
 };
-use holw_core::core::Core;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{sha256, to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{sha256, to_hex, Hash};
 use holw_sdk::detwasm::{
     eval_module_bytes_with_config, parse_det_wasm, Val, VmMemoryConfig, VmOutcome,
 };

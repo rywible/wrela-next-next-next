@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use holw_core::hol::{ConstSig, HolArena, ProofOp, TermId, TermKind, TypeId, CONST_EVAL_WASM, CONST_WASM_DECODE_OK, CONST_WASM_IS_OK, CONST_WASM_STEP};
+use holw_sdk::hol::{ConstSig, HolArena, ProofOp, TermId, TermKind, TypeId, CONST_EVAL_WASM, CONST_WASM_DECODE_OK, CONST_WASM_IS_OK, CONST_WASM_STEP};
 use holw_sdk::detwasm::{Trap, Val, VmOutcome};
 use syn::{Attribute, BinOp, Block, Expr, Fields, FnArg, Item, ItemEnum, ItemFn, ItemStruct, Lit, Member, Pat, Path, PointerMutability, ReturnType, StaticMutability, Stmt, Type, UnOp, UseTree};
 

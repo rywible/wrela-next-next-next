@@ -3,7 +3,7 @@
 //!
 //! Zero external crates, zero `unsafe`, and zero panics in production code.
 
-use holw_core::hol::TermId;
+use holw_sdk::hol::TermId;
 
 /// Logical variable identifier in `CheckIR`, lowered onto `ChkISA` registers `r0..r13`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

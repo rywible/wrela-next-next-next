@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 
 use archive_policy::obligation::collect_probabilistic_thm_hashes_from_core;
 use archive_policy::verify_deductive_thm_isolation;
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, TermId, TermKind, CONST_WASM_STEP};
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{from_hex, to_hex, Hash};
-use holw_core::wasm_axioms::SymbolicAluOp;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, TermId, TermKind, CONST_WASM_STEP};
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{from_hex, to_hex, Hash};
+use holw_sdk::wasm_axioms::SymbolicAluOp;
 
 use crate::proof_search::{estimate_inline_proof_ops, AdmittedLemma, LemmaLibrary};
 use crate::wasm_rewrite::{expected_symbolic_rewrite_thm_hash, WrappingI32Expr};
@@ -1017,7 +1017,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use archive_prelude::admit_prelude;
-    use holw_core::core::Core;
+    use holw_sdk::core::Core;
 
     use super::*;
     use crate::theory_reuse::admit_wrapping_i32_theory_library;

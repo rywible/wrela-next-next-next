@@ -2,7 +2,7 @@
 //! `SplitMix64` PRNG vectors for equivalence clustering and early falsification.
 
 use archive_provers::WrappingI32Expr;
-use holw_core::wasm_axioms::SymbolicAluOp;
+use holw_sdk::wasm_axioms::SymbolicAluOp;
 
 use crate::expr::alpha_normalize_pair;
 

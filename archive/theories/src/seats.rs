@@ -8,12 +8,12 @@
 
 use std::collections::HashMap;
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     AxiomSet, ConstSig, HolArena, TermId, TermKind, TypeId, TypeKind, CONST_EVAL_WASM,
 };
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true, WasmBuilder, C_AND, C_TRUE};
 
@@ -7602,9 +7602,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use holw_core::core::{Core, CoreError};
-    use holw_core::hol::{AxiomSet, HolError};
-    use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+    use holw_sdk::core::{Core, CoreError};
+    use holw_sdk::hol::{AxiomSet, HolError};
+    use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 
     use super::{
         admit_seats_theory, buggy_double_booking_narrow_wasm,

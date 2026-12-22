@@ -1,10 +1,10 @@
 use std::{collections::BTreeMap, fmt::Write as _};
 
-use holw_core::hol::{
+use holw_sdk::hol::{
     HolArena, TermId, TermKind, TypeId, TypeKind, CONST_EQ, CONST_EVAL_WASM, CONST_WASM_DECODE_OK,
     CONST_WASM_IS_OK, CONST_WASM_STEP, TY_BOOL, TY_BYTES, TY_FUN, TY_HASH, TY_OUTCOME, TY_U32, TY_U64,
 };
-use holw_core::sha256::to_hex;
+use holw_sdk::sha256::to_hex;
 use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_sdk::outcome_lit_from_kind;
 

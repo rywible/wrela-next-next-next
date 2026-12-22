@@ -10,10 +10,10 @@
 //! Zero `unwrap()`, `expect()`, `panic!()`, `todo!()`, `unimplemented!()`,
 //! `unreachable!()`, or `unsafe` in production code.
 
-use holw_core::core::Core;
-use holw_core::hol::{ConstSig, HolArena, TermId, TypeId, CONST_CHOICE};
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{ConstSig, HolArena, TermId, TypeId, CONST_CHOICE};
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
 use crate::logic::{

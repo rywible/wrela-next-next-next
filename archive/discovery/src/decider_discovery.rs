@@ -42,8 +42,8 @@ use archive_provers::{
 };
 use archive_theories::deciders::{admit_decider_theories, DeciderTheoryHashes};
 use archive_theories::rewrites::admit_rewrite_theory_package;
-use holw_core::core::Core;
-use holw_core::sha256::{to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::sha256::{to_hex, Hash};
 use holw_sdk::detwasm::{Val, VmOutcome};
 
 use crate::separating::{discover_minimal_separating_set, find_separating_collision};
@@ -826,7 +826,7 @@ pub fn benchmark_certified_vs_brute_force(runs: usize) -> Result<DeciderPerfRepo
             // the identical proof_hash is already present in `core_cert`!
             let t1 = Instant::now();
             let c_entry = core_cert
-                .admit(&c_art.holb, holw_core::relation::Relationship::Theorem)
+                .admit(&c_art.holb, holw_sdk::relation::Relationship::Theorem)
                 .map_err(|e| format!("cert admit `{}`: {e}", spec.name))?;
             let c_rep_ms = t1.elapsed().as_secs_f64() * 1_000.0;
             if c_entry.thm_hash != c_art.expected_thm_hash {
@@ -842,7 +842,7 @@ pub fn benchmark_certified_vs_brute_force(runs: usize) -> Result<DeciderPerfRepo
             // 4. Brute-force kernel `.holb` replay/verification
             let t3 = Instant::now();
             let b_entry = core_bf
-                .admit(&b_art.holb, holw_core::relation::Relationship::Theorem)
+                .admit(&b_art.holb, holw_sdk::relation::Relationship::Theorem)
                 .map_err(|e| format!("bf admit `{}`: {e}", spec.name))?;
             let b_rep_ms = t3.elapsed().as_secs_f64() * 1_000.0;
 

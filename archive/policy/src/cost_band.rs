@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use holw_core::sha256::{sha256, Hash};
+use holw_sdk::sha256::{sha256, Hash};
 
 pub const ALPHA_BPS_SCALE: u64 = 10_000;
 pub const CALIBRATION_MANIFEST_SCHEMA_VERSION: u32 = 1;

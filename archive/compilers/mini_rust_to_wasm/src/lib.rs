@@ -18,8 +18,8 @@ mod tests {
     use std::time::Instant;
 
     use archive_prelude::admit_prelude;
-    use holw_core::core::Core;
-    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+    use holw_sdk::core::Core;
+    use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
     use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Val, VmOutcome};
     use holw_sdk::WasmBuilder;
 

@@ -1,5 +1,5 @@
-use holw_core::hol::{HolArena, HolError, TermId, TermKind};
-use holw_core::sha256::Hash;
+use holw_sdk::hol::{HolArena, HolError, TermId, TermKind};
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_sdk::{mk_eval_eq_term, PreludeRefs, ProofBuilder};
 
@@ -134,8 +134,8 @@ pub fn prove_trace_refines(
 #[cfg(test)]
 mod tests {
     use archive_prelude::admit_prelude;
-    use holw_core::core::Core;
-    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+    use holw_sdk::core::Core;
+    use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
     use holw_sdk::WasmBuilder;
 
     use crate::{

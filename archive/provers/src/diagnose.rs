@@ -7,16 +7,16 @@ use archive_policy::{
     format_hol_term_compact, format_hol_type_compact, push_json_escaped, resolve_checker_by_hash,
     resolve_checker_id_by_hash,
 };
-use holw_core::core::Core;
-use holw_core::hol::{
+use holw_sdk::core::Core;
+use holw_sdk::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, HolError, Kernel, ProofOp, TermId, TermKind, TypeId,
     TypeKind, CONST_EQ, MAX_AST_DEPTH, TY_FUN,
 };
-use holw_core::holb::{
+use holw_sdk::holb::{
     decode_holb, decode_wchk, encode_term_canonical, hash_thm_concl, HOLB_MAGIC, WCHK_MAGIC,
 };
 use holw_sdk::detwasm::{decode_alu, eval_alu, AluOp, ALU_TABLE};
-use holw_core::sha256::{to_hex, Hash};
+use holw_sdk::sha256::{to_hex, Hash};
 use holw_sdk::detwasm::{
     eval_module_bytes_with_config, parse_det_wasm, ParseError, Trap, Val, ValType, VmMemoryConfig,
     VmOutcome, DEFAULT_MAX_MEM_PAGES, MAX_MEM_PAGES,
@@ -1831,7 +1831,7 @@ fn diagnose_holb_bytes(bytes: &[u8], core_ctx: Option<&Core>) -> HolbDiagnoseRep
 
     if !stepper.used_external_ctx {
         let mut check_core = Core::in_memory();
-        if let Err(e) = check_core.admit(bytes, holw_core::relation::Relationship::Theorem) {
+        if let Err(e) = check_core.admit(bytes, holw_sdk::relation::Relationship::Theorem) {
             return HolbDiagnoseReport {
                 schema_version: DIAGNOSE_SCHEMA_VERSION,
                 ok: false,

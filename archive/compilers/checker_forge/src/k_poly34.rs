@@ -28,9 +28,9 @@ use archive_theories::prov_holw_v2::{
     C_POW2_32, C_SIG_CONST_SIG, C_SIG_CTOR_ARITY, C_SIG_WF, C_TM_HAS_TY, C_TM_IN_RANGE,
     C_TY_IN_RANGE, C_TY_MAX_VAR_LT, C_TY_SUBST_LIST, C_TY_WF,
 };
-use holw_core::core::Core;
-use holw_core::hol::{ConstSig, HolArena, TermId, TermKind, TypeId, TypeKind, CONST_EQ};
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{ConstSig, HolArena, TermId, TermKind, TypeId, TypeKind, CONST_EQ};
+use holw_sdk::sha256::Hash;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
 use crate::hoare::{mk_bytes_lit, CheckerForgeBundle};
@@ -18274,9 +18274,9 @@ mod p34_fast_bytes {
         mk_byte_lit, mk_nat_add, mk_nat_div, mk_nat_le, mk_nat_lt, mk_nat_mod, mk_nat_mul,
         ty_byte, C_BYTE_TO_NAT, C_NAT_ADD, C_NAT_DIV, C_NAT_LE, C_NAT_LT, C_NAT_MOD, C_NAT_MUL,
     };
-    use holw_core::core::Core;
-    use holw_core::hol::{HolArena, TermId};
-    use holw_core::sha256::Hash;
+    use holw_sdk::core::Core;
+    use holw_sdk::hol::{HolArena, TermId};
+    use holw_sdk::sha256::Hash;
     use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
     use crate::hoare::{prove_safe_step_cont, CheckerForgeBundle};
@@ -19068,7 +19068,7 @@ mod p34_fast_bytes {
                 let prev_lt_hi = tp.eq_mp_rev(rw_lt, prev_lt_hi_n);
                 let hi_nz_n = prove_cf_neq(tp, prov, num, sp_hi_val, 0)?;
                 let not_c = tp.arena_mut().mk_const0(C_NOT);
-                let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+                let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
                 let r_z = tp.refl(nz);
                 let eq_rw = tp.app2_eq(eq_c, sp_hi_eq, r_z);
                 let rw_nz = tp.app_eq(not_c, eq_rw);
@@ -19310,7 +19310,7 @@ mod p34_fast_bytes {
                     let p_ib = tp.conj_l(l, iae_b);
                     let p_rc = tp.conj_r(l, iae_b);
                     let not_c = tp.arena_mut().mk_const0(C_NOT);
-                    let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+                    let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
                     let ap_nc = tp.app_eq(not_c, bt_c);
                     let nz_raw = tp.eq_mp(ap_nc, a_nc);
                     let r_nz = tp.refl(nz);
@@ -20012,7 +20012,7 @@ mod p34_fast_bytes {
                 let eq01 = aa.mk_eq_typed(nn, x0, x1);
                 let imp2 = mk_c_imp(&mut aa, le10, eq01);
                 let c = mk_c_imp(&mut aa, le01, imp2);
-                holw_core::holb::hash_thm_concl(&aa, c).map_err(|err| format!("ant2: {err:?}"))?
+                holw_sdk::holb::hash_thm_concl(&aa, c).map_err(|err| format!("ant2: {err:?}"))?
             };
             let ant_r = ref_core(core, &mut tp, nat_le_antisym_h)?;
             let lsi_r = ref_core(core, &mut tp, prov.nat_lt_suc_iff)?;
@@ -21680,7 +21680,7 @@ mod p34_fast_bytes {
                 let r_regs = tp.refl(regs);
                 let reg_fb_eq = tp.mk_comb(r_regs, fb_eq);
                 let rb_eq = tp.app_eq(rep_c, reg_fb_eq);
-                let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+                let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
                 let nz = mk_nat_zero(tp.arena_mut());
                 let r_nz = tp.refl(nz);
                 let eq0_rw = tp.app2_eq(eq_c, rb_eq, r_nz);
@@ -23843,7 +23843,7 @@ fn rewrite_subterms_deep_fn(
         .map_err(|e| format!("rewrite_subterms_deep_fn: {e:?}"))?
         .clone();
     match kind {
-        holw_core::hol::TermKind::App(f, x) => {
+        holw_sdk::hol::TermKind::App(f, x) => {
             let sf = rewrite_subterms_deep_fn(tp, f, depth, hook)?;
             let sx = rewrite_subterms_deep_fn(tp, x, depth, hook)?;
             let (_, _, f2) = dest_eq_res(tp, sf.concl, "rwd f")?;
@@ -23854,7 +23854,7 @@ fn rewrite_subterms_deep_fn(
                 Ok(tp.mk_comb(sf, sx))
             }
         }
-        holw_core::hol::TermKind::Abs(ty, _) => {
+        holw_sdk::hol::TermKind::Abs(ty, _) => {
             let fv_id = 900 + depth;
             let fv = tp.arena_mut().mk_fvar(fv_id, ty);
             let bt1 = tp.beta(tm, fv);
@@ -29220,7 +29220,7 @@ fn prove_regs_chain_eq_for_r(
 
 /// Decodes a `cf_num` term (`C_NAT_ZERO`, `C_CF_BIT0 x`, `C_CF_BIT1 x`) back to `u64`.
 fn decode_cf_num_term(a: &HolArena, tm: TermId) -> Option<u64> {
-    use holw_core::hol::TermKind;
+    use holw_sdk::hol::TermKind;
     match a.terms.get(tm).ok()? {
         TermKind::Const(id, _) if *id == C_NAT_ZERO => Some(0),
         TermKind::App(f, x) => match a.terms.get(*f).ok()? {
@@ -37486,7 +37486,7 @@ fn prove_parse_cf_num_loop(
                         let rw_nc = tp.app_many_eq(nc_c, &[r_mk, r_vs, rv_cur.rep_eq, rv_t3.rep_eq, rv_t4.rep_eq]);
                         let p_nc_c = tp.eq_mp_rev(rw_nc, self.p_nctx0);
                         let r_nz = tp.refl(nz);
-                        let eq_c = tp.arena_mut().mk_const(holw_core::hol::CONST_EQ, vec![nat]);
+                        let eq_c = tp.arena_mut().mk_const(holw_sdk::hol::CONST_EQ, vec![nat]);
                         let rw_eq0 = tp.app2_eq(eq_c, rv_tsk.rep_eq, r_nz);
                         let not_c = tp.arena_mut().mk_const0(archive_theories::logic::C_NOT);
                         let rw_ne0 = tp.app_eq(not_c, rw_eq0);
@@ -44882,7 +44882,7 @@ fn elim_exists_safe_pt(
     vr: TermId,
     vm: TermId,
     vro: TermId,
-    ex_ty: holw_core::hol::TypeId,
+    ex_ty: holw_sdk::hol::TypeId,
     ex_fvar: u32,
     ex_body: TermId,
     ex_step: Step,

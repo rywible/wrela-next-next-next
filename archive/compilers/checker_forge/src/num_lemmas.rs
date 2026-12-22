@@ -23,10 +23,10 @@ use archive_theories::prov_holw_v2::{
     C_NAT_MUL, C_NAT_SUB, C_NIB_BASE, C_NIB_TO_NAT, C_POW2_16, C_POW2_24, C_POW2_32, C_POW2_64,
     C_POW2_8,
 };
-use holw_core::core::Core;
-use holw_core::hol::{ConstSig, HolArena, TermId, TermKind, TypeId, TypeKind};
-use holw_core::holb::hash_thm_concl;
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{ConstSig, HolArena, TermId, TermKind, TypeId, TypeKind};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::sha256::Hash;
 use holw_sdk::{mk_c_and, mk_c_imp};
 
 use crate::proof_helpers::{

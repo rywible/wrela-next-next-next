@@ -17,7 +17,7 @@ use archive_theories::{
     prov_holw::admit_prov_holw,
     rewrites::admit_rewrite_theory_package,
 };
-use holw_core::core::Core;
+use holw_sdk::core::Core;
 
 const FOUNDATIONAL_0X07: u32 = 0x07;
 const WASM_BRIDGE_AXIOMS: u32 = 0x38;

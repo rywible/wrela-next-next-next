@@ -7,9 +7,9 @@
 //! conservative `DefConst`, and every theorem replays with `used_axioms <= 0x07`
 //! and zero panicking constructs in non-test code.
 
-use holw_core::core::Core;
-use holw_core::hol::{ConstSig, HolArena, TermId, TypeId};
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{ConstSig, HolArena, TermId, TypeId};
+use holw_sdk::sha256::Hash;
 use holw_sdk::mk_c_imp;
 
 use crate::bv::{

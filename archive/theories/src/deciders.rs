@@ -28,14 +28,14 @@
 //! Zero new `ProofOp` variants, zero new axiom bits, and zero dependency on
 //! `archive-optimizers` or `archive-discovery`.
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, TermId, TermKind, TypeId, CONST_WASM_STEP,
 };
-use holw_core::holb::hash_thm_concl;
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
-use holw_core::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
+use holw_sdk::wasm_axioms::{SymbolicAluOp, WasmAxiomKind};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true, C_AND};
 
 use crate::logic::{
@@ -7628,7 +7628,7 @@ pub fn mk_fragment_soundness_concl(
 }
 
 /// Computes the exact expected canonical conclusion hash for Fragment 1's soundness theorem.
-pub fn expected_xor_affine_bv8_sound_hash() -> Result<Hash, holw_core::hol::HolError> {
+pub fn expected_xor_affine_bv8_sound_hash() -> Result<Hash, holw_sdk::hol::HolError> {
     let mut a = TheoryArena::new();
     register_decider_sigs(&mut a);
     let t8 = ty_bit8(&mut a);
@@ -7643,7 +7643,7 @@ pub fn expected_xor_affine_bv8_sound_hash() -> Result<Hash, holw_core::hol::HolE
 }
 
 /// Computes the exact expected canonical conclusion hash for Fragment 2's soundness theorem.
-pub fn expected_quad_poly_mod32_sound_hash() -> Result<Hash, holw_core::hol::HolError> {
+pub fn expected_quad_poly_mod32_sound_hash() -> Result<Hash, holw_sdk::hol::HolError> {
     let mut a = TheoryArena::new();
     register_decider_sigs(&mut a);
     let u = a.ty_u32();
@@ -7653,7 +7653,7 @@ pub fn expected_quad_poly_mod32_sound_hash() -> Result<Hash, holw_core::hol::Hol
 }
 
 /// Computes the exact expected canonical conclusion hash for Fragment 3's soundness theorem.
-pub fn expected_mask_xor_bv8_sound_hash() -> Result<Hash, holw_core::hol::HolError> {
+pub fn expected_mask_xor_bv8_sound_hash() -> Result<Hash, holw_sdk::hol::HolError> {
     let mut a = TheoryArena::new();
     register_decider_sigs(&mut a);
     let t8 = ty_bit8(&mut a);
@@ -7672,8 +7672,8 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use holw_core::core::Core;
-    use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+    use holw_sdk::core::Core;
+    use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 
     use super::{
         admit_decider_theories, expected_mask_xor_bv8_sound_hash,

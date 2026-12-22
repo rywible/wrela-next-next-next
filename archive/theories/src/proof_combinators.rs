@@ -11,14 +11,14 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, HolError, ProofOp, TermId, TermKind, TypeId,
     CONST_CHOICE,
 };
-use holw_core::holb::hash_thm_concl;
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true, ProofBuilder, C_AND, C_IMP};
 
 use crate::godel_switch::{

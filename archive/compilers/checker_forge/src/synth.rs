@@ -21,9 +21,9 @@ use archive_theories::prov_holw_v2::{
     mk_byte_lit, mk_nat_add, mk_nat_le, mk_nat_lt, mk_nat_mul, ty_byte, C_NAT_ADD,
     C_NAT_DIV, C_NAT_LE, C_NAT_LT, C_NAT_MOD, C_NAT_MUL, C_POW2_64,
 };
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, TermId, CONST_EQ};
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, TermId, CONST_EQ};
+use holw_sdk::sha256::Hash;
 use holw_sdk::v2::VM_MEM_BYTES;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
@@ -1923,8 +1923,8 @@ fn preserve_inv_across_reg_set(
     let _ = rhs_conj;
     // Check if `lhs_conj` is `inv_base vregs vmem vro` (3-arg app of a lambda)
     let is_nested_inv = match tp.arena().terms.get(lhs_conj) {
-        Ok(holw_core::hol::TermKind::App(f2, a3)) if *a3 == vro => {
-            matches!(tp.arena().terms.get(*f2), Ok(holw_core::hol::TermKind::App(_, a2)) if *a2 == vmem)
+        Ok(holw_sdk::hol::TermKind::App(f2, a3)) if *a3 == vro => {
+            matches!(tp.arena().terms.get(*f2), Ok(holw_sdk::hol::TermKind::App(_, a2)) if *a2 == vmem)
         }
         _ => false,
     };

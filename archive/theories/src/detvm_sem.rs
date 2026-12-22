@@ -9,20 +9,20 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{
     ConstSig, FoundationalAxiomKind, HolArena, TermId, TermKind, TypeId, CONST_PACK_WCHK_INPUT,
     CONST_U64_ADD, CONST_U64_LE, CONST_U64_SUB, CONST_VM_CALL_DEPTH, CONST_VM_DONE, CONST_VM_FUEL,
     CONST_VM_FUEL_LT, CONST_VM_FUNC, CONST_VM_GLOBAL, CONST_VM_INIT, CONST_VM_LOCAL,
     CONST_VM_MEM32, CONST_VM_MEM8, CONST_VM_MEM_LEN, CONST_VM_PC, CONST_VM_RESULT, CONST_VM_RET_OK,
     CONST_VM_RET_VAL, CONST_VM_RUN, CONST_WASM_BYTES, CONST_WASM_STEP,
 };
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{
     lift_detvm_block, CallPost, DetModule, DetVmBlockLift, VmBlockTerm, VmMemoryConfig,
 };
-use holw_core::wasm_axioms::{BlockAluOp, WasmBridgeAxiomKind};
+use holw_sdk::wasm_axioms::{BlockAluOp, WasmBridgeAxiomKind};
 use holw_sdk::{mk_c_and, mk_c_imp};
 
 use crate::logic::{
@@ -742,7 +742,7 @@ pub struct DetVmSemHashes {
 }
 
 pub fn admit_bridge_ax(tp: &mut TheoryProof<'_>, kind: WasmBridgeAxiomKind) -> Step {
-    let concl = holw_core::wasm_axioms::instantiate_wasm_bridge_axiom(tp.arena_mut(), kind)
+    let concl = holw_sdk::wasm_axioms::instantiate_wasm_bridge_axiom(tp.arena_mut(), kind)
         .expect("valid WasmBridgeAxiomKind")
         .concl;
     tp.foundational_axiom(FoundationalAxiomKind::WasmBridge(kind), concl)

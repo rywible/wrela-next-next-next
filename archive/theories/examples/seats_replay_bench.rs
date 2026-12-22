@@ -12,11 +12,11 @@ use archive_theories::{
     admit_seats_theory, machine_refinement_inventory, SeatsPremiseBoundary,
     LEAN_DEFINITION_INVENTORY,
 };
-use holw_core::cas::CasStore;
-use holw_core::core::Core;
-use holw_core::hol::HolArena;
-use holw_core::holb::decode_holb;
-use holw_core::sha256::to_hex;
+use holw_sdk::cas::CasStore;
+use holw_sdk::core::Core;
+use holw_sdk::hol::HolArena;
+use holw_sdk::holb::decode_holb;
+use holw_sdk::sha256::to_hex;
 
 fn main() {
     let mut cas_dir: Option<PathBuf> = None;

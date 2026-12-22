@@ -58,11 +58,11 @@ use archive_theories::godel_switch::{
     admit_switch_gate_base, prove_switch_gate_instance, verify_switch_gate_claim,
     SwitchGateInstanceParams,
 };
-use holw_core::core::Core;
-use holw_core::hol::HolArena;
-use holw_core::holb::decode_holb;
-use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
-use holw_core::sha256::{sha256, to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::hol::HolArena;
+use holw_sdk::holb::decode_holb;
+use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+use holw_sdk::sha256::{sha256, to_hex, Hash};
 use holw_sdk::WasmBuilder;
 use wrela_lower::{
     lower_wrapping_i32_expr, validate_emitted_wrapping_i32_bytes, DEFAULT_WRAPPING_I32_FUEL,

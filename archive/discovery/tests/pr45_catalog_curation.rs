@@ -13,11 +13,11 @@ use archive_discovery::{
     MechanicalCatalogRow, CATALOG_SCHEMA_VERSION, DEFAULT_DIGEST_ALG,
 };
 use archive_prelude::admit_prelude;
-use holw_core::core::Core;
-use holw_core::hol::{HolArena, ProofOp, TermKind, CONST_WASM_STEP};
-use holw_core::holb::encode_holb;
-use holw_core::relation::Relationship;
-use holw_core::sha256::{to_hex, Hash};
+use holw_sdk::core::Core;
+use holw_sdk::hol::{HolArena, ProofOp, TermKind, CONST_WASM_STEP};
+use holw_sdk::holb::encode_holb;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::{to_hex, Hash};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true, ProofBuilder};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);

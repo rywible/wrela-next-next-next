@@ -40,11 +40,11 @@ use archive_theories::inventions::{
 };
 use archive_theories::rewrites::admit_rewrite_theory_package;
 use archive_theories::seats::seats_spec_step_rust;
-use holw_core::core::Core;
-use holw_core::hol::HolArena;
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::Hash;
-use holw_core::wasm_axioms::SymbolicAluOp;
+use holw_sdk::core::Core;
+use holw_sdk::hol::HolArena;
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::Hash;
+use holw_sdk::wasm_axioms::SymbolicAluOp;
 
 // ============================================================================
 // Part 1: Plotkin Anti-Unification Over `WrappingI32Expr`

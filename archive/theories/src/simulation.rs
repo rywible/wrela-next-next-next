@@ -9,10 +9,10 @@
 //! relational forward-simulation and live-migration observation-equality
 //! theorems.
 
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{ConstSig, HolArena, TermId, TypeId};
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{ConstSig, HolArena, TermId, TypeId};
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
 use holw_sdk::{mk_c_and, mk_c_imp, mk_c_true};
 
 use crate::logic::{
@@ -3545,8 +3545,8 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use holw_core::core::Core;
-    use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+    use holw_sdk::core::Core;
+    use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
 
     use super::admit_simulation;
 

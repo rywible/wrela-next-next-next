@@ -15,12 +15,12 @@ use archive_provers::{
     admit_wrapping_i32_theory_library, benchmark_composite_wrapping_i32_expr,
     AdmittedTheoryLibrary,
 };
-use holw_core::core::Core;
-use holw_core::hol::HolArena;
-use holw_core::holb::decode_holb;
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
-use holw_core::wasm_axioms::SymbolicAluOp;
+use holw_sdk::core::Core;
+use holw_sdk::hol::HolArena;
+use holw_sdk::holb::decode_holb;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
+use holw_sdk::wasm_axioms::SymbolicAluOp;
 use wrela_lower::{
     extract_wrapping_i32_machine_spec, lower_wrapping_i32_expr,
     validate_emitted_wrapping_i32_bytes, DEFAULT_WRAPPING_I32_FUEL, DEFAULT_WRAPPING_I32_PROBES,
@@ -784,11 +784,11 @@ mod tests {
         admit_wrapping_i32_theory_library, benchmark_composite_wrapping_i32_expr,
         discover_admitted_theory_library, prove_and_admit_rewrite_with_reuse,
     };
-    use holw_core::core::{Core, CoreError};
-    use holw_core::hol::{HolArena, ProofOp};
-    use holw_core::holb::decode_holb;
-    use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-    use holw_core::sha256::Hash;
+    use holw_sdk::core::{Core, CoreError};
+    use holw_sdk::hol::{HolArena, ProofOp};
+    use holw_sdk::holb::decode_holb;
+    use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+    use holw_sdk::sha256::Hash;
     use wrela_ir::compile_wrela_file;
 
     use crate::producer::{OptimizerProducer, ProducerContext};

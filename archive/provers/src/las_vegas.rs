@@ -26,11 +26,11 @@ use archive_theories::logic::{
     admit_or_reuse_def_const, admit_unfold_eq, mk_c_forall, mk_c_or, mk_lam, ty_pair, Step,
     TheoryArena, TheoryProof,
 };
-use holw_core::core::Core;
-use holw_core::hol::{ConstSig, HolArena, HolError, TermId, TermKind, CONST_CHOICE};
-use holw_core::holb::hash_thm_concl;
-use holw_core::relation::Relationship;
-use holw_core::sha256::Hash;
+use holw_sdk::core::Core;
+use holw_sdk::hol::{ConstSig, HolArena, HolError, TermId, TermKind, CONST_CHOICE};
+use holw_sdk::holb::hash_thm_concl;
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::Hash;
 use holw_sdk::detwasm::{eval_module_bytes, parse_det_wasm, Trap, Val, VmOutcome};
 use holw_sdk::{mk_c_and, mk_c_imp, mk_eval_eq_term, mk_le32_input};
 
@@ -770,8 +770,8 @@ pub fn certify_and_admit_las_vegas_wrapper(
 
 #[cfg(test)]
 mod tests {
-    use holw_core::core::Core;
-    use holw_core::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
+    use holw_sdk::core::Core;
+    use holw_sdk::relation::ALLOWED_FOUNDATIONAL_AXIOMS;
     use holw_sdk::WasmBuilder;
 
     use super::*;

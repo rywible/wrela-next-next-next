@@ -30,10 +30,10 @@ use archive_theories::probability::{
     prove_bignat_pow, prove_bignat_suc, prove_freivalds_pow2_error_bound, prove_is_prime_concrete,
     prove_sz_pow2_error_bound, BigNat, ProbabilityTheoryHashes, C_IS_MPOLY_DEG_LE,
 };
-use holw_core::core::{Core, CoreError};
-use holw_core::hol::{HolArena, HolError, TermId, TermKind, TypeId};
-use holw_core::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
-use holw_core::sha256::{sha256, to_hex, Hash};
+use holw_sdk::core::{Core, CoreError};
+use holw_sdk::hol::{HolArena, HolError, TermId, TermKind, TypeId};
+use holw_sdk::relation::{Relationship, ALLOWED_FOUNDATIONAL_AXIOMS};
+use holw_sdk::sha256::{sha256, to_hex, Hash};
 use holw_sdk::detwasm::{Val, VmOutcome};
 use holw_sdk::{mk_c_and, mk_c_imp, ProofBuilder};
 
@@ -1177,7 +1177,7 @@ fn prove_matrix_spec_is_mat_mod(
                 let lam = mk_lam(tp.arena_mut(), 1, tv0, body);
                 let eq_t = tp.arena_mut().mk_eq_typed(ft, lam, vf);
                 let ax = tp.foundational_axiom(
-                    holw_core::hol::FoundationalAxiomKind::HolEta,
+                    holw_sdk::hol::FoundationalAxiomKind::HolEta,
                     eq_t,
                 );
                 let it = tp.inst_type(ax, vec![(0, lnat), (1, b)]);

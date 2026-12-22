@@ -2,9 +2,9 @@
 //! No appeal to an equivalence between the two instruction schedules is needed.
 use crate::detvm_k1::admit_k1_unconditional_soundness;
 use crate::detvm_sem::DetVmSemHashes;
-use holw_core::core::{build_register_checker_holb, Core, CoreError};
-use holw_core::relation::Relationship;
-use holw_core::sha256::{sha256, Hash};
+use holw_sdk::core::{build_register_checker_holb, Core, CoreError};
+use holw_sdk::relation::Relationship;
+use holw_sdk::sha256::{sha256, Hash};
 
 pub fn admit_k2_unconditional_soundness(
     core: &mut Core,
