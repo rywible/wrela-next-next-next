@@ -6135,10 +6135,12 @@ fn dispatch_native_calibration(
             if let Some(runner) = resolve_wasmtime_runner()? {
                 return run_external_wasmtime_runner(&runner, cases, rounds, cache_mode, seed);
             }
-            if let Some(res) = run_wasmtime_cli_calibration_with_mode(cases, rounds, cache_mode, seed)? {
-                return Ok(res);
+            // Prefer steady-state execution over timing one CLI startup per input.
+            if detect_command_exists("node") {
+                return run_node_v8_calibration_with_mode(cases, rounds, cache_mode, seed);
             }
-            run_node_v8_calibration_with_mode(cases, rounds, cache_mode, seed)
+            run_wasmtime_cli_calibration_with_mode(cases, rounds, cache_mode, seed)?
+                .ok_or_else(|| CostEvalError::Calibration("no compatible native Wasm runtime".to_owned()))
         }
     }
 }
