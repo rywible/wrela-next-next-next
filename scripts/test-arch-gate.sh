@@ -33,8 +33,8 @@ git -C "$TMP" config user.email "test@example.com"
 
 mkdir -p \
   "$TMP/core" \
-  "$TMP/specs/bridges/src" \
-  "$TMP/specs/policy/src" \
+  "$TMP/specs/policy" \
+  "$TMP/specs/targets/wasm" \
   "$TMP/specs/contracts" \
   "$TMP/archive/theories/src" \
   "$TMP/archive/prelude/src" \
@@ -49,11 +49,16 @@ mkdir -p \
   "$TMP/.agents/skills/wrela-rsi/scripts" \
   "$TMP/.agents/skills/wrela-specs"
 
-# Copy real Layer-0 core/seed + Layer-1 core manifest + core/src/*.rs + docs/tcb.lock so real check-core-gate.sh runs unmodified.
+# Copy real sole Layer-0 core/seed + thin Rust bridge core/src/*.rs + docs/tcb.lock + Category-2 C99 launchers so real check-core-gate.sh runs unmodified.
 cp "$ROOT_DIR/core/Cargo.toml" "$TMP/core/Cargo.toml"
 cp -R "$ROOT_DIR/core/src" "$TMP/core/src"
 mkdir -p "$TMP/core/seed"
 cp "$ROOT_DIR/core/seed/"*.c "$ROOT_DIR/core/seed/"*.h "$ROOT_DIR/core/seed/Makefile" "$ROOT_DIR/core/seed/.gitignore" "$TMP/core/seed/"
+cp "$ROOT_DIR/specs/policy/launcher.c" "$ROOT_DIR/specs/policy/hash_abi.h" "$TMP/specs/policy/"
+if [[ -f "$ROOT_DIR/specs/targets/wasm/effect_launcher.c" ]]; then
+  cp "$ROOT_DIR/specs/targets/wasm/effect_launcher.c" "$TMP/specs/targets/wasm/"
+fi
+cp "$ROOT_DIR/specs/contracts/seats.wrela" "$ROOT_DIR/specs/contracts/seats.hol" "$TMP/specs/contracts/"
 cp "$ROOT_DIR/docs/tcb.lock" "$TMP/docs/tcb.lock"
 cp "$ROOT_DIR/docs/tcb.md" "$TMP/docs/tcb.md"
 cp "$ROOT_DIR/.github/CODEOWNERS" "$TMP/.github/CODEOWNERS"
@@ -73,52 +78,30 @@ for hk in pre-commit pre-merge-commit reference-transaction pre-push; do
 done
 chmod +x "$TMP/.agents/skills/wrela-rsi/scripts/check-rsi-boundaries.sh"
 
-# Minimal zero-external-dep workspace for fast genuine --offline --locked clippy + release test.
+# Minimal zero-external-dep post-PR-50/PR-50b workspace (0 Cargo crates under specs/).
 cat > "$TMP/Cargo.toml" <<'EOF'
 [workspace]
 resolver = "2"
 members = [
     "core",
-    "specs/bridges",
-    "specs/policy",
     "archive/theories",
     "archive/prelude",
     "tools/wrela_cli",
 ]
 EOF
 
-cat > "$TMP/specs/bridges/Cargo.toml" <<'EOF'
+cat > "$TMP/archive/theories/Cargo.toml" <<'EOF'
 [package]
-name = "specs-bridges"
+name = "archive-theories"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
 holw-core = { path = "../../core" }
 EOF
-cat > "$TMP/specs/bridges/src/lib.rs" <<'EOF'
-pub fn bridge_marker() -> u32 {
+cat > "$TMP/archive/theories/src/lib.rs" <<'EOF'
+pub fn theory_marker() -> u32 {
     holw_core::kernel::KERNEL_ABI_VERSION
-}
-EOF
-
-cat > "$TMP/specs/policy/Cargo.toml" <<'EOF'
-[package]
-name = "specs-policy"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-holw-core = { path = "../../core" }
-specs-bridges = { path = "../bridges" }
-archive-theories = { path = "../../archive/theories" }
-
-[dev-dependencies]
-archive-prelude = { path = "../../archive/prelude" }
-EOF
-cat > "$TMP/specs/policy/src/lib.rs" <<'EOF'
-pub fn policy_marker() -> u32 {
-    specs_bridges::bridge_marker() + archive_theories::theory_marker()
 }
 
 #[cfg(test)]
@@ -150,23 +133,8 @@ mod tests {
                 Err(e) => panic!("unexpected error probing '{tool}': {e}"),
             }
         }
-        assert_eq!(super::policy_marker(), 2);
+        assert_eq!(super::theory_marker(), 2);
     }
-}
-EOF
-
-cat > "$TMP/archive/theories/Cargo.toml" <<'EOF'
-[package]
-name = "archive-theories"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-holw-core = { path = "../../core" }
-EOF
-cat > "$TMP/archive/theories/src/lib.rs" <<'EOF'
-pub fn theory_marker() -> u32 {
-    1
 }
 EOF
 
@@ -208,7 +176,6 @@ fn main() {
 EOF
 
 echo '{"schema_version":1,"digest_alg":"v1:sha256","entry_id":1,"thm_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","statement_digest":"1111111111111111111111111111111111111111111111111111111111111111"}' > "$TMP/archive/catalog/mechanical.jsonl"
-echo "// contract" > "$TMP/specs/contracts/seats.wrela"
 echo "{}" > "$TMP/archive/cas/manifest.json"
 echo "fixture" > "$TMP/tests/fixtures/pinned.holb"
 
@@ -277,39 +244,57 @@ echo "// archive tail" >> "$TMP/archive/theories/src/lib.rs"
 git -C "$TMP" commit -am "commit 3: archive tail" -q
 assert_gate_fail "mixed commit inside multi-commit branch" "mixes multiple disjoint write zones" --base main --fast
 
-# 2. Reject new illegal specs/ -> archive/ and specs/ -> tools/ Cargo edges.
-reset_branch "feat/bad-dag-archive"
-cat >> "$TMP/specs/bridges/Cargo.toml" <<'EOF'
-archive-prelude = { path = "../../archive/prelude" }
-EOF
-CARGO_TARGET_DIR="$CARGO_TARGET" cargo generate-lockfile --offline --manifest-path "$TMP/Cargo.toml" >/dev/null 2>&1
-git -C "$TMP" commit -am "specs: illegal edge specs-bridges -> archive-prelude" -q
-assert_gate_fail "illegal specs/ -> archive/ Cargo edge" "forbidden specs/ -> archive/ dependency edge" --base main --fast
-
-reset_branch "feat/bad-dag-promote-dev"
-cat > "$TMP/specs/policy/Cargo.toml" <<'EOF'
+# 2. Reject ANY specs/ -> archive/ (normal or dev) and specs/ -> tools/ Cargo edges (zero allowlist post-PR-50b),
+#    and reject any specs/contracts/*.wrela missing a pinned sibling .hol file.
+add_synthetic_specs_crate() {
+  local deps_toml="$1"
+  mkdir -p "$TMP/specs/synth_spec/src"
+  cat > "$TMP/specs/synth_spec/Cargo.toml" <<EOF
 [package]
-name = "specs-policy"
+name = "synth-spec"
 version = "0.1.0"
 edition = "2021"
 
-[dependencies]
-holw-core = { path = "../../core" }
-specs-bridges = { path = "../bridges" }
-archive-theories = { path = "../../archive/theories" }
-archive-prelude = { path = "../../archive/prelude" }
+$deps_toml
 EOF
-CARGO_TARGET_DIR="$CARGO_TARGET" cargo generate-lockfile --offline --manifest-path "$TMP/Cargo.toml" >/dev/null 2>&1
-git -C "$TMP" commit -am "specs: promote dev dep to normal" -q
-assert_gate_fail "promoting archive-prelude from dev to normal" "forbidden specs/ -> archive/ dependency edge" --base main --fast
+  cat > "$TMP/specs/synth_spec/src/lib.rs" <<'EOF'
+pub fn marker() -> u32 { 1 }
+EOF
+  cat > "$TMP/Cargo.toml" <<'EOF'
+[workspace]
+resolver = "2"
+members = [
+    "core",
+    "specs/synth_spec",
+    "archive/theories",
+    "archive/prelude",
+    "tools/wrela_cli",
+]
+EOF
+  CARGO_TARGET_DIR="$CARGO_TARGET" cargo generate-lockfile --offline --manifest-path "$TMP/Cargo.toml" >/dev/null 2>&1
+  git -C "$TMP" add Cargo.toml Cargo.lock specs/synth_spec
+}
+
+reset_branch "feat/bad-dag-archive"
+add_synthetic_specs_crate $'[dependencies]\narchive-prelude = { path = "../../archive/prelude" }'
+git -C "$TMP" commit -m "specs: illegal edge synth-spec -> archive-prelude" -q
+assert_gate_fail "illegal specs/ -> archive/ Cargo edge (normal)" "forbidden specs/ -> archive/ dependency edge" --base main --fast
+
+reset_branch "feat/bad-dag-archive-dev"
+add_synthetic_specs_crate $'[dev-dependencies]\narchive-prelude = { path = "../../archive/prelude" }'
+git -C "$TMP" commit -m "specs: illegal dev edge synth-spec -> archive-prelude" -q
+assert_gate_fail "illegal specs/ -> archive/ Cargo edge (dev)" "forbidden specs/ -> archive/ dependency edge" --base main --fast
 
 reset_branch "feat/bad-dag-tools"
-cat >> "$TMP/specs/bridges/Cargo.toml" <<'EOF'
-wrela-cli = { path = "../../tools/wrela_cli" }
-EOF
-CARGO_TARGET_DIR="$CARGO_TARGET" cargo generate-lockfile --offline --manifest-path "$TMP/Cargo.toml" >/dev/null 2>&1
-git -C "$TMP" commit -am "specs: illegal edge specs-bridges -> wrela-cli" -q
+add_synthetic_specs_crate $'[dependencies]\nwrela-cli = { path = "../../tools/wrela_cli" }'
+git -C "$TMP" commit -m "specs: illegal edge synth-spec -> wrela-cli" -q
 assert_gate_fail "illegal specs/ -> tools/ Cargo edge" "forbidden specs/ -> tools/ dependency edge" --base main --fast
+
+reset_branch "feat/unpinned-contract"
+echo "// unpinned contract" > "$TMP/specs/contracts/unpinned.wrela"
+git -C "$TMP" add specs/contracts/unpinned.wrela
+git -C "$TMP" commit -m "specs: contract missing pinned .hol" -q
+assert_gate_fail "unpinned .wrela contract without sibling .hol" "missing pinned sibling specs/contracts/unpinned.hol" --base main --fast
 
 # 3. Reject committed Category-3b scratch (conjectures.jsonl, stray .holb, stray .wchk, cas/, *.tmp).
 reset_branch "feat/scratch-conjectures"
@@ -361,7 +346,7 @@ git -C "$TMP" commit -am "archive: clean improvement" -q
 assert_gate_fail "--stamp-tree rejected under --fast" "--stamp-tree requires --full mode" --base main --fast --stamp-tree
 
 # Prove WITHOUT scrubber, fake lean/coqc/ccomp on PATH makes proof_assistants_absent_from_path FAIL!
-if neg_out="$(PATH="$FAKE_PA_BIN:$PATH" CARGO_TARGET_DIR="$CARGO_TARGET" cargo test --manifest-path "$TMP/Cargo.toml" --offline --locked -p specs-policy 2>&1)"; then
+if neg_out="$(PATH="$FAKE_PA_BIN:$PATH" CARGO_TARGET_DIR="$CARGO_TARGET" cargo test --manifest-path "$TMP/Cargo.toml" --offline --locked -p archive-theories 2>&1)"; then
   echo "FAIL (unscrubbed PATH negative control): expected test to fail when fake lean/coqc/ccomp are on PATH" >&2
   exit 1
 fi

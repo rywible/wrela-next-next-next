@@ -391,80 +391,61 @@ for rel, full in rs_files:
             print(f"FAIL: forbidden escape hatch `{label}` in {rel}:{lineno}", file=sys.stderr)
             sys.exit(1)
 
-# 2. Exact 6-bit ALLOWED_FOUNDATIONAL_AXIOMS check
-rel_src = strip_comments_and_strings(open(os.path.join(core_src, "relation.rs"), encoding="utf-8").read())
-m_ax = re.search(r"pub\s+const\s+ALLOWED_FOUNDATIONAL_AXIOMS\s*:\s*u32\s*=\s*([^;]+);", rel_src)
-if not m_ax:
-    print("FAIL: ALLOWED_FOUNDATIONAL_AXIOMS definition not found in core/src/relation.rs", file=sys.stderr)
-    sys.exit(1)
-expected_ax_terms = [
-    "AxiomSet::HOL_ETA.0",
-    "AxiomSet::HOL_CHOICE.0",
-    "AxiomSet::HOL_INFINITY.0",
-    "AxiomSet::WASM_EVAL_REFL.0",
-    "AxiomSet::WASM_SMALL_STEP.0",
-    "AxiomSet::WASM_BYTECODE_BRIDGE.0",
+# 2. Sole Layer-0 TCB invariants (PR-50): exact thin Rust bridge inventory,
+#    retired Layer-1 / core_aeneas / specs-bridges / Rust specs-policy absence,
+#    and zero Wasm axiom tokens anywhere in core/.
+expected_bridge_rs = [
+    "core/src/lib.rs",
+    "core/src/main.rs",
+    "core/src/seed.rs",
 ]
-got_ax_terms = [t.strip() for t in m_ax.group(1).split("|")]
-if got_ax_terms != expected_ax_terms:
-    print(f"FAIL: ALLOWED_FOUNDATIONAL_AXIOMS mismatch: {got_ax_terms} != {expected_ax_terms}", file=sys.stderr)
+actual_bridge_rs = [rel for rel, _ in rs_files]
+if actual_bridge_rs != expected_bridge_rs:
+    print(
+        f"FAIL: core/src/ thin Rust bridge inventory mismatch: got {actual_bridge_rs}, expected {expected_bridge_rs}",
+        file=sys.stderr,
+    )
     sys.exit(1)
 
-hol_src = strip_comments_and_strings(open(os.path.join(core_src, "hol.rs"), encoding="utf-8").read())
-m_ax_impl = re.search(r"impl\s+AxiomSet\s*\{(.*?)\n\}", hol_src, re.S)
-if not m_ax_impl:
-    print("FAIL: impl AxiomSet not found in core/src/hol.rs", file=sys.stderr)
-    sys.exit(1)
-ax_consts = re.findall(r"pub\s+const\s+([A-Z0-9_]+)\s*:\s*Self\s*=\s*Self\(([^)]+)\);", m_ax_impl.group(1))
-expected_ax_consts = [
-    ("EMPTY", "0"),
-    ("HOL_ETA", "1 << 0"),
-    ("HOL_CHOICE", "1 << 1"),
-    ("HOL_INFINITY", "1 << 2"),
-    ("WASM_EVAL_REFL", "1 << 3"),
-    ("WASM_SMALL_STEP", "1 << 4"),
-    ("WASM_BYTECODE_BRIDGE", "1 << 5"),
+retired_paths = [
+    "verification/core_aeneas",
+    "specs/bridges",
+    "specs/policy/Cargo.toml",
+    "specs/policy/src",
 ]
-if [(k, " ".join(v.split())) for k, v in ax_consts] != expected_ax_consts:
-    print(f"FAIL: AxiomSet bit definitions mismatch: {ax_consts}", file=sys.stderr)
-    sys.exit(1)
+for rel in retired_paths:
+    if os.path.exists(os.path.join(root_dir, rel)):
+        print(f"FAIL: retired legacy path must not exist post-PR-50/PR-50b: {rel}", file=sys.stderr)
+        sys.exit(1)
 
-# 3. Exact 18-variant ProofOp enum check (including byte and block reflection)
-m_op = re.search(r"pub\s+enum\s+ProofOp\s*\{(.*?)\n\}", hol_src, re.S)
-if not m_op:
-    print("FAIL: pub enum ProofOp not found in core/src/hol.rs", file=sys.stderr)
-    sys.exit(1)
-body = m_op.group(1)
-# Split top-level comma-separated variants (ignoring commas inside () or {})
-variants = []
-cur = []
-depth = 0
-for ch in body:
-    if ch in "({":
-        depth += 1
-        cur.append(ch)
-    elif ch in ")}":
-        depth -= 1
-        cur.append(ch)
-    elif ch == "," and depth == 0:
-        tok = "".join(cur).strip()
-        if tok:
-            variants.append(re.split(r"[\s(\{]", tok, maxsplit=1)[0])
-        cur = []
-    else:
-        cur.append(ch)
-tok = "".join(cur).strip()
-if tok:
-    variants.append(re.split(r"[\s(\{]", tok, maxsplit=1)[0])
+forbidden_wasm_tokens = (
+    "WASM_EVAL_REFL",
+    "WASM_SMALL_STEP",
+    "WASM_BYTECODE_BRIDGE",
+    "WasmAxiomKind",
+)
+wasm_token_re = re.compile(r"\b(?:" + "|".join(forbidden_wasm_tokens) + r")\b")
+core_root = os.path.join(root_dir, "core")
+for dirpath, dirnames, filenames in os.walk(core_root):
+    dirnames[:] = [d for d in dirnames if d not in ("build", "target")]
+    for fn in filenames:
+        if not fn.endswith((".rs", ".c", ".h", ".toml", ".md")):
+            continue
+        full = os.path.join(dirpath, fn)
+        rel = os.path.relpath(full, root_dir).replace(os.sep, "/")
+        text = open(full, "r", encoding="utf-8", errors="ignore").read()
+        m = wasm_token_re.search(text)
+        if m:
+            lineno = text[:m.start()].count("\n") + 1
+            print(f"FAIL: forbidden retired Wasm axiom token `{m.group(0)}` in {rel}:{lineno}", file=sys.stderr)
+            sys.exit(1)
 
-expected_variants = [
-    "Refl", "Trans", "MkComb", "Abs", "Beta", "Assume", "EqMp", "DeductAntisym",
-    "InstType", "InstTerm", "DefConst", "DefType", "FoundationalAxiom", "RefThm", "WasmEval",
-    "WasmBridge", "WasmBytes", "WasmStepRefl",
-]
-if variants != expected_variants:
-    print(f"FAIL: ProofOp variants mismatch ({len(variants)}): {variants} != {expected_variants}", file=sys.stderr)
-    sys.exit(1)
+# 3. Verify Layer-0 core/seed/core.h pins exact 0x07 foundational axiom mask.
+core_h_raw = open(os.path.join(root_dir, "core", "seed", "core.h"), "r", encoding="utf-8").read()
+for req_ax in ("AX_ETA = 1", "AX_CHOICE = 2", "AX_INFINITY = 4", "ALLOWED_AXIOMS = 7"):
+    if req_ax not in core_h_raw:
+        print(f"FAIL: core/seed/core.h missing required 0x07 axiom constant `{req_ax}`", file=sys.stderr)
+        sys.exit(1)
 
 # 4. Layer 0 (core/seed/) C99 strictness, <= 950 logic LOC cap, and dual-family lockfile verification
 seed_dir = os.path.join(root_dir, "core", "seed")
@@ -640,7 +621,60 @@ for req_flag in ("-std=c99", "-pedantic", "-Wall", "-Wextra", "-Werror", "-O2"):
         print(f"FAIL: core/seed/Makefile CFLAGS missing required flag `{req_flag}`", file=sys.stderr)
         sys.exit(1)
 
-# 5. Layer 1 (SHA-256) + Layer 0 (v2:sha512+sha3_512) lockfile verification (docs/tcb.lock)
+# 5. PR-50b Category-2 C99 launcher LOC caps and pinned .hol contract coverage
+def count_c_nbnc(rel_path: str) -> int:
+    raw = open(os.path.join(root_dir, rel_path), "r", encoding="utf-8").read()
+    stripped = strip_c_comments_and_strings(raw)
+    return sum(1 for ln in stripped.splitlines() if ln.strip())
+
+launcher_caps = [
+    ("specs/policy/launcher.c", 160, True),
+    ("specs/policy/hash_abi.h", 55, True),
+    ("specs/targets/wasm/effect_launcher.c", 80, False),
+]
+launcher_stats = []
+for rel_path, cap, required in launcher_caps:
+    full_path = os.path.join(root_dir, rel_path)
+    if not os.path.isfile(full_path):
+        if required:
+            print(f"FAIL: missing required PR-50b C99 file {rel_path}", file=sys.stderr)
+            sys.exit(1)
+        continue
+    nbnc = count_c_nbnc(rel_path)
+    if nbnc > cap:
+        print(f"FAIL: {rel_path} nbnc LOC {nbnc} exceeds PR-50b hard cap {cap}", file=sys.stderr)
+        sys.exit(1)
+    launcher_stats.append(f"{os.path.basename(rel_path)}={nbnc}/{cap}")
+
+contracts_dir = os.path.join(root_dir, "specs", "contracts")
+if not os.path.isdir(contracts_dir):
+    print(f"FAIL: missing specs/contracts directory {contracts_dir}", file=sys.stderr)
+    sys.exit(1)
+wrela_contracts = sorted(
+    fn for fn in os.listdir(contracts_dir)
+    if fn.endswith(".wrela") and os.path.isfile(os.path.join(contracts_dir, fn))
+)
+if not wrela_contracts:
+    print("FAIL: expected at least one specs/contracts/*.wrela contract", file=sys.stderr)
+    sys.exit(1)
+pin_line_re = re.compile(r"^\(pin [0-9a-f]{256}\)$")
+for wfn in wrela_contracts:
+    stem = wfn[:-len(".wrela")]
+    hol_rel = f"specs/contracts/{stem}.hol"
+    hol_full = os.path.join(contracts_dir, f"{stem}.hol")
+    if not os.path.isfile(hol_full):
+        print(f"FAIL: contract specs/contracts/{wfn} is missing pinned sibling {hol_rel}", file=sys.stderr)
+        sys.exit(1)
+    non_empty = [ln.strip() for ln in open(hol_full, "r", encoding="utf-8") if ln.strip()]
+    if not non_empty or not pin_line_re.match(non_empty[-1]):
+        last_repr = non_empty[-1] if non_empty else "<empty>"
+        print(
+            f"FAIL: pinned contract {hol_rel} must end with '(pin <256hex>)', got: {last_repr!r}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+# 6. Thin Rust bridge (SHA-256) + sole Layer-0 C99 (v2:sha512+sha3_512) lockfile verification (docs/tcb.lock)
 if not os.path.isfile(tcb_lock):
     print(f"FAIL: missing TCB lockfile {tcb_lock}", file=sys.stderr)
     sys.exit(1)
@@ -713,7 +747,7 @@ for rel in seed_locked_files:
         )
         sys.exit(1)
 
-# 6. CODEOWNERS coverage check
+# 7. CODEOWNERS coverage check
 if not os.path.isfile(codeowners):
     print(f"FAIL: missing {codeowners}", file=sys.stderr)
     sys.exit(1)
@@ -740,9 +774,10 @@ for req in required_paths:
         sys.exit(1)
 
 print(
-    f"PASS: Layer 0 + Layer 1 TCB gate verified "
-    f"({len(seed_locked_files)} Layer-0 v2 files, {seed_logic_loc}/950 logic LOC; "
-    f"{len(expected_v1_files)} Layer-1 files, 6 axioms, 18 ProofOps, 0 panic paths, 0 escape hatches)."
+    f"PASS: sole Layer-0 C99 TCB gate verified "
+    f"({len(seed_locked_files)} core/seed v2 files, {seed_logic_loc}/950 logic LOC, 0x07 axioms; "
+    f"{len(expected_v1_files)} thin Rust bridge files, 0 panic paths, 0 escape hatches; "
+    f"{', '.join(launcher_stats)}; {len(wrela_contracts)} pinned .hol contracts)."
 )
 PY
 

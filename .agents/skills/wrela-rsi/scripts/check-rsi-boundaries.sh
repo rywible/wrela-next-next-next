@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Mechanical boundary and write-zone check for Wrela RSI Step 1 (builder) and Step 2 (curator).
-# Tightened in Stage 4 PR-46c: delegates core/DAG/isolation/scratch checks to
+# Tightened in Stage 4 PR-46c / PR-50 / PR-50b: delegates sole Layer-0 C99 core/seed/ TCB,
+# zero-edge specs/->archive/|tools/ DAG, per-commit isolation, and scratch checks to
 # scripts/check-arch-gate.sh --fast, blocks edits to kernel governance paths
 # (AGENTS.md, .agents/, .githooks/, .github/, gate/merge scripts) from builder/curator
 # zones, and forbids Coq/CompCert/Lean/Aeneas subprocess invocations outside verification/.
