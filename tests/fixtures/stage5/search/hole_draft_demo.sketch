@@ -1,0 +1,6 @@
+// ProofSketch fixture with a Hole step -> lowers to Lock 2 §3.2 `.hld2` draft (zero `DEF_*` ops).
+sketch hole_draft_demo {
+  assume h0: (eq bool (fvar 1 bool) (fvar 2 bool));
+  goal (eq bool (fvar 2 bool) (fvar 1 bool));
+  hole 0 "prove_sym_subgoal";
+}

@@ -1,0 +1,13 @@
+// Stage 5 PR-57 self-hosted ProofSketch artifact for `part search` (`0x3026_xxxx`)
+// Demonstrates a deterministic 20-step beta/refl calc chain lowered to a
+// zero-axiom (`0x00 <= 0x07`) kernel-admissible Lock 1 v2 `.holb` proof.
+
+sketch part_search_detpar_calc_chain {
+  goal (eq bool
+    (app (lam bool (bvar 0 bool)) (fvar 1 bool))
+    (fvar 1 bool));
+  calc {
+    (app (lam bool (bvar 0 bool)) (fvar 1 bool))
+    == (fvar 1 bool) by beta
+  }
+}

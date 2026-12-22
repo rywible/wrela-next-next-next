@@ -1,0 +1,31 @@
+// 20-step ProofSketch `calc` benchmark fixture (Lock 2 §3.4 & §6.3: <= 100 ms gate).
+// Each step performs a genuine HOL-W beta reduction (alternating forward & symmetric beta)
+// chained by 19 `TRANS` ops into a single closed zero-axiom `.holb` theorem admissible in `SeedCore`.
+sketch calc_20_steps {
+  goal (eq bool
+    (app (lam bool (bvar 0 bool)) (fvar 1 bool))
+    (fvar 1 bool));
+  calc {
+    (app (lam bool (bvar 0 bool)) (fvar 1 bool))
+    == (fvar 1 bool) by beta
+    == (app (lam bool (bvar 0 bool)) (fvar 1 bool)) by beta
+    == (fvar 1 bool) by beta
+    == (app (lam bool (bvar 0 bool)) (fvar 1 bool)) by beta
+    == (fvar 1 bool) by beta
+    == (app (lam bool (bvar 0 bool)) (fvar 1 bool)) by beta
+    == (fvar 1 bool) by beta
+    == (app (lam bool (bvar 0 bool)) (fvar 1 bool)) by beta
+    == (fvar 1 bool) by beta
+    == (app (lam bool (bvar 0 bool)) (fvar 1 bool)) by beta
+    == (fvar 1 bool) by beta
+    == (app (lam bool (bvar 0 bool)) (fvar 1 bool)) by beta
+    == (fvar 1 bool) by beta
+    == (app (lam bool (bvar 0 bool)) (fvar 1 bool)) by beta
+    == (fvar 1 bool) by beta
+    == (app (lam bool (bvar 0 bool)) (fvar 1 bool)) by beta
+    == (fvar 1 bool) by beta
+    == (app (lam bool (bvar 0 bool)) (fvar 1 bool)) by beta
+    == (fvar 1 bool) by beta
+    == (fvar 1 bool) by refl
+  }
+}

@@ -1,0 +1,123 @@
+machine Search strength underspec_detpar defaults SafeDefaultsV1 {
+  type OpTag = 1..5
+  type ProposalKind = 1..5
+  type EffectTag = 0..9
+  type StreamId = 1..2
+  type LaneCount = 1..64
+
+  effect EmitJson(stream: U32, data: Bytes)
+
+  state last_op: OpTag = 1
+  state last_proposal_kind: ProposalKind = 1
+  state last_fuel_used: U64 = 0
+  state unified_fuel_budget: U64 = 500000000
+  state peak_mem_bytes: U64 = 0
+  state max_search_mem_bytes: U64 = 268435456
+  state seen_tags: Set<EffectTag> cap 10 = {}
+  state lanes_verified_eq: Bool = true
+  state hints_accepted_untrusted: U32 = 0
+  state dry_run_no_writes: Bool = true
+  state emitted_plans: U32 = 0
+
+  view allowed_mask_0x0080(tag: EffectTag): Bool = tag == 7
+  view fuel_within_unified_budget: Bool = last_fuel_used <= unified_fuel_budget
+  view mem_within_cap: Bool = peak_mem_bytes <= max_search_mem_bytes
+  view valid_proposal_kind(k: ProposalKind): Bool = 1 <= k and k <= 5
+
+  invariant only_emit_json_mask_0x0080: seen_tags subseteq {7}
+  invariant unified_compile_fuel_bounded: last_fuel_used <= unified_fuel_budget
+  invariant peak_memory_bounded: peak_mem_bytes <= max_search_mem_bytes
+  invariant detpar_lane_invariance: lanes_verified_eq == true
+  invariant valid_proposal_tag: valid_proposal_kind(last_proposal_kind)
+  invariant dry_run_preserves_zero_writes: dry_run_no_writes == true
+
+  contract part_search_c_part_search_spec {
+    require seen_tags subseteq {7}
+    require last_fuel_used <= unified_fuel_budget
+    require peak_mem_bytes <= max_search_mem_bytes
+    require lanes_verified_eq == true
+    require valid_proposal_kind(last_proposal_kind)
+  }
+
+  on compile_joint(mir2: Bytes, weights: Bytes, hints: Bytes, lanes: LaneCount, report_json: Bytes) auth public within 500_000_000 fuel and 268_435_456 bytes {
+    require lanes >= 1 else Rejected
+    emit EmitJson(1, report_json)
+    next last_op = 1
+    next last_proposal_kind = 1
+    next last_fuel_used = 1024
+    next peak_mem_bytes = 1048576
+    next seen_tags = seen_tags union {7}
+    next hints_accepted_untrusted = hints_accepted_untrusted + 1
+    reply Ok
+  }
+
+  on lower_sketch(sketch_bytes: Bytes, catalog_idx: Bytes, report_json: Bytes) auth public within 100_000_000 fuel and 67_108_864 bytes {
+    emit EmitJson(1, report_json)
+    next last_op = 2
+    next last_proposal_kind = 2
+    next last_fuel_used = 512
+    next peak_mem_bytes = 524288
+    next seen_tags = seen_tags union {7}
+    reply Ok
+  }
+
+  on forge_checker(check_ir: Bytes, sound_sketch: Bytes, witness: Bytes, report_json: Bytes) auth public within 100_000_000 fuel and 67_108_864 bytes {
+    emit EmitJson(1, report_json)
+    next last_op = 3
+    next last_proposal_kind = 3
+    next last_fuel_used = 768
+    next peak_mem_bytes = 1048576
+    next seen_tags = seen_tags union {7}
+    reply Ok
+  }
+
+  on prove_goal(canon_goal: Bytes, catalog_idx: Bytes, weights: Bytes, lanes: LaneCount, report_json: Bytes) auth public within 200_000_000 fuel and 134_217_728 bytes {
+    require lanes >= 1 else Rejected
+    emit EmitJson(1, report_json)
+    next last_op = 4
+    next last_proposal_kind = 2
+    next last_fuel_used = 640
+    next peak_mem_bytes = 1048576
+    next seen_tags = seen_tags union {7}
+    reply Ok
+  }
+
+  on build_submit(proposal: Bytes, suite: Bytes, policy_state: Bytes, weights: Bytes, report_json: Bytes) auth public within 100_000_000 fuel and 67_108_864 bytes {
+    emit EmitJson(1, report_json)
+    next last_op = 5
+    next last_proposal_kind = 4
+    next last_fuel_used = 512
+    next peak_mem_bytes = 1048576
+    next seen_tags = seen_tags union {7}
+    reply Ok
+  }
+
+  on explain_plan(mir2: Bytes, old_manifest: Bytes, dry_run: Bool, plan_json: Bytes) auth public within 50_000_000 fuel and 33_554_432 bytes {
+    emit EmitJson(1, plan_json)
+    next emitted_plans = emitted_plans + 1
+    next dry_run_no_writes = dry_run
+    next seen_tags = seen_tags union {7}
+    reply Ok
+  }
+
+  witness happy_search_pipeline {
+    compile_joint("", "", "", 4, "{}")
+    lower_sketch("", "", "{}")
+    forge_checker("", "", "", "{}")
+    prove_goal("", "", "", 8, "{}")
+    build_submit("", "", "", "", "{}")
+    explain_plan("", "", true, "{}")
+    expect seen_tags subseteq {7} and last_fuel_used <= unified_fuel_budget and peak_mem_bytes <= max_search_mem_bytes
+  }
+
+  forbid search_forbids_authoritative_effects {
+    compile_joint("", "", "", 2, "{}")
+    forbid 2 in seen_tags or 3 in seen_tags or 4 in seen_tags or 6 in seen_tags
+  }
+}
+
+deploy Search on wasm.mem {
+  require code_size <= 2 MiB
+  require memory <= 256 MiB
+  minimize fuel_used over stage5_part_search_trace within 500_000_000 fuel
+}

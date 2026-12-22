@@ -1,0 +1,9 @@
+[package]
+name = "wrela-self-search"
+version = "0.1.0"
+edition = "2021"
+description = "Stage 5 PR-57 self-hosted compiler part 3: part search (SR5R/SR5O, DetParVm, ProofSketch, CheckIR, ExecutionPlan, DetWasm, 0x3026_xxxx proofs)"
+
+[dependencies]
+holw-core = { path = "../../../../core" }
+holw_sdk = { path = "../../../sdk/holw_sdk" }
