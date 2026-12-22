@@ -6,6 +6,7 @@
 
 pub mod hoare;
 pub mod ir;
+pub mod k_policy;
 pub mod k_wasm_eval;
 pub mod lower;
 pub mod num_lemmas;
