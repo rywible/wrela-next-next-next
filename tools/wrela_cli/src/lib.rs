@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cas_admit;
+pub mod cas_cli;
 pub mod catalog_cli;
 pub mod effects_host;
 pub mod explain_hol;
@@ -246,6 +247,7 @@ pub enum CliCommand {
         write_only_on_drift: bool,
     },
     Theory(TheoryAction),
+    Cas(cas_cli::CasAction),
     Catalog(catalog_cli::CatalogAction),
     Rsi(rsi_cli::RsiCommand),
     Evolve {
@@ -257,7 +259,7 @@ pub enum CliCommand {
 
 pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let sub = args.get(1).map(String::as_str).ok_or_else(|| {
-        "usage: wrela <check|compile|mine|search|explain|deploy|replay|run-effects|calibrate|calibrate-band|theory|catalog|evolve|submit|profile-archive|diagnose-proof|checker-bench> [options]"
+        "usage: wrela <check|compile|mine|search|explain|deploy|replay|run-effects|calibrate|calibrate-band|theory|cas|catalog|evolve|submit|profile-archive|diagnose-proof|checker-bench> [options]"
             .to_owned()
     })?;
 
@@ -907,6 +909,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 )),
             }
         }
+        "cas" => Ok(CliCommand::Cas(cas_cli::parse_cas_args(&args[2..])?)),
         "catalog" => Ok(CliCommand::Catalog(catalog_cli::parse_catalog_args(
             &args[2..],
         )?)),
@@ -1325,6 +1328,7 @@ pub fn execute_command(cmd: &CliCommand) -> Result<String, String> {
             *write_only_on_drift,
         ),
         CliCommand::Theory(action) => cmd_theory(action),
+        CliCommand::Cas(action) => cas_cli::execute_cas_action(action),
         CliCommand::Catalog(action) => catalog_cli::execute_catalog_action(action),
         CliCommand::Rsi(rsi_cmd) => rsi_cli::execute_rsi_command_with_status(rsi_cmd).map(|(out, _)| out),
         CliCommand::Evolve {
