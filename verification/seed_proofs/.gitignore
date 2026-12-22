@@ -1,0 +1,20 @@
+# Coq build artifacts
+*.vo
+*.vok
+*.vos
+*.glob
+*.aux
+.*.aux
+.coqdeps.d
+.lia.cache
+.nia.cache
+
+# Lean 4 / Lake build artifacts
+.lake/
+build/
+*.olean
+*.ilean
+*.ltar
+*.trace
+*.hash
+*.log

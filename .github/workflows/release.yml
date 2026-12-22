@@ -1,0 +1,221 @@
+name: Release (4-Cell K_seed Verification)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag label (defaults to git ref name or dev)'
+        required: false
+        default: ''
+      cas_dir:
+        description: 'Optional path to a v2 CAS ledger directory inside the workspace'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  verify-4cell-and-pack:
+    name: 4-Cell Replay & Pack (x86_64 + QEMU ARM64)
+    runs-on: ubuntu-24.04
+    outputs:
+      release_tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="dev-$(git rev-parse --short HEAD)"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Provision C99 cross-compilation, QEMU ARM64, and zstd
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc \
+            clang \
+            gcc-aarch64-linux-gnu \
+            libc6-arm64-cross \
+            qemu-user \
+            zstd \
+            openssl
+
+      - name: Run 4-cell K_seed verification and pack deterministic release bundles
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          INPUT_CAS_DIR: ${{ inputs.cas_dir }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            --out dist
+            --pack-release
+            --allow-qemu
+            --tag "${RELEASE_TAG}"
+          )
+          if [ -n "${INPUT_CAS_DIR}" ]; then
+            ARGS+=(--cas "${INPUT_CAS_DIR}")
+          fi
+          ./scripts/verify-kseed-release.sh "${ARGS[@]}"
+          cat dist/attestation-4cell.txt
+          (
+            cd dist
+            sha512sum -c SHA512SUMS
+            checked=0
+            while read -r expected file; do
+              [ -n "$expected" ] || continue
+              actual="$(openssl dgst -sha3-512 "$file" | awk '{print $NF}')"
+              if [ "$actual" != "$expected" ]; then
+                echo "FAIL: SHA3-512 mismatch for $file (expected $expected, got $actual)" >&2
+                exit 1
+              fi
+              echo "${file}: OK (SHA3-512)"
+              checked=$((checked + 1))
+            done < SHA3-512SUMS
+            [ "$checked" -gt 0 ] || { echo "FAIL: SHA3-512SUMS is empty" >&2; exit 1; }
+          )
+
+      - name: Upload verified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wrela-release-dist
+          path: dist/
+          if-no-files-found: error
+
+  verify-arm64-native:
+    name: Native ARM64 Hardware Cross-Check
+    needs: verify-4cell-and-pack
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: wrela-release-dist
+          path: dist
+
+      - name: Provision native ARM64 C99 compiler and zstd
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc clang zstd openssl
+
+      - name: Replay packed CAS natively on ARM64 (both holw-seed and cleanroom)
+        env:
+          RELEASE_TAG: ${{ needs.verify-4cell-and-pack.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          (
+            cd dist
+            sha512sum -c SHA512SUMS
+            checked=0
+            while read -r expected file; do
+              [ -n "$expected" ] || continue
+              actual="$(openssl dgst -sha3-512 "$file" | awk '{print $NF}')"
+              if [ "$actual" != "$expected" ]; then
+                echo "FAIL: SHA3-512 mismatch for $file (expected $expected, got $actual)" >&2
+                exit 1
+              fi
+              echo "${file}: OK (SHA3-512)"
+              checked=$((checked + 1))
+            done < SHA3-512SUMS
+            [ "$checked" -gt 0 ] || { echo "FAIL: SHA3-512SUMS is empty" >&2; exit 1; }
+          )
+
+          mkdir -p work/toolchain work/cas
+          zstd -d -c dist/wrela-toolchain-linux-arm64.tar.zst | tar -xf - -C work/toolchain
+          zstd -d -c "dist/wrela-cas-${TAG}.tar.zst" | tar -xf - -C work/cas
+
+          clang -std=c99 -pedantic -Wall -Wextra -Werror -O2 \
+            -o work/holw-cleanroom-arm64-native \
+            verification/seed_proofs/cleanroom/holw_cleanroom.c
+
+          EXPECTED_TIP="$(awk '/^Verified Tip:/ {print $3}' dist/attestation-4cell.txt)"
+          EXPECTED_ENTRIES="$(awk '/^Ledger Entries:/ {print $3}' dist/attestation-4cell.txt)"
+          EXPECTED_LINE="tip ${EXPECTED_TIP} entries ${EXPECTED_ENTRIES}"
+
+          OUT_SEED="$(work/toolchain/wrela-toolchain-linux-arm64/holw-seed replay --cas work/cas)"
+          OUT_CR="$(work/holw-cleanroom-arm64-native replay --cas work/cas)"
+
+          echo "Expected:          $EXPECTED_LINE"
+          echo "Native ARM64 seed: $OUT_SEED"
+          echo "Native ARM64 cr:   $OUT_CR"
+
+          if [ "$OUT_SEED" != "$EXPECTED_LINE" ] || [ "$OUT_CR" != "$EXPECTED_LINE" ]; then
+            echo "FAIL: native ARM64 hardware replay diverged from 4-cell attestation!" >&2
+            exit 1
+          fi
+          echo "PASS: native ARM64 hardware replay bit-identical to 4-cell attestation"
+
+  publish-release:
+    name: Publish Immutable GitHub Release
+    needs: [verify-4cell-and-pack, verify-arm64-native]
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download verified release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: wrela-release-dist
+          path: dist
+
+      - name: Verify SHA512SUMS and SHA3-512SUMS before publishing
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha512sum -c SHA512SUMS
+            checked=0
+            while read -r expected file; do
+              [ -n "$expected" ] || continue
+              actual="$(openssl dgst -sha3-512 "$file" | awk '{print $NF}')"
+              if [ "$actual" != "$expected" ]; then
+                echo "FAIL: SHA3-512 mismatch for $file (expected $expected, got $actual)" >&2
+                exit 1
+              fi
+              echo "${file}: OK (SHA3-512)"
+              checked=$((checked + 1))
+            done < SHA3-512SUMS
+            [ "$checked" -gt 0 ] || { echo "FAIL: SHA3-512SUMS is empty" >&2; exit 1; }
+          )
+          ls -lh dist/
+
+      - name: Publish immutable GitHub Release (zero Git LFS)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify-4cell-and-pack.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          gh release create "$TAG" \
+            "dist/wrela-toolchain-linux-x86_64.tar.zst" \
+            "dist/wrela-toolchain-linux-arm64.tar.zst" \
+            "dist/wrela-cas-${TAG}.tar.zst" \
+            "dist/SHA512SUMS" \
+            "dist/SHA3-512SUMS" \
+            "dist/attestation-4cell.txt" \
+            --title "Wrela ${TAG}" \
+            --notes-file dist/attestation-4cell.txt \
+            --verify-tag

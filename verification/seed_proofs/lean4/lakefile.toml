@@ -1,0 +1,5 @@
+name = "SeedProofs"
+defaultTargets = ["SeedProofs"]
+
+[[lean_lib]]
+name = "SeedProofs"
