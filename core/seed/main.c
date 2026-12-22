@@ -73,8 +73,19 @@ int main(int argc, char **argv) {
         Digest128 t; uint64_t ne = 0u; char hex[257]; if (replay_cas_dir(argv[3]) != OK) return 2;
         core_c_tip(&g_st, &t, &ne); to_hex(t.b, 128u, hex); printf("tip %s entries %llu\n", hex, (unsigned long long)ne); return 0;
     }
-    if (argc == 5 && strcmp(argv[1], "has-thm") == 0 && strcmp(argv[2], "--cas") == 0) {
-        Digest128 d; if (from_hex128(argv[4], &d) != OK || replay_cas_dir(argv[3]) != OK) return 2; else return core_c_has_thm(&g_st, &d) ? 0 : 1;
+    if ((argc == 5 || argc == 8) && strcmp(argv[1], "has-thm") == 0 && strcmp(argv[2], "--cas") == 0) {
+        Digest128 d, want, got; uint32_t i, roots[32] = {0u}; size_t len;
+        if (from_hex128(argv[4], &d) != OK || replay_cas_dir(argv[3]) != OK) return 2;
+        if (argc == 8) {
+            len = strlen(argv[6]);
+            if (strcmp(argv[5], "--defgraph") || len == 0u || len > 256u || len % 8u || from_hex128(argv[7], &want) != OK) return 2;
+            for (i = 0u; i < len; i++) {
+                int h = hex_n(argv[6][i]); if (h < 0) return 2;
+                roots[i / 8u] = (roots[i / 8u] << 4u) | (uint32_t)h;
+            }
+            if (core_c_root_digest(&g_st, roots, (uint32_t)len / 8u, &got) != OK || memcmp(got.b, want.b, 128u)) return 1;
+        }
+        return core_c_has_thm(&g_st, &d) ? 0 : 1;
     }
-    fprintf(stderr, "usage: holw-seed <replay --cas D | has-thm --cas D <256hex> | serve>\n"); return 2;
+    fprintf(stderr, "usage: holw-seed <replay --cas D | has-thm --cas D <256hex> [--defgraph <roots-hex> <256hex>] | serve>\n"); return 2;
 }

@@ -66,6 +66,7 @@ int  core_c_has_thm(const CoreState *st, const Digest128 *d);
 int  core_c_thm_canon(CoreState *st, const Digest128 *d, uint8_t *out, uint32_t cap, uint32_t *len, uint32_t *axioms);
 void core_c_tip(const CoreState *st, Digest128 *tip, uint64_t *n_entries);
 int  core_c_defgraph(CoreState *st, Digest128 *out);
+int  core_c_root_digest(CoreState *st, const uint32_t *roots, uint32_t n, Digest128 *out);
 const VmOut *core_c_last_vm(const CoreState *st);
 
 uint16_t le_rd16(const uint8_t *p); uint32_t le_rd32(const uint8_t *p); uint64_t le_rd64(const uint8_t *p);

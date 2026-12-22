@@ -447,11 +447,13 @@ int hol_collect_sig(CoreState *st, const uint32_t *ctx, uint32_t n_ctx, uint32_t
     for (i = 0u; i < nk; i++) TRY(visit_refs(st, 0u, st->consts[st->sig_cn[i]].ty, 0, &d, &nc, &nk));
     sort_sig_list(st, st->sig_ct, nc, 1); sort_sig_list(st, st->sig_cn, nk, 0); *n_ct = nc; *n_cn = nk; return OK;
 }
-int core_c_defgraph(CoreState *st, Digest128 *out) {
+int core_c_defgraph(CoreState *st, Digest128 *out) { return core_c_root_digest(st, ROOT_EXTS, 25u, out); }
+int core_c_root_digest(CoreState *st, const uint32_t *roots, uint32_t n, Digest128 *out) {
     uint32_t nr = 0u, q, i, d = 0u; uint8_t b8[16]; HashV2 hv; vis_reset(st);
-    for (i = 0u; i < 25u; i++) {
-        uint32_t ci = hol_find_const(st, ROOT_EXTS[i]); if (ci == NONE_IDX || st->consts[ci].arity != 0u) return ERR_PIN;
-        if (st->vis_cn[ci] != st->vis_ep) { st->vis_cn[ci] = st->vis_ep; st->dg_keys[nr++] = PACK_DG(1u, ROOT_EXTS[i], ci); }
+    if (n == 0u || n > MAX_DEFGRAPH) return ERR_LIMIT;
+    for (i = 0u; i < n; i++) {
+        uint32_t ci = hol_find_const(st, roots[i]); if (ci == NONE_IDX || st->consts[ci].arity != 0u) return ERR_PIN;
+        if (st->vis_cn[ci] != st->vis_ep) { st->vis_cn[ci] = st->vis_ep; st->dg_keys[nr++] = PACK_DG(1u, roots[i], ci); }
     }
     for (q = 0u; q < nr; q++) {
         uint32_t kind = (uint32_t)(st->dg_keys[q] >> 49u), idx = (uint32_t)(st->dg_keys[q] & 0x1FFFFu);
