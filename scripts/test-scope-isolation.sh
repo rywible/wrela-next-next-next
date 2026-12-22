@@ -12,7 +12,7 @@ git -C "$TMP" init -q
 git -C "$TMP" config user.name "Test"
 git -C "$TMP" config user.email "test@example.com"
 
-mkdir -p "$TMP/core/src" "$TMP/specs/contracts" "$TMP/specs/policy/src" "$TMP/archive/theories/src" \
+mkdir -p "$TMP/kernel/src" "$TMP/specs/contracts" "$TMP/specs/policy/src" "$TMP/archive/theories/src" \
          "$TMP/archive/catalog/curated/arith" "$TMP/docs" "$TMP/scripts" "$TMP/.agents/skills/wrela-rsi" "$TMP/.githooks"
 cp "$SCRIPT" "$TMP/scripts/check-scope-isolation.sh"
 chmod +x "$TMP/scripts/check-scope-isolation.sh"
@@ -27,8 +27,8 @@ cat > "$TMP/archive/catalog/mechanical.jsonl" <<EOF
 {"schema_version":1,"digest_alg":"v1:sha256","entry_id":1,"thm_hash":"$THM1","statement_digest":"$DIG1"}
 {"schema_version":1,"digest_alg":"v1:sha256","entry_id":2,"thm_hash":"$THM2","statement_digest":"$DIG2"}
 EOF
-echo "// base" > "$TMP/core/src/lib.rs"
-printf '// core a line 1\n// core a line 2\n// core a line 3\n// core a line 4\n' > "$TMP/core/src/a.rs"
+echo "// base" > "$TMP/kernel/src/lib.rs"
+printf '// core a line 1\n// core a line 2\n// core a line 3\n// core a line 4\n' > "$TMP/kernel/src/a.rs"
 echo "// spec" > "$TMP/specs/contracts/seats.wrela"
 echo "// policy a" > "$TMP/specs/policy/src/a.rs"
 echo "// theory" > "$TMP/archive/theories/src/lib.rs"
@@ -78,7 +78,7 @@ assert_fail() {
 # 1. Single zone: kernel (including .github/ dotfiles)
 reset_base
 mkdir -p "$TMP/.github/workflows"
-echo "// kernel tweak" >> "$TMP/core/src/lib.rs"
+echo "// kernel tweak" >> "$TMP/kernel/src/lib.rs"
 echo "name: ci" > "$TMP/.github/workflows/ci.yml"
 echo "# ignore" > "$TMP/.gitignore"
 git -C "$TMP" add . && git -C "$TMP" commit -m "kernel" -q
@@ -108,7 +108,7 @@ assert_pass "valid catalog-curation"
 
 # 5. Mixed kernel + archive-proofs (must fail)
 reset_base
-echo "// kernel" >> "$TMP/core/src/lib.rs"
+echo "// kernel" >> "$TMP/kernel/src/lib.rs"
 echo "// proof" >> "$TMP/archive/theories/src/lib.rs"
 git -C "$TMP" commit -am "mix kernel+archive" -q
 assert_fail "mixed kernel + archive-proofs"
@@ -157,17 +157,17 @@ git -C "$TMP" mv specs/policy/src/a.rs archive/theories/src/moved.rs
 git -C "$TMP" commit -m "cross-zone git mv specs -> archive-proofs" -q
 assert_fail "cross-zone git mv specs/policy/src/a.rs -> archive/theories/src/moved.rs"
 
-# 11. Cross-zone git mv: core/src/a.rs -> docs/a.rs (exact and slightly modified, must fail)
+# 11. Cross-zone git mv: kernel/src/a.rs -> docs/a.rs (exact and slightly modified, must fail)
 reset_base
-git -C "$TMP" mv core/src/a.rs docs/a.rs
+git -C "$TMP" mv kernel/src/a.rs docs/a.rs
 git -C "$TMP" commit -m "cross-zone git mv core -> docs" -q
-assert_fail "cross-zone git mv core/src/a.rs -> docs/a.rs"
+assert_fail "cross-zone git mv kernel/src/a.rs -> docs/a.rs"
 
 reset_base
-git -C "$TMP" mv core/src/a.rs docs/a.rs
+git -C "$TMP" mv kernel/src/a.rs docs/a.rs
 echo "// slight tweak" >> "$TMP/docs/a.rs"
 git -C "$TMP" add docs/a.rs && git -C "$TMP" commit -m "cross-zone modified git mv core -> docs" -q
-assert_fail "cross-zone modified git mv core/src/a.rs -> docs/a.rs"
+assert_fail "cross-zone modified git mv kernel/src/a.rs -> docs/a.rs"
 
 # 12. Dangling symlink under archive/catalog/curated/evil.sh (must fail)
 reset_base
@@ -288,7 +288,7 @@ C1="$(git -C "$TMP" rev-parse HEAD)"
 echo "// archive step" >> "$TMP/archive/theories/src/lib.rs"
 git -C "$TMP" commit -am "c2 archive" -q
 C2="$(git -C "$TMP" rev-parse HEAD)"
-echo "// mixed step" >> "$TMP/core/src/lib.rs"
+echo "// mixed step" >> "$TMP/kernel/src/lib.rs"
 echo "// mixed archive" >> "$TMP/archive/theories/src/lib.rs"
 git -C "$TMP" commit -am "c3 mixed" -q
 C3="$(git -C "$TMP" rev-parse HEAD)"

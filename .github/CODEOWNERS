@@ -3,7 +3,7 @@
 # and re-running ./scripts/check-core-gate.sh.
 # All paths listed here belong to the protected `kernel` or `specs` write zones.
 
-/core/ @rywible
+/kernel/ @rywible
 /specs/ @rywible
 /AGENTS.md @rywible
 /.agents/ @rywible

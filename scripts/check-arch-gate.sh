@@ -101,7 +101,7 @@ if [[ "$STAMP_TREE" -eq 1 ]]; then
     exit 1
   fi
   untracked_zone="$(git ls-files --others --exclude-standard -- \
-    core/ specs/ archive/ tools/ tests/ scripts/ .githooks/ .github/ .agents/ AGENTS.md docs/ 2>/dev/null || true)"
+    kernel/ specs/ archive/ tools/ tests/ scripts/ .githooks/ .github/ .agents/ AGENTS.md docs/ 2>/dev/null || true)"
   if [[ -n "$untracked_zone" ]]; then
     echo "FAIL: --stamp-tree forbids untracked files inside governed repository paths:" >&2
     echo "$untracked_zone" >&2
@@ -200,7 +200,7 @@ ws_root = os.path.realpath(meta["workspace_root"])
 
 def dir_zone(rel_dir: str) -> str:
     rel = rel_dir.replace(os.sep, "/").strip("/")
-    if rel == "core" or rel.startswith("core/"):
+    if rel == "kernel" or rel.startswith("kernel/"):
         return "core"
     if rel == "specs" or rel.startswith("specs/"):
         return "specs"
@@ -263,7 +263,7 @@ for pkg in meta.get("packages", []):
                     )
 
 if core_pkgs == 0:
-    violations.append("expected at least 1 package under core/ (holw-core)")
+    violations.append("expected at least 1 package under kernel/ (holw-core)")
 
 if violations:
     for v in violations:
@@ -315,7 +315,7 @@ if scratch_violations:
 _pa_tools = ("lean", "la" + "ke", "elan", "coqc", "ccomp", "clightgen", "charon", "aeneas")
 pa_re = re.compile(r'Command::new\s*\(\s*"(' + "|".join(_pa_tools) + r')"\s*\)')
 pa_hits = []
-for scan_dir in ("core", "specs", "archive", "tools"):
+for scan_dir in ("kernel", "specs", "archive", "tools"):
     full_scan = os.path.join(root_dir, scan_dir)
     if not os.path.isdir(full_scan):
         continue

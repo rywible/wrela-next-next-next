@@ -26,7 +26,7 @@ EOF
   chmod +x "$FAKE_PA_BIN/$tool"
 done
 
-# Initialize synthetic repository using real core/src + docs/tcb.lock + real scripts/hooks/CODEOWNERS.
+# Initialize synthetic repository using real kernel/src + docs/tcb.lock + real scripts/hooks/CODEOWNERS.
 git -C "$TMP" init -b main -q
 git -C "$TMP" config user.name "Test"
 git -C "$TMP" config user.email "test@example.com"
@@ -49,11 +49,11 @@ mkdir -p \
   "$TMP/.agents/skills/wrela-rsi/scripts" \
   "$TMP/.agents/skills/wrela-specs"
 
-# Copy real sole Layer-0 core/seed + thin Rust bridge core/src/*.rs + docs/tcb.lock + Category-2 C99 launchers so real check-core-gate.sh runs unmodified.
-cp "$ROOT_DIR/core/Cargo.toml" "$TMP/core/Cargo.toml"
-cp -R "$ROOT_DIR/core/src" "$TMP/core/src"
-mkdir -p "$TMP/core/seed"
-cp "$ROOT_DIR/core/seed/"*.c "$ROOT_DIR/core/seed/"*.h "$ROOT_DIR/core/seed/Makefile" "$ROOT_DIR/core/seed/.gitignore" "$TMP/core/seed/"
+# Copy real sole Layer-0 kernel/c99 + thin Rust bridge kernel/src/*.rs + docs/tcb.lock + Category-2 C99 launchers so real check-core-gate.sh runs unmodified.
+cp "$ROOT_DIR/kernel/Cargo.toml" "$TMP/kernel/Cargo.toml"
+cp -R "$ROOT_DIR/kernel/src" "$TMP/kernel/src"
+mkdir -p "$TMP/kernel/c99"
+cp "$ROOT_DIR/kernel/c99/"*.c "$ROOT_DIR/kernel/c99/"*.h "$ROOT_DIR/kernel/c99/Makefile" "$ROOT_DIR/kernel/c99/.gitignore" "$TMP/kernel/c99/"
 cp "$ROOT_DIR/specs/policy/launcher.c" "$ROOT_DIR/specs/policy/hash_abi.h" "$TMP/specs/policy/"
 if [[ -f "$ROOT_DIR/specs/targets/wasm/effect_launcher.c" ]]; then
   cp "$ROOT_DIR/specs/targets/wasm/effect_launcher.c" "$TMP/specs/targets/wasm/"
@@ -83,7 +83,7 @@ cat > "$TMP/Cargo.toml" <<'EOF'
 [workspace]
 resolver = "2"
 members = [
-    "core",
+    "kernel",
     "archive/theories",
     "archive/prelude",
     "tools/wrela_cli",
@@ -264,7 +264,7 @@ EOF
 [workspace]
 resolver = "2"
 members = [
-    "core",
+    "kernel",
     "specs/synth_spec",
     "archive/theories",
     "archive/prelude",
@@ -366,7 +366,7 @@ fi
 echo "OK (pass): scrubbed --full --stamp-tree hides fake proof-assistant binaries -> $(echo "$out_full" | tail -n 1)"
 
 # 6. .githooks/pre-commit, .githooks/reference-transaction, scripts/merge-to-main.sh, and .githooks/pre-push.
-# 6a. pre-commit blocks mixed zones, staged conjectures.jsonl, and unlocked staged core/src/lib.rs.
+# 6a. pre-commit blocks mixed zones, staged conjectures.jsonl, and unlocked staged kernel/src/lib.rs.
 reset_branch "feat/hook-precommit"
 echo "// staged archive" >> "$TMP/archive/theories/src/lib.rs"
 echo "// staged spec" >> "$TMP/specs/contracts/seats.wrela"
@@ -389,14 +389,14 @@ fi
 echo "OK (fail): .githooks/pre-commit blocks staged conjectures.jsonl"
 
 reset_branch "feat/hook-precommit-core"
-echo "// unlocked core tamper" >> "$TMP/core/src/lib.rs"
-git -C "$TMP" add core/src/lib.rs
+echo "// unlocked core tamper" >> "$TMP/kernel/src/lib.rs"
+git -C "$TMP" add kernel/src/lib.rs
 if pc_out="$(git -C "$TMP" commit -m "should fail pre-commit unlocked core" 2>&1)"; then
   echo "FAIL (pre-commit unlocked core): commit unexpectedly succeeded" >&2
   exit 1
 fi
-[[ "$pc_out" == *"unlocked core/ edit"* ]] || { echo "FAIL (pre-commit core reason): $pc_out" >&2; exit 1; }
-echo "OK (fail): .githooks/pre-commit blocks unlocked core/src/lib.rs edit"
+[[ "$pc_out" == *"unlocked kernel/ edit"* ]] || { echo "FAIL (pre-commit core reason): $pc_out" >&2; exit 1; }
+echo "OK (fail): .githooks/pre-commit blocks unlocked kernel/src/lib.rs edit"
 
 # 6b. reference-transaction blocks unverified git merge --ff-only, direct git commit on main, and git reset on main.
 reset_branch "feat/unverified-ff"

@@ -14,7 +14,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-CORE_DIR="$ROOT_DIR/core"
+CORE_DIR="$ROOT_DIR/kernel"
 CORE_SRC="$CORE_DIR/src"
 CORE_LIB="$CORE_SRC/lib.rs"
 CORE_MAIN="$CORE_SRC/main.rs"
@@ -48,7 +48,7 @@ import os
 import sys
 
 root_dir = os.path.realpath(sys.argv[1])
-core_src = os.path.realpath(os.path.join(root_dir, "core", "src"))
+core_src = os.path.realpath(os.path.join(root_dir, "kernel", "src"))
 
 metadata = json.load(sys.stdin)
 packages = [p for p in metadata.get("packages", []) if p.get("name") == "holw-core"]
@@ -77,7 +77,7 @@ for target in pkg.get("targets", []):
         src_path = os.path.realpath(raw_src_path)
         if not (src_path == core_src or src_path.startswith(core_src + os.sep)):
             print(
-                f"FAIL: holw-core target {tname} escapes core/src/: {src_path}",
+                f"FAIL: holw-core target {tname} escapes kernel/src/: {src_path}",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -203,10 +203,10 @@ def check_no_overflow_checks_disabled(obj, path_prefix=""):
         for idx, item in enumerate(obj):
             check_no_overflow_checks_disabled(item, f"{path_prefix}[{idx}]")
 
-# 0. Root Cargo.toml and core/Cargo.toml manifest invariants
+# 0. Root Cargo.toml and kernel/Cargo.toml manifest invariants
 root_cargo_path = os.path.join(root_dir, "Cargo.toml")
-core_cargo_path = os.path.join(root_dir, "core", "Cargo.toml")
-required_ws_members = ("core",)
+core_cargo_path = os.path.join(root_dir, "kernel", "Cargo.toml")
+required_ws_members = ("kernel",)
 
 if tomllib is not None:
     try:
@@ -254,28 +254,28 @@ if tomllib is not None:
         with open(core_cargo_path, "rb") as f:
             core_toml = tomllib.load(f)
     except Exception as e:
-        print(f"FAIL: failed to parse core/Cargo.toml: {e}", file=sys.stderr)
+        print(f"FAIL: failed to parse kernel/Cargo.toml: {e}", file=sys.stderr)
         sys.exit(1)
     core_pkg = core_toml.get("package")
     if not isinstance(core_pkg, dict):
-        print("FAIL: core/Cargo.toml missing [package] table", file=sys.stderr)
+        print("FAIL: kernel/Cargo.toml missing [package] table", file=sys.stderr)
         sys.exit(1)
     if core_pkg.get("build") not in (None, False):
         print(
-            f"FAIL: forbidden build script hook in core/Cargo.toml: build = {core_pkg.get('build')!r}",
+            f"FAIL: forbidden build script hook in kernel/Cargo.toml: build = {core_pkg.get('build')!r}",
             file=sys.stderr,
         )
         sys.exit(1)
     core_lib = core_toml.get("lib")
     if isinstance(core_lib, dict):
         if core_lib.get("proc-macro"):
-            print("FAIL: core/Cargo.toml must not enable proc-macro", file=sys.stderr)
+            print("FAIL: kernel/Cargo.toml must not enable proc-macro", file=sys.stderr)
             sys.exit(1)
         lib_path = core_lib.get("path")
         if lib_path is not None:
             norm_p = os.path.normpath(str(lib_path))
             if os.path.isabs(str(lib_path)) or norm_p.startswith("..") or not norm_p.startswith("src" + os.sep):
-                print(f"FAIL: core/Cargo.toml [lib].path escapes core/src/: {lib_path!r}", file=sys.stderr)
+                print(f"FAIL: kernel/Cargo.toml [lib].path escapes kernel/src/: {lib_path!r}", file=sys.stderr)
                 sys.exit(1)
     for section in ("bin", "example"):
         entries = core_toml.get(section, [])
@@ -286,7 +286,7 @@ if tomllib is not None:
                     norm_p = os.path.normpath(ent_path)
                     if os.path.isabs(ent_path) or norm_p.startswith("..") or not norm_p.startswith("src" + os.sep):
                         print(
-                            f"FAIL: core/Cargo.toml [[{section}]].path escapes core/src/: {ent_path!r}",
+                            f"FAIL: kernel/Cargo.toml [[{section}]].path escapes kernel/src/: {ent_path!r}",
                             file=sys.stderr,
                         )
                         sys.exit(1)
@@ -306,7 +306,7 @@ else:
     core_raw = "\n".join(l.split("#", 1)[0] for l in open(core_cargo_path, "r", encoding="utf-8"))
     m_build = re.search(r"^\s*build\s*=\s*(.+)$", core_raw, re.M)
     if m_build and m_build.group(1).strip() != "false":
-        print(f"FAIL: forbidden build script hook in core/Cargo.toml: {m_build.group(0).strip()}", file=sys.stderr)
+        print(f"FAIL: forbidden build script hook in kernel/Cargo.toml: {m_build.group(0).strip()}", file=sys.stderr)
         sys.exit(1)
 
 def strip_cfg_test_blocks(code: str) -> str:
@@ -333,7 +333,7 @@ def strip_cfg_test_blocks(code: str) -> str:
         i += 1
     return "".join(out)
 
-# 1. Non-test panic paths & escape-hatch visibility checks across core/src/*.rs
+# 1. Non-test panic paths & escape-hatch visibility checks across kernel/src/*.rs
 panic_patterns = [
     (r"\.unwrap\s*\(", ".unwrap("),
     (r"\.expect\s*\(", ".expect("),
@@ -393,16 +393,16 @@ for rel, full in rs_files:
 
 # 2. Sole Layer-0 TCB invariants (PR-50): exact thin Rust bridge inventory,
 #    retired Layer-1 / core_aeneas / specs-bridges / Rust specs-policy absence,
-#    and zero Wasm axiom tokens anywhere in core/.
+#    and zero Wasm axiom tokens anywhere in kernel/.
 expected_bridge_rs = [
-    "core/src/lib.rs",
-    "core/src/main.rs",
-    "core/src/seed.rs",
+    "kernel/src/lib.rs",
+    "kernel/src/main.rs",
+    "kernel/src/seed.rs",
 ]
 actual_bridge_rs = [rel for rel, _ in rs_files]
 if actual_bridge_rs != expected_bridge_rs:
     print(
-        f"FAIL: core/src/ thin Rust bridge inventory mismatch: got {actual_bridge_rs}, expected {expected_bridge_rs}",
+        f"FAIL: kernel/src/ thin Rust bridge inventory mismatch: got {actual_bridge_rs}, expected {expected_bridge_rs}",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -425,7 +425,7 @@ forbidden_wasm_tokens = (
     "WasmAxiomKind",
 )
 wasm_token_re = re.compile(r"\b(?:" + "|".join(forbidden_wasm_tokens) + r")\b")
-core_root = os.path.join(root_dir, "core")
+core_root = os.path.join(root_dir, "kernel")
 for dirpath, dirnames, filenames in os.walk(core_root):
     dirnames[:] = [d for d in dirnames if d not in ("build", "target")]
     for fn in filenames:
@@ -440,28 +440,28 @@ for dirpath, dirnames, filenames in os.walk(core_root):
             print(f"FAIL: forbidden retired Wasm axiom token `{m.group(0)}` in {rel}:{lineno}", file=sys.stderr)
             sys.exit(1)
 
-# 3. Verify Layer-0 core/seed/core.h pins exact 0x07 foundational axiom mask.
-core_h_raw = open(os.path.join(root_dir, "core", "seed", "core.h"), "r", encoding="utf-8").read()
+# 3. Verify Layer-0 kernel/c99/core.h pins exact 0x07 foundational axiom mask.
+core_h_raw = open(os.path.join(root_dir, "kernel", "c99", "core.h"), "r", encoding="utf-8").read()
 for req_ax in ("AX_ETA = 1", "AX_CHOICE = 2", "AX_INFINITY = 4", "ALLOWED_AXIOMS = 7"):
     if req_ax not in core_h_raw:
-        print(f"FAIL: core/seed/core.h missing required 0x07 axiom constant `{req_ax}`", file=sys.stderr)
+        print(f"FAIL: kernel/c99/core.h missing required 0x07 axiom constant `{req_ax}`", file=sys.stderr)
         sys.exit(1)
 
-# 4. Layer 0 (core/seed/) C99 strictness, <= 950 logic LOC cap, and dual-family lockfile verification
-seed_dir = os.path.join(root_dir, "core", "seed")
+# 4. Layer 0 (kernel/c99/) C99 strictness, <= 950 logic LOC cap, and dual-family lockfile verification
+seed_dir = os.path.join(root_dir, "kernel", "c99")
 seed_logic_files = [
-    "core/seed/core.h",
-    "core/seed/hol.c",
-    "core/seed/vm.c",
-    "core/seed/ledger.c",
-    "core/seed/main.c",
+    "kernel/c99/core.h",
+    "kernel/c99/hol.c",
+    "kernel/c99/vm.c",
+    "kernel/c99/ledger.c",
+    "kernel/c99/main.c",
 ]
 seed_hash_files = [
-    "core/seed/hash.h",
-    "core/seed/hash.c",
+    "kernel/c99/hash.h",
+    "kernel/c99/hash.c",
 ]
 seed_c_files = sorted(seed_logic_files + seed_hash_files)
-seed_locked_files = sorted(seed_c_files + ["core/seed/Makefile"])
+seed_locked_files = sorted(seed_c_files + ["kernel/c99/Makefile"])
 
 if not os.path.isdir(seed_dir):
     print(f"FAIL: missing Layer 0 directory {seed_dir}", file=sys.stderr)
@@ -473,13 +473,13 @@ for rel in seed_locked_files:
         sys.exit(1)
 
 actual_seed_ch = sorted(
-    f"core/seed/{fn}"
+    f"kernel/c99/{fn}"
     for fn in os.listdir(seed_dir)
     if fn.endswith((".c", ".h")) and os.path.isfile(os.path.join(seed_dir, fn))
 )
 if actual_seed_ch != seed_c_files:
     print(
-        f"FAIL: core/seed/ C/H file inventory mismatch: got {actual_seed_ch}, expected {seed_c_files}",
+        f"FAIL: kernel/c99/ C/H file inventory mismatch: got {actual_seed_ch}, expected {seed_c_files}",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -535,7 +535,7 @@ for rel in seed_logic_files:
 
 if seed_logic_loc > 950:
     print(
-        f"FAIL: Layer 0 core/seed/ logic LOC {seed_logic_loc} exceeds hard cap 950",
+        f"FAIL: Layer 0 kernel/c99/ logic LOC {seed_logic_loc} exceeds hard cap 950",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -572,7 +572,7 @@ for rel in seed_c_files:
         m_sys = re.match(r"^\s*#\s*include\s*<([^>]+)>", line)
         if m_sys:
             hdr = m_sys.group(1).strip()
-            allowed_set = allowed_main_sys_headers if rel == "core/seed/main.c" else allowed_core_sys_headers
+            allowed_set = allowed_main_sys_headers if rel == "kernel/c99/main.c" else allowed_core_sys_headers
             if hdr not in allowed_set:
                 print(f"FAIL: forbidden system header <{hdr}> in {rel}:{lineno}", file=sys.stderr)
                 sys.exit(1)
@@ -618,7 +618,7 @@ for lineno, raw_line in enumerate(mk_lines, 1):
 
 for req_flag in ("-std=c99", "-pedantic", "-Wall", "-Wextra", "-Werror", "-O2"):
     if req_flag not in cflags_line:
-        print(f"FAIL: core/seed/Makefile CFLAGS missing required flag `{req_flag}`", file=sys.stderr)
+        print(f"FAIL: kernel/c99/Makefile CFLAGS missing required flag `{req_flag}`", file=sys.stderr)
         sys.exit(1)
 
 # 5. PR-50b Category-2 C99 launcher LOC caps and pinned .hol contract coverage
@@ -679,7 +679,7 @@ if not os.path.isfile(tcb_lock):
     print(f"FAIL: missing TCB lockfile {tcb_lock}", file=sys.stderr)
     sys.exit(1)
 
-expected_v1_files = sorted(["core/Cargo.toml"] + [rel for rel, _ in rs_files])
+expected_v1_files = sorted(["kernel/Cargo.toml"] + [rel for rel, _ in rs_files])
 lock_v1 = {}
 lock_v2 = {}
 seen_v2_header = False
@@ -753,7 +753,7 @@ if not os.path.isfile(codeowners):
     sys.exit(1)
 co_lines = [l.strip() for l in open(codeowners, "r", encoding="utf-8") if l.strip() and not l.strip().startswith("#")]
 required_paths = [
-    "/core/",
+    "/kernel/",
     "/specs/",
     "/AGENTS.md",
     "/.agents/",
@@ -775,13 +775,13 @@ for req in required_paths:
 
 print(
     f"PASS: sole Layer-0 C99 TCB gate verified "
-    f"({len(seed_locked_files)} core/seed v2 files, {seed_logic_loc}/950 logic LOC, 0x07 axioms; "
+    f"({len(seed_locked_files)} kernel/c99 v2 files, {seed_logic_loc}/950 logic LOC, 0x07 axioms; "
     f"{len(expected_v1_files)} thin Rust bridge files, 0 panic paths, 0 escape hatches; "
     f"{', '.join(launcher_stats)}; {len(wrela_contracts)} pinned .hol contracts)."
 )
 PY
 
-env -u CFLAGS make -s -C "$ROOT_DIR/core/seed"
+env -u CFLAGS make -s -C "$ROOT_DIR/kernel/c99"
 
 if [[ -n "$BASE_REF" ]]; then
   "$ROOT_DIR/scripts/check-scope-isolation.sh" "$BASE_REF"

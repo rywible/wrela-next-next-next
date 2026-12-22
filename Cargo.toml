@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    "core",
+    "kernel",
     "tools/spec_compiler",
     "tools/wrela_ir",
     "tools/wrela_lower",

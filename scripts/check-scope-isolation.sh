@@ -206,7 +206,9 @@ def classify(path: str) -> str:
     # Preserve exact path characters (never .strip()); only normalize leading ./ if any.
     p = path[2:] if path.startswith("./") else path
     if (
-        p == "core"
+        p == "kernel"
+        or p.startswith("kernel/")
+        or p == "core"
         or p.startswith("core/")
         or p in KERNEL_EXACT
         or p == ".github/workflows"

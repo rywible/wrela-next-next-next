@@ -86,7 +86,7 @@ fn resolve_seed_binary() -> Result<PathBuf, SeedError> {
             return Ok(PathBuf::from(explicit));
         }
     }
-    let seed_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("seed");
+    let seed_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("c99");
     let bin = seed_dir.join("build").join("holw-seed");
     if !bin.is_file() {
         let output = Command::new("make")

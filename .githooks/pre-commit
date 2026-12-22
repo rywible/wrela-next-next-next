@@ -32,7 +32,7 @@ if p_all.returncode != 0:
     sys.exit(1)
 
 all_staged = [tok.decode("utf-8", errors="replace") for tok in p_all.stdout.split(b"\x00") if tok]
-core_touched = any(rel.startswith("core/") or rel == "docs/tcb.lock" for rel in all_staged)
+core_touched = any(rel.startswith("kernel/") or rel == "docs/tcb.lock" for rel in all_staged)
 
 p = subprocess.run(
     ["git", "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
@@ -76,7 +76,7 @@ if scratch_violations:
 # 3. If core/ or docs/tcb.lock is staged, verify staged core/ blobs against staged docs/tcb.lock.
 if core_touched:
     ls_stage = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "ls-files", "--stage", "-z", "--", "core/Cargo.toml", "core/src", "core/seed", "docs/tcb.lock"],
+        ["git", "-c", "core.quotepath=false", "ls-files", "--stage", "-z", "--", "kernel/Cargo.toml", "kernel/src", "kernel/c99", "docs/tcb.lock"],
         cwd=root_dir,
         capture_output=True,
     )
@@ -87,14 +87,14 @@ if core_touched:
     v2_blobs = {}
     lock_blob_sha = None
     seed_locked_set = {
-        "core/seed/Makefile",
-        "core/seed/core.h",
-        "core/seed/hash.c",
-        "core/seed/hash.h",
-        "core/seed/hol.c",
-        "core/seed/ledger.c",
-        "core/seed/main.c",
-        "core/seed/vm.c",
+        "kernel/c99/Makefile",
+        "kernel/c99/core.h",
+        "kernel/c99/hash.c",
+        "kernel/c99/hash.h",
+        "kernel/c99/hol.c",
+        "kernel/c99/ledger.c",
+        "kernel/c99/main.c",
+        "kernel/c99/vm.c",
     }
     for entry_b in ls_stage.stdout.split(b"\x00"):
         if not entry_b:
@@ -108,12 +108,12 @@ if core_touched:
         rel = entry_b[tab + 1 :].decode("utf-8", errors="replace")
         if rel == "docs/tcb.lock":
             lock_blob_sha = meta[1]
-        elif rel == "core/Cargo.toml" or (rel.startswith("core/src/") and rel.endswith(".rs")):
+        elif rel == "kernel/Cargo.toml" or (rel.startswith("kernel/src/") and rel.endswith(".rs")):
             v1_blobs[rel] = meta[1]
         elif rel in seed_locked_set:
             v2_blobs[rel] = meta[1]
-        elif rel.startswith("core/seed/") and "/" not in rel[len("core/seed/"):] and rel.endswith((".c", ".h")):
-            print(f"FAIL [.githooks/pre-commit]: unlocked core/ edit in unexpected core/seed/ source {rel}", file=sys.stderr)
+        elif rel.startswith("kernel/c99/") and "/" not in rel[len("kernel/c99/"):] and rel.endswith((".c", ".h")):
+            print(f"FAIL [.githooks/pre-commit]: unlocked core/ edit in unexpected kernel/c99/ source {rel}", file=sys.stderr)
             sys.exit(1)
 
     if lock_blob_sha is None:
@@ -157,7 +157,7 @@ if core_touched:
 
     expected_v2 = sorted(v2_blobs.keys())
     if sorted(lock_v2.keys()) != expected_v2 or expected_v2 != sorted(seed_locked_set):
-        print("FAIL [.githooks/pre-commit]: staged core/seed/ Layer-0 file inventory does not match staged docs/tcb.lock", file=sys.stderr)
+        print("FAIL [.githooks/pre-commit]: staged kernel/c99/ Layer-0 file inventory does not match staged docs/tcb.lock", file=sys.stderr)
         sys.exit(1)
 
     for rel in expected_v1:

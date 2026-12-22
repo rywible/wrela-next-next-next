@@ -62,7 +62,7 @@ if ! git diff --quiet HEAD || ! git diff --cached --quiet HEAD; then
   exit 1
 fi
 untracked_zone="$(git ls-files --others --exclude-standard -- \
-  core/ specs/ archive/ tools/ tests/ scripts/ .githooks/ .github/ .agents/ AGENTS.md docs/ 2>/dev/null || true)"
+  kernel/ specs/ archive/ tools/ tests/ scripts/ .githooks/ .github/ .agents/ AGENTS.md docs/ 2>/dev/null || true)"
 if [[ -n "$untracked_zone" ]]; then
   echo "FAIL: untracked files exist in governed directories; remove or commit them before merging:" >&2
   echo "$untracked_zone" >&2
